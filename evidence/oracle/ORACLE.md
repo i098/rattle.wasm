@@ -18,10 +18,11 @@ A WebAssembly port is checked against this list: each target here must also pass
 
 ## Commands
 
-Run from the repository root.
+Run from the `rattle/` folder, which holds `bootstrap.sh`, `MODULE.bazel` and `tests/`.
 
 ```sh
-# Bootstrap (README "Bootstrapping")
+# Bootstrap (README "Building from source")
+(cd ../antt && rustup target add x86_64-unknown-linux-musl)
 JOBS=48 ./bootstrap.sh
 
 # Suite 1 (README "Testing")
