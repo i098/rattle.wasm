@@ -17,7 +17,9 @@ fi
 # A harness exits with 50 after a test returns, with 51 if its result is a failure, or with 52 if it lacks the test.
 # A panic raises SIGILL (132), and running out of stack or memory raises SIGTRAP (133).
 # A `.wasm` harness runs under wasmtime, where an `unreachable` trap maps to 132 and any other wasm
-# trap, such as an out-of-bounds memory access or an exhausted call stack, maps to 133.
+# trap, such as an out-of-bounds memory access or an exhausted call stack, maps to 133. The pinned
+# wasmtime 46.0.3 is the last release with wasi-threads: `-S threads=y` plus `-W shared-memory=y`
+# lets a threaded harness run, and wasmtime warns that `-S threads` is gone in 47.0.0.
 reason_for() {
   case $1 in
     50) echo "didn't panic" ;;
@@ -58,7 +60,7 @@ while read -r id name expected text; do
     case $executable in *.wasm) wasm=1 ;; esac
     status=0
     if [ $wasm = 1 ]; then
-      { timeout "${4:-60}" "$wasmtime" run "$executable" "$id" < /dev/null 2> "$errors"; } 2> /dev/null || status=$?
+      { timeout "${4:-60}" "$wasmtime" run -S threads=y -W shared-memory=y "$executable" "$id" < /dev/null 2> "$errors"; } 2> /dev/null || status=$?
       if [ $status = 134 ]; then
         if grep -qF 'wasm trap: wasm `unreachable` instruction executed' "$errors"; then
           status=132

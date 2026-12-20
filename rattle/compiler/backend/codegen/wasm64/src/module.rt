@@ -28,6 +28,10 @@ pub struct Options {
     pub stack_top: u64,
     /// Export the linear memory as `memory`, so a host can inspect it.
     pub export_memory: bool,
+    /// Import a shared memory64 memory from the wasi-threads host as `wasi` `memory` instead of
+    /// defining one. A shared memory needs `max_pages`, and wasmtime's wasi-threads gives every
+    /// thread instance the same imported memory.
+    pub import_shared_memory: bool,
 }
 
 impl Options {
@@ -37,6 +41,7 @@ impl Options {
             max_pages: None,
             stack_top: 64 * 1024,
             export_memory: false,
+            import_shared_memory: false,
         }
     }
 }
@@ -104,8 +109,14 @@ fn encode_types(types: &[(Vec<ValType>, Vec<ValType>)], out: &mut Emit) {
     }
 }
 
-fn encode_imports(imports: &[HostImport<'_>], type_indices: &[u32], out: &mut Emit) {
-    out.u32(imports.len() as u32);
+fn encode_imports(
+    imports: &[HostImport<'_>],
+    type_indices: &[u32],
+    options: Options,
+    out: &mut Emit,
+) {
+    let total = imports.len() + if options.import_shared_memory { 1 } else { 0 };
+    out.u32(total as u32);
     for i in 0..imports.len() {
         let module = imports[i].module.as_bytes();
         out.u32(module.len() as u32);
@@ -115,6 +126,23 @@ fn encode_imports(imports: &[HostImport<'_>], type_indices: &[u32], out: &mut Em
         out.raw(name);
         out.byte(0x00);
         out.u32(type_indices[i]);
+    }
+    if options.import_shared_memory {
+        let module = "wasi".as_bytes();
+        out.u32(module.len() as u32);
+        out.raw(module);
+        let name = "memory".as_bytes();
+        out.u32(name.len() as u32);
+        out.raw(name);
+        // A memory import has kind 2, then shared memory64 limits: maximum present (bit 0),
+        // shared (bit 1) and memory64 (bit 2).
+        out.byte(0x02);
+        out.byte(0x07);
+        out.u64(options.min_pages);
+        match options.max_pages {
+            Some(maximum) => out.u64(maximum),
+            None => out.u64(0),
+        }
     }
 }
 
@@ -230,6 +258,9 @@ pub fn assemble_module_with_imports(
     exports: &[ResolvedExport<'_>],
     options: Options,
 ) -> Result<Vec<u8>, Refusal> {
+    if options.import_shared_memory && options.max_pages.is_none() {
+        return Err(Refusal::IllTyped);
+    }
     let mut type_table: Vec<(Vec<ValType>, Vec<ValType>)> = Vec::new();
     let mut import_types: Vec<u32> = Vec::new();
     for i in 0..imports.len() {
@@ -276,16 +307,19 @@ pub fn assemble_module_with_imports(
     let mut types_payload = Emit::new();
     encode_types(&type_table, &mut types_payload);
 
+    let has_imports = imports.len() > 0 || options.import_shared_memory;
     let mut imports_payload = Emit::new();
-    if imports.len() > 0 {
-        encode_imports(imports, &import_types, &mut imports_payload);
+    if has_imports {
+        encode_imports(imports, &import_types, options, &mut imports_payload);
     }
 
     let mut functions_payload = Emit::new();
     encode_functions(&type_indices, &mut functions_payload);
 
     let mut memory_payload = Emit::new();
-    encode_memory(options, &mut memory_payload);
+    if !options.import_shared_memory {
+        encode_memory(options, &mut memory_payload);
+    }
 
     let mut global_payload = Emit::new();
     encode_global(options, &mut global_payload);
@@ -299,11 +333,13 @@ pub fn assemble_module_with_imports(
     let mut out = Emit::new();
     out.raw(&[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
     section(&mut out, 1, &types_payload);
-    if imports.len() > 0 {
+    if has_imports {
         section(&mut out, 2, &imports_payload);
     }
     section(&mut out, 3, &functions_payload);
-    section(&mut out, 5, &memory_payload);
+    if !options.import_shared_memory {
+        section(&mut out, 5, &memory_payload);
+    }
     section(&mut out, 6, &global_payload);
     section(&mut out, 7, &exports_payload);
     section(&mut out, 10, &code_payload);

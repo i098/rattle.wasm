@@ -49,6 +49,11 @@ Malformed call sites and duplicate or memory-colliding export names are refused 
 The resulting module is assembled by `module::assemble_module_with_imports` with the memory64 flags
 and stack global unchanged.
 
+`Options::import_shared_memory` imports a shared memory64 memory from the wasi-threads host as
+`wasi` `memory` instead of defining one. A shared memory needs a maximum page count, and the
+memory section is omitted so the imported memory is the module's only one. wasmtime's wasi-threads
+instantiates the module again for each thread and shares that imported memory across instances.
+
 The driver does not call the object writer or linker yet.
 
 ## Runtime and test runner
@@ -61,11 +66,18 @@ as a memory trap. `host_imports` names the WASI `proc_exit` host import and `sta
 `_start`. `options` exports the module's linear memory, as a WASI command requires, with a 64 KiB
 stack.
 
-`bazel/run_tests.sh` runs a harness whose name ends in `.wasm` with `wasmtime run` (using `$WASMTIME`,
-or `wasmtime` when unset), and maps a wasm trap to the exit status the x86 runner expects:
-`unreachable` becomes 132 (panicked), and every other wasm trap, such as an out-of-bounds memory
-access, an integer divide by zero or an exhausted call stack, becomes 133 (ran out of room). The
-`rattle_test` rule passes the pinned wasmtime executable as `WASMTIME` to every test wrapper.
+`bazel/run_tests.sh` runs a harness whose name ends in `.wasm` with `wasmtime run -S threads=y
+-W shared-memory=y` (using `$WASMTIME`, or `wasmtime` when unset), and maps a wasm trap to the exit
+status the x86 runner expects: `unreachable` becomes 132 (panicked), and every other wasm trap, such as an
+out-of-bounds memory access, an integer divide by zero or an exhausted call stack, becomes 133
+(ran out of room). The `rattle_test` rule passes the pinned wasmtime executable as `WASMTIME` to
+every test wrapper.
+
+The pinned wasmtime is 46.0.3, the newest release that still implements wasi-threads. Wasmtime
+40.0.0 requires `-W shared-memory=y` to create a shared memory, and wasmtime 47.0.0 removes the
+`-S threads` flag and prints a warning before then. A wasi-threads module imports `wasi` `memory`
+as a shared memory64 memory with a maximum, imports `wasi` `thread-spawn`, and exports `memory`
+and `wasi_thread_start` with signature `(i32, i32) -> ()`.
 
 ## MIR coverage
 
@@ -98,7 +110,10 @@ internal calls, switch lowerings, strict overflow checks, panic and overflow tra
 object's entry and trap routines, host import signatures and explicit refusals. Object tests cover
 round trips, single-bit damage at every byte, truncation at every length and each decoder error.
 Link tests cover cross-object call relocation in both object orders, longer LEB128 call indices,
-exports and memory64 sections, host import linking and each `LinkError` variant. The runner test
-links wasm64 fixtures with the runtime and runs them under wasmtime: a returning `main` succeeds,
-a panic traps with status 132, and overflow, division by zero and stack exhaustion trap with status
-133.
+exports and memory64 sections, host import linking and each `LinkError` variant. Module tests cover
+the shared memory64 import encoding and the refusal of a shared import without a maximum. The
+runner test links wasm64 fixtures with the runtime and runs them under wasmtime: a returning `main`
+succeeds, a panic traps with status 132, and overflow, division by zero and stack exhaustion trap
+with status 133. The threads runner test links a wasm64 fixture that imports a shared memory64
+memory, calls `wasi::thread-spawn`, waits for `wasi_thread_start` to write to the shared memory,
+and passes through the Bazel runner under wasmtime with `-S threads=y -W shared-memory=y`.

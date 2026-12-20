@@ -14,8 +14,10 @@ use limits::CompilationConfig;
 use mir_library::{Bodies, Library};
 use wasm64_backend::abi::{self, Passing, Signature, TyInfo, ValueKind};
 use wasm64_backend::runtime;
+use wasm64_backend::wasi;
 use wasm64_backend::{
-    compile_object, link_with_host, CallSite, Entry, FunctionObject, Import, Object, ValType,
+    compile_object, link_with_host, CallSite, Entry, Export, FunctionObject, Import, Object,
+    Options, ValType,
 };
 
 
@@ -214,6 +216,123 @@ fn recursive() -> Object {
     }
 }
 
+fn thread_start_id() -> ItemId {
+    ItemId::root("wasi_thread_start")
+}
+
+/// A program that spawns a wasi-threads thread, waits for it to store 42 in shared memory, and
+/// returns 50 so the runner reports the test passed.
+fn threaded() -> Object {
+    let main = main_id();
+    let start = thread_start_id();
+    let Some(spawn_spec) = wasi::find_by_name("wasi::thread_spawn".as_bytes()) else {
+        panic!("the wasi table has thread-spawn");
+    };
+    let spawn = spawn_spec.id;
+    // Hand-encoded wasm body: call thread-spawn(7), spin on the atomic load of address 0 until
+    // it is 42, then return 50 to signal a passed test.
+    let mut code = Vec::new();
+    code.push(0x41);
+    code.push(0x07);
+    code.push(0x10);
+    code.push(0x00);
+    code.push(0x1a);
+    code.push(0x02);
+    code.push(0x40);
+    code.push(0x03);
+    code.push(0x40);
+    code.push(0x42);
+    code.push(0x00);
+    code.push(0xfe);
+    code.push(0x10);
+    code.push(0x02);
+    code.push(0x00);
+    code.push(0x41);
+    code.push(0x2a);
+    code.push(0x46);
+    code.push(0x0d);
+    code.push(0x01);
+    code.push(0x0c);
+    code.push(0x00);
+    code.push(0x0b);
+    code.push(0x0b);
+    code.push(0x42);
+    code.push(0x32);
+    code.push(0x0b);
+    let mut calls = Vec::new();
+    calls.push(CallSite {
+        offset: 3,
+        length: 1,
+        target: spawn,
+    });
+
+    // wasi_thread_start stores 42 at address 0 with an atomic store.
+    let mut start_code = Vec::new();
+    start_code.push(0x42);
+    start_code.push(0x00);
+    start_code.push(0x41);
+    start_code.push(0x2a);
+    start_code.push(0xfe);
+    start_code.push(0x17);
+    start_code.push(0x02);
+    start_code.push(0x00);
+    start_code.push(0x0b);
+
+    let mut imports = Vec::new();
+    imports.push(Import {
+        id: spawn,
+        params: vec![ValType::I32],
+        results: vec![ValType::I32],
+    });
+    let mut definitions = Vec::new();
+    definitions.push(FunctionObject {
+        id: main,
+        params: Vec::new(),
+        results: vec![ValType::I64],
+        locals: Vec::new(),
+        code,
+        calls,
+    });
+    definitions.push(FunctionObject {
+        id: start,
+        params: vec![ValType::I32, ValType::I32],
+        results: Vec::new(),
+        locals: Vec::new(),
+        code: start_code,
+        calls: Vec::new(),
+    });
+    Object {
+        imports,
+        definitions,
+    }
+}
+
+fn write_threaded(folder: &str, name: &str, app: Object) {
+    let main = main_id();
+    let runtime_object = runtime::object(main);
+    let start = thread_start_id();
+    let objects = [app, runtime_object];
+    let host = wasi::used_host_imports(&objects);
+    let exports = [
+        runtime::start_export(),
+        Export {
+            name: "wasi_thread_start",
+            id: start,
+        },
+    ];
+    let options = Options {
+        min_pages: 1,
+        max_pages: Some(2),
+        stack_top: 64 * 1024,
+        export_memory: true,
+        import_shared_memory: true,
+    };
+    let bytes = link_with_host(&objects, &host, &exports, options)
+        .expect("the threaded module links");
+    let path = format!("{folder}/{name}.wasm");
+    std::fs::write(&path, bytes.as_slice()).expect("the module is written");
+}
+
 fn link_runtime(app: Object) -> Vec<u8> {
     let main = main_id();
     let runtime_object = runtime::object(main);
@@ -239,6 +358,7 @@ fn main() {
     write(&folder, "overflow", trapping(runtime::overflow_id()));
     write(&folder, "divide", dividing());
     write(&folder, "stack", recursive());
+    write_threaded(&folder, "threads", threaded());
     if let Some(path) = std::env::args().nth(2) {
         let name = std::env::args().nth(3).expect("usage: wasm_fixtures FOLDER [BODIES CRATE]");
         compile_source(&path, &name, &format!("{folder}/source.wasm"));
