@@ -3,180 +3,125 @@
 
 //! Whole programs: `main` and every function that it may call, as one WASI command module.
 //!
-//! The backend refuses much of MIR, and a program calls many functions on paths that a run may
-//! never take. So a function that the backend refuses becomes a stub, which ends the process with
-//! `STUB_STATUS` if it is called, and the rest of the program still runs.
-//!
-//! The memory holds the stack first, then the data of statics and thread locals, then the heap.
+//! The memory holds the main thread's stack first, then the data of statics, then the main
+//! thread's thread locals, then the heap that `map_pages` grows.
 
-use crate::abi::{self, Signature};
-use crate::codegen::{self, CallSite};
+use crate::abi::Signature;
+use crate::codegen::Places;
 use crate::data::{self, Datum};
-use crate::encode::Emit;
 use crate::link::{self, LinkError};
-use crate::module::{Entry, Options, Segment, WASM_PAGE};
-use crate::object::{self, FunctionObject, Import, Object};
-use crate::refusal::Refusal;
+use crate::module::{Entry, Options, Placement, Segment, WASM_PAGE};
+use crate::object::{self, Refused};
 use crate::runtime;
 use crate::wasi;
 use base::ItemId;
-use std::collections::HashSet;
 
-/// The exit status of a call to a stub. No test of the repository expects it, and it is the
-/// status that a shell gives for a command that it cannot find.
-pub const STUB_STATUS: u8 = 127;
+/// The main thread's stack, in bytes. It is the default size of a thread's stack on Linux.
+pub const STACK_SIZE: u64 = 8 * 1024 * 1024;
 
-/// The smallest stack that a program gets, in bytes.
-const SMALLEST_STACK: u64 = 64 * 1024;
-
-/// A function that the module has no code for.
-#[derive(Drop)]
-pub struct Stub {
+/// The room that a thread local takes. A thread local starts as zeros.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
     pub id: ItemId,
-    pub refusal: Refusal,
-    /// Callers can't call a function without a signature, so each of them is a stub too.
-    pub has_signature: bool,
+    pub size: u64,
+    pub align: u64,
 }
 
-/// A linked module, and the functions in it that end the process if they are called.
-#[derive(Drop)]
-pub struct Program {
-    pub module: Vec<u8>,
-    pub stubs: Vec<Stub>,
-    /// The data that has no place, because it points to data that is not given. A function that
-    /// points to it is a stub.
-    pub unplaced: Vec<ItemId>,
+/// Why [`compile_program`] gives no module.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum ProgramError {
+    /// The generator has no code for a function.
+    Refused(Refused),
+    /// The data or the thread locals pass the end of a 64-bit memory.
+    TooLarge,
+    Link(LinkError),
 }
 
-/// Compiles `entries`, which hold `main` and every function that it may call, to a WASI command
-/// whose stack has room for `stack_size` bytes, with `data` in its memory.
+/// Compiles `entries` and links them with the runtime, as a WASI command whose `_start` calls
+/// `main`. `declarations` are the functions that have no MIR: a call to one of them does not link.
 pub fn compile_program(
     entries: &[Entry<'_>],
+    declarations: &[(ItemId, Signature)],
     data: &[Datum],
+    thread_locals: &[Room],
     main: ItemId,
-    stack_size: u64,
-) -> Result<Program, LinkError> {
-    let stack_top = stack_size.max(SMALLEST_STACK).div_ceil(WASM_PAGE) * WASM_PAGE;
-    let (placeable, unplaced) = data::complete(data);
-    let Some(placed) = data::place(&placeable, stack_top) else {
-        return Err(LinkError::Malformed);
+) -> Result<Vec<u8>, ProgramError> {
+    // A function that points to a datum that is not placed is refused when it is compiled.
+    let (placeable, _) = data::complete(data);
+    let Some(placed) = data::place(&placeable, STACK_SIZE) else {
+        return Err(ProgramError::TooLarge);
+    };
+    let Some(locals) = place_thread_locals(thread_locals, placed.end) else {
+        return Err(ProgramError::TooLarge);
     };
 
-    let mut stubs: Vec<Stub> = Vec::new();
-    let mut signatures: Vec<Signature> = Vec::new();
-    let mut ids: Vec<(ItemId, u32)> = Vec::new();
-    // For each entry, the position of its signature, if it has one.
-    let mut positions: Vec<Option<usize>> = Vec::new();
-    for entry in entries {
-        match abi::signature(entry.function, entry.layouts) {
-            Ok(signature) => {
-                positions.push(Some(signatures.len()));
-                ids.push((entry.id, signatures.len() as u32));
-                signatures.push(signature);
-            }
-            Err(refusal) => {
-                positions.push(None);
-                stubs.push(Stub {
-                    id: entry.id,
-                    refusal,
-                    has_signature: false,
-                });
-            }
-        }
-    }
+    let places = Places {
+        statics: &placed.addresses,
+        thread_locals: &locals.offsets,
+    };
+    let program = match object::compile_named(entries, declarations, places) {
+        Ok(object) => object,
+        Err(refused) => return Err(ProgramError::Refused(refused)),
+    };
 
-    let mut definitions: Vec<FunctionObject> = Vec::new();
-    let mut imported: HashSet<u64> = HashSet::new();
-    let mut imports: Vec<Import> = Vec::new();
-    for i in 0..entries.len() {
-        let Some(position) = positions[i] else {
-            continue;
-        };
-        let entry = &entries[i];
-        let signature = &signatures[position];
-        let compiled = codegen::compile_function_with_statics(
-            entry.function,
-            entry.layouts,
-            &signatures,
-            &ids,
-            &placed.addresses,
-            signature,
-        );
-        let definition = match compiled {
-            Ok(compiled) => object::function_object(entry.id, signature, compiled),
-            Err(refusal) => {
-                stubs.push(Stub {
-                    id: entry.id,
-                    refusal,
-                    has_signature: true,
-                });
-                stub(entry.id, signature)
-            }
-        };
-        for call in &definition.calls {
-            if let Some(spec) = wasi::find_by_id(call.target) {
-                if imported.insert(spec.id.to_bits()) {
-                    imports.push(Import {
-                        id: spec.id,
-                        params: wasi::param_types(spec),
-                        results: wasi::result_types(spec),
-                    });
-                }
-            }
-        }
-        definitions.push(definition);
-    }
-
-    let objects = [
-        Object {
-            imports,
-            definitions,
-        },
-        runtime::object(main),
-    ];
-    let host = wasi::used_host_imports(&objects);
-    let exports = [runtime::start_export()];
     let segment = if placed.bytes.is_empty() {
         None
     } else {
         Some(Segment {
-            address: stack_top,
+            address: STACK_SIZE,
             bytes: &placed.bytes,
         })
     };
+    let objects = [program, runtime::object_with_data(main, segment)];
+    let host = wasi::used_host_imports(&objects);
+    let exports = [runtime::start_export()];
+    let placement = Placement {
+        segment,
+        first_thread_local: if thread_locals.is_empty() {
+            None
+        } else {
+            Some(locals.first)
+        },
+    };
     let options = Options {
-        min_pages: placed.end.div_ceil(WASM_PAGE),
-        stack_top,
+        min_pages: locals.end.div_ceil(WASM_PAGE),
+        stack_top: STACK_SIZE,
         ..runtime::options()
     };
-    let module = link::link_with_data(&objects, &host, &exports, segment, options)?;
-    Ok(Program {
-        module,
-        stubs,
-        unplaced,
-    })
+    match link::link_with_data(&objects, &host, &exports, placement, options) {
+        Ok(module) => Ok(module),
+        Err(error) => Err(ProgramError::Link(error)),
+    }
 }
 
-/// Ends the process with `STUB_STATUS`: `i32.const 127`, `call proc_exit`, `unreachable`.
-fn stub(id: ItemId, signature: &Signature) -> FunctionObject {
-    let mut code = Emit::new();
-    code.byte(0x41);
-    code.raw(&[0xff, 0x00]);
-    code.byte(0x10);
-    let offset = code.len() as u32;
-    code.u32(0);
-    code.byte(0x00);
-    code.byte(0x0b);
-    FunctionObject {
-        id,
-        params: signature.wasm_params.clone(),
-        results: signature.wasm_results.clone(),
-        locals: Vec::new(),
-        code: code.into_bytes(),
-        calls: vec![CallSite {
-            offset,
-            length: 1,
-            target: runtime::proc_exit_id(),
-        }],
+#[derive(Drop)]
+struct ThreadLocals {
+    /// The address of the main thread's first thread local.
+    first: u64,
+    /// Each thread local's offset from the first.
+    offsets: Vec<(ItemId, u64)>,
+    /// The address past the main thread's thread locals.
+    end: u64,
+}
+
+/// Places `rooms` from `start` up, so that each thread's copy keeps its alignment if the copy
+/// starts at a multiple of the largest alignment.
+fn place_thread_locals(rooms: &[Room], start: u64) -> Option<ThreadLocals> {
+    let mut largest: u64 = 1;
+    for room in rooms {
+        largest = largest.max(room.align.max(1));
     }
+    let first = start.checked_next_multiple_of(largest)?;
+    let mut offsets: Vec<(ItemId, u64)> = Vec::new();
+    let mut size: u64 = 0;
+    for room in rooms {
+        let offset = size.checked_next_multiple_of(room.align.max(1))?;
+        offsets.push((room.id, offset));
+        size = offset.checked_add(room.size)?;
+    }
+    Some(ThreadLocals {
+        first,
+        offsets,
+        end: first.checked_add(size)?,
+    })
 }

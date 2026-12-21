@@ -95,14 +95,39 @@ fn sign_extend_bits(masked: u64, width: u32) -> u64 {
     }
 }
 
+/// The global that holds the address of the running thread's first thread local. Each wasm
+/// instance has its own globals, so each thread can have its own thread locals.
+pub(crate) const THREAD_LOCALS_GLOBAL: u32 = 1;
+
+/// Where the statics and thread locals are, for the functions that point to them.
+#[derive(Clone, Copy)]
+pub struct Places<'a> {
+    /// The address of each static.
+    pub statics: &'a [(ItemId, u64)],
+    /// Each thread local's offset from the thread's first thread local.
+    pub thread_locals: &'a [(ItemId, u64)],
+}
+
+impl<'a> Places<'a> {
+    pub fn none() -> Places<'a> {
+        Places {
+            statics: &[],
+            thread_locals: &[],
+        }
+    }
+}
+
+fn find_place(places: &[(ItemId, u64)], id: ItemId) -> Option<u64> {
+    places.iter().find(|it| it.0 == id).map(|it| it.1)
+}
+
 #[derive(Drop)]
 struct Codegen<'a> {
     function: &'a Function<'a>,
     layouts: &'a Layouts<'a>,
     signatures: &'a [Signature],
     ids: &'a [(ItemId, u32)],
-    /// The address of each static and thread local.
-    statics: &'a [(ItemId, u64)],
+    places: Places<'a>,
     signature: &'a Signature,
     locals: Vec<LocalInfo>,
     local_types: Vec<Ty>,
@@ -128,7 +153,7 @@ impl<'a> Codegen<'a> {
         layouts: &'a Layouts<'a>,
         signatures: &'a [Signature],
         ids: &'a [(ItemId, u32)],
-        statics: &'a [(ItemId, u64)],
+        places: Places<'a>,
         signature: &'a Signature,
     ) -> Result<Codegen<'a>, Refusal> {
         let mut local_types: Vec<Ty> = Vec::new();
@@ -186,7 +211,7 @@ impl<'a> Codegen<'a> {
             layouts,
             signatures,
             ids,
-            statics,
+            places,
             signature,
             locals,
             local_types,
@@ -1411,11 +1436,23 @@ impl<'a> Codegen<'a> {
                     _ => Err(Refusal::IllTyped),
                 }
             }
-            Rvalue::StaticPointer(id) | Rvalue::ThreadLocalPointer(id) => {
-                let Some(address) = self.find_static(id) else {
+            Rvalue::StaticPointer(id) => {
+                let Some(address) = find_place(self.places.statics, id) else {
                     return Err(Refusal::lacks("a static whose data has no place"));
                 };
                 self.i64_const(address);
+                Ok(())
+            }
+            Rvalue::ThreadLocalPointer(id) => {
+                let Some(offset) = find_place(self.places.thread_locals, id) else {
+                    return Err(Refusal::lacks("a thread local that has no place"));
+                };
+                self.op(0x23);
+                self.out.u32(THREAD_LOCALS_GLOBAL);
+                if offset != 0 {
+                    self.i64_const(offset);
+                    self.op(0x7c);
+                }
                 Ok(())
             }
             Rvalue::IsSame(left, right) => {
@@ -2542,10 +2579,6 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
-    fn find_static(&self, id: ItemId) -> Option<u64> {
-        self.statics.iter().find(|it| it.0 == id).map(|it| it.1)
-    }
-
     fn find_function(&self, id: ItemId) -> Result<u32, Refusal> {
         let ids = self.ids;
         for i in 0..ids.len() {
@@ -2631,20 +2664,20 @@ pub fn compile_function<'a>(
     ids: &'a [(ItemId, u32)],
     signature: &'a Signature,
 ) -> Result<CompiledFunction, Refusal> {
-    compile_function_with_statics(function, layouts, signatures, ids, &[], signature)
+    compile_function_with_places(function, layouts, signatures, ids, Places::none(), signature)
 }
 
-/// Like `compile_function`, and `statics` gives the address of each static and thread local that
-/// the function may point to.
-pub fn compile_function_with_statics<'a>(
+/// Like `compile_function`, and `places` gives where each static and thread local is that the
+/// function may point to.
+pub fn compile_function_with_places<'a>(
     function: &'a Function<'a>,
     layouts: &'a Layouts<'a>,
     signatures: &'a [Signature],
     ids: &'a [(ItemId, u32)],
-    statics: &'a [(ItemId, u64)],
+    places: Places<'a>,
     signature: &'a Signature,
 ) -> Result<CompiledFunction, Refusal> {
-    let mut codegen = Codegen::new(function, layouts, signatures, ids, statics, signature)?;
+    let mut codegen = Codegen::new(function, layouts, signatures, ids, places, signature)?;
     let body = &function.body;
     codegen.emit_body(body.clone())?;
     codegen.op(0x00);
