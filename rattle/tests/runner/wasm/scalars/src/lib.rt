@@ -1,0 +1,135 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A program uses scalar operations that the library and the optimizer make: strict 128-bit
+//! multiplication, 128-bit constants passed to a function, rounding a float to a whole number,
+//! which also chooses a NaN's bits, and saturating casts from floats to integers.
+//!
+//! `main` gives the number of the first check that fails, or 42.
+
+use core::hint::black_box;
+use core::num::casts::FloatCast;
+
+// A plain `as` has the precondition that the value fits, so a low half is masked first.
+const LOW: u128 = 0xffff_ffff_ffff_ffff;
+
+fn wide() -> u8 {
+    // (2^64 - 1)(2^32 + 1) = 2^96 + 2^64 - 2^32 - 1.
+    let p = black_box(0xffff_ffff_ffff_ffffu128) * black_box(0x1_0000_0001u128);
+    if (p >> 64) as u64 != 0x1_0000_0000 || (p & LOW) as u64 != 0xffff_fffe_ffff_ffff {
+        return 1;
+    }
+    // A high half times the other factor's low half lands 64 bits up.
+    let q = black_box((3u128 << 64) + 5) * black_box(7u128);
+    if (q >> 64) as u64 != 21 || (q & LOW) as u64 != 35 {
+        return 2;
+    }
+    if black_box(7u128) * black_box((3u128 << 64) + 5) != q {
+        return 3;
+    }
+    if black_box(-7i128) * black_box(6i128) != -42 {
+        return 4;
+    }
+    if black_box(-(1i128 << 100)) * black_box(-8i128) != 1i128 << 103 {
+        return 5;
+    }
+    // -2^127 fits, though its magnitude does not fit a positive i128.
+    let edge = -(1i128 << 126) - (1i128 << 126);
+    if black_box(1i128 << 126) * black_box(-2i128) != edge {
+        return 6;
+    }
+    if black_box(edge) * black_box(1i128) != edge {
+        return 7;
+    }
+    // Each call gives back the 16 bytes of stack that its 128-bit constant argument takes, or
+    // these calls take more than the whole stack.
+    let mut calls = 0u32;
+    while calls < 1_000_000 {
+        black_box(5u128);
+        calls += 1;
+    }
+    0
+}
+
+fn rounding() -> u8 {
+    let x = black_box(2.5f64);
+    if x.round() != 3.0 || (-x).round() != -3.0 {
+        return 10;
+    }
+    // The f64 just below 0.5 rounds to 0, which adding 0.5 and taking the floor would not give.
+    if black_box(0.49999999999999994f64).round() != 0.0 {
+        return 11;
+    }
+    if x.floor() != 2.0 || x.ceil() != 3.0 || x.trunc() != 2.0 || (-x).trunc() != -2.0 {
+        return 12;
+    }
+    if x.round_ties_even() != 2.0 || black_box(3.5f64).round_ties_even() != 4.0 {
+        return 13;
+    }
+    // -0.25 rounds to -0.
+    if black_box(-0.25f64).round().to_bits() != 0x8000_0000_0000_0000 {
+        return 14;
+    }
+    let y = black_box(2.5f32);
+    if y.round() != 3.0 || black_box(-1.5f32).round() != -2.0 || y.floor() != 2.0 || y.ceil() != 3.0 {
+        return 15;
+    }
+    if black_box(4503599627370497.0f64).round() != 4503599627370497.0 {
+        return 16;
+    }
+    0
+}
+
+// A plain `as` has the precondition that the value fits, so these call the saturating cast that
+// the Rust dialect's `as` calls.
+fn casts() -> u8 {
+    if <f64 as FloatCast<u8>>::cast(black_box(300.7)) != 255 {
+        return 20;
+    }
+    if <f64 as FloatCast<u8>>::cast(black_box(-5.5)) != 0 {
+        return 21;
+    }
+    if <f64 as FloatCast<u8>>::cast(black_box(7.9)) != 7 {
+        return 22;
+    }
+    if <f64 as FloatCast<i32>>::cast(black_box(-1e10)) != -2147483648
+        || <f64 as FloatCast<i32>>::cast(black_box(1e10)) != 2147483647
+    {
+        return 23;
+    }
+    if <f32 as FloatCast<i16>>::cast(black_box(-7.9)) != -7
+        || <f32 as FloatCast<i16>>::cast(black_box(-40000.0)) != -32768
+    {
+        return 24;
+    }
+    if <f64 as FloatCast<u64>>::cast(black_box(1e20)) != 18446744073709551615
+        || <f64 as FloatCast<u64>>::cast(black_box(-1.0)) != 0
+    {
+        return 25;
+    }
+    if <f64 as FloatCast<u64>>::cast(black_box(1e19)) != 10000000000000000000 {
+        return 26;
+    }
+    if <f32 as FloatCast<i64>>::cast(black_box(1e30)) != 9223372036854775807
+        || <f32 as FloatCast<i64>>::cast(black_box(-1e30)) != -9223372036854775808
+    {
+        return 27;
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    let failed = wide();
+    if failed != 0 {
+        return failed;
+    }
+    let failed = rounding();
+    if failed != 0 {
+        return failed;
+    }
+    let failed = casts();
+    if failed != 0 {
+        return failed;
+    }
+    42
+}
