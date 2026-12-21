@@ -14,6 +14,12 @@ Only the compiled modules run in the tab. The Rattle compiler stays at build tim
 | `modules/*.wasm` | The five compiled wasm64 modules |
 | `check.mjs` | Node 24 check with no packages |
 
+## Publish
+
+GitHub Actions deploys `playground/` to GitHub Pages on every push to `main` through `.github/workflows/pages.yml`.
+The workflow publishes the live page at `https://i098.github.io/rattle.wasm/`.
+GitHub Pages uses GitHub Actions as its source and uploads only the `playground/` folder.
+
 ## Run locally
 
 ```sh
