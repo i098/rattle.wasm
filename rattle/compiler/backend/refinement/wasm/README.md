@@ -11,10 +11,15 @@ and the x86-64 and Linux layers.
 - `Memory`: linear memory64 as pages of 64 KiB, little-endian loads and stores, fill, copy and
   grow. The address type of every memory instruction is i64.
 - `Syntax`: the structured instructions, functions, modules, traps, outcomes, WASI host calls
-  and the external events `wrote` (fd_write) and `proc_exit_event`.
+  and the external events `wrote` (fd_write) and `proc_exit_event`. The modeled host calls use
+  the WASI preview 1 signatures from `library/std/src/os/wasi.rt`: `i32` pointers even on
+  wasm64, an `i32` errno return, and no return for `proc_exit`.
 - `Machine`: deterministic small-step execution with locals, operand stack, call/block/loop/if
   frames, globals, events and an outcome. `run_for` evaluates a concrete module for a given
-  number of steps, and `Run` is the time-indexed sequence of states.
+  number of steps, and `Run` is the time-indexed sequence of states. `step_host` pops each
+  host call's declared parameters before pushing its result; `fd_write(fd, iovs, iovs_len,
+  nwritten)` reads the iovec array, writes the byte count to `nwritten`, records `wrote`, and
+  pushes errno 0.
 - `Refinement`: `IsCompiledFrom source m` states that `source` was compiled for `wasm64`, that
   its `main` has the expected signature, and that `m` is executable for it. `RunsAs` requires
   every snapshot of a wasm run to be matched by some MIR run (`is_explained`), and every run to
@@ -28,8 +33,9 @@ and the x86-64 and Linux layers.
   function's code, empty stack and zeroed locals).
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
-  loops with br_if, calls, fd_write, memory64 addresses above 4 GiB, signed extension, stack
-  order across calls and stack restoration at block exit.
+  loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
+  memory64 addresses above 4 GiB, signed extension, stack order across calls and stack
+  restoration at block exit.
 
 ## What is not proved yet
 
@@ -42,8 +48,11 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   tables and call_indirect, threads, floating-point and SIMD instructions, signed integer
   operations and some control instructions such as br_table are not modeled. Block, loop and
   if frames have no result arity: values leave them through locals or memory, not the stack.
-- `step_host` models only `proc_exit` and `fd_write`. Other WASI calls return ENOSYS (52) as a
-  placeholder for host behavior that needs a nondeterministic or environmental model.
+- `step_host` models only `proc_exit` and `fd_write`. The other modeled WASI calls pop their
+  declared parameters and return ENOSYS (52); `thread_spawn` returns its signed negative errno
+  (-52). Calls outside the ten modeled names are not in the syntax yet. `fd_write` traps on an
+  out-of-bounds iovec or `nwritten` pointer instead of returning EFAULT, and does not model
+  descriptor errors or partial writes.
 - `IsCompiledFrom` checks `target ≡ wasm64` but does not yet tie `program.system_calls` to a
   WASI system call table as Linux does with `linux_calls`; no AnTT WASI call table exists yet.
 - `theorem_test` targets for wasm do not exist yet, because no Rattle proof crate mounts this

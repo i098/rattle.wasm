@@ -24,7 +24,7 @@ from RattleWasm.Values use
     i32_le_u, i32_lt_u, i32_mul, i32_ne, i32_or, i32_rem_u, i32_shl, i32_shr_u, i32_sub, i32_xor,
     i64_add, i64_and, i64_clz, i64_ctz, i64_div_u, i64_eq, i64_eqz, i64_ge_u, i64_gt_u, i64_le_u,
     i64_lt_u, i64_mul, i64_ne, i64_or, i64_popcnt, i64_rem_u, i64_shl, i64_shr_u, i64_sub, i64_xor,
-    two32, two64, vi32, vi64, wrap32, wrap64, zero_of
+    t_f32, t_f64, t_i32, t_i64, two32, two64, vi32, vi64, wrap32, wrap64, zero_of
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length, set, take
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
@@ -47,6 +47,31 @@ pop_args zero stack collected = some (collected, stack)
 pop_args (suc count) [] collected = none
 pop_args (suc count) (first ∷ rest) collected =
     pop_args count rest (first ∷ collected)
+
+pub data PopResult : Type 0 where
+  pop_ok : (values : List ℕ) → (rest : List Val) → PopResult
+  pop_fails : (trap : Trap) → PopResult
+
+-- Pops arguments against expected types listed last parameter first, returning values in
+-- declaration order, because the wasm stack holds the last argument on top.
+abbrev pop_params : List ValType → List Val → List ℕ → PopResult
+pop_params [] stack collected = pop_ok collected stack
+pop_params (t_i32 ∷ types) (first ∷ rest) collected =
+    elim (as_i32 first) [
+      | some n ↦ pop_params types rest (n ∷ collected)
+      | none ↦ pop_fails trap_type
+    ]
+pop_params (t_i64 ∷ types) (first ∷ rest) collected =
+    elim (as_i64 first) [
+      | some n ↦ pop_params types rest (n ∷ collected)
+      | none ↦ pop_fails trap_type
+    ]
+pop_params (t_f32 ∷ _) (_ ∷ _) _ = pop_fails trap_type
+pop_params (t_f64 ∷ _) (_ ∷ _) _ = pop_fails trap_type
+pop_params (t_i32 ∷ _) [] _ = pop_fails trap_stack_underflow
+pop_params (t_i64 ∷ _) [] _ = pop_fails trap_stack_underflow
+pop_params (t_f32 ∷ _) [] _ = pop_fails trap_stack_underflow
+pop_params (t_f64 ∷ _) [] _ = pop_fails trap_stack_underflow
 
 abbrev pub valid_width : ℕ → Bool
 valid_width width =
@@ -529,9 +554,45 @@ step_memory_copy s =
 abbrev pub host_error : ℕ
 host_error = 52
 
-abbrev pub push_host_error : State → State
-push_host_error s = record s { stack = vi32 host_error ∷ s.stack }
+-- WASI snapshots use the preview 1 signatures in library/std/src/os/wasi.rt and the backend's
+-- wasi.rt table: i32 pointers even on wasm64, and an i32 errno return except proc_exit.
+abbrev iovecs_bytes? : Memory → (address count : ℕ) → Option (List ℕ)
+iovecs_bytes? mem _ zero = some []
+iovecs_bytes? mem address (suc count) =
+    cond (in_bounds mem address 8)
+      (let buffer : ℕ = load_le 4 mem address in
+       let size : ℕ = load_le 4 mem (address + 4) in
+       cond (in_bounds mem buffer size)
+         (elim (iovecs_bytes? mem (address + 8) count) [
+           | some rest ↦ some (read_bytes size mem buffer ++ rest)
+           | none ↦ none
+         ])
+         none)
+      none
 
+abbrev step_fd_write_args : State → List ℕ → List Val → State
+step_fd_write_args s (fd ∷ iovs ∷ iovs_len ∷ nwritten ∷ []) rest =
+    cond (in_bounds s.mem iovs (iovs_len * 8) && in_bounds s.mem nwritten 4)
+      (elim (iovecs_bytes? s.mem iovs iovs_len) [
+        | some bytes ↦ record s {
+            stack = vi32 0 ∷ rest;
+            mem = store_le 4 (length bytes) s.mem nwritten;
+            events = wrote fd bytes ∷ s.events;
+          }
+        | none ↦ trap_state s trap_out_of_bounds
+      ])
+      (trap_state s trap_out_of_bounds)
+step_fd_write_args s _ rest = trap_state s trap_type
+
+abbrev step_errno_host : State → (types : List ValType) → (code : ℕ) → State
+step_errno_host s types code =
+    elim (pop_params types s.stack []) [
+      | pop_ok _ rest ↦ record s { stack = vi32 code ∷ rest }
+      | pop_fails trap ↦ trap_state s trap
+    ]
+
+-- The host calls without a host model pop their declared arguments, then push ENOSYS (52);
+-- thread_spawn returns the signed negative errno its caller checks.
 abbrev pub step_host : State → HostCall → State
 step_host s proc_exit =
     elim (pop_one s.stack) [
@@ -547,47 +608,18 @@ step_host s proc_exit =
       | none ↦ trap_state s trap_stack_underflow
     ]
 step_host s fd_write =
-    elim (pop_one s.stack) [
-      | some length ↦
-          elim (pop_one length.1) [
-            | some pointer ↦
-                elim (pop_one pointer.1) [
-                  | some fd ↦
-                      elim (as_i32 fd.0) [
-                        | some descriptor ↦
-                            elim (as_i32 pointer.0) [
-                              | some address ↦
-                                  elim (as_i32 length.0) [
-                                    | some count ↦
-                                        cond (in_bounds s.mem address count)
-                                          (record s {
-                                            stack = vi32 count ∷ fd.1;
-                                            events =
-                                              wrote descriptor (read_bytes count s.mem address)
-                                                ∷ s.events;
-                                          })
-                                          (trap_state s trap_out_of_bounds)
-                                    | none ↦ trap_state s trap_type
-                                  ]
-                              | none ↦ trap_state s trap_type
-                            ]
-                        | none ↦ trap_state s trap_type
-                      ]
-                  | none ↦ trap_state s trap_stack_underflow
-                ]
-            | none ↦ trap_state s trap_stack_underflow
-          ]
-      | none ↦ trap_state s trap_stack_underflow
+    elim (pop_params [ t_i32, t_i32, t_i32, t_i32 ] s.stack []) [
+      | pop_ok values rest ↦ step_fd_write_args s values rest
+      | pop_fails trap ↦ trap_state s trap
     ]
--- Other WASI calls are represented as refusing with ENOSYS until their host model is proved.
-step_host s args_sizes_get = push_host_error s
-step_host s args_get = push_host_error s
-step_host s environ_sizes_get = push_host_error s
-step_host s environ_get = push_host_error s
-step_host s clock_time_get = push_host_error s
-step_host s random_get = push_host_error s
-step_host s poll_oneoff = push_host_error s
-step_host s thread_spawn = push_host_error s
+step_host s args_sizes_get = step_errno_host s [ t_i32, t_i32 ] host_error
+step_host s args_get = step_errno_host s [ t_i32, t_i32 ] host_error
+step_host s environ_sizes_get = step_errno_host s [ t_i32, t_i32 ] host_error
+step_host s environ_get = step_errno_host s [ t_i32, t_i32 ] host_error
+step_host s clock_time_get = step_errno_host s [ t_i32, t_i64, t_i32 ] host_error
+step_host s random_get = step_errno_host s [ t_i32, t_i32 ] host_error
+step_host s poll_oneoff = step_errno_host s [ t_i32, t_i32, t_i32, t_i32 ] host_error
+step_host s thread_spawn = step_errno_host s [ t_i32 ] (two32 - host_error)
 
 abbrev pub step_call : Module → State → ℕ → State
 step_call m s index =
