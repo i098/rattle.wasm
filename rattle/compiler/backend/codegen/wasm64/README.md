@@ -134,8 +134,14 @@ bitcasts, `select`, `black_box`, `transmute` (also to and from aggregates), size
 queries (also from a table), constants, the addresses of statics, thread locals and tables,
 comparisons of tables and their parts, function pointers, calls through function pointers and
 through tables, bulk memory operations, atomics, repeated
-arrays, and the vector operations that keep each lane's bytes in place (`FromArray`, `ToArray` and
-`Reinterpret`).
+arrays, and operations on vectors.
+
+`src/codegen/vectors.rt` writes out a vector operation a lane at a time, as each vector type has a
+known number of lanes. It lowers the operations that source code makes: lane-wise operations
+(`EachLane` and `AllOnesIf`), `Select`, `Fold`, `ToBitmask`, `Shuffle`, `Swizzle` over the whole
+table, and the operations that keep each lane's bytes in place (`FromArray`, `ToArray` and
+`Reinterpret`). A shuffle or a swizzle fills room at the end of the frame first, then copies it into
+its destination, as the destination may also be an operand.
 
 Strict integer arithmetic emits overflow checks and traps on overflow through an out-of-bounds
 memory load, matching the interpreter's fault behavior and the runner's status 133. A user abort
@@ -150,7 +156,9 @@ lowered on the halves.
 A futex wait returns at once, as a spurious wake-up, which the semantics allows: a program has one
 thread until `Spawn` is lowered. A futex wake is `memory.atomic.notify`.
 
-Lane-wise vector operations, pointers to functions at unknown arguments, witnesses, calls with
+Vector operations that only MIR written by hand makes (`LaneIndices`, `GetLane`, `SetLane`,
+`ShuffleBy`, `Swizzle` within blocks, `ToBools`, masked loads and stores, gathers, scatters and the
+SHA-256 steps), vectors of 128-bit lanes, pointers to functions at unknown arguments, witnesses, calls with
 generic arguments, generic methods through a table,
 coroutine labels, casts between 128-bit integers and floats, and widening carryless
 multiplication are refused with `Refusal::Unsupported`, which names the MIR construct, rather than
