@@ -3,6 +3,8 @@
 
 //! A set is made from an array that takes an eighth of the stack.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::collections::BTreeSet;
 use std::hint::black_box;
 

@@ -3,6 +3,8 @@
 
 //! `reserve_exact` doesn't double a heap.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::collections::BinaryHeap;
 
 fn main() {

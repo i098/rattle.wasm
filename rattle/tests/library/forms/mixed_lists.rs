@@ -3,6 +3,8 @@
 
 //! Lists whose elements are two forms of text.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::borrow::Cow;
 use std::ffi::{CString, OsStr, OsString};
 use std::path::{Path, PathBuf};

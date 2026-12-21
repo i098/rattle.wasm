@@ -3,6 +3,8 @@
 
 //! A program's own generic types take items by `Extend`, whatever form the item's type has.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::collections::BinaryHeap;
 use std::fmt::Debug;
 

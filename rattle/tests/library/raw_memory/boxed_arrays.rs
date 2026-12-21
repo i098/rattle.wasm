@@ -3,6 +3,8 @@
 
 //! A boxed array stays in its block when it becomes a slice or an iterator.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 struct Loud(u8);
 
 impl Drop for Loud {

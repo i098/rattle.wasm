@@ -3,6 +3,8 @@
 
 //! The library's functions that a constant or a static can call.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::alloc::Layout;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};

@@ -3,6 +3,8 @@
 
 //! Raw pointers and casts of bytes, in constants.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::cell::UnsafeCell;
 use std::ffi::CStr;
 use std::mem::{self, ManuallyDrop, MaybeUninit};

@@ -3,6 +3,8 @@
 
 //! A search's key may borrow from the element.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 fn main() {
     let names = ["ant", "bee", "cat", "dog"].map(|name| (name.to_string(), name.len()));
     for name in ["bee", "cow"] {

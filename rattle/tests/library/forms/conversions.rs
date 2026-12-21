@@ -3,6 +3,8 @@
 
 //! Conversions and comparisons of a `Cow`, a pinned box and a shared error.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;

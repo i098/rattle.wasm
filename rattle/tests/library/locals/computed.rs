@@ -3,6 +3,8 @@
 
 //! A `const` initializer gets the compiler's NaN, whose sign bit is clear.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::cell::{Cell, RefCell};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicU8, Ordering};

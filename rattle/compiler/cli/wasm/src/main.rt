@@ -1,0 +1,141 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle_wasm link --target wasm64-wasi`: a whole program, from every crate's bodies, as a WASI
+//! command module.
+//!
+//! `wasm_build::module` does the work. This step also takes the level options of `build`, as
+//! `-O3`, `--baseline` and `--fuel COUNT`, since a wasm64 program is built at its link.
+
+#![targets("x86_64-linux")]
+
+use backend::Program;
+use base::ItemId;
+use cli::arguments::{Arguments, Step};
+use cli::{disk, steps};
+use codegen::{Named, Unit};
+use driver::Target;
+use file_header::Header;
+use limits::CompilationConfig;
+use link_versions::Versions;
+use mir_library::Bodies;
+use pool::Pool;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::thread::Builder;
+use wasm_build::Level;
+
+#[unconfined]
+fn main() -> ExitCode {
+    // The MIR passes recur as deeply on this thread as they do in `rattle`.
+    let thread = Builder::new()
+        .stack_size(limits::WORKER_STACK_BYTES)
+        .spawn(|| cli::finish(run()));
+    match thread {
+        Ok(thread) => thread.join(),
+        Err(_) => cli::finish(Err(String::from("error: can't start a thread"))),
+    }
+}
+
+#[unconfined]
+fn run() -> Result<(), String> {
+    let Ok(words) = std::env::try_args() else {
+        return Err(String::from("error: can't read the arguments as UTF-8"));
+    };
+    let words: Vec<String> = words.skip(1).collect();
+    let (level, words) = level_of(words)?;
+    let arguments = Arguments::parse(&words)?;
+    if !matches!(arguments.step, Step::Link) || !matches!(arguments.target, Target::Wasm64Wasi) {
+        return Err(String::from("error: `rattle_wasm` only takes `link --target wasm64-wasi`"));
+    }
+    disk::remove_old_output(arguments.output)?;
+
+    let (mut versions, mut bodies, mut crates) = (Vec::new(), Vec::new(), Vec::new());
+    for path in &arguments.inputs {
+        let (read, it) = read_bodies(path, arguments.limits)?;
+        crates.push(unit_of(&it)?);
+        versions.push(read);
+        bodies.push(it);
+    }
+    steps::check_versions(&versions)?;
+    steps::check_ids(&crates, arguments.crate_name)?;
+
+    let program = Program {
+        crates: &crates,
+        hints: &bodies,
+        assembly: &[],
+        main: ItemId::root(arguments.crate_name).child("main"),
+        limits: arguments.limits,
+        runtime: arguments.runtime(),
+    };
+    let pool = Pool::new(arguments.threads.unwrap_or(1));
+    match wasm_build::module(program, level, &pool) {
+        Ok(module) => disk::write(arguments.output, &module),
+        Err(failure) => Err(format!("error: {}", failure.message())),
+    }
+}
+
+/// The level that the words name, as `build` reads it, and the other words.
+fn level_of(words: Vec<String>) -> Result<(Level, Vec<String>), String> {
+    let (mut level, mut rest) = (None, Vec::new());
+    let mut words = words.into_iter();
+    while let Some(word) = words.next() {
+        let named = match word.as_str() {
+            "-O3" => Level::O3,
+            "--baseline" => Level::Baseline,
+            "--fuel" => match words.next().and_then(|it| it.parse::<u32>().ok()) {
+                Some(fuel) => Level::Dev(fuel),
+                None => return Err(String::from("error: `--fuel` takes a count")),
+            },
+            _ => {
+                rest.push(word);
+                continue;
+            }
+        };
+        if level.replace(named).is_some() {
+            return Err(String::from(
+                "error: a step takes only one of `-O3`, `--baseline` and `--fuel`",
+            ));
+        }
+    }
+    Ok((level.unwrap_or(Level::dev()), rest))
+}
+
+/// A crate's bodies, read as `disk::read_with_limits` reads them but from any compiler's source.
+/// Bazel builds this step from the source, and the crates with the bootstrapped compiler, so the
+/// compiler hashes in their headers differ whenever the source has changed since the bootstrap.
+/// `tools/stack-depth` reads bodies in the same way.
+#[unconfined]
+fn read_bodies(path: &str, limits: CompilationConfig) -> Result<(Versions, Bodies), String> {
+    let mut file = disk::read(path)?;
+    if let Some(len) = mir_library::without_directory(&file) {
+        file.truncate(len);
+    }
+    let damaged = || disk::damaged(path);
+    let (header, rest) = Header::split(&file).ok_or_else(damaged)?;
+    if header.kind != "bodies".as_bytes() {
+        return Err(format!("error: {path} isn't a crate's bodies"));
+    }
+    let (encoded, rest) = file_header::split_versions(rest).ok_or_else(damaged)?;
+    let versions = Versions::from_bytes(encoded).ok_or_else(damaged)?;
+    let (found, rest) = codegen::split_limits(rest).ok_or_else(damaged)?;
+    if !found.is_same(limits) {
+        return Err(format!("error: {path} was built with other limits than this step"));
+    }
+    let start = file.len() - rest.len();
+    encoding::from_shared_bytes(&Arc::new(file), start).map(|it| (versions, it)).map_err(|_| damaged())
+}
+
+fn unit_of(bodies: &Bodies) -> Result<Unit, String> {
+    let (mut functions, mut declarations) = (Vec::new(), Vec::new());
+    for it in bodies.functions() {
+        let Some(source) = &it.source else {
+            return Err(format!("error: no input has the body of `{}`", it.name.as_str()));
+        };
+        functions.push(Named::new(it.id, it.name.clone(), source.function.clone()));
+    }
+    for it in bodies.declarations() {
+        declarations.push(Named::new(it.id, it.name.clone(), it.declaration.clone()));
+    }
+    Ok(Unit::new(functions, declarations))
+}

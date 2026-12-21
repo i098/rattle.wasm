@@ -3,6 +3,8 @@
 
 //! Ranges whose ends are borrowed.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::ops::RangeBounds;

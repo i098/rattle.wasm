@@ -11,10 +11,21 @@ load("//bazel:rules.bzl", "CrateInfo", "rattle_binary", "rattle_join")
 PANICKED = 132
 OVERFLOWED = 133
 
-def _script(ctx, text, files):
+# A wasm64 program runs under wasmtime, which neither the interpreter nor a signal reaches.
+_NATIVE_ONLY = select({
+    Label("//bazel:wasm64_wasi"): [Label("@platforms//:incompatible")],
+    "//conditions:default": [],
+})
+
+_IS_WASM = select({
+    Label("//bazel:wasm64_wasi"): True,
+    "//conditions:default": False,
+})
+
+def _script(ctx, text, files, more = []):
     script = ctx.actions.declare_file(ctx.label.name + ".sh")
     ctx.actions.write(script, "#!/bin/sh\n" + text, is_executable = True)
-    return [DefaultInfo(executable = script, runfiles = ctx.runfiles(files))]
+    return [DefaultInfo(executable = script, runfiles = ctx.runfiles(files).merge_all(more))]
 
 _SIGNAL = """ &
 while [ ! -s $TEST_TMPDIR/output ] && kill -0 $!; do sleep 0.01; done
@@ -23,14 +34,21 @@ wait $!"""
 
 def _run_test_impl(ctx):
     program = ctx.executable.program
+
+    # `ulimit -v` would limit wasmtime's own address space, which it runs out of before the program does,
+    # so a wasm64 program gets the limit as the size that its launcher lets the linear memory reach.
+    ulimits, variables = ctx.attr.ulimits, ctx.attr.variables
+    if ctx.attr.wasm:
+        ulimits = [limit for limit in ctx.attr.ulimits if not limit.startswith("-v ")]
+        variables = variables | {"RATTLE_MEMORY_KIB": limit.removeprefix("-v ") for limit in ctx.attr.ulimits if limit.startswith("-v ")}
     text = """
 {limits}{variables}{program} {arguments} < {input} > $TEST_TMPDIR/output{signal}
 status=$?
 echo "exited with $status"
 [ $status = {status} ] && cmp {output} $TEST_TMPDIR/output
 """.format(
-        limits = "".join(["ulimit %s || exit\n" % limit for limit in ctx.attr.ulimits]),
-        variables = "".join(["%s='%s' " % it for it in ctx.attr.variables.items()]),
+        limits = "".join(["ulimit %s || exit\n" % limit for limit in ulimits]),
+        variables = "".join(["%s='%s' " % it for it in variables.items()]),
         program = program.short_path,
         arguments = " ".join(["'%s'" % word for word in ctx.attr.arguments]) or "$TEST_TMPDIR",
         input = ctx.file.input.short_path if ctx.file.input else "/dev/null",
@@ -38,7 +56,7 @@ echo "exited with $status"
         signal = _SIGNAL.format(ctx.attr.signal) if ctx.attr.signal else "",
         status = ctx.attr.status,
     )
-    return _script(ctx, text, [program] + ctx.files.input + ctx.files.output)
+    return _script(ctx, text, [program] + ctx.files.input + ctx.files.output, [ctx.attr.program[DefaultInfo].default_runfiles])
 
 _run_test = rule(
     implementation = _run_test_impl,
@@ -51,6 +69,7 @@ _run_test = rule(
         "status": attr.int(),
         "ulimits": attr.string_list(),
         "variables": attr.string_dict(),
+        "wasm": attr.bool(),
     },
     test = True,
 )
@@ -114,7 +133,7 @@ def verdict_test(name, program, tags = [], **kwargs):
         fail("%s isn't proved" % program)
     _verdict_test(name = name, program = program, size = "small", tags = tags, **kwargs)
 
-def program_test(name, status = 0, input = None, output = None, interpret = True, optimize_too = False, loopback = False, ulimits = ["-s 8192"], arguments = [], variables = {}, signal = None, **kwargs):
+def program_test(name, status = 0, input = None, output = None, interpret = True, optimize_too = False, loopback = False, ulimits = ["-s 8192"], arguments = [], variables = {}, signal = None, native_only = False, **kwargs):
     """Builds the program NAME. NAME_test runs it on these arguments, or else on a scratch directory, with
     these `ulimit` options and environment variables, and checks its status and output.
 
@@ -126,7 +145,10 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
     With `loopback`, its tests need a network of their own, so they run only when named.
     So do those of a program that names a `processor`, which the machine may lack.
     With a `signal`, they send the program that one once it has printed something.
+    With `native_only`, the program is built only for x86-64 Linux, as it calls what WASI lacks.
     """
+    if native_only:
+        kwargs["target_compatible_with"] = _NATIVE_ONLY
     rattle_binary(name = name, **({"fallback": False} | kwargs))
     kwargs.pop("fuel", None)
     programs = [name]
@@ -148,11 +170,13 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
             arguments = arguments,
             variables = variables,
             signal = signal,
+            wasm = _IS_WASM,
             size = "small",
+            target_compatible_with = _NATIVE_ONLY if signal else [],
             tags = ["manual", "needs_loopback", "runs_program"] if loopback else ["manual", "needs_processor", "runs_program"] if kwargs.get("processor") else kwargs.get("tags", []) + ["runs_program"],
         )
     if interpret and not input:
-        interpreter_test(name = name + "_interpreter_test", program = name, status = status, output = output)
+        interpreter_test(name = name + "_interpreter_test", program = name, status = status, output = output, target_compatible_with = _NATIVE_ONLY)
 
 def joined_test(name, status = 0, **kwargs):
     """Joins a library to an image that has a foreign `main`. NAME_test runs that, as for a program."""

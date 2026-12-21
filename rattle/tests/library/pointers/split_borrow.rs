@@ -1,6 +1,8 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::cell::{RefCell, RefMut};
 
 fn report(cell: &RefCell<(u32, (u32, u8))>) {

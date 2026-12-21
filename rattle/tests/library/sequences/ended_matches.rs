@@ -3,6 +3,8 @@
 
 //! An iterator over matches stays ended, though its closure would now match.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 fn fifth_call() -> impl FnMut(char) -> bool {
     let mut calls = 0;
     move |_| {

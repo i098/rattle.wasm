@@ -3,15 +3,17 @@
 
 -- An item's visibility and attributes.
 
-from Rattle.syntax.specs.Ast use Ast, Sort
+from Rattle.limits.specs.TheConstants use DEFAULT_SEARCH_DEPTH
+from Rattle.syntax.specs.Ast use Ast, Sort, to_many
+from Rattle.syntax.types use token-TokenKind as TokenKind
 from RattleReference.Macros.Hygiene use unmarked
 from RattleReference.Names.Items use Id, Item, Visibility
 from RattleReference.Names.Outlines use Segment, is_just, lone, unqualified
 from RattleReference.Prelude use
-    Bool, List, Option, Result, String, Text, [], any, done, false, filter_map, invalid, is_empty,
-    length, list_of, map, maybe_of, none, pure, require, some, spells, take, text, try_flat_map,
-    try_map, unwrap_or, without, without_last, if◌then◌else◌, ◌&&◌, ◌++◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌,
-    ◌∷◌
+    Bool, List, Option, Result, String, Text, [], all, any, done, false, filter, filter_map,
+    invalid, is_empty, length, list_of, map, maybe_of, no_fuel, none, not, pure, require, some,
+    spells, suc, take, text, try_flat_map, try_map, unwrap_or, without, without_last, zero, ℕ,
+    if◌then◌else◌, ◌&&◌, ◌++◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
 
 abbrev pub visibility_of : (address : List Id) → Ast Sort.visibility → Result Visibility
 visibility_of _ Ast.public = pure []
@@ -41,6 +43,74 @@ known_attributes = [ "derive", "allow", "deny", "deprecated", "doc", "expect", "
     "cold", "must_use", "dyn_form", "macro_export", "macro_use", "may_dangle", "inline", "linear",
     "never_panics", "partial", "repr", "total", "unconfined", "unsafe", "form_in", "ref_form",
     "sized_form", "slice_form", "str_form", "tail_form", "tail_ref_form", "global_allocator" ]
+
+-- Whether `name = "value"` holds, as the compiler's `has_value` says for x86-64 Linux.
+abbrev has_value : (name value : Text) → Bool
+has_value name value =
+    let is = λ (it : String). spells it value in
+    if spells "target_os" name then is "linux"
+    else if spells "target_arch" name then is "x86_64"
+    else if spells "target_family" name then is "unix"
+    else if spells "target_endian" name then is "little"
+    else if spells "target_pointer_width" name then is "64"
+    else if spells "target_vendor" name then is "unknown"
+    else if spells "target_abi" name || spells "target_env" name then is_empty value
+    else if spells "target_has_atomic" name then any is [ "8", "16", "32", "64", "ptr" ]
+    else if spells "panic" name then is "abort"
+    else false
+
+-- Whether a `#[cfg(..)]` condition holds. The reference builds no tests, so `test` doesn't.
+abbrev holds : (fuel : ℕ) → Ast Sort.expr → Result Bool
+holds zero _ = no_fuel
+holds (suc fuel) condition = elim condition [
+  | Ast.named path ↦ do
+    name ← name_of path
+    pure (spells "unix" name || spells "true" name)
+  | Ast.binary (Ast.named path) TokenKind.Eq (Ast.literal token) ↦ do
+    name ← name_of path
+    pure (has_value name (without (◌== 0x22) token))
+  | Ast.call (Ast.named path) arguments ↦ do
+    name ← name_of path
+    combined name (← try_map (list_of arguments) (holds fuel))
+  | _ ↦ invalid "a malformed condition"
+]
+  where
+    negated : List Bool → Result Bool
+    negated [ it ] = pure (not it)
+    negated _ = invalid "a malformed condition"
+
+    combined : Text → List Bool → Result Bool
+    combined name values =
+        if spells "all" name then pure (all (λ it. it) values)
+        else if spells "any" name then pure (any (λ it. it) values)
+        else if spells "not" name then negated values
+        else invalid "a malformed condition"
+
+    name_of : Ast Sort.path → Result Text
+    name_of path = elim (lone path) [
+      | some it ↦ pure (unmarked it)
+      | none ↦ invalid "a malformed condition"
+    ]
+
+-- The item without its `#[cfg(..)]`, if each condition holds. The compiler drops the others too.
+abbrev pub configured : Ast Sort.item → Result (List (Ast Sort.item))
+configured (Ast.declared attributes seen modifiers declaration) = do
+  let written = list_of attributes
+  conditions ← try_map (filter is_condition written) condition_of
+  pure (
+      if all (λ it. it) conditions
+      then [ Ast.declared (to_many (without is_condition written)) seen modifiers declaration ]
+      else [])
+  where
+    is_condition : Ast Sort.attribute → Bool
+    is_condition (Ast.attribute_named _ name _ _) = spells "cfg" (unmarked name)
+    is_condition _ = false
+
+    condition_of : Ast Sort.attribute → Result Bool
+    condition_of (Ast.attribute_named _ _ Ast.none (Ast.cons condition Ast.nil)) =
+        holds DEFAULT_SEARCH_DEPTH condition
+    condition_of _ = invalid "a malformed condition"
+configured other = pure [ other ]
 
 abbrev pub attributes_of : (in_core : Bool) → Ast Sort.attribute → Result (List (Text × Text))
 attributes_of in_core (Ast.attribute_named _ written value arguments) = do

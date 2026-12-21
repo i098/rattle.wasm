@@ -3,6 +3,8 @@
 
 //! A lock passes a hole's options on to its value.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::fmt::Debug;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 

@@ -13,7 +13,7 @@ from RattleReference.Checks.Placement use check_placement, is_unsafe_in
 from RattleReference.Macros.Expansion use Call, derive_input, output_of, static_input
 from RattleReference.Macros.Pieces use inside
 from RattleReference.Names.Attributes use
-    attributes_of, defined_in, uses_in, visibility_in, visibility_of
+    attributes_of, configured, defined_in, uses_in, visibility_in, visibility_of
 from RattleReference.Names.Bindings use is_named, name_binding, narrowest
 from RattleReference.Names.Dialect use is_rust_inside
 from RattleReference.Names.Items use
@@ -167,15 +167,21 @@ with_sources =
     repeat MAX_FILE_BYTES is_empty
       λ inner input. and_then (λ it. some ((it.0, front input), it.1)) (Grammar.item inner input)
 
+-- The items whose `#[cfg(..)]` holds.
+abbrev kept : List Written → Result (List Written)
+kept items = try_flat_map items λ (syntax, source). do
+  pure (map (λ it. (it, source)) (← configured syntax))
+
 abbrev pub parse_items : Text → Result (List Written)
-parse_items source = expect "a syntax error" (Grammar.parse with_sources (from_source source))
+parse_items source =
+    expect "a syntax error" (Grammar.parse with_sources (from_source source)) >>= kept
 
 -- The items inside an item, and the length of their text if that is another file.
 abbrev pub Inside : Type 0
 Inside = List Written × Option ℕ
 
 abbrev without_sources : Ast (Sort.many Sort.item) → Result Inside
-without_sources members = pure (map (λ it. (it, [])) (list_of members), none)
+without_sources members = do pure ((← kept (map (λ it. (it, [])) (list_of members))), none)
 
 -- Each module's path from the root, and its items.
 abbrev pub Files : Type 0
@@ -262,8 +268,8 @@ mod _ (files : Files) where
             try_flat_map contents
               (elim file [ none ↦ declare_item other fuel around | some len ↦ other len around ])
         externs ←
-            try_flat_map (rattle_externs here.syntax)
-              λ it. declare_item other fuel (record parent { is_extern = true }) (it, [])
+            try_flat_map (← lift (kept (map (λ it. (it, [])) (rattle_externs here.syntax))))
+              (declare_item other fuel (record parent { is_extern = true }))
         items ← get
         let call : Call = record { input = derive_input source; is_derive = true; locals = none }
         pure (

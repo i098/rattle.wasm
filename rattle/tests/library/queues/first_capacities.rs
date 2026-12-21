@@ -3,6 +3,8 @@
 
 //! What collections grow to at first.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::collections::{HashMap, VecDeque};
 
 fn queue_of<T>(item: T) -> usize {

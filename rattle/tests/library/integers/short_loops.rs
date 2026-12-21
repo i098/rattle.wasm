@@ -3,6 +3,8 @@
 
 //! Loops whose few turns are known when they are compiled.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::hint::black_box;
 
 struct Loud(u64);

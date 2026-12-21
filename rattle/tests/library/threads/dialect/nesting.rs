@@ -3,6 +3,8 @@
 
 //! A scoped thread starts others in its scope, which waits for them all.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::thread::{self, Builder, Scope};
 use std::time::Duration;

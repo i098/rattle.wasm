@@ -3,6 +3,8 @@
 
 //! A boxed `dyn` moves into an `Rc` or an `Arc`, whatever its size and alignment.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::fmt::Debug;
 use std::rc::Rc;
 use std::sync::Arc;

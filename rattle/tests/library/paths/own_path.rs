@@ -3,6 +3,8 @@
 
 //! A program's own type can be passed as a path.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::path::{Path, PathBuf};
 
 struct Place(&'static str);

@@ -3,6 +3,8 @@
 
 //! A `ManuallyDrop` may outlive what its value borrows, even if that value's drop would read it.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::mem::ManuallyDrop;
 
 struct Reads<'a>(&'a u8);

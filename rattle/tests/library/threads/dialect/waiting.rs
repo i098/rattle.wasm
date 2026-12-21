@@ -3,6 +3,8 @@
 
 //! No proof says how long a timed wait takes. It neither spins nor sleeps on.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::thread;
 use std::time::{Duration, Instant};
 

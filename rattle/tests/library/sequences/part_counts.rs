@@ -3,6 +3,8 @@
 
 //! Counting a text's parts and what a collection gives away, and pairing from the back.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::collections::{LinkedList, VecDeque};
 
 struct Loud(u8);

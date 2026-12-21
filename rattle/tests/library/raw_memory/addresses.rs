@@ -3,6 +3,8 @@
 
 //! What safe code does with a pointer's address.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::cell::{Cell, UnsafeCell};
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
