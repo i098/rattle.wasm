@@ -24,7 +24,7 @@ load(":foreign.bzl", "FOREIGN_ATTRIBUTES", "ForeignInfo", "compile_shims", "fore
 load(":limits.bzl", "LIMIT_ATTRIBUTES", "limit_words")
 load(":malloc.bzl", "MALLOC_TUNING")
 load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "prove_and_compile", "prove_crate")
-load(":target.bzl", "TARGET_ATTRIBUTES", "for_the_compiler")
+load(":target.bzl", "TARGET_ATTRIBUTES", "for_the_compiler", "harness_root", "on_wasm64")
 
 CrateInfo = provider(
     doc = "A compiled crate.",
@@ -497,10 +497,7 @@ def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core 
 
 # `rattle_wasm` is a `rattle_binary` too, so a program names it only when it is built for wasm64-wasi.
 # Otherwise the tool would depend on itself, and the transition builds it for x86-64 in any case.
-_WASM_TOOL = select({
-    Label("//bazel:wasm64_wasi"): Label("//compiler/cli/wasm:rattle_wasm"),
-    "//conditions:default": None,
-})
+_WASM_TOOL = on_wasm64(Label("//compiler/cli/wasm:rattle_wasm"), None)
 
 def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, test_deps = [], unproved_tests = [], **kwargs):
     """A crate with a `main`, linked into a Linux executable.
@@ -559,16 +556,8 @@ def rattle_join(name, crate, image, stack_size = 0, table_space = 0, foreign_sta
     _hosted_binary(name = name, crate = crate, image = image, tags = tags, **(_sizes(stack_size, table_space, foreign_stack) | kwargs))
 
 def _harness(name, stem, with_tests, proofs, attributes):
-    # A crate claims only the targets its root names, and a harness may claim no target that its crate lacks. So
-    # only a wasm64 build reads the root that names wasm64-wasi, and a crate that claims x86-64 alone still has tests.
-    root = select({
-        Label("//bazel:wasm64_wasi"): Label("//bazel/harness:%s_wasm64.rt" % stem),
-        "//conditions:default": Label("//bazel/harness:%s.rt" % stem),
-    })
-    sources = select({
-        Label("//bazel:wasm64_wasi"): [Label("//bazel/harness:%s_wasm64.rt" % stem)],
-        "//conditions:default": [Label("//bazel/harness:%s.rt" % stem)],
-    }) + [Label("//bazel/harness:protocol.rt")]
+    root, sources = harness_root(stem)
+    sources = sources + [Label("//bazel/harness:protocol.rt")]
     rattle_binary(name, [with_tests, Label("//library/std")], root = root, srcs = sources, specs = [], proofs = proofs, **attributes)
 
 def rattle_test(name, crate, **kwargs):

@@ -13,7 +13,7 @@ load(":checked.bzl", "CHECKED_ATTRIBUTES", "actions_for")
 load(":limits.bzl", "limit_words")
 load(":logic.bzl", "LogicInfo", unchecked_logic = "logic")
 load(":malloc.bzl", "MALLOC_TUNING")
-load(":target.bzl", "target_words")
+load(":target.bzl", "is_harness_root", "target_words")
 
 ProofInfo = provider(
     doc = "A proved crate.",
@@ -200,7 +200,7 @@ def selection(ctx):
 
 def is_io_harness(ctx):
     """Whether it only runs its dependencies' tests that have `io` clauses. With none, its theorem and executable are empty files."""
-    return ctx.file.root.owner in [Label("//bazel/harness:with_io.rt"), Label("//bazel/harness:with_io_wasm64.rt")]
+    return is_harness_root(ctx.file.root.owner, "with_io")
 
 def if_io_tests(ctx, interfaces):
     """The options that end a harness's step at once, if its dependencies have no test for it."""

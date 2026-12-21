@@ -1,0 +1,77 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The wasm64-wasi target profile: how its memory is laid out and grows, and when a program has
+//! more than one thread. The program, the runtime and the code of each function read these facts
+//! here, so that they agree.
+//!
+//! Memory only grows: wasm has no instruction that gives pages back to the host, so the runtime
+//! keeps the pages that a program unmaps in a free list and grows the memory only when no range
+//! fits. A program has one thread unless it contains a `Spawn`. Only then is its memory shared,
+//! its free list locked and its futex waits real waits.
+
+use crate::module::Entry;
+use mir::{Body, Intrinsic, Rvalue, Statement};
+
+/// A page of a wasm memory, in bytes.
+pub(crate) const WASM_PAGE: u64 = 64 * 1024;
+
+/// The unit of the runtime's free list, in bytes, which is the page size of the semantics. A
+/// mapping starts at a multiple of it.
+pub(crate) const PAGE: u64 = 4096;
+
+/// A mapping of at least this size starts at a multiple of it, as Linux aligns anonymous mappings
+/// to its huge page size. The heap's segments are this large and this aligned, and without it the
+/// heap maps twice their size to find an aligned one in it.
+pub(crate) const HUGE: u64 = 2097152;
+
+/// The main thread's stack, in bytes. It is the default size of a thread's stack on Linux.
+pub const STACK_SIZE: u64 = 8 * 1024 * 1024;
+
+/// The stack of a module that is not a whole program, such as the runtime object alone.
+pub(crate) const SMALL_STACK: u64 = 64 * 1024;
+
+/// The most pages that a shared memory declares. A shared memory's maximum is fixed when the
+/// module is built, and wasmtime does not enforce `-W max-memory-size` on shared memories, so this
+/// bounds a program with threads. It holds the largest stack that the thread tests ask for with
+/// room for their other mappings.
+pub(crate) const THREADED_MAX_PAGES: u64 = 131072;
+
+/// Whether the program of `entries` starts threads, so that its memory is shared and wasi-threads
+/// runs it.
+pub(crate) fn starts_threads(entries: &[Entry<'_>]) -> bool {
+    for entry in entries {
+        if spawns(entry.function.body.clone()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `body` contains a `Spawn`, which makes the program use shared memory and wasi-threads.
+fn spawns(mut body: Body<'_>) -> bool {
+    for statement in body {
+        let nested = match statement {
+            Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::Spawn, _)) => return true,
+            Statement::WithStorage(_, _, inner) | Statement::Block(inner) | Statement::Loop(inner) => {
+                spawns(inner)
+            }
+            Statement::WithWitness(_, _, _, _, inner) => spawns(inner),
+            Statement::Cond(_, on_true, on_false) => spawns(on_true) || spawns(on_false),
+            Statement::Switch(_, arms, otherwise) => {
+                let mut found = spawns(otherwise);
+                for arm in arms {
+                    if spawns(arm.body.clone()) {
+                        found = true;
+                    }
+                }
+                found
+            }
+            _ => false,
+        };
+        if nested {
+            return true;
+        }
+    }
+    false
+}
