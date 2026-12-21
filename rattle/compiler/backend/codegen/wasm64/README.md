@@ -153,6 +153,12 @@ A 128-bit integer lives in linear memory as two `i64` halves. Bitwise operations
 wrapping multiply, shifts, comparisons, negation and casts to and from narrower integers are
 lowered on the halves.
 
+A system call such as `wasi::fd_write` calls the WASI host import of that name. `src/wasi.rt` lists
+these imports. The `report` system call, with which a panic prints its message,
+is an `fd_write` of one iovec to standard error. It gives the count written, or the negated errno,
+as Linux's `writev` does. The iovec and the count take the 16 bytes under the frame, which nothing
+else uses while the host writes. Another system call is refused.
+
 A futex wait returns at once, as a spurious wake-up, which the semantics allows: a program has one
 thread until `Spawn` is lowered. A futex wake is `memory.atomic.notify`.
 

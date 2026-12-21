@@ -25,7 +25,7 @@
 
 ## Tests
 
-Each test builds a program at baseline, dev and O3, and runs each module in wasmtime, which must exit with 42.
+Each test builds a program at baseline, dev and O3, and runs each module in wasmtime, which must exit with 42. A program that panics must trap, and its standard error must start with the panic's message.
 
 | Test | The program |
 |---|---|
@@ -38,3 +38,4 @@ Each test builds a program at baseline, dev and O3, and runs each module in wasm
 | `//tests/runner/wasm:wasm_pointers_test` | Calls functions and copies of generic functions through pointers |
 | `//tests/runner/wasm:wasm_dyns_test` | Calls methods through `dyn` tables, and drops and frees boxes through them |
 | `//tests/runner/wasm:wasm_vectors_test` | Works on vectors a lane at a time: arithmetic, masks, reductions and moved lanes |
+| `//tests/runner/wasm:wasm_report_test` | Panics, and prints its message to standard error |
