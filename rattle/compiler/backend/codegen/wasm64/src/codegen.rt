@@ -27,6 +27,8 @@ use mir::{
     Local, Mode, Operand, Place, Projection, Rvalue, Statement, Term, Ty, UnaryOp, VectorOp, WideOp,
 };
 
+mod vectors;
+
 #[derive(Clone, Copy, Debug)]
 struct LocalInfo {
     kind: ValueKind,
@@ -193,6 +195,12 @@ struct Codegen<'a> {
     control: Vec<bool>,
     calls: Vec<CallSite>,
     indirect: Vec<IndirectSite>,
+    /// The frame offset of room for the largest vector local, which a vector operation that moves
+    /// lanes across fills before its destination, as the destination may be an operand too.
+    buffer_offset: u64,
+    /// The lane that an operand that is a vector stands for, while a lane-wise operation computes
+    /// that lane. Any other operand stands for itself in every lane.
+    lane: Option<u64>,
 }
 
 impl<'a> Codegen<'a> {
@@ -239,9 +247,20 @@ impl<'a> Codegen<'a> {
         if storage_align > max_align {
             max_align = storage_align;
         }
+        let mut buffer_size: u64 = 0;
+        let mut buffer_align: u64 = 1;
+        for local in &locals {
+            if let Some(shape) = local.shape {
+                if let Kind::Simd(_) = layouts.kind(shape) {
+                    buffer_size = buffer_size.max(local.size);
+                    buffer_align = buffer_align.max(local.align);
+                }
+            }
+        }
+        let buffer_offset = align_up(storage_end, buffer_align);
 
         let frame_align = if max_align > 16 { max_align } else { 16 };
-        let frame_size = align_up(storage_end, frame_align);
+        let frame_size = align_up(buffer_offset + buffer_size, frame_align);
         let wasm_params = signature.wasm_param_count();
         let frame_local = wasm_params;
         let tmp_i64 = frame_local + 1;
@@ -277,6 +296,8 @@ impl<'a> Codegen<'a> {
             control: Vec::new(),
             calls: Vec::new(),
             indirect: Vec::new(),
+            buffer_offset,
+            lane: None,
         };
         cg.emit_prologue()?;
         Ok(cg)
@@ -431,6 +452,11 @@ impl<'a> Codegen<'a> {
     }
 
     fn load_scalar_op(&mut self, scalar: Scalar, align: u64) {
+        self.load_scalar_at(scalar, align, 0);
+    }
+
+    /// Loads the scalar at `offset` past the address on the stack.
+    fn load_scalar_at(&mut self, scalar: Scalar, align: u64, offset: u64) {
         let opcode = match scalar {
             Scalar::Bool => 0x31,
             Scalar::Signed(IntTy::I8) | Scalar::Signed(IntTy::U8) => 0x30,
@@ -446,10 +472,15 @@ impl<'a> Codegen<'a> {
         let width = scalar.bytes();
         self.op(opcode);
         self.out.u32(Self::align_exp(align, width));
-        self.out.u64(0);
+        self.out.u64(offset);
     }
 
     fn store_scalar_op(&mut self, scalar: Scalar, align: u64) {
+        self.store_scalar_at(scalar, align, 0);
+    }
+
+    /// Stores the scalar on the stack at `offset` past the address below it.
+    fn store_scalar_at(&mut self, scalar: Scalar, align: u64, offset: u64) {
         let opcode = match scalar {
             Scalar::Bool => 0x3c,
             Scalar::Signed(IntTy::I8) | Scalar::Signed(IntTy::U8) => 0x3c,
@@ -465,7 +496,7 @@ impl<'a> Codegen<'a> {
         let width = scalar.bytes();
         self.op(opcode);
         self.out.u32(Self::align_exp(align, width));
-        self.out.u64(0);
+        self.out.u64(offset);
     }
 
     fn emit_scalar_constant(&mut self, scalar: Scalar, bits: u64) {
@@ -513,7 +544,19 @@ impl<'a> Codegen<'a> {
                         self.load_scalar_op(scalar, info.align);
                         Ok(())
                     }
-                    _ => Err(Refusal::IllTyped),
+                    ValueKind::Fixed => {
+                        let Some(lane) = self.lane else {
+                            return Err(Refusal::IllTyped);
+                        };
+                        let lanes = self.lanes_of(info.shape)?;
+                        if lane >= lanes.count {
+                            return Err(Refusal::IllTyped);
+                        }
+                        self.local_address(local);
+                        self.load_scalar_at(lanes.scalar, lanes.align, lane * lanes.size);
+                        Ok(())
+                    }
+                    ValueKind::Unit => Err(Refusal::IllTyped),
                 }
             }
             Operand::Constant(ty, bits) => {
@@ -3768,20 +3811,6 @@ impl<'a> Codegen<'a> {
             }
             other => Err(Refusal::lacks_value(&other)),
         }
-    }
-
-    /// Lowers the vector operations that keep each lane's bytes where they are.
-    fn emit_vector(&mut self, local: Local, op: VectorOp<'_>) -> Result<(), Refusal> {
-        let source = match op {
-            VectorOp::FromArray(source) => source,
-            VectorOp::ToArray(source) => source,
-            VectorOp::Reinterpret(source) => source,
-            other => return Err(Refusal::lacks_value(&other)),
-        };
-        let Operand::Copy(src_local) = source else {
-            return Err(Refusal::lacks_value(&source));
-        };
-        self.copy_slot(local, src_local)
     }
 
     /// Copies one local's bytes into another's, as every local has a frame slot.

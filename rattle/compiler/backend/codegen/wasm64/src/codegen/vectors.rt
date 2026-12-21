@@ -1,0 +1,354 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Operations on vectors, a lane at a time. A vector has a known number of lanes, so each lane's
+//! code is written out, and a lane's place is a constant offset from the vector's address.
+//!
+//! An operation that makes a vector stores each lane into its destination as it computes it, as
+//! each lane reads only the same lane of its operands. A shuffle or a swizzle reads other lanes,
+//! so it fills the frame's buffer first and then copies the buffer into its destination.
+//!
+//! Source code makes only some of MIR's operations on vectors. The others, such as masked loads
+//! and gathers, come only from MIR written by hand, and are refused.
+
+use super::Codegen;
+use crate::abi::{self, Scalar, ValueKind};
+use crate::refusal::Refusal;
+use layout::{Kind, ShapeId};
+use mir::{BinaryOp, List, Local, Mask, Operand, Rvalue, Ty, VectorOp};
+
+/// The lanes of a vector type.
+#[derive(Clone, Copy)]
+pub(super) struct Lanes {
+    pub(super) count: u64,
+    pub(super) ty: Ty,
+    pub(super) scalar: Scalar,
+    pub(super) size: u64,
+    pub(super) align: u64,
+}
+
+/// Another `rvalue`, for the next lane's code, if it is one that works on lanes. The others refer to
+/// a place or a value as a whole.
+fn lane_copy<'b>(rvalue: &Rvalue<'b>) -> Option<Rvalue<'b>> {
+    Some(match *rvalue {
+        Rvalue::Operand(a) => Rvalue::Operand(a),
+        Rvalue::Unary(op, ty, a) => Rvalue::Unary(op, ty, a),
+        Rvalue::Binary(op, ty, a, b) => Rvalue::Binary(op, ty, a, b),
+        Rvalue::MulAdd(mode, ty, a, b, c) => Rvalue::MulAdd(mode, ty, a, b, c),
+        Rvalue::Cast(from, to, a) => Rvalue::Cast(from, to, a),
+        Rvalue::TruncatingCast(from, to, a) => Rvalue::TruncatingCast(from, to, a),
+        Rvalue::SaturatingCast(from, to, a) => Rvalue::SaturatingCast(from, to, a),
+        Rvalue::BitCast(from, to, a) => Rvalue::BitCast(from, to, a),
+        Rvalue::RoundingCast(mode, from, to, a) => Rvalue::RoundingCast(mode, from, to, a),
+        Rvalue::ChooseBits(format, a) => Rvalue::ChooseBits(format, a),
+        _ => return None,
+    })
+}
+
+impl<'a> Codegen<'a> {
+    pub(super) fn lanes_of(&self, shape: Option<ShapeId>) -> Result<Lanes, Refusal> {
+        let Some(shape) = shape else {
+            return Err(Refusal::IllTyped);
+        };
+        let Kind::Simd(count) = self.layouts.kind(shape) else {
+            return Err(Refusal::IllTyped);
+        };
+        let Some(element) = self.layouts.element(shape) else {
+            return Err(Refusal::IllTyped);
+        };
+        let Kind::Scalar(ty) = self.layouts.kind(element) else {
+            return Err(Refusal::IllTyped);
+        };
+        let Some(scalar) = abi::scalar_of(ty) else {
+            return Err(Refusal::lacks("a vector of 128-bit lanes"));
+        };
+        let layout = self.layouts.layout(element);
+        Ok(Lanes {
+            count,
+            ty,
+            scalar,
+            size: layout.size(),
+            align: layout.align(),
+        })
+    }
+
+    fn vector_operand(&self, operand: Operand) -> Result<(Local, Lanes), Refusal> {
+        let Operand::Copy(local) = operand else {
+            return Err(Refusal::IllTyped);
+        };
+        let info = self.local_info(local)?;
+        Ok((local, self.lanes_of(info.shape)?))
+    }
+
+    fn scalar_local(&self, local: Local) -> Result<(Scalar, u64), Refusal> {
+        let info = self.local_info(local)?;
+        let ValueKind::Scalar(scalar) = info.kind else {
+            return Err(Refusal::IllTyped);
+        };
+        Ok((scalar, info.align))
+    }
+
+    pub(super) fn emit_vector(&mut self, local: Local, op: VectorOp<'_>) -> Result<(), Refusal> {
+        match op {
+            VectorOp::FromArray(source) | VectorOp::ToArray(source) | VectorOp::Reinterpret(source) => {
+                let Operand::Copy(src_local) = source else {
+                    return Err(Refusal::lacks_value(&source));
+                };
+                self.copy_slot(local, src_local)
+            }
+            VectorOp::Fold(operator, start, source) => self.emit_fold(local, operator, start, source),
+            VectorOp::ToBitmask(source) => self.emit_to_bitmask(local, source),
+            VectorOp::EachLane(_)
+            | VectorOp::AllOnesIf(_)
+            | VectorOp::Select(..)
+            | VectorOp::Shuffle(..)
+            | VectorOp::Swizzle(None, _, _) => self.emit_build(local, op),
+            other => Err(Refusal::lacks_value(&other)),
+        }
+    }
+
+    /// Pushes the operand's value in `lane`: its lane if it is a vector, or else itself.
+    fn emit_lane_operand(&mut self, operand: Operand, lane: u64) -> Result<(), Refusal> {
+        let outer = self.lane;
+        self.lane = Some(lane);
+        let done = self.emit_operand_scalar(operand);
+        self.lane = outer;
+        done
+    }
+
+    /// Pushes the value of `rvalue` in `lane`, whose operands that are vectors stand for their
+    /// lane.
+    fn emit_in_lane(&mut self, rvalue: Rvalue<'_>, lane: u64, dest: Scalar) -> Result<(), Refusal> {
+        let outer = self.lane;
+        self.lane = Some(lane);
+        let done = self.emit_scalar_rvalue(rvalue, Some(dest));
+        self.lane = outer;
+        done
+    }
+
+    /// Makes the destination a lane at a time.
+    fn emit_build(&mut self, local: Local, op: VectorOp<'_>) -> Result<(), Refusal> {
+        let info = self.local_info(local)?;
+        let lanes = self.lanes_of(info.shape)?;
+        let buffered = matches!(op, VectorOp::Shuffle(..) | VectorOp::Swizzle(..));
+        for lane in 0..lanes.count {
+            if buffered {
+                self.local_get(self.frame_local);
+                if self.buffer_offset != 0 {
+                    self.i64_const(self.buffer_offset);
+                    self.op(0x7c);
+                }
+            } else {
+                self.local_address(local);
+            }
+            self.emit_lane(&op, lanes, lane)?;
+            self.store_scalar_at(lanes.scalar, lanes.align, lane * lanes.size);
+        }
+        if buffered && info.size != 0 {
+            self.local_address(local);
+            self.local_get(self.frame_local);
+            if self.buffer_offset != 0 {
+                self.i64_const(self.buffer_offset);
+                self.op(0x7c);
+            }
+            self.i64_const(info.size);
+            self.memory_copy();
+        }
+        Ok(())
+    }
+
+    /// Pushes the destination's value in `lane`.
+    fn emit_lane(&mut self, op: &VectorOp<'_>, lanes: Lanes, lane: u64) -> Result<(), Refusal> {
+        match *op {
+            VectorOp::EachLane(ref rvalue) => {
+                let Some(rvalue) = lane_copy(rvalue) else {
+                    return Err(Refusal::lacks_value(op));
+                };
+                self.emit_in_lane(rvalue, lane, lanes.scalar)
+            }
+            VectorOp::AllOnesIf(ref test) => {
+                let Some(test) = lane_copy(test) else {
+                    return Err(Refusal::lacks_value(op));
+                };
+                if lanes.scalar.is_float() {
+                    return Err(Refusal::IllTyped);
+                }
+                self.emit_in_lane(test, lane, Scalar::Bool)?;
+                // 0 or 1 times -1 is 0 or all ones, then kept to the lane's width.
+                self.i64_const(u64::MAX);
+                self.op(0x7e);
+                self.canonicalize(lanes.scalar);
+                Ok(())
+            }
+            VectorOp::Select(mask, on_true, on_false) => {
+                self.emit_lane_operand(on_true, lane)?;
+                self.emit_lane_operand(on_false, lane)?;
+                self.emit_mask(mask, lane)?;
+                self.op(0x1b);
+                Ok(())
+            }
+            VectorOp::Shuffle(first, second, ref indices) => {
+                self.emit_shuffled(first, second, indices.clone(), lane)
+            }
+            VectorOp::Swizzle(_, table, indices) => self.emit_swizzled(table, indices, lane),
+            ref other => Err(Refusal::lacks_value(other)),
+        }
+    }
+
+    /// Pushes an `i32` that is 1 if `lane` is active.
+    fn emit_mask(&mut self, mask: Mask, lane: u64) -> Result<(), Refusal> {
+        match mask {
+            Mask::TrueLanes(source) => {
+                self.emit_lane_operand(source, lane)?;
+                // i32.wrap_i64
+                self.op(0xa7);
+            }
+            Mask::TopBits(source) => {
+                let bits = self.lane_scalar(source)?.bits() as u64;
+                self.emit_lane_operand(source, lane)?;
+                self.i64_const(bits - 1);
+                // i64.shr_u, then the low bit.
+                self.op(0x88);
+                self.i64_const(1);
+                self.op(0x83);
+                self.op(0xa7);
+            }
+            Mask::SetBits(source) => {
+                self.emit_operand_scalar(source)?;
+                self.i64_const(lane);
+                self.op(0x88);
+                self.i64_const(1);
+                self.op(0x83);
+                self.op(0xa7);
+            }
+            Mask::FirstLanes(_) => return Err(Refusal::lacks_value(&mask)),
+        }
+        Ok(())
+    }
+
+    /// The scalar of the operand's lanes, or of the operand if it is not a vector.
+    fn lane_scalar(&self, operand: Operand) -> Result<Scalar, Refusal> {
+        match operand {
+            Operand::Copy(local) => {
+                let info = self.local_info(local)?;
+                match info.kind {
+                    ValueKind::Scalar(scalar) => Ok(scalar),
+                    ValueKind::Fixed => Ok(self.lanes_of(info.shape)?.scalar),
+                    ValueKind::Unit => Err(Refusal::IllTyped),
+                }
+            }
+            Operand::Constant(ty, _) => abi::scalar_of(ty).ok_or(Refusal::IllTyped),
+            Operand::WideConstant(_, _) => Err(Refusal::IllTyped),
+        }
+    }
+
+    /// Pushes lane `index` of `first` followed by `second`.
+    fn emit_shuffled(
+        &mut self,
+        first: Operand,
+        second: Operand,
+        indices: List<'_, u32>,
+        lane: u64,
+    ) -> Result<(), Refusal> {
+        let Some(index) = indices.clone().nth(lane as usize) else {
+            return Err(Refusal::IllTyped);
+        };
+        let (first, lanes) = self.vector_operand(first)?;
+        let (second, more) = self.vector_operand(second)?;
+        let index = index as u64;
+        let (local, index) = if index < lanes.count {
+            (first, index)
+        } else if index - lanes.count < more.count {
+            (second, index - lanes.count)
+        } else {
+            return Err(Refusal::IllTyped);
+        };
+        self.local_address(local);
+        self.load_scalar_at(lanes.scalar, lanes.align, index * lanes.size);
+        Ok(())
+    }
+
+    /// Pushes the lane of `table` that `lane` of `indices` picks, or 0 for an index past the table.
+    fn emit_swizzled(&mut self, table: Operand, indices: Operand, lane: u64) -> Result<(), Refusal> {
+        let (table, entries) = self.vector_operand(table)?;
+        let index = self.extra(8);
+        let inside = self.extra(9);
+        self.emit_lane_operand(indices, lane)?;
+        self.local_tee(index);
+        self.i64_const(entries.count);
+        self.op(0x54);
+        // i64.extend_i32_u
+        self.op(0xad);
+        self.local_set(inside);
+        // Past the table, the load reads its first lane, and the select gives 0.
+        self.local_address(table);
+        self.local_get(index);
+        self.i64_const(0);
+        self.local_get(inside);
+        self.op(0xa7);
+        self.op(0x1b);
+        self.i64_const(entries.size);
+        self.op(0x7e);
+        self.op(0x7c);
+        self.load_scalar_at(entries.scalar, entries.align, 0);
+        self.emit_scalar_constant(entries.scalar, 0);
+        self.local_get(inside);
+        self.op(0xa7);
+        self.op(0x1b);
+        Ok(())
+    }
+
+    /// Starts from `start` and takes in each lane of `source` with `operator`, in lane order.
+    fn emit_fold(
+        &mut self,
+        local: Local,
+        operator: BinaryOp,
+        start: Operand,
+        source: Operand,
+    ) -> Result<(), Refusal> {
+        let (scalar, align) = self.scalar_local(local)?;
+        let (_, lanes) = self.vector_operand(source)?;
+        self.local_address(local);
+        self.emit_operand_scalar(start)?;
+        self.store_scalar_op(scalar, align);
+        for lane in 0..lanes.count {
+            self.local_address(local);
+            let outer = self.lane;
+            self.lane = Some(lane);
+            let done = self.emit_binary(operator, lanes.ty, Operand::Copy(local), source, Some(scalar));
+            self.lane = outer;
+            done?;
+            self.store_scalar_op(scalar, align);
+        }
+        Ok(())
+    }
+
+    /// A bit for each lane, from its value if it is a `bool` or else from its top bit.
+    fn emit_to_bitmask(&mut self, local: Local, source: Operand) -> Result<(), Refusal> {
+        let (scalar, align) = self.scalar_local(local)?;
+        let (_, lanes) = self.vector_operand(source)?;
+        if lanes.count > 64 {
+            return Err(Refusal::IllTyped);
+        }
+        let mask = if matches!(lanes.scalar, Scalar::Bool) {
+            Mask::TrueLanes(source)
+        } else {
+            Mask::TopBits(source)
+        };
+        self.local_address(local);
+        self.i64_const(0);
+        for lane in 0..lanes.count {
+            self.emit_mask(mask, lane)?;
+            self.op(0xad);
+            if lane != 0 {
+                self.i64_const(lane);
+                // i64.shl
+                self.op(0x86);
+            }
+            // i64.or
+            self.op(0x84);
+        }
+        self.store_scalar_op(scalar, align);
+        Ok(())
+    }
+}
