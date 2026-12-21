@@ -2,16 +2,30 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The tables that `TablePointer` points to. A program has one table for each term that its
-//! functions name in a `TablePointer`, so two table pointers are equal exactly when they name
-//! the same term. `IsSame` compares tables by address for this reason.
+//! functions name in a `TablePointer`, and one for each part of those tables, so two table
+//! pointers are equal exactly when they name the same term. `IsSame` compares tables by address
+//! for this reason.
 //!
-//! A table has no words yet: the generator lowers no MIR that reads from a table.
+//! A table at address `A` holds a type's size at `A` and its alignment at `A + 8`, and 0 in both
+//! for any other term. A witness's table holds the address of the table of its part `i` at
+//! `A + 16 + 8 * i`, and the function table slot of its method `i` at `A - 8 * (i + 1)`. The
+//! methods lie below the address because a call through a table knows the method's index but not
+//! how many parts the witness has. A slot is 0 for a method that has no code.
 
 use base::ItemId;
-use mir::{Body, Format, Function, Generics, IntTy, List, Rvalue, Statement, Term, TermIndex, Ty};
+use layout::{Concrete, ItemMap, Types, View};
+use mir::{
+    Body, Declaration, Format, Function, Generics, IntTy, List, Rvalue, Statement, Term, TermIndex,
+    Ty,
+};
+use std::collections::HashSet;
 
-/// The bytes that each table takes, so that no two tables have the same address.
-pub const TABLE_SIZE: u64 = 8;
+/// The bytes of a table's size and alignment, before its parts.
+pub const HEAD_SIZE: u64 = 16;
+
+/// A program with more tables than this is refused. A part can be a witness with parts of its
+/// own, so the tables of a few terms can be many.
+const MAX_TABLES: usize = 1 << 16;
 
 /// A key longer than this is refused. Terms can share parts, so a key can be much longer than
 /// the list of terms that it comes from.
@@ -19,8 +33,6 @@ const MAX_KEY: usize = 4096;
 
 const UNIT: u64 = 1;
 const BOOL: u64 = 2;
-const USIZE: u64 = 3;
-const ISIZE: u64 = 4;
 const RAW_POINTER: u64 = 5;
 const NON_NULL: u64 = 6;
 const INT: u64 = 7;
@@ -121,20 +133,86 @@ fn write_applied(
 
 /// A scalar is two words, its tag and a detail, so that each key reads in only one way.
 fn write_ty(generics: &Generics<'_>, ty: Ty, below: TermIndex, key: &mut Vec<u64>) -> Option<()> {
+    if let Ty::Term(index) = ty {
+        return write_term(generics, index, below, key);
+    }
+    write_scalar(ty, key)
+}
+
+/// `usize` is written as `u64`, and `isize` as `i64`, as `layout::Concrete` makes them one type.
+fn write_scalar(ty: Ty, key: &mut Vec<u64>) -> Option<()> {
     let (tag, detail) = match ty {
         Ty::Unit => (UNIT, 0),
         Ty::Bool => (BOOL, 0),
-        Ty::Usize => (USIZE, 0),
-        Ty::Isize => (ISIZE, 0),
+        Ty::Usize => (INT, int_code(IntTy::U64)),
+        Ty::Isize => (INT, int_code(IntTy::I64)),
         Ty::RawPointer => (RAW_POINTER, 0),
         Ty::NonNull => (NON_NULL, 0),
         Ty::Int(int) => (INT, int_code(int)),
         Ty::Float(format) => (FLOAT, format_code(format)),
         Ty::MaybeNan(format) => (MAYBE_NAN, format_code(format)),
-        Ty::Term(index) => return write_term(generics, index, below, key),
+        Ty::Term(_) => return None,
     };
     key.push(tag);
     key.push(detail);
+    Some(())
+}
+
+/// The key of a term that `types` made, which is the key that `key_of` gives for the same term.
+pub fn key_of_handle(types: &Types<'_>, handle: Concrete) -> Option<Vec<u64>> {
+    let mut key: Vec<u64> = Vec::new();
+    write_handle(types, handle, &mut key)?;
+    Some(key)
+}
+
+/// Each step writes a word before it writes the terms inside, so `MAX_KEY` ends the walk.
+fn write_handle(types: &Types<'_>, handle: Concrete, key: &mut Vec<u64>) -> Option<()> {
+    if key.len() > MAX_KEY {
+        return None;
+    }
+    match types.try_view(handle)? {
+        View::Scalar(ty) => write_scalar(ty, key),
+        View::Array(element, length) => {
+            key.push(ARRAY);
+            write_handle(types, element, key)?;
+            key.push(CONST);
+            key.push(length);
+            Some(())
+        }
+        View::Simd(lane, count) => {
+            key.push(SIMD);
+            write_handle(types, lane, key)?;
+            key.push(CONST);
+            key.push(count);
+            Some(())
+        }
+        View::MaybeUninit(inner) => {
+            key.push(MAYBE_UNINIT);
+            write_handle(types, inner, key)
+        }
+        View::Instance(id) => write_handles(types, NAMED, id, &types.arguments_of(handle), key),
+        View::Witness(id) => write_handles(types, IMPL, id, &types.arguments_of(handle), key),
+        View::Const(value) => {
+            key.push(CONST);
+            key.push(value);
+            Some(())
+        }
+    }
+}
+
+fn write_handles(
+    types: &Types<'_>,
+    tag: u64,
+    id: ItemId,
+    arguments: &[Concrete],
+    key: &mut Vec<u64>,
+) -> Option<()> {
+    key.push(tag);
+    key.push(id.to_bits());
+    key.push(arguments.len() as u64);
+    for argument in arguments {
+        write_handle(types, *argument, key)?;
+    }
     Some(())
 }
 
@@ -172,59 +250,212 @@ fn nth<'a>(generics: &Generics<'a>, position: u32) -> Option<Term<'a>> {
     None
 }
 
-/// Adds to `keys` the key of each term that a `TablePointer` in `function` names, once. A term
-/// that has no key is left out: the generator refuses the function when it compiles it.
-pub fn collect(function: &Function<'_>, keys: &mut Vec<Vec<u64>>) {
-    collect_body(&function.generics, function.body.clone(), keys);
-}
-
-/// A `WithWitness` body is not walked: its terms come after the function's, and the generator
-/// refuses `WithWitness`.
-fn collect_body(generics: &Generics<'_>, mut body: Body<'_>, keys: &mut Vec<Vec<u64>>) {
+/// Adds each term that a `TablePointer` in `body` names, once. A `WithWitness` body is not walked:
+/// its terms come after the function's, and the generator refuses `WithWitness`.
+fn collect_body(mut body: Body<'_>, terms: &mut Vec<TermIndex>) {
     while let Some(statement) = body.next() {
         match statement {
             Statement::Assign(_, Rvalue::TablePointer(term)) => {
-                if let Some(key) = key_of(generics, term) {
-                    if !keys.contains(&key) {
-                        keys.push(key);
-                    }
+                if !terms.contains(&term) {
+                    terms.push(term);
                 }
             }
-            Statement::WithStorage(_, _, inner) => collect_body(generics, inner, keys),
-            Statement::Block(inner) => collect_body(generics, inner, keys),
-            Statement::Loop(inner) => collect_body(generics, inner, keys),
+            Statement::WithStorage(_, _, inner) => collect_body(inner, terms),
+            Statement::Block(inner) => collect_body(inner, terms),
+            Statement::Loop(inner) => collect_body(inner, terms),
             Statement::Cond(_, on_true, on_false) => {
-                collect_body(generics, on_true, keys);
-                collect_body(generics, on_false, keys);
+                collect_body(on_true, terms);
+                collect_body(on_false, terms);
             }
             Statement::Switch(_, arms, otherwise) => {
                 let mut arm_iter = arms;
                 while let Some(arm) = arm_iter.next() {
-                    collect_body(generics, arm.body.clone(), keys);
+                    collect_body(arm.body.clone(), terms);
                 }
-                collect_body(generics, otherwise, keys);
+                collect_body(otherwise, terms);
             }
             _ => {}
         }
     }
 }
 
-/// Places a table for each key from `start` up. Gives each key with its table's address, and the
-/// address past the last table.
-pub fn place(keys: Vec<Vec<u64>>, start: u64) -> Option<(Vec<(Vec<u64>, u64)>, u64)> {
-    if keys.is_empty() {
-        return Some((Vec::new(), start));
-    }
-    let mut address = start.checked_next_multiple_of(TABLE_SIZE)?;
-    let mut placed: Vec<(Vec<u64>, u64)> = Vec::new();
-    for key in keys {
-        placed.push((key, address));
-        address = address.checked_add(TABLE_SIZE)?;
-    }
-    Some((placed, address))
+/// A table's words, by the keys of the terms and the functions that they name.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Table {
+    pub key: Vec<u64>,
+    pub size: u64,
+    pub align: u64,
+    /// The key of each part, or `None` for a part that has no key.
+    pub parts: Vec<Option<Vec<u64>>>,
+    /// The key that `pointers::key_of` would give for each method, or `None` for a method that
+    /// `types` cannot find.
+    pub methods: Vec<Option<Vec<u64>>>,
 }
 
-/// The address of the table whose key is `key`, if a function names it in a `TablePointer`.
+/// The table of each term that a `TablePointer` in `functions` names, then the tables of their
+/// parts, each once. `None` if there would be more than `MAX_TABLES`.
+///
+/// A term that `items` cannot make, or whose part `items` cannot make, still gets a table, without
+/// that part, so that `TablePointer` and `IsSame` work as they do without words.
+pub fn complete(functions: &[&Function<'_>], items: &ItemMap) -> Option<Vec<Table>> {
+    let mut types = Types::new(items);
+    let mut handles: Vec<Concrete> = Vec::new();
+    let mut seen: HashSet<Concrete> = HashSet::new();
+    let mut keyless: Vec<Vec<u64>> = Vec::new();
+    for function in functions {
+        let mut terms: Vec<TermIndex> = Vec::new();
+        collect_body(function.body.clone(), &mut terms);
+        if terms.is_empty() {
+            continue;
+        }
+        let environment = types.instantiate(&function.generics, &[]);
+        for term in terms {
+            let handle = match &environment {
+                Ok(environment) => environment.lookup(term).ok(),
+                Err(_) => None,
+            };
+            match handle {
+                Some(handle) => {
+                    if seen.insert(handle) {
+                        handles.push(handle);
+                    }
+                }
+                None => {
+                    if let Some(key) = key_of(&function.generics, term) {
+                        keyless.push(key);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut tables: Vec<Table> = Vec::new();
+    let mut at: usize = 0;
+    while at < handles.len() {
+        if handles.len() > MAX_TABLES {
+            return None;
+        }
+        let handle = handles[at];
+        at += 1;
+        let Some(key) = key_of_handle(&types, handle) else {
+            continue;
+        };
+        let mut table = Table {
+            key,
+            size: 0,
+            align: 0,
+            parts: Vec::new(),
+            methods: Vec::new(),
+        };
+        match types.try_view(handle) {
+            Some(View::Witness(id)) => {
+                if let Some(Declaration::Impl(declared)) = types.declaration(id) {
+                    for index in 0..declared.parts.len() as u32 {
+                        let part = types.part(handle, index).ok();
+                        table.parts.push(part.and_then(|it| key_of_handle(&types, it)));
+                        if let Some(part) = part {
+                            if seen.insert(part) {
+                                handles.push(part);
+                            }
+                        }
+                    }
+                    for index in 0..declared.methods.len() as u32 {
+                        let method = types.method(handle, declared.trait_id, index).ok();
+                        table.methods.push(method.and_then(|it| method_key(&types, it.0, &it.1)));
+                    }
+                }
+            }
+            Some(View::Const(_)) | None => {}
+            Some(_) => {
+                if let Ok(layout) = types.layout(handle) {
+                    table.size = layout.size();
+                    table.align = layout.align();
+                }
+            }
+        }
+        tables.push(table);
+    }
+    for key in keyless {
+        if !tables.iter().any(|it| it.key == key) {
+            tables.push(Table {
+                key,
+                size: 0,
+                align: 0,
+                parts: Vec::new(),
+                methods: Vec::new(),
+            });
+        }
+    }
+    Some(tables)
+}
+
+/// The key that `pointers::key_of` gives for `id` at `arguments`.
+fn method_key(types: &Types<'_>, id: ItemId, arguments: &[Concrete]) -> Option<Vec<u64>> {
+    let mut key: Vec<u64> = vec![id.to_bits(), arguments.len() as u64];
+    for argument in arguments {
+        let written = key_of_handle(types, *argument)?;
+        key.push(written.len() as u64);
+        key.extend_from_slice(&written);
+    }
+    Some(key)
+}
+
+/// The tables in memory: each table's key with its address, the address of the first table's
+/// first word, and the address past the last table.
+#[derive(Drop)]
+pub struct Placed {
+    pub addresses: Vec<(Vec<u64>, u64)>,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Places each table from `start` up, its methods' slots first and then its address.
+pub fn place(tables: &[Table], start: u64) -> Option<Placed> {
+    let start = start.checked_next_multiple_of(8)?;
+    let mut address = start;
+    let mut addresses: Vec<(Vec<u64>, u64)> = Vec::new();
+    for table in tables {
+        let below = (table.methods.len() as u64).checked_mul(8)?;
+        let above = (table.parts.len() as u64).checked_mul(8)?.checked_add(HEAD_SIZE)?;
+        let at = address.checked_add(below)?;
+        addresses.push((table.key.clone(), at));
+        address = at.checked_add(above)?;
+    }
+    Some(Placed {
+        addresses,
+        start,
+        end: address,
+    })
+}
+
+/// The bytes of `tables` from `placed.start`, as `place` placed them. `slots` gives the slot of
+/// each method by its key.
+pub fn write(tables: &[Table], placed: &Placed, slots: &[(Vec<u64>, u64)]) -> Vec<u8> {
+    let mut bytes: Vec<u8> = Vec::new();
+    for table in tables {
+        let mut index = table.methods.len();
+        while index > 0 {
+            index -= 1;
+            let slot = match &table.methods[index] {
+                Some(key) => slots.iter().find(|it| it.0 == *key).map(|it| it.1).unwrap_or(0),
+                None => 0,
+            };
+            bytes.extend_from_slice(&slot.to_le_bytes());
+        }
+        bytes.extend_from_slice(&table.size.to_le_bytes());
+        bytes.extend_from_slice(&table.align.to_le_bytes());
+        for part in &table.parts {
+            let address = match part {
+                Some(key) => find(&placed.addresses, key).unwrap_or(0),
+                None => 0,
+            };
+            bytes.extend_from_slice(&address.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// The address of the table whose key is `key`, if the program has one.
 pub fn find(tables: &[(Vec<u64>, u64)], key: &[u64]) -> Option<u64> {
     tables.iter().find(|it| it.0.as_slice() == key).map(|it| it.1)
 }

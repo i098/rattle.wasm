@@ -1,0 +1,248 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A program works on `core::simd` vectors: lane-wise arithmetic, bits and casts, comparisons
+//! into masks and bitmasks, selects, reductions, and lanes moved by known or by computed indices.
+//! Each check compares the lanes with scalar code on the same numbers.
+//!
+//! `main` gives the number of the first check that fails, or 42.
+
+use core::hint::black_box;
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+
+const WORDS: [u32; 4] = [7, 4294967295, 65536, 12345];
+const OTHER_WORDS: [u32; 4] = [9, 2, 65535, 54321];
+const BYTES: [i8; 16] = [1, 0, -1, 127, -128, 5, -5, 64, -64, 100, -100, 3, 2, -2, 42, -42];
+const OTHER_BYTES: [i8; 16] = [1, 1, 1, 1, 1, -7, 7, 64, -65, 100, 27, -3, 2, -2, -43, 42];
+
+fn arithmetic() -> u8 {
+    let (x, y) = (black_box(WORDS), black_box(OTHER_WORDS));
+    let (a, b) = (u32x4::from_array(x), u32x4::from_array(y));
+    let (sum, difference, product) = ((a + b).to_array(), (a - b).to_array(), (a * b).to_array());
+    let (low, high) = (a.simd_min(b).to_array(), a.simd_max(b).to_array());
+    for lane in 0..4 {
+        if sum[lane] != x[lane].wrapping_add(y[lane]) {
+            return 1;
+        }
+        if difference[lane] != x[lane].wrapping_sub(y[lane]) {
+            return 2;
+        }
+        if product[lane] != x[lane].wrapping_mul(y[lane]) {
+            return 3;
+        }
+        if low[lane] != x[lane].min(y[lane]) || high[lane] != x[lane].max(y[lane]) {
+            return 4;
+        }
+    }
+    let splat = u32x4::splat(black_box(77)).to_array();
+    if splat[0] != 77 || splat[3] != 77 {
+        return 5;
+    }
+    let (p, q) = (black_box(BYTES), black_box(OTHER_BYTES));
+    let (c, d) = (i8x16::from_array(p), i8x16::from_array(q));
+    let (added, taken) = (c.saturating_add(d).to_array(), c.saturating_sub(d).to_array());
+    let (least, most) = (c.simd_min(d).to_array(), c.simd_max(d).to_array());
+    let negated = (-c).to_array();
+    for lane in 0..16 {
+        if added[lane] != p[lane].saturating_add(q[lane]) {
+            return 6;
+        }
+        if taken[lane] != p[lane].saturating_sub(q[lane]) {
+            return 7;
+        }
+        if least[lane] != p[lane].min(q[lane]) || most[lane] != p[lane].max(q[lane]) {
+            return 8;
+        }
+        if negated[lane] != p[lane].wrapping_neg() {
+            return 9;
+        }
+    }
+    0
+}
+
+fn bits() -> u8 {
+    let (x, y) = (black_box(WORDS), black_box(OTHER_WORDS));
+    let (a, b) = (u32x4::from_array(x), u32x4::from_array(y));
+    let (both, either, differ) = ((a & b).to_array(), (a | b).to_array(), (a ^ !b).to_array());
+    let (left, right) = ((a << b).to_array(), (a >> b).to_array());
+    for lane in 0..4 {
+        if both[lane] != x[lane] & y[lane] || either[lane] != x[lane] | y[lane] {
+            return 10;
+        }
+        if differ[lane] != x[lane] ^ !y[lane] {
+            return 11;
+        }
+        if left[lane] != x[lane].wrapping_shl(y[lane]) {
+            return 12;
+        }
+        if right[lane] != x[lane].wrapping_shr(y[lane]) {
+            return 13;
+        }
+    }
+    0
+}
+
+fn masks() -> u8 {
+    let (p, q) = (black_box(BYTES), black_box(OTHER_BYTES));
+    let (c, d) = (i8x16::from_array(p), i8x16::from_array(q));
+    let (mut less, mut equal) = (0u64, 0u64);
+    for lane in 0..16 {
+        less |= ((p[lane] < q[lane]) as u64) << lane;
+        equal |= ((p[lane] == q[lane]) as u64) << lane;
+    }
+    if c.simd_lt(d).to_bitmask() != less || c.simd_eq(d).to_bitmask() != equal {
+        return 14;
+    }
+    if c.simd_ge(d).to_bitmask() != !less & 0xffff || c.simd_ne(d).to_bitmask() != !equal & 0xffff {
+        return 15;
+    }
+    let chosen = c.simd_lt(d).select(c, d).to_array();
+    let lanes = c.simd_lt(d).to_simd().to_array();
+    for lane in 0..16 {
+        if chosen[lane] != p[lane].min(q[lane]) {
+            return 16;
+        }
+        if lanes[lane] != -((p[lane] < q[lane]) as i8) {
+            return 17;
+        }
+    }
+    let bits = black_box(0b1010_0110u64);
+    let mask = Mask::<i32, 4>::from_bitmask(bits);
+    if mask.to_bitmask() != 0b0110 || !mask.any() || mask.all() || !mask.test(2) || mask.test(3) {
+        return 18;
+    }
+    let (x, y) = (black_box(WORDS), black_box(OTHER_WORDS));
+    let picked = mask.select(u32x4::from_array(x), u32x4::from_array(y)).to_array();
+    if picked != [y[0], x[1], x[2], y[3]] {
+        return 19;
+    }
+    0
+}
+
+fn reductions() -> u8 {
+    let x = black_box(WORDS);
+    let a = u32x4::from_array(x);
+    let (mut sum, mut most, mut differ) = (0u32, 0u32, 0u32);
+    for lane in 0..4 {
+        sum = sum.wrapping_add(x[lane]);
+        most = most.max(x[lane]);
+        differ ^= x[lane];
+    }
+    if a.reduce_sum() != sum || a.reduce_max() != most || a.reduce_xor() != differ {
+        return 20;
+    }
+    let p = black_box(BYTES);
+    let c = i8x16::from_array(p);
+    let mut least = 127i8;
+    for lane in 0..16 {
+        least = least.min(p[lane]);
+    }
+    if c.reduce_min() != least {
+        return 21;
+    }
+    0
+}
+
+fn casts() -> u8 {
+    let x = black_box(WORDS);
+    let narrow = u32x4::from_array(x).cast::<u8>().to_array();
+    let p = black_box(BYTES);
+    let wide = i8x16::from_array(p).cast::<i64>().to_array();
+    for lane in 0..4 {
+        if narrow[lane] != x[lane] as u8 {
+            return 22;
+        }
+    }
+    for lane in 0..16 {
+        if wide[lane] != p[lane] as i64 {
+            return 23;
+        }
+    }
+    0
+}
+
+fn moves() -> u8 {
+    let (x, y) = (black_box(WORDS), black_box(OTHER_WORDS));
+    let (a, b) = (u32x4::from_array(x), u32x4::from_array(y));
+    if a.reverse().to_array() != [x[3], x[2], x[1], x[0]] {
+        return 24;
+    }
+    if a.shuffle(b, [5, 0, 7, 2]).to_array() != [y[1], x[0], y[3], x[2]] {
+        return 25;
+    }
+    let (low, high) = a.interleave(b);
+    if low.to_array() != [x[0], y[0], x[1], y[1]] || high.to_array() != [x[2], y[2], x[3], y[3]] {
+        return 26;
+    }
+    let p = black_box(BYTES);
+    let table = i8x16::from_array(p).cast::<u8>();
+    let order = black_box([15u8, 0, 16, 3, 255, 1, 2, 9, 4, 4, 14, 31, 0, 8, 7, 6]);
+    let picked = table.swizzle_dyn(u8x16::from_array(order)).to_array();
+    let within = table.swizzle_dyn_within::<4>(u8x16::from_array(order)).to_array();
+    for lane in 0..16 {
+        let index = order[lane] as usize;
+        let wanted = if index < 16 { p[index] as u8 } else { 0 };
+        if picked[lane] != wanted {
+            return 27;
+        }
+        let start = lane - lane % 4;
+        let wanted = if index < 4 { p[start + index] as u8 } else { 0 };
+        if within[lane] != wanted {
+            return 28;
+        }
+    }
+    0
+}
+
+fn floats() -> u8 {
+    let (x, y) = (black_box([1.5f32, -2.0, 16.0, 0.25]), black_box([0.25f32, 4.0, -16.0, 9.0]));
+    let (a, b) = (f32x4::from_array(x), f32x4::from_array(y));
+    let (sum, product, quotient) = ((a + b).to_array(), (a * b).to_array(), (a / b).to_array());
+    let roots = b.abs().sqrt().to_array();
+    for lane in 0..4 {
+        if sum[lane] != x[lane] + y[lane] || product[lane] != x[lane] * y[lane] {
+            return 29;
+        }
+        if quotient[lane] != x[lane] / y[lane] {
+            return 30;
+        }
+        if roots[lane] * roots[lane] != y[lane].abs() {
+            return 31;
+        }
+    }
+    if a.simd_lt(b).to_bitmask() != 0b1010 || a.reduce_sum() != 15.75 {
+        return 32;
+    }
+    let wide = f64x2::from_array(black_box([3.0, -0.5]));
+    if (-wide).to_array() != [-3.0, 0.5] || wide.reduce_sum() != 2.5 {
+        return 33;
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    let mut failed = arithmetic();
+    if failed == 0 {
+        failed = bits();
+    }
+    if failed == 0 {
+        failed = masks();
+    }
+    if failed == 0 {
+        failed = reductions();
+    }
+    if failed == 0 {
+        failed = casts();
+    }
+    if failed == 0 {
+        failed = moves();
+    }
+    if failed == 0 {
+        failed = floats();
+    }
+    if failed != 0 {
+        return failed;
+    }
+    42
+}
