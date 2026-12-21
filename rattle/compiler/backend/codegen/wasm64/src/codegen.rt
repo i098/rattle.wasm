@@ -2180,6 +2180,9 @@ impl<'a> Codegen<'a> {
         operands: mir::List<'_, Operand>,
         dest: Option<Scalar>,
     ) -> Result<(), Refusal> {
+        if name == b"report" {
+            return self.emit_report(operands);
+        }
         let Some(spec) = wasi::find_by_name(name) else {
             return Err(Refusal::lacks("system call that WASI lacks"));
         };
@@ -2221,6 +2224,63 @@ impl<'a> Codegen<'a> {
             // proc_exit does not return; the value keeps the wasm stack well typed.
             self.i64_const(0);
         }
+        Ok(())
+    }
+
+    /// `report(text, size) -> isize` writes the text to standard error as `writev` of one buffer
+    /// would: it gives the count written, or the negated errno. It is WASI's `fd_write` of one
+    /// iovec.
+    fn emit_report(&mut self, operands: mir::List<'_, Operand>) -> Result<(), Refusal> {
+        let Some(fd_write) = wasi::find_short_name(b"fd_write") else {
+            return Err(Refusal::IllTyped);
+        };
+        let mut iter = operands.clone();
+        let (Some(text), Some(size), None) = (iter.next(), iter.next(), iter.next()) else {
+            return Err(Refusal::IllTyped);
+        };
+        let iovec = self.extra(10);
+        let errno = self.extra(11);
+        let word = Scalar::Unsigned(IntTy::U32);
+        // The iovec and the count take the 16 bytes under the frame. No callee is active while
+        // the host writes, and the host keeps no stack in linear memory, so nothing else uses
+        // them. The frame is 16-aligned, so the iovec's two i32 words are aligned.
+        self.local_get(self.frame_local);
+        self.i64_const(16);
+        self.op(0x7d);
+        self.local_tee(iovec);
+        self.emit_operand_scalar(text)?;
+        self.store_scalar_at(word, 4, 0);
+        self.local_get(iovec);
+        self.emit_operand_scalar(size)?;
+        self.store_scalar_at(word, 4, 4);
+        self.i32_const(2);
+        self.local_get(iovec);
+        self.op(0xa7);
+        self.i32_const(1);
+        self.local_get(iovec);
+        self.i64_const(8);
+        self.op(0x7c);
+        self.op(0xa7);
+        self.op(0x10);
+        let offset = self.out.len() as u32;
+        self.out.u32(0);
+        let length = self.out.len() as u32 - offset;
+        self.calls.push(CallSite {
+            offset,
+            length,
+            target: fd_write.id,
+        });
+        self.op(0xad);
+        self.local_set(errno);
+        // The count written if the errno is 0, else the negated errno.
+        self.local_get(iovec);
+        self.load_scalar_at(word, 4, 8);
+        self.i64_const(0);
+        self.local_get(errno);
+        self.op(0x7d);
+        self.local_get(errno);
+        self.op(0x50);
+        self.op(0x1b);
         Ok(())
     }
 
