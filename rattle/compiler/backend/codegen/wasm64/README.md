@@ -71,10 +71,26 @@ crate's program at baseline, dev or O3 with it.
 Each level runs the specializer first, as the generator has no code for a call with generic
 arguments; baseline inlines nothing. The driver does not call it yet.
 
-`src/tables.rt` gives each term that a `TablePointer` names one 8-byte table, so two table
-pointers are equal exactly when their terms are the same. Its key writes a term out in full, so
-two functions that name the same term find the same table. `IsSame` compares two tables by
-address, and two known terms by key. A table has no words yet.
+`src/tables.rt` gives each term that a `TablePointer` names one table, and one to each part of
+those, so two table pointers are equal exactly when their terms are the same. Its key writes a
+term out in full, so two functions that name the same term find the same table. `IsSame` compares
+two tables by address, and two known terms by key. The layout crate's `Types` makes each table's
+term, and finds its layout, its parts and its methods, as the interpreter does.
+
+A table at address `A` holds these 8-byte words:
+
+| Address | Word |
+|---|---|
+| `A - 8 * (i + 1)` | The function table slot of the witness's method `i`, or 0 if the method has no code |
+| `A` | The type's size, or 0 for a witness or a constant |
+| `A + 8` | The type's alignment, or 0 |
+| `A + 16 + 8 * i` | The address of the table of the witness's part `i` |
+
+The methods lie below `A` because a call through a table knows the method's index in its trait,
+but not how many parts the witness has. A method of a generic impl is the copy that the
+specializer wrote for the witness's arguments. A call through a `dyn` loads the slot and does a
+`call_indirect`, as a call through a function pointer does. The tables follow the data of statics
+in the same data segment.
 
 `src/pointers.rt` gives each function that a function pointer names one slot in the function
 table, from slot 1. A function pointer is its slot number as an `i64`, so a pointer is never 0, as
@@ -115,8 +131,9 @@ enum tags, direct calls (including aggregate arguments, hidden results and calls
 module), conditionals, blocks, loops, exits, switches, storage blocks (`WithStorage`), returns,
 traps (`Abort`/`Unreachable`), scalar unary and binary operations, casts, rounding casts and
 bitcasts, `select`, `black_box`, `transmute` (also to and from aggregates), size/alignment
-queries, constants, the addresses of statics, thread locals and tables, comparisons of tables,
-function pointers, calls through function pointers, bulk memory operations, atomics, repeated
+queries (also from a table), constants, the addresses of statics, thread locals and tables,
+comparisons of tables and their parts, function pointers, calls through function pointers and
+through tables, bulk memory operations, atomics, repeated
 arrays, and the vector operations that keep each lane's bytes in place (`FromArray`, `ToArray` and
 `Reinterpret`).
 
@@ -134,7 +151,7 @@ A futex wait returns at once, as a spurious wake-up, which the semantics allows:
 thread until `Spawn` is lowered. A futex wake is `memory.atomic.notify`.
 
 Lane-wise vector operations, pointers to functions at unknown arguments, witnesses, calls with
-generic arguments,
+generic arguments, generic methods through a table,
 coroutine labels, casts between 128-bit integers and floats, and widening carryless
 multiplication are refused with `Refusal::Unsupported`, which names the MIR construct, rather than
 miscompiled.
