@@ -147,6 +147,10 @@ An argument of a fixed size is passed by its address, and the callee copies it i
 first. A 128-bit constant argument has no address, so the caller stores it under the stack
 pointer, which it moves down 16 bytes until the call returns.
 
+A constant of a `MaybeUninit` type, which `MaybeUninit::uninit` gives, is uninitialized bytes. Any
+bytes are a value of it, so the code stores nothing for it, whether it is assigned, stored,
+repeated or returned.
+
 Strict integer arithmetic emits overflow checks and traps on overflow through an out-of-bounds
 memory load, matching the interpreter's fault behavior and the runner's status 133. A user abort
 emits `unreachable` and traps with status 132. Wrapping arithmetic wraps, and saturating
@@ -160,12 +164,18 @@ exact. A saturating cast from a float uses wasm's `i64.trunc_sat`, which gives 0
 clamps to the range of a narrower type. `ChooseBits` gives its operand, as any bits may stand for
 a NaN.
 
+Wasm has no instruction that reverses the bytes or the bits of an integer. `SwapBytes` and
+`ReverseBits` swap the halves of each group of 16, then of 32 bits in parallel, and then the
+halves of the word. `ReverseBits` first does the same for groups of 2, 4 and 8 bits. An integer
+narrower than 64 bits first moves to the top of the word, so that its reversal ends in the low
+bits.
+
 A 128-bit integer lives in linear memory as two `i64` halves. Bitwise operations, add, subtract,
-wrapping and strict multiply, division, remainder, shifts, comparisons, negation and casts to and
-from narrower integers are lowered on the halves. A strict multiply multiplies the magnitudes. It
-traps if both high halves are not zero, if the high half of a cross product is not zero, or if adding
-a cross product carries out of the high half. A signed multiply also traps if the top bit of the
-product is set, unless the product is -2^127.
+wrapping and strict multiply, division, remainder, shifts, comparisons, negation, reversal of bytes
+and bits, counts of bits and casts to and from narrower integers are lowered on the halves. A
+strict multiply multiplies the magnitudes. It traps if both high halves are not zero, if the high
+half of a cross product is not zero, or if adding a cross product carries out of the high half. A
+signed multiply also traps if the top bit of the product is set, unless the product is -2^127.
 
 A 128-bit division without high halves is one `i64` division. Else it is long division, one bit
 of the quotient in each of 128 steps. A signed division divides the magnitudes, then negates the

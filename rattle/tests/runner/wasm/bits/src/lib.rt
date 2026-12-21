@@ -1,0 +1,324 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A program reverses the bytes and the bits of integers of each width, counts the bits of 128-bit
+//! integers, and makes values that are not initialized, which `MaybeUninit::uninit` gives as
+//! constants.
+//!
+//! `main` gives the number of the first check that fails, or 42.
+
+use core::hint::black_box;
+use core::mem::MaybeUninit;
+
+const LOW: u128 = 0xffff_ffff_ffff_ffff;
+
+/// The low `width` bits of `x` with their bytes in reverse order, one byte at a time.
+fn swapped(x: u64, width: u32) -> u64 {
+    let mut result = 0u64;
+    let mut byte = 0u32;
+    while byte < width / 8 {
+        result |= ((x >> (8 * byte)) & 0xff) << (width - 8 - 8 * byte);
+        byte += 1;
+    }
+    result
+}
+
+/// The low `width` bits of `x` in reverse order, one bit at a time.
+fn reversed(x: u64, width: u32) -> u64 {
+    let mut result = 0u64;
+    let mut bit = 0u32;
+    while bit < width {
+        result |= ((x >> bit) & 1) << (width - 1 - bit);
+        bit += 1;
+    }
+    result
+}
+
+fn low_half(x: u128) -> u64 {
+    (x & LOW) as u64
+}
+
+fn high_half(x: u128) -> u64 {
+    (x >> 64) as u64
+}
+
+fn of_halves(high: u64, low: u64) -> u128 {
+    ((high as u128) << 64) | low as u128
+}
+
+fn bit_of(x: u128, bit: u32) -> bool {
+    if bit < 64 {
+        (low_half(x) >> bit) & 1 == 1
+    } else {
+        (high_half(x) >> (bit - 64)) & 1 == 1
+    }
+}
+
+/// Bit `bit` of 128 alone.
+fn single(bit: u32) -> u128 {
+    if bit < 64 {
+        of_halves(0, 1u64 << bit)
+    } else {
+        of_halves(1u64 << (bit - 64), 0)
+    }
+}
+
+/// Checks every value of 8 and of 16 bits, signed and unsigned.
+fn narrow() -> u8 {
+    let mut v = 0u32;
+    while v < 65536 {
+        let x = black_box(v as u16);
+        if x.swap_bytes() as u64 != swapped(v as u64, 16) {
+            return 1;
+        }
+        if x.reverse_bits() as u64 != reversed(v as u64, 16) {
+            return 2;
+        }
+        // A signed result compares with its sign: the bits above 16 must copy the top bit.
+        let s = x.cast_signed();
+        if s.swap_bytes() != (swapped(v as u64, 16) as u16).cast_signed() {
+            return 3;
+        }
+        if s.reverse_bits() != (reversed(v as u64, 16) as u16).cast_signed() {
+            return 4;
+        }
+        if v < 256 {
+            let b = black_box(v as u8);
+            if b.swap_bytes() != b || b.reverse_bits() as u64 != reversed(v as u64, 8) {
+                return 5;
+            }
+            if b.cast_signed().reverse_bits() != (reversed(v as u64, 8) as u8).cast_signed() {
+                return 6;
+            }
+        }
+        v += 1;
+    }
+    0
+}
+
+/// Checks one value of 32 and of 64 bits.
+fn wide_word(x: u64) -> u8 {
+    let w = black_box(x);
+    if w.swap_bytes() != swapped(x, 64) || w.reverse_bits() != reversed(x, 64) {
+        return 7;
+    }
+    if (w as usize).swap_bytes() as u64 != swapped(x, 64) {
+        return 7;
+    }
+    let s = w.cast_signed();
+    if s.swap_bytes() != swapped(x, 64).cast_signed()
+        || s.reverse_bits() != reversed(x, 64).cast_signed()
+    {
+        return 8;
+    }
+    let low = x & 0xffff_ffff;
+    let h = black_box(low as u32);
+    if h.swap_bytes() as u64 != swapped(low, 32) || h.reverse_bits() as u64 != reversed(low, 32) {
+        return 9;
+    }
+    let t = h.cast_signed();
+    if t.swap_bytes() != (swapped(low, 32) as u32).cast_signed()
+        || t.reverse_bits() != (reversed(low, 32) as u32).cast_signed()
+    {
+        return 10;
+    }
+    0
+}
+
+/// Checks one value of 128 bits.
+fn wide_value(x: u128) -> u8 {
+    let w = black_box(x);
+    let (high, low) = (high_half(x), low_half(x));
+    if w.swap_bytes() != of_halves(swapped(low, 64), swapped(high, 64)) {
+        return 11;
+    }
+    if w.reverse_bits() != of_halves(reversed(low, 64), reversed(high, 64)) {
+        return 12;
+    }
+    let mut ones = 0u32;
+    let mut leading = 128u32;
+    let mut trailing = 128u32;
+    let mut bit = 0u32;
+    while bit < 128 {
+        if bit_of(x, bit) {
+            ones += 1;
+            leading = 127 - bit;
+            if trailing == 128 {
+                trailing = bit;
+            }
+        }
+        bit += 1;
+    }
+    if w.count_ones() != ones || w.cast_signed().count_ones() != ones {
+        return 13;
+    }
+    if w.leading_zeros() != leading || w.cast_signed().leading_zeros() != leading {
+        return 14;
+    }
+    if w.trailing_zeros() != trailing || w.cast_signed().trailing_zeros() != trailing {
+        return 15;
+    }
+    if w.cast_signed().swap_bytes().cast_unsigned() != w.swap_bytes() {
+        return 16;
+    }
+    0
+}
+
+/// Checks each value of 32, 64 and 128 bits with at most two bits set, and each such value with
+/// every bit flipped.
+fn sparse() -> u8 {
+    let mut i = 0u32;
+    while i <= 128 {
+        let mut j = i;
+        while j <= 128 {
+            // A bit of 128 stands for no bit, so `i == 128` gives zero.
+            let first = if i < 128 { single(i) } else { 0 };
+            let second = if j < 128 { single(j) } else { 0 };
+            let x = first | second;
+            let words = (i < 64 || i == 128) && (j < 64 || j == 128);
+            let mut flip = 0u32;
+            while flip < 2 {
+                let value = if flip == 0 { x } else { !x };
+                let failed = wide_value(value);
+                if failed != 0 {
+                    return failed;
+                }
+                if words {
+                    let failed = wide_word(low_half(value));
+                    if failed != 0 {
+                        return failed;
+                    }
+                }
+                flip += 1;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Examples whose results are typed out.
+fn examples() -> u8 {
+    if black_box(0x1234u16).swap_bytes() != 0x3412
+        || black_box(0x0102_0304u32).swap_bytes() != 0x0403_0201
+    {
+        return 20;
+    }
+    // 0x0080 swapped is 0x8000, the least i16, so its sign must reach the top of the word.
+    if black_box(0x0080i16).swap_bytes() != -32768 || black_box(-2i8).reverse_bits() != 127 {
+        return 21;
+    }
+    if black_box(1u64).reverse_bits() != 0x8000_0000_0000_0000
+        || black_box(1i32).reverse_bits() != i32::MIN
+    {
+        return 22;
+    }
+    let x = black_box(of_halves(0x0102_0304_0506_0708, 0x090a_0b0c_0d0e_0f10));
+    if x.swap_bytes() != of_halves(0x100f_0e0d_0c0b_0a09, 0x0807_0605_0403_0201) {
+        return 23;
+    }
+    if black_box(1u128).reverse_bits() != 1u128 << 127
+        || black_box(1u128 << 64).leading_zeros() != 63
+    {
+        return 24;
+    }
+    if black_box(1u128 << 64).trailing_zeros() != 64 || black_box(0u128).leading_zeros() != 128 {
+        return 25;
+    }
+    if black_box(u128::MAX).count_ones() != 128 || black_box(-1i128).trailing_zeros() != 0 {
+        return 26;
+    }
+    0
+}
+
+/// An uninitialized value that a call gives back by address.
+fn blank_block() -> MaybeUninit<[u64; 5]> {
+    MaybeUninit::uninit()
+}
+
+fn first_of(block: MaybeUninit<[u64; 5]>, value: u64) -> u64 {
+    let mut block = block;
+    block.write([value, 0, 0, 0, 0]);
+    let values = unsafe { block.assume_init() };
+    values[0]
+}
+
+/// A 128-bit constant that a call gives back by address.
+#[inline(never)]
+fn wide_constant() -> u128 {
+    0x1_0000_0000_0000_0002
+}
+
+fn uninit() -> u8 {
+    let mut block = blank_block();
+    block.write([1, 2, 3, 4, 5]);
+    let values = unsafe { block.assume_init() };
+    if values[0] != 1 || values[4] != 5 {
+        return 30;
+    }
+    // An uninitialized value, passed to a call that writes it.
+    let mut calls = 0u64;
+    let mut sum = 0u64;
+    while calls < 1000 {
+        sum += first_of(MaybeUninit::uninit(), calls);
+        calls += 1;
+    }
+    if sum != 499_500 {
+        return 31;
+    }
+    let mut rooms = [MaybeUninit::<u16>::uninit(); 7];
+    let mut i = 0usize;
+    while i < 7 {
+        rooms[i].write(black_box(i as u16) * 3);
+        i += 1;
+    }
+    if unsafe { rooms[6].assume_init() } != 18 || unsafe { rooms[0].assume_init() } != 0 {
+        return 32;
+    }
+    let mut texts: [MaybeUninit<[u8; 40]>; 3] = [const { MaybeUninit::uninit() }; 3];
+    texts[2].write([black_box(9u8); 40]);
+    if unsafe { texts[2].assume_init() }[39] != 9 {
+        return 33;
+    }
+    // A repeated 128-bit constant goes to each element.
+    let mut words = [0x1_0000_0000_0000_0002u128; 5];
+    let mut sevens = [7u128; 3];
+    words[2] += black_box(1);
+    sevens[0] += black_box(1);
+    if words[4] != 0x1_0000_0000_0000_0002
+        || words[2] != 0x1_0000_0000_0000_0003
+        || words[0] != words[3]
+    {
+        return 34;
+    }
+    if sevens[0] != 8 || sevens[2] != 7 {
+        return 35;
+    }
+    if wide_constant() != 0x1_0000_0000_0000_0002 || i128::default() != black_box(0) {
+        return 36;
+    }
+    // black_box of `()` gives `()`.
+    black_box(());
+    0
+}
+
+pub fn main() -> u8 {
+    let failed = examples();
+    if failed != 0 {
+        return failed;
+    }
+    let failed = narrow();
+    if failed != 0 {
+        return failed;
+    }
+    let failed = sparse();
+    if failed != 0 {
+        return failed;
+    }
+    let failed = uninit();
+    if failed != 0 {
+        return failed;
+    }
+    42
+}

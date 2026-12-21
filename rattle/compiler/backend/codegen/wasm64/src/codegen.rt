@@ -851,6 +851,22 @@ impl<'a> Codegen<'a> {
                 }
                 Ok(())
             }
+            // The value goes to the top of the word first, so that reversing all 64 bits leaves
+            // its reversal in the low bits and zeros above them.
+            UnaryOp::SwapBytes | UnaryOp::ReverseBits => {
+                if scalar.is_float() || scalar == Scalar::Bool {
+                    return Err(Refusal::IllTyped);
+                }
+                let width = scalar.bits();
+                self.emit_operand_scalar(value)?;
+                if width < 64 {
+                    self.i64_const((64 - width) as u64);
+                    self.op(0x86);
+                }
+                self.emit_reverse(self.tmp_i64, op == UnaryOp::ReverseBits);
+                self.canonicalize(scalar);
+                Ok(())
+            }
             UnaryOp::IsNan => {
                 match scalar {
                     Scalar::Float(Format::Binary32) => {
@@ -934,6 +950,36 @@ impl<'a> Codegen<'a> {
         self.local_get(x);
         self.op(0xa6);
         self.op(0xa0);
+    }
+
+    /// Reverses the order of the bytes of the `i64` on the stack, and with `bits` also the order of
+    /// the bits in each byte. Wasm has no instruction for either, so each step swaps the halves of
+    /// every group of bits in parallel, from groups of 2 bits up to the two halves of the word.
+    fn emit_reverse(&mut self, scratch: u32, bits: bool) {
+        if bits {
+            self.emit_swap_step(scratch, 1, 0x5555_5555_5555_5555);
+            self.emit_swap_step(scratch, 2, 0x3333_3333_3333_3333);
+            self.emit_swap_step(scratch, 4, 0x0f0f_0f0f_0f0f_0f0f);
+        }
+        self.emit_swap_step(scratch, 8, 0x00ff_00ff_00ff_00ff);
+        self.emit_swap_step(scratch, 16, 0x0000_ffff_0000_ffff);
+        self.i64_const(32);
+        self.op(0x89);
+    }
+
+    /// `x = ((x >> shift) & mask) | ((x & mask) << shift)` on the `i64` on the stack.
+    fn emit_swap_step(&mut self, scratch: u32, shift: u64, mask: u64) {
+        self.local_tee(scratch);
+        self.i64_const(shift);
+        self.op(0x88);
+        self.i64_const(mask);
+        self.op(0x83);
+        self.local_get(scratch);
+        self.i64_const(mask);
+        self.op(0x83);
+        self.i64_const(shift);
+        self.op(0x86);
+        self.op(0x84);
     }
 
     // An out-of-bounds load faults as a memory trap, which the runner maps to status 133.
@@ -2272,6 +2318,7 @@ impl<'a> Codegen<'a> {
                 self.op(0x1a);
                 Ok(())
             }
+            Intrinsic::BlackBox(_) => Ok(()),
             other => Err(Refusal::lacks_value(&other)),
         }
     }
@@ -2634,6 +2681,9 @@ impl<'a> Codegen<'a> {
                 self.assign_wide(local, dst_info, op, operands)
             }
             Rvalue::Operand(constant) => {
+                if self.is_uninit(constant) {
+                    return Ok(());
+                }
                 if !self.is_wide_local(dst_info) {
                     return Err(Refusal::lacks("constant aggregate operand"));
                 }
@@ -2666,6 +2716,21 @@ impl<'a> Codegen<'a> {
                 None => None,
             },
             _ => None,
+        }
+    }
+
+    /// Whether an operand is a constant of a `MaybeUninit` type. Such a constant is uninitialized
+    /// bytes, so whatever bytes its place already holds are a value of it.
+    fn is_uninit(&self, operand: Operand) -> bool {
+        let Operand::Constant(ty, bits) = operand else {
+            return false;
+        };
+        if bits != 0 {
+            return false;
+        }
+        match self.layouts.shape(ty) {
+            Some(shape) => self.layouts.kind(shape) == Kind::MaybeUninit,
+            None => false,
         }
     }
 
@@ -2711,9 +2776,13 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
-    /// Stores a 128-bit constant at the address on the stack. Only such an integer is an
-    /// operand that is a constant and has no scalar form.
+    /// Stores a constant with no scalar form at the address on the stack: a 128-bit integer, or
+    /// uninitialized bytes, which need no store.
     fn store_wide_constant(&mut self, operand: Operand, size: u64) -> Result<(), Refusal> {
+        if self.is_uninit(operand) {
+            self.op(0x1a);
+            return Ok(());
+        }
         if size != 16 {
             return Err(Refusal::lacks("constant aggregate"));
         }
@@ -2826,10 +2895,56 @@ impl<'a> Codegen<'a> {
                 self.op(0x7d);
                 self.local_set(low);
             }
+            UnaryOp::SwapBytes | UnaryOp::ReverseBits => {
+                let (scratch, swapped) = (self.tmp_i64 + 2, self.tmp_i64 + 3);
+                let bits = op == UnaryOp::ReverseBits;
+                self.local_get(high);
+                self.emit_reverse(scratch, bits);
+                self.local_set(swapped);
+                self.local_get(low);
+                self.emit_reverse(scratch, bits);
+                self.local_set(high);
+                self.local_get(swapped);
+                self.local_set(low);
+            }
+            UnaryOp::CountOnes => {
+                self.local_get(low);
+                self.op(0x7b);
+                self.local_get(high);
+                self.op(0x7b);
+                self.op(0x7c);
+                self.set_wide_count(low, high);
+            }
+            // A zero half counts 64, as `clz` and `ctz` give, and only then does the other half's
+            // count add to it.
+            UnaryOp::LeadingZeros | UnaryOp::TrailingZeros => {
+                let (first, second, opcode) = if op == UnaryOp::LeadingZeros {
+                    (high, low, 0x79)
+                } else {
+                    (low, high, 0x7a)
+                };
+                self.local_get(first);
+                self.op(opcode);
+                self.local_get(second);
+                self.op(opcode);
+                self.i64_const(0);
+                self.local_get(first);
+                self.op(0x50);
+                self.op(0x1b);
+                self.op(0x7c);
+                self.set_wide_count(low, high);
+            }
             other => return Err(Refusal::lacks_value(&other)),
         }
         self.store_halves(local, low, high);
         Ok(())
+    }
+
+    /// Sets `low` to the count on the stack and `high` to zero: a count of bits fits in the low half.
+    fn set_wide_count(&mut self, low: u32, high: u32) {
+        self.local_set(low);
+        self.i64_const(0);
+        self.local_set(high);
     }
 
     /// Pushes whether the 128-bit `(al, ah)` is below `(bl, bh)`, as an `i32`.
@@ -3774,14 +3889,24 @@ impl<'a> Codegen<'a> {
                 self.end_offset_loop(offset, stride, total);
             }
             ValueKind::Fixed => {
-                let Operand::Copy(src) = operand else {
-                    return Err(Refusal::lacks("constant aggregate element"));
+                if self.is_uninit(operand) {
+                    return Ok(());
+                }
+                // A constant element goes into the first element, which the loop then copies to
+                // each one, itself included.
+                let from = match operand {
+                    Operand::Copy(src) => src,
+                    constant => {
+                        self.local_address(local);
+                        self.store_wide_constant(constant, stride)?;
+                        local
+                    }
                 };
                 self.begin_offset_loop(offset);
                 self.local_address(local);
                 self.local_get(offset);
                 self.op(0x7c);
-                self.local_address(src);
+                self.local_address(from);
                 self.i64_const(stride);
                 self.memory_copy();
                 self.end_offset_loop(offset, stride, total);
@@ -4569,7 +4694,12 @@ impl<'a> Codegen<'a> {
                     return Err(Refusal::IllTyped);
                 };
                 let Operand::Copy(src_local) = value else {
-                    return Err(Refusal::lacks("constant aggregate return"));
+                    if result_info.size > 0 {
+                        self.local_get(hidden);
+                        self.store_wide_constant(value, result_info.size)?;
+                    }
+                    self.op(0x0f);
+                    return Ok(());
                 };
                 let src_info = self.local_info(src_local)?;
                 match src_info.kind {
