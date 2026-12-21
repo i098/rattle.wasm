@@ -5,7 +5,7 @@
 //! and exports.
 //!
 //! A function's frame lives below the stack pointer in linear memory. A module may import host
-//! functions, such as WASI's `proc_exit`; it has no data section yet. Every function it exports
+//! functions, such as WASI's `proc_exit`, and may hold one segment of data. Every function it exports
 //! takes and returns values through the wasm64 ABI that `abi` defines, except for host imports,
 //! which use the types their host interface names.
 
@@ -16,6 +16,9 @@ use crate::refusal::Refusal;
 use base::ItemId;
 use layout::Layouts;
 use mir::Function;
+
+/// A page of a wasm memory, in bytes.
+pub(crate) const WASM_PAGE: u64 = 64 * 1024;
 
 /// How to build the module's memory and stack.
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +81,13 @@ pub struct ModuleFunction {
     pub results: Vec<ValType>,
     pub locals: Vec<ValType>,
     pub code: Vec<u8>,
+}
+
+/// Bytes that the module writes to its memory at `address` when it starts.
+#[derive(Clone, Copy)]
+pub struct Segment<'a> {
+    pub address: u64,
+    pub bytes: &'a [u8],
 }
 
 /// An export whose function index is already resolved.
@@ -258,8 +268,28 @@ pub fn assemble_module_with_imports(
     exports: &[ResolvedExport<'_>],
     options: Options,
 ) -> Result<Vec<u8>, Refusal> {
-    if options.import_shared_memory && options.max_pages.is_none() {
+    assemble_module_with_data(functions, imports, exports, None, options)
+}
+
+/// Like `assemble_module_with_imports`, and the module also writes `data` to its memory when it
+/// starts.
+///
+/// Refuses data in an imported shared memory: each thread's instance would write it again, over
+/// what the threads before it changed.
+pub fn assemble_module_with_data(
+    functions: &[ModuleFunction],
+    imports: &[HostImport<'_>],
+    exports: &[ResolvedExport<'_>],
+    data: Option<Segment<'_>>,
+    options: Options,
+) -> Result<Vec<u8>, Refusal> {
+    if options.import_shared_memory && (options.max_pages.is_none() || data.is_some()) {
         return Err(Refusal::IllTyped);
+    }
+    if let Some(segment) = data {
+        if segment.bytes.len() > u32::MAX as usize {
+            return Err(Refusal::TooLarge);
+        }
     }
     let mut type_table: Vec<(Vec<ValType>, Vec<ValType>)> = Vec::new();
     let mut import_types: Vec<u32> = Vec::new();
@@ -343,7 +373,23 @@ pub fn assemble_module_with_imports(
     section(&mut out, 6, &global_payload);
     section(&mut out, 7, &exports_payload);
     section(&mut out, 10, &code_payload);
+    if let Some(segment) = data {
+        let mut data_payload = Emit::new();
+        encode_data(segment, &mut data_payload);
+        section(&mut out, 11, &data_payload);
+    }
     Ok(out.into_bytes())
+}
+
+fn encode_data(segment: Segment<'_>, out: &mut Emit) {
+    out.u32(1);
+    // An active segment of memory 0, at `i64.const address`.
+    out.u32(0);
+    out.byte(0x42);
+    out.i64_bits(segment.address);
+    out.byte(0x0b);
+    out.u32(segment.bytes.len() as u32);
+    out.raw(segment.bytes);
 }
 
 /// Encodes lowered functions into a complete wasm64 (memory64) module with no host imports.

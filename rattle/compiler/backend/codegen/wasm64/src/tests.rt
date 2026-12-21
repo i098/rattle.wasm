@@ -131,7 +131,13 @@ fn call_add_body() -> BodyBuf {
 
 fn unsupported_body() -> BodyBuf {
     let mut body = BodyBuf::new();
-    body.push(&Statement::Bulk(0, BulkOp::CopyBytes, List::empty()));
+    // A witness's constant only comes before specialization, which leaves none for this backend.
+    body.push(&Statement::ReadConstant(
+        0,
+        mir::GenericArg::FromTable(Operand::Copy(0)),
+        ItemId::root("a_trait"),
+        0,
+    ));
     body
 }
 
@@ -473,16 +479,19 @@ fn add_function_lowering_is_stable() {
             ValType::I64,
             ValType::I64,
             ValType::I64,
+            ValType::I64,
             ValType::F32,
             ValType::F64,
         ],
     );
-    let expected_code: [u8; 66] = [
-        0x23, 0x00, 0x42, 0x20, 0x7d, 0x42, 0x70, 0x83, 0x22, 0x02, 0x24, 0x00, 0x20, 0x02, 0x20,
-        0x00, 0x37, 0x03, 0x00, 0x20, 0x02, 0x42, 0x08, 0x7c, 0x20, 0x01, 0x37, 0x03, 0x00, 0x20,
-        0x02, 0x42, 0x10, 0x7c, 0x20, 0x02, 0x29, 0x03, 0x00, 0x20, 0x02, 0x42, 0x08, 0x7c, 0x29,
-        0x03, 0x00, 0x7c, 0x37, 0x03, 0x00, 0x20, 0x02, 0x24, 0x00, 0x20, 0x02, 0x42, 0x10, 0x7c,
-        0x29, 0x03, 0x00, 0x0f, 0x00, 0x0b,
+    // The prologue keeps the entry stack pointer in local 7 (`local.tee 7`), and the return gives
+    // it back to the stack pointer (`local.get 7`, `global.set 0`).
+    let expected_code: [u8; 68] = [
+        0x23, 0x00, 0x22, 0x07, 0x42, 0x20, 0x7d, 0x42, 0x70, 0x83, 0x22, 0x02, 0x24, 0x00, 0x20,
+        0x02, 0x20, 0x00, 0x37, 0x03, 0x00, 0x20, 0x02, 0x42, 0x08, 0x7c, 0x20, 0x01, 0x37, 0x03,
+        0x00, 0x20, 0x02, 0x42, 0x10, 0x7c, 0x20, 0x02, 0x29, 0x03, 0x00, 0x20, 0x02, 0x42, 0x08,
+        0x7c, 0x29, 0x03, 0x00, 0x7c, 0x37, 0x03, 0x00, 0x20, 0x07, 0x24, 0x00, 0x20, 0x02, 0x42,
+        0x10, 0x7c, 0x29, 0x03, 0x00, 0x0f, 0x00, 0x0b,
     ];
     assert!(compiled.code.as_slice() == expected_code.as_slice());
 }
@@ -524,7 +533,7 @@ fn module_has_memory64_and_expected_sections() {
     let code = section(bytes.as_slice(), 10).unwrap();
     assert!(code.len() > 1);
     assert_eq!(code[0], 1);
-    assert_eq!(code[1], 0x49);
+    assert_eq!(code[1], 0x4b);
 
     let bytes = compile_add_module(Options::default());
     let memory = section(bytes.as_slice(), 5).unwrap();
@@ -652,10 +661,11 @@ fn refusals_are_explicit() {
     let id = ItemId::root("unsupported");
     let entries = [Entry { id, function: &function, layouts: &layouts }];
     let exports = [Export { name: "unsupported", id }];
-    assert_eq!(
-        compile_module(&entries, &exports, Options::default()),
-        Err(Refusal::Unsupported)
-    );
+    let Err(Refusal::Unsupported(reason)) = compile_module(&entries, &exports, Options::default())
+    else {
+        panic!("a witness's constant is refused as unsupported");
+    };
+    assert!(reason.starts_with("ReadConstant("));
 
     let call_params = [u64_ty()];
     let call_vars = [u64_ty()];
@@ -1837,4 +1847,69 @@ fn wasi_call_links_to_host_import() {
         pos += 1;
     }
     assert_eq!(has_module, true);
+}
+
+/// A system call has its effect even when its answer is `()`, which a statement still assigns.
+#[test]
+fn a_system_call_whose_result_is_unit_is_still_made() {
+    let items = ItemMap::new(CompilationConfig::default());
+    let terms = TermBuf::new();
+    let params = [u32_ty()];
+    let vars = [Ty::Unit];
+    let arguments = [Operand::Copy(0)];
+    let mut body = BodyBuf::new();
+    body.push(&Statement::Assign(
+        1,
+        Rvalue::Intrinsic(
+            Intrinsic::SystemCall(SystemCall::new(b"wasi::proc_exit")),
+            List::new(&arguments),
+        ),
+    ));
+    body.push(&Statement::Return(Operand::Copy(1)));
+    let function = make_function(&terms, &params, Ty::Unit, &vars, &body);
+    let layouts = lay_out(&function.generics, &items).unwrap();
+    let entries = [Entry {
+        id: ItemId::root("exit_group"),
+        function: &function,
+        layouts: &layouts,
+    }];
+    let object = compile_object(&entries, &[]).unwrap();
+    let calls = &object.definitions[0].calls;
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].target, runtime::proc_exit_id());
+}
+
+/// The heap maps its blocks with `core::operations::map_pages`, so every allocation needs it.
+#[test]
+fn map_pages_grows_the_memory() {
+    let items = ItemMap::new(CompilationConfig::default());
+    let terms = TermBuf::new();
+    let params = [Ty::Usize];
+    let vars = [Ty::RawPointer];
+    let arguments = [Operand::Copy(0)];
+    let mut body = BodyBuf::new();
+    body.push(&Statement::Assign(
+        1,
+        Rvalue::Intrinsic(Intrinsic::MapPages, List::new(&arguments)),
+    ));
+    body.push(&Statement::Return(Operand::Copy(1)));
+    let function = make_function(&terms, &params, Ty::RawPointer, &vars, &body);
+    let layouts = lay_out(&function.generics, &items).unwrap();
+    let entries = [Entry {
+        id: ItemId::root("map_pages"),
+        function: &function,
+        layouts: &layouts,
+    }];
+    let object = compile_object(&entries, &[]).unwrap();
+    let code = object.definitions[0].code.as_slice();
+    let mut grows: usize = 0;
+    let mut i: usize = 0;
+    while i + 1 < code.len() {
+        // `memory.grow` of the only memory.
+        if code[i] == 0x40 && code[i + 1] == 0x00 {
+            grows += 1;
+        }
+        i += 1;
+    }
+    assert_eq!(grows, 1);
 }
