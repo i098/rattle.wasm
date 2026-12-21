@@ -209,6 +209,70 @@ struct Codegen<'a> {
     /// The lane that an operand that is a vector stands for, while a lane-wise operation computes
     /// that lane. Any other operand stands for itself in every lane.
     lane: Option<u64>,
+    /// The enclosing `WithWitness` scopes, outermost first.
+    term_scopes: Vec<TermScope>,
+}
+
+/// A term of a `WithWitness` scope, without borrowing its list.
+#[derive(Drop)]
+enum OwnedTerm {
+    Type(Ty),
+    FixedArray(Ty, u64),
+    FixedSimd(Ty, u32),
+    MaybeUninit(Ty),
+    Named(ItemId, Vec<u32>),
+    Const(u64),
+    Array(u32, u32),
+    Simd(u32, u32),
+    Impl(ItemId, Vec<u32>),
+    Part(u32, u32),
+    Apply(u32, Vec<u32>),
+}
+
+/// A `WithWitness` body's terms, which follow the function's terms and the witness it opens.
+#[derive(Drop)]
+struct TermScope {
+    /// The term index of the opened witness, which holds the table operand.
+    base: u32,
+    /// The wasm local that holds the witness's table address.
+    witness: u32,
+    /// The scope's own terms, at indices `base + 1` onwards.
+    terms: Vec<OwnedTerm>,
+}
+
+/// What a term opened by a `WithWitness` stands for.
+#[derive(Clone, Copy)]
+enum ScopeTerm {
+    /// The witness whose table is in the scope's wasm local.
+    Witness(u32),
+    /// A part of another term's witness table.
+    Part(u32, u32),
+    /// A term that the generator cannot make a table for yet.
+    Other,
+}
+
+fn copy_term_indices(mut list: mir::List<'_, mir::TermIndex>) -> Vec<u32> {
+    let mut out = Vec::new();
+    while let Some(index) = list.next() {
+        out.push(index);
+    }
+    out
+}
+
+fn own_term(term: Term<'_>) -> OwnedTerm {
+    match term {
+        Term::Type(ty) => OwnedTerm::Type(ty),
+        Term::FixedArray(ty, count) => OwnedTerm::FixedArray(ty, count),
+        Term::FixedSimd(ty, count) => OwnedTerm::FixedSimd(ty, count),
+        Term::MaybeUninit(ty) => OwnedTerm::MaybeUninit(ty),
+        Term::Named(id, arguments) => OwnedTerm::Named(id, copy_term_indices(arguments)),
+        Term::Const(value) => OwnedTerm::Const(value),
+        Term::Array(element, length) => OwnedTerm::Array(element, length),
+        Term::Simd(lane, count) => OwnedTerm::Simd(lane, count),
+        Term::Impl(id, arguments) => OwnedTerm::Impl(id, copy_term_indices(arguments)),
+        Term::Part(witness, index) => OwnedTerm::Part(witness, index),
+        Term::Apply(witness, arguments) => OwnedTerm::Apply(witness, copy_term_indices(arguments)),
+    }
 }
 
 impl<'a> Codegen<'a> {
@@ -306,6 +370,7 @@ impl<'a> Codegen<'a> {
             indirect: Vec::new(),
             buffer_offset,
             lane: None,
+            term_scopes: Vec::new(),
         };
         cg.emit_prologue()?;
         Ok(cg)
@@ -1851,6 +1916,62 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    /// How many terms the function's own generics have, parameters included.
+    fn outer_term_count(&self) -> u32 {
+        self.function.generics.parameter_count + self.function.generics.terms.len() as u32
+    }
+
+    /// How many terms are in scope, including any opened by enclosing `WithWitness` statements.
+    fn current_term_count(&self) -> u32 {
+        match self.term_scopes.last() {
+            Some(scope) => scope.base + 1 + scope.terms.len() as u32,
+            None => self.outer_term_count(),
+        }
+    }
+
+    /// What the term at `index` is when it comes from an enclosing `WithWitness` scope.
+    fn scope_term(&self, index: u32) -> Option<ScopeTerm> {
+        for scope in self.term_scopes.iter().rev() {
+            let end = scope.base + 1 + scope.terms.len() as u32;
+            if index >= scope.base && index < end {
+                if index == scope.base {
+                    return Some(ScopeTerm::Witness(scope.witness));
+                }
+                let term = &scope.terms[(index - scope.base - 1) as usize];
+                return Some(match term {
+                    OwnedTerm::Part(witness, part) => ScopeTerm::Part(*witness, *part),
+                    _ => ScopeTerm::Other,
+                });
+            }
+        }
+        None
+    }
+
+    /// Pushes the table address of a term, including one opened by a `WithWitness` scope.
+    fn emit_term_table(&mut self, index: u32) -> Result<(), Refusal> {
+        if index < self.outer_term_count() {
+            let Some(address) = self.table_address(index)? else {
+                return Err(Refusal::IllTyped);
+            };
+            self.i64_const(address);
+            return Ok(());
+        }
+        match self.scope_term(index) {
+            Some(ScopeTerm::Witness(local)) => {
+                self.local_get(local);
+                Ok(())
+            }
+            Some(ScopeTerm::Part(witness, part)) => {
+                self.emit_term_table(witness)?;
+                self.load_table_word(tables::HEAD_SIZE + 8 * part as u64);
+                Ok(())
+            }
+            Some(ScopeTerm::Other) | None => {
+                Err(Refusal::lacks("a table for a term that a witness opened"))
+            }
+        }
+    }
+
     /// The address of the term's table, or `None` if no `TablePointer` in the program names it.
     fn table_address(&self, index: u32) -> Result<Option<u64>, Refusal> {
         let key = self.term_key(index)?;
@@ -1863,6 +1984,9 @@ impl<'a> Codegen<'a> {
     fn emit_table_arg(&mut self, arg: GenericArg) -> Result<(), Refusal> {
         match arg {
             GenericArg::Known(index) => {
+                if index >= self.outer_term_count() {
+                    return self.emit_term_table(index);
+                }
                 let address = self.table_address(index)?.unwrap_or(0);
                 self.i64_const(address);
                 Ok(())
@@ -1887,7 +2011,7 @@ impl<'a> Codegen<'a> {
     /// Pushes the slot of a witness's method, which lies below the witness's table.
     fn emit_method_slot(&mut self, witness: GenericArg, index: u32) -> Result<(), Refusal> {
         if let GenericArg::Known(term) = witness {
-            if self.table_address(term)?.is_none() {
+            if term < self.outer_term_count() && self.table_address(term)?.is_none() {
                 return Err(Refusal::lacks("a method of a known witness that has no table"));
             }
         }
@@ -2884,6 +3008,11 @@ impl<'a> Codegen<'a> {
                     self.load_table_word(0);
                     return Ok(());
                 };
+                if index >= self.outer_term_count() {
+                    self.emit_table_arg(arg)?;
+                    self.load_table_word(0);
+                    return Ok(());
+                }
                 let (size, _align) = self.ty_size_align(Ty::Term(index))?;
                 self.i64_const(size);
                 Ok(())
@@ -2894,6 +3023,11 @@ impl<'a> Codegen<'a> {
                     self.load_table_word(8);
                     return Ok(());
                 };
+                if index >= self.outer_term_count() {
+                    self.emit_table_arg(arg)?;
+                    self.load_table_word(8);
+                    return Ok(());
+                }
                 let (_size, align) = self.ty_size_align(Ty::Term(index))?;
                 self.i64_const(align);
                 Ok(())
@@ -2929,13 +3063,7 @@ impl<'a> Codegen<'a> {
                 }
                 Ok(())
             }
-            Rvalue::TablePointer(term) => {
-                let Some(address) = self.table_address(term)? else {
-                    return Err(Refusal::IllTyped);
-                };
-                self.i64_const(address);
-                Ok(())
-            }
+            Rvalue::TablePointer(term) => self.emit_term_table(term),
             Rvalue::FunctionPointer(FunctionRef::Function(id, arguments)) => {
                 let Some(key) = pointers::key_of(&self.function.generics, id, arguments) else {
                     return Err(Refusal::lacks("a pointer to a function at unknown arguments"));
@@ -2953,10 +3081,13 @@ impl<'a> Codegen<'a> {
                 self.emit_method_slot(witness, index)
             }
             Rvalue::IsSame(left, right) => {
+                let outer = self.outer_term_count();
                 if let (GenericArg::Known(a), GenericArg::Known(b)) = (left, right) {
-                    let same = a == b || self.term_key(a)? == self.term_key(b)?;
-                    self.i64_const(if same { 1 } else { 0 });
-                    return Ok(());
+                    if a < outer && b < outer {
+                        let same = a == b || self.term_key(a)? == self.term_key(b)?;
+                        self.i64_const(if same { 1 } else { 0 });
+                        return Ok(());
+                    }
                 }
                 self.emit_table_arg(left)?;
                 self.emit_table_arg(right)?;
@@ -5767,6 +5898,9 @@ impl<'a> Codegen<'a> {
             }
             Statement::Return(value) => self.emit_return(value),
             Statement::WithStorage(local, ty, body) => self.emit_with_storage(local, ty, body),
+            Statement::WithWitness(table, trait_id, terms, variables, body) => {
+                self.emit_with_witness(table, trait_id, terms, variables, body)
+            }
             Statement::Switch(subject, arms, otherwise) => {
                 self.emit_switch(subject, arms, otherwise)
             }
@@ -6061,6 +6195,38 @@ impl<'a> Codegen<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// Opens a witness for `body`: the witness's table address stays in a wasm local, and the
+    /// scope's terms follow the terms already in force.
+    fn emit_with_witness(
+        &mut self,
+        table: Operand,
+        _trait_id: ItemId,
+        terms: mir::List<'_, Term<'_>>,
+        variables: mir::List<'_, Ty>,
+        body: Body<'_>,
+    ) -> Result<(), Refusal> {
+        if variables.len() != 0 {
+            return Err(Refusal::lacks("a variable that a witness opens"));
+        }
+        let base = self.current_term_count();
+        let witness = self.extra(self.extra_i64);
+        self.emit_operand_scalar(table)?;
+        self.local_set(witness);
+        let mut owned: Vec<OwnedTerm> = Vec::new();
+        let mut rest = terms;
+        while let Some(term) = rest.next() {
+            owned.push(own_term(term));
+        }
+        self.term_scopes.push(TermScope {
+            base,
+            witness,
+            terms: owned,
+        });
+        let result = self.emit_body(body);
+        self.term_scopes.pop();
+        result
     }
 
     /// Points `local` at frame space for a `ty`, past the storage of each enclosing
