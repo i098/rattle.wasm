@@ -9,7 +9,7 @@
 //! index after all objects are joined.
 
 use crate::abi::{self, Signature, ValType};
-use crate::codegen::{self, CallSite, CompiledFunction};
+use crate::codegen::{self, CallSite, CompiledFunction, Places};
 use crate::encode::Emit;
 use crate::module::Entry;
 use crate::refusal::Refusal;
@@ -88,6 +88,28 @@ pub fn compile_object(
     entries: &[Entry<'_>],
     declarations: &[(ItemId, Signature)],
 ) -> Result<Object, Refusal> {
+    match compile_named(entries, declarations, Places::none()) {
+        Ok(object) => Ok(object),
+        Err(Refused { refusal, .. }) => Err(refusal),
+    }
+}
+
+/// Why [`compile_named`] gives no object, with the entry or declaration that it is about.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct Refused {
+    pub id: ItemId,
+    pub refusal: Refusal,
+}
+
+/// The same as [`compile_object`], but a refusal names its function, so that a program's build can
+/// say which function the backend has no code for.
+///
+/// `places` gives where each static and thread local is that a function may point to.
+pub fn compile_named(
+    entries: &[Entry<'_>],
+    declarations: &[(ItemId, Signature)],
+    places: Places<'_>,
+) -> Result<Object, Refused> {
     let mut signatures: Vec<Signature> = Vec::new();
     let mut ids: Vec<(ItemId, u32)> = Vec::new();
     let mut imports: Vec<Import> = Vec::new();
@@ -96,11 +118,13 @@ pub fn compile_object(
         let id = entries[i].id;
         for existing in &ids {
             if existing.0 == id {
-                return Err(Refusal::IllTyped);
+                return Err(Refused { id, refusal: Refusal::IllTyped });
             }
         }
-        let sig = abi::signature(entries[i].function, entries[i].layouts)?;
-        signatures.push(sig);
+        match abi::signature(entries[i].function, entries[i].layouts) {
+            Ok(sig) => signatures.push(sig),
+            Err(refusal) => return Err(Refused { id, refusal }),
+        }
         ids.push((id, i as u32));
     }
 
@@ -109,7 +133,7 @@ pub fn compile_object(
         let signature = &declarations[i].1;
         for existing in &ids {
             if existing.0 == id {
-                return Err(Refusal::IllTyped);
+                return Err(Refused { id, refusal: Refusal::IllTyped });
             }
         }
         let index = ids.len() as u32;
@@ -124,13 +148,22 @@ pub fn compile_object(
 
     let mut definitions: Vec<FunctionObject> = Vec::new();
     for i in 0..entries.len() {
-        let compiled = codegen::compile_function(
+        let compiled = match codegen::compile_function_with_places(
             entries[i].function,
             entries[i].layouts,
             &signatures,
             &ids,
+            places,
             &signatures[i],
-        )?;
+        ) {
+            Ok(compiled) => compiled,
+            Err(refusal) => {
+                return Err(Refused {
+                    id: entries[i].id,
+                    refusal,
+                });
+            }
+        };
         for call in &compiled.calls {
             if let Some(spec) = wasi::find_by_id(call.target) {
                 let mut present = false;

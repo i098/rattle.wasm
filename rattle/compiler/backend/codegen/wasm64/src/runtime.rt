@@ -4,8 +4,9 @@
 //! The wasm64 runtime: process entry, panic and overflow traps.
 //!
 //! Runtime symbols use reserved `ItemId` bits above the input pointers, so they keep one identity
-//! across separately compiled objects. `_start` is the WASI entry point: it calls the program's
-//! `main`, which returns a `u8` status as a canonical `i64`, and passes it to WASI's `proc_exit`.
+//! across separately compiled objects. `_start` is the WASI entry point: it copies the module's
+//! data segment, if it has one, to its address, then calls the program's `main`, which returns a
+//! `u8` status as a canonical `i64`, and passes it to WASI's `proc_exit`.
 //! `_panic` traps with `unreachable`; `_overflow` loads from address `-1`, which faults past the
 //! end of linear memory. The test runner reads wasmtime's trap message and maps the `unreachable`
 //! trap to status 132 and any other wasm trap to status 133.
@@ -13,7 +14,7 @@
 use crate::abi::ValType;
 use crate::codegen::CallSite;
 use crate::encode::Emit;
-use crate::module::{Export, HostImport, Options};
+use crate::module::{Export, HostImport, Options, Segment};
 use crate::object::{FunctionObject, Import, Object};
 use base::ItemId;
 
@@ -51,8 +52,32 @@ pub fn proc_exit_id() -> ItemId
 /// The object imports `main` as `[] -> [i64]` and `proc_exit` as `[i32] -> []`. It defines
 /// `_start`, `_panic` and `_overflow`. Link it with `link_with_host` and `host_imports`.
 pub fn object(main: ItemId) -> Object {
+    object_with_data(main, None)
+}
+
+/// Like `object`, and `_start` copies `segment` to its address first. Link the object with the
+/// same segment.
+pub fn object_with_data(main: ItemId, segment: Option<Segment<'_>>) -> Object {
     let mut start_code = Emit::new();
     let mut start_calls: Vec<CallSite> = Vec::new();
+    if let Some(segment) = segment {
+        // memory.init of segment 0 into memory 0: the address, the offset in the segment and the
+        // length. The offset and the length are i32 values, also in a memory64 memory.
+        start_code.byte(0x42);
+        start_code.i64_bits(segment.address);
+        start_code.byte(0x41);
+        start_code.i64(0);
+        start_code.byte(0x41);
+        start_code.i64(segment.bytes.len() as u32 as i32 as i64);
+        start_code.byte(0xfc);
+        start_code.u32(8);
+        start_code.u32(0);
+        start_code.byte(0x00);
+        // data.drop: the segment is not used again.
+        start_code.byte(0xfc);
+        start_code.u32(9);
+        start_code.u32(0);
+    }
     call(&mut start_code, &mut start_calls, main);
     start_code.byte(0xa7);
     call(&mut start_code, &mut start_calls, proc_exit_id());

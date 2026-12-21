@@ -1,0 +1,113 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The data of statics in the module's memory, and the pointers between them.
+
+use base::ItemId;
+
+/// A static's initial bytes, and the pointers in them.
+#[derive(Drop)]
+pub struct Datum {
+    pub id: ItemId,
+    pub bytes: Vec<u8>,
+    pub align: u64,
+    pub pointers: Vec<DataPointer>,
+}
+
+/// At `offset` in a datum, eight bytes that hold the address of the datum `target`, plus `addend`.
+#[derive(Clone, Copy, Debug)]
+pub struct DataPointer {
+    pub offset: u64,
+    pub target: ItemId,
+    pub addend: u64,
+}
+
+/// The data, placed in memory.
+#[derive(Drop)]
+pub(crate) struct Placed {
+    /// Each datum's address.
+    pub addresses: Vec<(ItemId, u64)>,
+    /// The memory from the first datum's address, with each pointer written.
+    pub bytes: Vec<u8>,
+    /// The address past the last datum.
+    pub end: u64,
+}
+
+/// The data that can be placed: each datum whose pointers all reach data that can be placed. Gives
+/// the ids of the others.
+pub(crate) fn complete(data: &[Datum]) -> (Vec<&Datum>, Vec<ItemId>) {
+    let mut kept: Vec<bool> = vec![true; data.len()];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..data.len() {
+            if !kept[i] {
+                continue;
+            }
+            for pointer in &data[i].pointers {
+                let reached = match find(data, pointer.target) {
+                    Some(j) => kept[j],
+                    None => false,
+                };
+                if !reached {
+                    kept[i] = false;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    let mut placed = Vec::new();
+    let mut dropped = Vec::new();
+    for i in 0..data.len() {
+        if kept[i] {
+            placed.push(&data[i]);
+        } else {
+            dropped.push(data[i].id);
+        }
+    }
+    (placed, dropped)
+}
+
+fn find(data: &[Datum], id: ItemId) -> Option<usize> {
+    for i in 0..data.len() {
+        if data[i].id == id {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Places `data` from `base` up. Gives `None` if a pointer leaves its datum or reaches no datum.
+pub(crate) fn place(data: &[&Datum], base: u64) -> Option<Placed> {
+    let mut addresses: Vec<(ItemId, u64)> = Vec::new();
+    let mut end = base;
+    for datum in data {
+        let align = datum.align.max(1);
+        end = end.checked_next_multiple_of(align)?;
+        addresses.push((datum.id, end));
+        end = end.checked_add(datum.bytes.len() as u64)?;
+    }
+
+    let mut bytes: Vec<u8> = vec![0; (end - base) as usize];
+    for i in 0..data.len() {
+        let datum = data[i];
+        let start = (addresses[i].1 - base) as usize;
+        bytes[start..start + datum.bytes.len()].copy_from_slice(&datum.bytes);
+        for pointer in &datum.pointers {
+            let at = pointer.offset.checked_add(8)?;
+            if at > datum.bytes.len() as u64 {
+                return None;
+            }
+            let target = addresses.iter().find(|it| it.0 == pointer.target)?.1;
+            let value = target.wrapping_add(pointer.addend);
+            let place = start + pointer.offset as usize;
+            bytes[place..place + 8].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+    Some(Placed {
+        addresses,
+        bytes,
+        end,
+    })
+}

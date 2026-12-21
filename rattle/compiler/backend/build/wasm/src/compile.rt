@@ -1,0 +1,183 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The wasm64 generator over a whole program: one object with each function that has code, the
+//! data of each static and room for each thread local, then the link with the runtime and the
+//! WASI calls that the code makes.
+
+use crate::Failure;
+use base::{ItemId, Name};
+use codegen::Unit;
+use layout::{ItemMap, Layouts};
+use limits::CompilationConfig;
+use mir::{Declaration, Function, Generics, List, Static, Term, ThreadLocal};
+use mir_library::Declarations;
+use object::{Contents, Data, Symbol};
+use wasm64_backend::abi::{self, Signature};
+use wasm64_backend::{
+    DataPointer, Datum, Entry, LinkError, ProgramError, Refused, Room, compile_program,
+};
+
+pub(crate) fn module(
+    units: &[Unit],
+    main: ItemId,
+    limits: CompilationConfig,
+) -> Result<Vec<u8>, Failure> {
+    let mut declarations = Declarations::new(limits);
+    for unit in units {
+        for named in unit.declarations() {
+            declarations.insert(named.clone());
+        }
+    }
+    let items = declarations.items();
+
+    let (mut data, mut rooms) = (Vec::new(), Vec::new());
+    for unit in units {
+        for named in unit.declarations() {
+            match named.item().get() {
+                Declaration::Static(it) => data.push(datum_of(&it, named.name(), items)?),
+                Declaration::ThreadLocal(it) => {
+                    rooms.push(room_of(named.id(), &it, named.name(), items)?)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // A generic function gets no code, so a call that names it is refused with its caller. A
+    // function without MIR is imported, so that the link names it if a call needs it.
+    let (mut names, mut functions) = (Vec::new(), Vec::new());
+    let mut bodiless: Vec<(ItemId, Function<'_>)> = Vec::new();
+    for unit in units {
+        for named in unit.functions() {
+            let function = named.item().get();
+            names.push((named.id(), named.name()));
+            if function.generics.parameter_count > 0 {
+                continue;
+            }
+            if function.body.is_empty() {
+                bodiless.push((named.id(), function));
+            } else {
+                functions.push((named.id(), function));
+            }
+        }
+    }
+
+    let mut layouts = Vec::new();
+    for (id, function) in &functions {
+        layouts.push(layouts_of(*id, &function.generics, items, &names)?);
+    }
+    let mut imports: Vec<(ItemId, Signature)> = Vec::new();
+    for (id, function) in &bodiless {
+        let laid_out = layouts_of(*id, &function.generics, items, &names)?;
+        let Ok(signature) = abi::signature(function, &laid_out) else {
+            return Err(Failure::NoLayout(name_of(*id, &names)));
+        };
+        imports.push((*id, signature));
+    }
+
+    let mut entries = Vec::new();
+    for i in 0..functions.len() {
+        entries.push(Entry {
+            id: functions[i].0,
+            function: &functions[i].1,
+            layouts: &layouts[i],
+        });
+    }
+    match compile_program(&entries, &imports, &data, &rooms, main) {
+        Ok(bytes) => Ok(bytes),
+        Err(ProgramError::Refused(Refused { id, refusal })) => {
+            Err(Failure::Refused(name_of(id, &names), refusal))
+        }
+        Err(ProgramError::Link(LinkError::Undefined(id))) => {
+            Err(Failure::NoCode(name_of(id, &names)))
+        }
+        Err(ProgramError::Link(error)) => Err(Failure::Link(error)),
+        Err(ProgramError::TooLarge) => Err(Failure::NoRoom),
+    }
+}
+
+/// The static's bytes and the pointers in them, from the x86-64 backend's writer. Memory has the
+/// same byte order and pointer size on both targets. A pointer to a function or to a table has no
+/// wasm64 form yet.
+fn datum_of(item: &Static<'_>, name: &Name, items: &ItemMap) -> Result<Datum, Failure> {
+    let layouts = layouts_of(item.id, &closed(item.terms.clone()), items, &[(item.id, name)])?;
+    let (contents, _slots) = match x64_backend::compile_static(item, &layouts) {
+        Ok(compiled) => compiled,
+        Err(refusal) => return Err(Failure::NoData(name.clone(), format!("{:?}", refusal))),
+    };
+    let (bytes, written, align) = match &contents {
+        Contents::Constant(data) | Contents::Variable(data) => {
+            (data.bytes().to_vec(), data.pointers(), data.align())
+        }
+        Contents::Zeroed(size, align) => (vec![0; *size as usize], [].as_slice(), *align),
+        _ => return Err(Failure::NoData(name.clone(), "contents of another kind".to_string())),
+    };
+    let mut pointers = Vec::new();
+    for pointer in written {
+        let Symbol::Static(target) = pointer.target() else {
+            let reason = format!("a pointer to {:?}", pointer.target());
+            return Err(Failure::NoData(name.clone(), reason));
+        };
+        pointers.push(DataPointer {
+            offset: pointer.offset(),
+            target,
+            addend: pointer.addend(),
+        });
+    }
+    Ok(Datum {
+        id: item.id,
+        bytes,
+        align,
+        pointers,
+    })
+}
+
+fn room_of(
+    id: ItemId,
+    item: &ThreadLocal<'_>,
+    name: &Name,
+    items: &ItemMap,
+) -> Result<Room, Failure> {
+    let layouts = layouts_of(id, &closed(item.terms.clone()), items, &[(id, name)])?;
+    let Some(shape) = layouts.shape(item.ty) else {
+        return Err(Failure::NoLayout(name.clone()));
+    };
+    let layout = layouts.layout(shape);
+    Ok(Room {
+        id,
+        size: layout.size(),
+        align: layout.align(),
+    })
+}
+
+/// The terms that a static's or a thread local's type is among.
+fn closed<'a>(terms: List<'a, Term<'a>>) -> Generics<'a> {
+    Generics {
+        parameter_count: 0,
+        terms,
+    }
+}
+
+fn layouts_of<'a>(
+    id: ItemId,
+    generics: &Generics<'_>,
+    items: &'a ItemMap,
+    names: &[(ItemId, &Name)],
+) -> Result<Layouts<'a>, Failure> {
+    let mut borrowed = items;
+    match Layouts::new(generics, &mut borrowed) {
+        Ok(layouts) => Ok(layouts),
+        Err(_missing) => Err(Failure::NoLayout(name_of(id, names))),
+    }
+}
+
+/// The function's name, for a failure. The runtime's own functions have none.
+fn name_of(id: ItemId, names: &[(ItemId, &Name)]) -> Name {
+    for (known, name) in names {
+        if *known == id {
+            return (*name).clone();
+        }
+    }
+    Name::new(&format!("{:?}", id))
+}

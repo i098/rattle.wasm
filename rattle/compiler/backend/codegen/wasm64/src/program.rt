@@ -1,0 +1,127 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Whole programs: `main` and every function that it may call, as one WASI command module.
+//!
+//! The memory holds the main thread's stack first, then the data of statics, then the main
+//! thread's thread locals, then the heap that `map_pages` grows.
+
+use crate::abi::Signature;
+use crate::codegen::Places;
+use crate::data::{self, Datum};
+use crate::link::{self, LinkError};
+use crate::module::{Entry, Options, Placement, Segment, WASM_PAGE};
+use crate::object::{self, Refused};
+use crate::runtime;
+use crate::wasi;
+use base::ItemId;
+
+/// The main thread's stack, in bytes. It is the default size of a thread's stack on Linux.
+pub const STACK_SIZE: u64 = 8 * 1024 * 1024;
+
+/// The room that a thread local takes. A thread local starts as zeros.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    pub id: ItemId,
+    pub size: u64,
+    pub align: u64,
+}
+
+/// Why [`compile_program`] gives no module.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub enum ProgramError {
+    /// The generator has no code for a function.
+    Refused(Refused),
+    /// The data or the thread locals pass the end of a 64-bit memory.
+    TooLarge,
+    Link(LinkError),
+}
+
+/// Compiles `entries` and links them with the runtime, as a WASI command whose `_start` calls
+/// `main`. `declarations` are the functions that have no MIR: a call to one of them does not link.
+pub fn compile_program(
+    entries: &[Entry<'_>],
+    declarations: &[(ItemId, Signature)],
+    data: &[Datum],
+    thread_locals: &[Room],
+    main: ItemId,
+) -> Result<Vec<u8>, ProgramError> {
+    // A function that points to a datum that is not placed is refused when it is compiled.
+    let (placeable, _) = data::complete(data);
+    let Some(placed) = data::place(&placeable, STACK_SIZE) else {
+        return Err(ProgramError::TooLarge);
+    };
+    let Some(locals) = place_thread_locals(thread_locals, placed.end) else {
+        return Err(ProgramError::TooLarge);
+    };
+
+    let places = Places {
+        statics: &placed.addresses,
+        thread_locals: &locals.offsets,
+    };
+    let program = match object::compile_named(entries, declarations, places) {
+        Ok(object) => object,
+        Err(refused) => return Err(ProgramError::Refused(refused)),
+    };
+
+    let segment = if placed.bytes.is_empty() {
+        None
+    } else {
+        Some(Segment {
+            address: STACK_SIZE,
+            bytes: &placed.bytes,
+        })
+    };
+    let objects = [program, runtime::object_with_data(main, segment)];
+    let host = wasi::used_host_imports(&objects);
+    let exports = [runtime::start_export()];
+    let placement = Placement {
+        segment,
+        first_thread_local: if thread_locals.is_empty() {
+            None
+        } else {
+            Some(locals.first)
+        },
+    };
+    let options = Options {
+        min_pages: locals.end.div_ceil(WASM_PAGE),
+        stack_top: STACK_SIZE,
+        ..runtime::options()
+    };
+    match link::link_with_data(&objects, &host, &exports, placement, options) {
+        Ok(module) => Ok(module),
+        Err(error) => Err(ProgramError::Link(error)),
+    }
+}
+
+#[derive(Drop)]
+struct ThreadLocals {
+    /// The address of the main thread's first thread local.
+    first: u64,
+    /// Each thread local's offset from the first.
+    offsets: Vec<(ItemId, u64)>,
+    /// The address past the main thread's thread locals.
+    end: u64,
+}
+
+/// Places `rooms` from `start` up, so that each thread's copy keeps its alignment if the copy
+/// starts at a multiple of the largest alignment.
+fn place_thread_locals(rooms: &[Room], start: u64) -> Option<ThreadLocals> {
+    let mut largest: u64 = 1;
+    for room in rooms {
+        largest = largest.max(room.align.max(1));
+    }
+    let first = start.checked_next_multiple_of(largest)?;
+    let mut offsets: Vec<(ItemId, u64)> = Vec::new();
+    let mut size: u64 = 0;
+    for room in rooms {
+        let offset = size.checked_next_multiple_of(room.align.max(1))?;
+        offsets.push((room.id, offset));
+        size = offset.checked_add(room.size)?;
+    }
+    Some(ThreadLocals {
+        first,
+        offsets,
+        end: first.checked_add(size)?,
+    })
+}

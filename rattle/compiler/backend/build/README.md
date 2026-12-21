@@ -32,6 +32,7 @@ O3 can also run a crate at a time (`src/steps.rt`). Each crate is rewritten, fol
 | `../passes/common/evidence/`, `lanes/` | Carry a fact out of a thread, and compile on several threads, which take the largest parts first |
 | `specializing/` | A dev build's stage, which specializes and compiles each function at once |
 | `objects/` | Compiles a crate at a time, with no theorem |
+| `wasm/` | Builds for wasm64-wasi: the same MIR stages, then the wasm64 generator, with no theorem |
 | `src/` | `Config` and `build` |
 | `tests/executables/` | Bounds on how much is changed and on the code's size, and runs |
 

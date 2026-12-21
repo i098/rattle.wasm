@@ -37,6 +37,7 @@ use mir_optimizer::Outgrown;
 use o3_worker::Worker;
 use object::Definition;
 use pool::Pool;
+use profile::Profile;
 pub use quick::hint_of;
 use runtime::RuntimeConfig;
 pub use specializer::DEFAULT_FUEL;
@@ -152,6 +153,50 @@ where
     let optimized = optimize::run(units, optimizer, program, &profile, outgrown, pool)?;
     let built = generate::executable(&optimized, *config, program, workers, pool)?;
     Ok(built)
+}
+
+/// The MIR that the stages before code generation make of the program, for a generator outside
+/// this crate. It gives up as [`build`] does. The copies that a descriptor may lead to are among the
+/// units, but which ones they are is not given. No theorem covers what that generator makes of it.
+pub fn mir_of<level l>(
+    program: Program<'_>,
+    mut config: Config,
+    pool: &Pool,
+) -> Result<Vec<Unit>, BuildError>
+where
+    l >= 1,
+    logic l
+{
+    loop {
+        match mir_stages(program, &mut config, pool) {
+            Ok(units) => return Ok(units),
+            Err(error) => {
+                if config.give_up(&error).is_none() {
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+fn mir_stages<level l>(
+    program: Program<'_>,
+    config: &mut Config,
+    pool: &Pool,
+) -> Result<Vec<Unit>, BuildError>
+where
+    l >= 1,
+    logic l
+{
+    let units = passes::run(config.passes(), program, pool)?;
+    let (profile, outgrown) = (Profile::none(), Outgrown::none());
+    let optimizer = config.optimizer_mut();
+    let optimized = optimize::run(units, optimizer, program, &profile, &outgrown, pool)?;
+    let mut all = Vec::new();
+    for unit in optimized.units.as_slice() {
+        all.push(Unit::new(unit.functions().to_vec(), unit.declarations().to_vec()));
+    }
+    Ok(all)
 }
 
 /// A dev build of the program, once the MIR optimizer has rewritten the library.

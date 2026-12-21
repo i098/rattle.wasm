@@ -5,7 +5,7 @@
 //! and exports.
 //!
 //! A function's frame lives below the stack pointer in linear memory. A module may import host
-//! functions, such as WASI's `proc_exit`; it has no data section yet. Every function it exports
+//! functions, such as WASI's `proc_exit`, and may hold one segment of data. Every function it exports
 //! takes and returns values through the wasm64 ABI that `abi` defines, except for host imports,
 //! which use the types their host interface names.
 
@@ -16,6 +16,9 @@ use crate::refusal::Refusal;
 use base::ItemId;
 use layout::Layouts;
 use mir::Function;
+
+/// A page of a wasm memory, in bytes.
+pub(crate) const WASM_PAGE: u64 = 64 * 1024;
 
 /// How to build the module's memory and stack.
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +81,34 @@ pub struct ModuleFunction {
     pub results: Vec<ValType>,
     pub locals: Vec<ValType>,
     pub code: Vec<u8>,
+}
+
+/// Bytes that `_start` copies to `address` in the module's memory.
+///
+/// The segment is passive. An active segment is written each time the module is instantiated, and
+/// wasi-threads instantiates the module again for each thread, over the memory that the threads
+/// before it changed.
+#[derive(Clone, Copy)]
+pub struct Segment<'a> {
+    pub address: u64,
+    pub bytes: &'a [u8],
+}
+
+/// What a program keeps in memory above its stack.
+#[derive(Clone, Copy)]
+pub struct Placement<'a> {
+    pub segment: Option<Segment<'a>>,
+    /// The address of the main thread's first thread local, which global 1 holds at the start.
+    pub first_thread_local: Option<u64>,
+}
+
+impl<'a> Placement<'a> {
+    pub fn none() -> Placement<'a> {
+        Placement {
+            segment: None,
+            first_thread_local: None,
+        }
+    }
 }
 
 /// An export whose function index is already resolved.
@@ -169,13 +200,22 @@ fn encode_memory(options: Options, out: &mut Emit) {
     }
 }
 
-fn encode_global(options: Options, out: &mut Emit) {
-    out.u32(1);
-    // A mutable i64 global named by index 0: the stack pointer.
+fn encode_global(options: Options, first_thread_local: Option<u64>, out: &mut Emit) {
+    let count = if first_thread_local.is_some() { 2 } else { 1 };
+    out.u32(count);
+    // Global 0 is the stack pointer, and global 1 is the address of the thread's first thread
+    // local. Both are mutable i64 globals.
+    encode_i64_global(options.stack_top, out);
+    if let Some(address) = first_thread_local {
+        encode_i64_global(address, out);
+    }
+}
+
+fn encode_i64_global(initial: u64, out: &mut Emit) {
     out.byte(ValType::I64.code());
     out.byte(0x01);
     out.byte(0x42);
-    out.i64_bits(options.stack_top);
+    out.i64_bits(initial);
     out.byte(0x0b);
 }
 
@@ -258,8 +298,25 @@ pub fn assemble_module_with_imports(
     exports: &[ResolvedExport<'_>],
     options: Options,
 ) -> Result<Vec<u8>, Refusal> {
+    assemble_module_with_data(functions, imports, exports, Placement::none(), options)
+}
+
+/// Like `assemble_module_with_imports`, and the module also holds `data`'s segment and the
+/// address of the main thread's thread locals.
+pub fn assemble_module_with_data(
+    functions: &[ModuleFunction],
+    imports: &[HostImport<'_>],
+    exports: &[ResolvedExport<'_>],
+    data: Placement<'_>,
+    options: Options,
+) -> Result<Vec<u8>, Refusal> {
     if options.import_shared_memory && options.max_pages.is_none() {
         return Err(Refusal::IllTyped);
+    }
+    if let Some(segment) = data.segment {
+        if segment.bytes.len() > u32::MAX as usize {
+            return Err(Refusal::TooLarge);
+        }
     }
     let mut type_table: Vec<(Vec<ValType>, Vec<ValType>)> = Vec::new();
     let mut import_types: Vec<u32> = Vec::new();
@@ -322,7 +379,7 @@ pub fn assemble_module_with_imports(
     }
 
     let mut global_payload = Emit::new();
-    encode_global(options, &mut global_payload);
+    encode_global(options, data.first_thread_local, &mut global_payload);
 
     let mut exports_payload = Emit::new();
     encode_exports(exports, options, &mut exports_payload)?;
@@ -342,8 +399,27 @@ pub fn assemble_module_with_imports(
     }
     section(&mut out, 6, &global_payload);
     section(&mut out, 7, &exports_payload);
+    if data.segment.is_some() {
+        // `memory.init` in the code needs the data count section before the code.
+        let mut count_payload = Emit::new();
+        count_payload.u32(1);
+        section(&mut out, 12, &count_payload);
+    }
     section(&mut out, 10, &code_payload);
+    if let Some(segment) = data.segment {
+        let mut data_payload = Emit::new();
+        encode_data(segment, &mut data_payload);
+        section(&mut out, 11, &data_payload);
+    }
     Ok(out.into_bytes())
+}
+
+fn encode_data(segment: Segment<'_>, out: &mut Emit) {
+    out.u32(1);
+    // Flag 1: a passive segment.
+    out.u32(1);
+    out.u32(segment.bytes.len() as u32);
+    out.raw(segment.bytes);
 }
 
 /// Encodes lowered functions into a complete wasm64 (memory64) module with no host imports.

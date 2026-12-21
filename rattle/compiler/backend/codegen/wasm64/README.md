@@ -37,7 +37,8 @@ functions it defines and the functions it imports, each definition's locals and 
 every direct call site. A call site records the byte offset and length of the placeholder function
 index and the callee's `ItemId`. Objects end with a 64-bit FNV-1a checksum; `decode_object`
 refuses short, truncated, trailing, wrong-magic, wrong-checksum, malformed LEB128 and unknown
-value-type inputs with explicit `ObjectError` variants.
+value-type inputs with explicit `ObjectError` variants. `compile_named` is `compile_object`, but its
+refusal also names the function that it is about.
 
 `src/link.rt` joins objects into one memory64 module. It assigns imported host functions the first
 function indices and each definition the next, rejects duplicate definitions, undefined imports,
@@ -54,7 +55,8 @@ and stack global unchanged.
 memory section is omitted so the imported memory is the module's only one. wasmtime's wasi-threads
 instantiates the module again for each thread and shares that imported memory across instances.
 
-The driver does not call the object writer or linker yet.
+`compiler/backend/build/wasm` compiles a whole program into one object and links it. The driver
+does not call it yet.
 
 ## Runtime and test runner
 

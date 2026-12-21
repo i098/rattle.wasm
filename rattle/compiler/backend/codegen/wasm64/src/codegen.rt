@@ -15,12 +15,13 @@
 
 use crate::abi::{self, Passing, Scalar, Signature, TyInfo, ValType, ValueKind};
 use crate::encode::Emit;
+use crate::module::WASM_PAGE;
 use crate::refusal::Refusal;
 use crate::wasi;
 use base::ItemId;
 use layout::{Kind, Layouts, ShapeId};
 use mir::{
-    AbortKind, Arm, BinaryOp, Body, Format, Function, FunctionRef, GenericArg, IntTy, Intrinsic,
+    AbortKind, Arm, BinaryOp, Body, BulkOp, Format, Function, FunctionRef, GenericArg, IntTy, Intrinsic,
     Local, Mode, Operand, Place, Projection, Rvalue, Statement, Term, Ty, UnaryOp,
 };
 
@@ -94,12 +95,39 @@ fn sign_extend_bits(masked: u64, width: u32) -> u64 {
     }
 }
 
+/// The global that holds the address of the running thread's first thread local. Each wasm
+/// instance has its own globals, so each thread can have its own thread locals.
+pub(crate) const THREAD_LOCALS_GLOBAL: u32 = 1;
+
+/// Where the statics and thread locals are, for the functions that point to them.
+#[derive(Clone, Copy)]
+pub struct Places<'a> {
+    /// The address of each static.
+    pub statics: &'a [(ItemId, u64)],
+    /// Each thread local's offset from the thread's first thread local.
+    pub thread_locals: &'a [(ItemId, u64)],
+}
+
+impl<'a> Places<'a> {
+    pub fn none() -> Places<'a> {
+        Places {
+            statics: &[],
+            thread_locals: &[],
+        }
+    }
+}
+
+fn find_place(places: &[(ItemId, u64)], id: ItemId) -> Option<u64> {
+    places.iter().find(|it| it.0 == id).map(|it| it.1)
+}
+
 #[derive(Drop)]
 struct Codegen<'a> {
     function: &'a Function<'a>,
     layouts: &'a Layouts<'a>,
     signatures: &'a [Signature],
     ids: &'a [(ItemId, u32)],
+    places: Places<'a>,
     signature: &'a Signature,
     locals: Vec<LocalInfo>,
     local_types: Vec<Ty>,
@@ -107,6 +135,10 @@ struct Codegen<'a> {
     frame_size: u64,
     frame_align: u64,
     frame_local: u32,
+    /// The stack pointer at entry, which a return restores.
+    sp_local: u32,
+    /// The frame offset past the storage of each enclosing `WithStorage`.
+    storage_top: u64,
     tmp_i64: u32,
     tmp_f32: u32,
     tmp_f64: u32,
@@ -121,6 +153,7 @@ impl<'a> Codegen<'a> {
         layouts: &'a Layouts<'a>,
         signatures: &'a [Signature],
         ids: &'a [(ItemId, u32)],
+        places: Places<'a>,
         signature: &'a Signature,
     ) -> Result<Codegen<'a>, Refusal> {
         let mut local_types: Vec<Ty> = Vec::new();
@@ -153,14 +186,20 @@ impl<'a> Codegen<'a> {
             });
             offset += info.size;
         }
+        let locals_end = offset;
+        let (storage_end, storage_align) = storage_extent(function.body.clone(), locals_end, layouts)?;
+        if storage_align > max_align {
+            max_align = storage_align;
+        }
 
         let frame_align = if max_align > 16 { max_align } else { 16 };
-        let frame_size = align_up(offset, frame_align);
+        let frame_size = align_up(storage_end, frame_align);
         let wasm_params = signature.wasm_param_count();
         let frame_local = wasm_params;
         let tmp_i64 = frame_local + 1;
-        let tmp_f32 = frame_local + 5;
-        let tmp_f64 = frame_local + 6;
+        let sp_local = frame_local + 5;
+        let tmp_f32 = frame_local + 6;
+        let tmp_f64 = frame_local + 7;
         let hidden_wasm = if signature.hidden_result {
             Some(wasm_params - 1)
         } else {
@@ -172,6 +211,7 @@ impl<'a> Codegen<'a> {
             layouts,
             signatures,
             ids,
+            places,
             signature,
             locals,
             local_types,
@@ -179,6 +219,8 @@ impl<'a> Codegen<'a> {
             frame_size,
             frame_align,
             frame_local,
+            sp_local,
+            storage_top: locals_end,
             tmp_i64,
             tmp_f32,
             tmp_f64,
@@ -198,6 +240,8 @@ impl<'a> Codegen<'a> {
         locals.push(ValType::I64);
         locals.push(ValType::I64);
         locals.push(ValType::I64);
+        locals.push(ValType::I64);
+        // the stack pointer at entry
         locals.push(ValType::I64);
         // one f32 temporary and one f64 temporary
         locals.push(ValType::F32);
@@ -253,9 +297,11 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_prologue(&mut self) -> Result<(), Refusal> {
-        // fp = align_down(sp - frame_size, frame_align)
+        // fp = align_down(sp - frame_size, frame_align). The alignment may take more than
+        // frame_size from sp, so a return restores sp itself, not fp + frame_size.
         self.op(0x23);
         self.out.u32(0);
+        self.local_tee(self.sp_local);
         self.i64_const(self.frame_size);
         self.op(0x7d);
         if self.frame_align > 1 {
@@ -404,7 +450,7 @@ impl<'a> Codegen<'a> {
                 self.emit_scalar_constant(scalar, bits);
                 Ok(())
             }
-            Operand::WideConstant(_, _) => Err(Refusal::Unsupported),
+            Operand::WideConstant(_, _) => Err(Refusal::lacks("wide constant")),
         }
     }
 
@@ -680,7 +726,7 @@ impl<'a> Codegen<'a> {
                             self.op(0x1b);
                         }
                     }
-                    _ => return Err(Refusal::Unsupported),
+                    other => return Err(Refusal::lacks_value(&other)),
                 }
                 Ok(())
             }
@@ -716,7 +762,7 @@ impl<'a> Codegen<'a> {
                 }
                 Ok(())
             }
-            _ => Err(Refusal::Unsupported),
+            other => Err(Refusal::lacks_value(&other)),
         }
     }
 
@@ -793,7 +839,7 @@ impl<'a> Codegen<'a> {
             BinaryOp::Add(_) => 0x7c,
             BinaryOp::Sub(_) => 0x7d,
             BinaryOp::Mul(_) => 0x7e,
-            _ => return Err(Refusal::Unsupported),
+            other => return Err(Refusal::lacks_value(&other)),
         };
         let a = self.tmp_i64;
         let b = self.tmp_i64 + 1;
@@ -867,7 +913,7 @@ impl<'a> Codegen<'a> {
                     self.trap_if();
                     self.op(0x0b);
                 }
-                _ => return Err(Refusal::Unsupported),
+                other => return Err(Refusal::lacks_value(&other)),
             }
         } else {
             match op {
@@ -897,7 +943,7 @@ impl<'a> Codegen<'a> {
                     self.trap_if();
                     self.op(0x0b);
                 }
-                _ => return Err(Refusal::Unsupported),
+                other => return Err(Refusal::lacks_value(&other)),
             }
         }
         self.local_get(r);
@@ -944,7 +990,7 @@ impl<'a> Codegen<'a> {
                     0x82
                 }
             }
-            _ => return Err(Refusal::Unsupported),
+            other => return Err(Refusal::lacks_value(&other)),
         };
         self.local_get(a);
         self.local_get(b);
@@ -982,7 +1028,7 @@ impl<'a> Codegen<'a> {
                     self.op(0x88);
                 }
             }
-            _ => return Err(Refusal::Unsupported),
+            other => return Err(Refusal::lacks_value(&other)),
         }
         self.canonicalize(scalar);
         Ok(())
@@ -1011,7 +1057,7 @@ impl<'a> Codegen<'a> {
             }
             BinaryOp::Min(_) | BinaryOp::Max(_) => {
                 if scalar.is_float() {
-                    return Err(Refusal::Unsupported);
+                    return Err(Refusal::lacks("float min or max"));
                 }
                 let compare = if matches!(op, BinaryOp::Min(_)) {
                     BinaryOp::Lt
@@ -1050,7 +1096,7 @@ impl<'a> Codegen<'a> {
             }
             BinaryOp::Add(mode) | BinaryOp::Sub(mode) | BinaryOp::Mul(mode) => {
                 if mode == Mode::Saturating {
-                    return Err(Refusal::Unsupported);
+                    return Err(Refusal::lacks("saturating arithmetic"));
                 }
                 if !scalar.is_float() {
                     if mode == Mode::AnyNan {
@@ -1067,20 +1113,20 @@ impl<'a> Codegen<'a> {
                         BinaryOp::Add(_) => self.op(0x92),
                         BinaryOp::Sub(_) => self.op(0x93),
                         BinaryOp::Mul(_) => self.op(0x94),
-                        _ => return Err(Refusal::Unsupported),
+                        other => return Err(Refusal::lacks_value(&other)),
                     },
                     Scalar::Float(Format::Binary64) => match op {
                         BinaryOp::Add(_) => self.op(0xa0),
                         BinaryOp::Sub(_) => self.op(0xa1),
                         BinaryOp::Mul(_) => self.op(0xa2),
-                        _ => return Err(Refusal::Unsupported),
+                        other => return Err(Refusal::lacks_value(&other)),
                     },
                     _ => {
                         match op {
                             BinaryOp::Add(_) => self.op(0x7c),
                             BinaryOp::Sub(_) => self.op(0x7d),
                             BinaryOp::Mul(_) => self.op(0x7e),
-                            _ => return Err(Refusal::Unsupported),
+                            other => return Err(Refusal::lacks_value(&other)),
                         }
                         self.canonicalize(scalar);
                     }
@@ -1089,7 +1135,7 @@ impl<'a> Codegen<'a> {
             }
             BinaryOp::Div(mode) | BinaryOp::Rem(mode) => {
                 if mode == Mode::Saturating {
-                    return Err(Refusal::Unsupported);
+                    return Err(Refusal::lacks("saturating division"));
                 }
                 if !scalar.is_float() {
                     if mode == Mode::AnyNan {
@@ -1128,7 +1174,7 @@ impl<'a> Codegen<'a> {
                             self.op(0x82);
                         }
                     }
-                    _ => return Err(Refusal::Unsupported),
+                    other => return Err(Refusal::lacks_value(&other)),
                 }
                 self.canonicalize(scalar);
                 return Ok(());
@@ -1149,7 +1195,7 @@ impl<'a> Codegen<'a> {
             }
             BinaryOp::Shl(mode) | BinaryOp::Shr(mode) => {
                 if mode == Mode::Saturating || scalar.is_float() {
-                    return Err(Refusal::Unsupported);
+                    return Err(Refusal::lacks("saturating or float shift"));
                 }
                 if mode == Mode::AnyNan {
                     return Err(Refusal::IllTyped);
@@ -1173,7 +1219,7 @@ impl<'a> Codegen<'a> {
                             self.op(0x88);
                         }
                     }
-                    _ => return Err(Refusal::Unsupported),
+                    other => return Err(Refusal::lacks_value(&other)),
                 }
                 self.canonicalize(scalar);
                 return Ok(());
@@ -1195,7 +1241,7 @@ impl<'a> Codegen<'a> {
                     8 => 0x0101_0101_0101_0101,
                     16 => 0x0001_0001_0001_0001,
                     32 => 0x0000_0001_0000_0001,
-                    _ => return Err(Refusal::Unsupported),
+                    _ => return Err(Refusal::lacks("rotate of this width")),
                 };
                 self.emit_operand_scalar(left)?;
                 self.i64_const(mask_bits(0xffff_ffff_ffff_ffff, width));
@@ -1213,7 +1259,7 @@ impl<'a> Codegen<'a> {
                 self.canonicalize(scalar);
                 return Ok(());
             }
-            _ => Err(Refusal::Unsupported),
+            other => Err(Refusal::lacks_value(&other)),
         }
     }
 
@@ -1336,12 +1382,21 @@ impl<'a> Codegen<'a> {
                         self.load_scalar_op(scalar, align);
                         Ok(())
                     }
-                    _ => Err(Refusal::Unsupported),
+                    _ => Err(Refusal::lacks("scalar load of an aggregate")),
                 }
             }
             Rvalue::AddressOf(place) => {
                 let _info = self.emit_place_address(place)?;
                 Ok(())
+            }
+            Rvalue::VariantOf(Operand::Copy(local)) => {
+                let info = self.local_info(local)?;
+                self.local_address(local);
+                self.emit_variant_at_address(info.shape)
+            }
+            Rvalue::VariantAt(place) => {
+                let info = self.emit_place_address(place)?;
+                self.emit_variant_at_address(info.shape)
             }
             Rvalue::SizeOf(ty) => {
                 let (size, _align) = self.ty_size_align(ty)?;
@@ -1355,7 +1410,7 @@ impl<'a> Codegen<'a> {
             }
             Rvalue::SizeFrom(arg) => {
                 let GenericArg::Known(index) = arg else {
-                    return Err(Refusal::Unsupported);
+                    return Err(Refusal::lacks("size of an unknown generic argument"));
                 };
                 let (size, _align) = self.ty_size_align(Ty::Term(index))?;
                 self.i64_const(size);
@@ -1363,7 +1418,7 @@ impl<'a> Codegen<'a> {
             }
             Rvalue::AlignFrom(arg) => {
                 let GenericArg::Known(index) = arg else {
-                    return Err(Refusal::Unsupported);
+                    return Err(Refusal::lacks("align of an unknown generic argument"));
                 };
                 let (_size, align) = self.ty_size_align(Ty::Term(index))?;
                 self.i64_const(align);
@@ -1381,6 +1436,25 @@ impl<'a> Codegen<'a> {
                     _ => Err(Refusal::IllTyped),
                 }
             }
+            Rvalue::StaticPointer(id) => {
+                let Some(address) = find_place(self.places.statics, id) else {
+                    return Err(Refusal::lacks("a static whose data has no place"));
+                };
+                self.i64_const(address);
+                Ok(())
+            }
+            Rvalue::ThreadLocalPointer(id) => {
+                let Some(offset) = find_place(self.places.thread_locals, id) else {
+                    return Err(Refusal::lacks("a thread local that has no place"));
+                };
+                self.op(0x23);
+                self.out.u32(THREAD_LOCALS_GLOBAL);
+                if offset != 0 {
+                    self.i64_const(offset);
+                    self.op(0x7c);
+                }
+                Ok(())
+            }
             Rvalue::IsSame(left, right) => {
                 match (left, right) {
                     (GenericArg::Known(a), GenericArg::Known(b)) => {
@@ -1391,12 +1465,12 @@ impl<'a> Codegen<'a> {
                         }
                         Ok(())
                     }
-                    _ => Err(Refusal::Unsupported),
+                    _ => Err(Refusal::lacks("comparison of unknown generic arguments")),
                 }
             }
             Rvalue::Extract(operand, variant, index) => {
                 let Operand::Copy(src_local) = operand else {
-                    return Err(Refusal::Unsupported);
+                    return Err(Refusal::lacks("extract from a constant"));
                 };
                 let src_info = self.local_info(src_local)?;
                 let Some(shape) = src_info.shape else {
@@ -1466,10 +1540,173 @@ impl<'a> Codegen<'a> {
                     Intrinsic::SystemCall(call) => {
                         self.emit_wasi_call(call.name(), operands, dest)
                     }
-                    _ => Err(Refusal::Unsupported),
+                    Intrinsic::MapPages => {
+                        let mut iter = operands.clone();
+                        let Some(size) = iter.next() else {
+                            return Err(Refusal::IllTyped);
+                        };
+                        if iter.next().is_some() {
+                            return Err(Refusal::IllTyped);
+                        }
+                        self.emit_map_pages(size)
+                    }
+                    // The contract lets it give null for no reason, and the caller then maps anew.
+                    Intrinsic::RemapPages => {
+                        self.i64_const(0);
+                        Ok(())
+                    }
+                    // A pointer is its address, so provenance costs nothing here.
+                    Intrinsic::Addr
+                    | Intrinsic::ExposeProvenance
+                    | Intrinsic::WithExposedProvenance => self.emit_operands_scalar(operands, 1),
+                    Intrinsic::WithAddr => {
+                        let mut iter = operands.clone();
+                        if iter.next().is_none() {
+                            return Err(Refusal::IllTyped);
+                        }
+                        self.emit_operands_scalar(iter, 1)
+                    }
+                    // Both count bytes.
+                    Intrinsic::Offset => {
+                        self.emit_operands_scalar(operands, 2)?;
+                        self.op(0x7c);
+                        Ok(())
+                    }
+                    Intrinsic::Distance => {
+                        self.emit_operands_scalar(operands, 2)?;
+                        self.op(0x7d);
+                        Ok(())
+                    }
+                    Intrinsic::AtomicLoad(_, ty) => {
+                        let scalar = atomic_scalar(ty)?;
+                        self.emit_operands_scalar(operands, 1)?;
+                        self.atomic_op(Atomic::Load, scalar);
+                        self.canonicalize(scalar);
+                        Ok(())
+                    }
+                    Intrinsic::Swap(_, ty) => {
+                        let scalar = atomic_scalar(ty)?;
+                        self.emit_operands_scalar(operands, 2)?;
+                        self.atomic_op(Atomic::Rmw(RMW_XCHG), scalar);
+                        self.canonicalize(scalar);
+                        Ok(())
+                    }
+                    Intrinsic::CompareExchange(_, ty) => {
+                        let scalar = atomic_scalar(ty)?;
+                        if operands.len() != 3 {
+                            return Err(Refusal::IllTyped);
+                        }
+                        let mut iter = operands.clone();
+                        let (Some(pointer), Some(expected), Some(new)) =
+                            (iter.next(), iter.next(), iter.next())
+                        else {
+                            return Err(Refusal::IllTyped);
+                        };
+                        self.emit_operand_scalar(pointer)?;
+                        // A narrow compare-exchange compares with the zero-extended bytes in
+                        // memory, and a signed expected value is sign-extended.
+                        self.emit_operand_scalar(expected)?;
+                        let bytes = abi::scalar_size(scalar);
+                        if bytes < 8 {
+                            self.i64_const(mask_bits(u64::MAX, (bytes * 8) as u32));
+                            self.op(0x83);
+                        }
+                        self.emit_operand_scalar(new)?;
+                        self.atomic_op(Atomic::Rmw(RMW_CMPXCHG), scalar);
+                        self.canonicalize(scalar);
+                        Ok(())
+                    }
+                    Intrinsic::Fetch(op, _, ty) => {
+                        let scalar = atomic_scalar(ty)?;
+                        let group = match op {
+                            BinaryOp::Add(Mode::Wrapping) => RMW_ADD,
+                            BinaryOp::Sub(Mode::Wrapping) => RMW_SUB,
+                            BinaryOp::BitAnd => RMW_AND,
+                            BinaryOp::BitOr => RMW_OR,
+                            BinaryOp::BitXor => RMW_XOR,
+                            other => return Err(Refusal::lacks_value(&other)),
+                        };
+                        self.emit_operands_scalar(operands, 2)?;
+                        self.atomic_op(Atomic::Rmw(group), scalar);
+                        self.canonicalize(scalar);
+                        Ok(())
+                    }
+                    other => Err(Refusal::lacks_value(&other)),
                 }
             }
-            _ => Err(Refusal::Unsupported),
+            other => Err(Refusal::lacks_value(&other)),
+        }
+    }
+
+    fn emit_operands_scalar(
+        &mut self,
+        operands: mir::List<'_, Operand>,
+        count: usize,
+    ) -> Result<(), Refusal> {
+        if operands.len() != count {
+            return Err(Refusal::IllTyped);
+        }
+        for operand in operands {
+            self.emit_operand_scalar(operand)?;
+        }
+        Ok(())
+    }
+
+    /// `memory.grow` by enough 64 KiB pages for `size` bytes, so a mapping is the memory's old end.
+    /// A memory never shrinks, so `UnmapPages` keeps the pages.
+    fn emit_map_pages(&mut self, size: Operand) -> Result<(), Refusal> {
+        // The page count rounds up without adding to `size`, which may be near the largest u64.
+        self.emit_operand_scalar(size)?;
+        self.local_tee(self.tmp_i64);
+        self.i64_const(16);
+        self.op(0x88);
+        self.local_get(self.tmp_i64);
+        self.i64_const(WASM_PAGE - 1);
+        self.op(0x83);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.op(0x7c);
+        self.op(0x40);
+        self.out.u32(0);
+        // A refusal is -1, which becomes null.
+        self.local_tee(self.tmp_i64);
+        self.i64_const(16);
+        self.op(0x86);
+        self.i64_const(0);
+        self.local_get(self.tmp_i64);
+        self.i64_const(u64::MAX);
+        self.op(0x52);
+        self.op(0x1b);
+        Ok(())
+    }
+
+    /// An intrinsic whose result is `()`, which may still change memory or the host.
+    fn emit_unit_intrinsic(
+        &mut self,
+        intrinsic: Intrinsic<'_>,
+        operands: mir::List<'_, Operand>,
+    ) -> Result<(), Refusal> {
+        match intrinsic {
+            Intrinsic::Prefetch | Intrinsic::SpinLoop | Intrinsic::UnmapPages => Ok(()),
+            Intrinsic::AtomicStore(_, ty) => {
+                let scalar = atomic_scalar(ty)?;
+                self.emit_operands_scalar(operands, 2)?;
+                self.atomic_op(Atomic::Store, scalar);
+                Ok(())
+            }
+            Intrinsic::Fence => {
+                self.op(0xfe);
+                self.out.u32(0x03);
+                self.op(0x00);
+                Ok(())
+            }
+            Intrinsic::SystemCall(call) => {
+                self.emit_wasi_call(call.name(), operands, None)?;
+                self.op(0x1a);
+                Ok(())
+            }
+            other => Err(Refusal::lacks_value(&other)),
         }
     }
 
@@ -1480,7 +1717,7 @@ impl<'a> Codegen<'a> {
         dest: Option<Scalar>,
     ) -> Result<(), Refusal> {
         let Some(spec) = wasi::find_by_name(name) else {
-            return Err(Refusal::Unsupported);
+            return Err(Refusal::lacks("system call that WASI lacks"));
         };
         let mut iter = operands.clone();
         for code in spec.params.as_bytes() {
@@ -1636,7 +1873,7 @@ impl<'a> Codegen<'a> {
                     return Ok(());
                 }
                 let Operand::Copy(src_local) = operand else {
-                    return Err(Refusal::Unsupported);
+                    return Err(Refusal::lacks("constant aggregate operand"));
                 };
                 let src_info = self.local_info(src_local)?;
                 let Some(shape) = src_info.shape else {
@@ -1675,7 +1912,7 @@ impl<'a> Codegen<'a> {
                 self.memory_copy();
                 Ok(())
             }
-            _ => Err(Refusal::Unsupported),
+            other => Err(Refusal::lacks_value(&other)),
         }
     }
 
@@ -1688,13 +1925,13 @@ impl<'a> Codegen<'a> {
     ) -> Result<(), Refusal> {
         let layouts = self.layouts;
         let Some(shape) = layouts.shape(ty) else {
-            return Err(Refusal::Unsupported);
+            return Err(Refusal::lacks("type without a shape"));
         };
         let Some(shape_object) = layouts.find_shape(shape) else {
             return Err(Refusal::IllTyped);
         };
-        if shape_object.variant_count() != 1 || variant != 0 {
-            return Err(Refusal::Unsupported);
+        if variant >= shape_object.variant_count() {
+            return Err(Refusal::IllTyped);
         }
         let Some(field_count) = shape_object.field_count(variant) else {
             return Err(Refusal::IllTyped);
@@ -1727,7 +1964,7 @@ impl<'a> Codegen<'a> {
                     let field_size = field_layout.size();
                     if field_size > 0 {
                         let Operand::Copy(src_local) = operand else {
-                            return Err(Refusal::Unsupported);
+                            return Err(Refusal::lacks("constant aggregate field"));
                         };
                         let src_info = self.local_info(src_local)?;
                         match src_info.kind {
@@ -1751,7 +1988,221 @@ impl<'a> Codegen<'a> {
         if field_iter.next().is_some() {
             return Err(Refusal::IllTyped);
         }
+        // The untagged variant's fields hold the tag's bytes, so only a tagged variant writes them.
+        if let Some(number) = shape_object.tag_of_variant(variant) {
+            let tag = shape_object.tag();
+            self.local_address(dest);
+            if tag.offset() != 0 {
+                self.i64_const(tag.offset());
+                self.op(0x7c);
+            }
+            self.i64_const(mask_bits(number, (tag.size() * 8) as u32));
+            self.store_tag_op(tag.size())?;
+        }
         Ok(())
+    }
+
+    fn store_tag_op(&mut self, size: u64) -> Result<(), Refusal> {
+        let opcode = match size {
+            1 => 0x3c,
+            2 => 0x3d,
+            4 => 0x3e,
+            8 => 0x37,
+            _ => return Err(Refusal::IllTyped),
+        };
+        self.op(opcode);
+        self.out.u32(0);
+        self.out.u64(0);
+        Ok(())
+    }
+
+    /// Replaces the address of an enum on the stack with the number of its variant.
+    fn emit_variant_at_address(&mut self, shape: Option<ShapeId>) -> Result<(), Refusal> {
+        let Some(shape) = shape else {
+            return Err(Refusal::IllTyped);
+        };
+        let layouts = self.layouts;
+        let Some(shape_object) = layouts.find_shape(shape) else {
+            return Err(Refusal::IllTyped);
+        };
+        let tag = shape_object.tag();
+        let otherwise = shape_object.untagged().unwrap_or(0) as u64;
+        if tag.size() == 0 {
+            self.op(0x1a);
+            self.i64_const(otherwise);
+            return Ok(());
+        }
+        let opcode = match tag.size() {
+            1 => 0x31,
+            2 => 0x33,
+            4 => 0x35,
+            8 => 0x29,
+            _ => return Err(Refusal::IllTyped),
+        };
+        if tag.offset() != 0 {
+            self.i64_const(tag.offset());
+            self.op(0x7c);
+        }
+        self.op(opcode);
+        self.out.u32(0);
+        self.out.u64(0);
+        let number = self.tmp_i64;
+        let found = self.tmp_i64 + 1;
+        self.local_set(number);
+        self.i64_const(otherwise);
+        self.local_set(found);
+        for variant in 0..shape_object.variant_count() {
+            let Some(tagged) = shape_object.tag_of_variant(variant) else {
+                continue;
+            };
+            self.i64_const(variant as u64);
+            self.local_get(found);
+            self.local_get(number);
+            self.i64_const(mask_bits(tagged, (tag.size() * 8) as u32));
+            self.op(0x51);
+            self.op(0x1b);
+            self.local_set(found);
+        }
+        self.local_get(found);
+        Ok(())
+    }
+
+    /// `CopyBytes`, `CopyNonoverlapping` and `FillBytes` are `memory.copy` and `memory.fill`.
+    /// `CompareBytes` compares byte by byte, and gives -1, 0 or 1 as an `i8`.
+    fn emit_bulk(
+        &mut self,
+        local: Local,
+        op: BulkOp,
+        operands: mir::List<'_, Operand>,
+    ) -> Result<(), Refusal> {
+        if operands.len() != 3 {
+            return Err(Refusal::IllTyped);
+        }
+        match op {
+            BulkOp::CopyBytes | BulkOp::CopyNonoverlapping => {
+                self.emit_operands_scalar(operands, 3)?;
+                self.memory_copy();
+                Ok(())
+            }
+            BulkOp::FillBytes => {
+                let mut iter = operands.clone();
+                let (Some(to), Some(byte), Some(size)) = (iter.next(), iter.next(), iter.next())
+                else {
+                    return Err(Refusal::IllTyped);
+                };
+                self.emit_operand_scalar(to)?;
+                self.emit_operand_scalar(byte)?;
+                // `memory.fill` takes the byte as an `i32`.
+                self.op(0xa7);
+                self.emit_operand_scalar(size)?;
+                self.op(0xfc);
+                self.out.u32(0x0b);
+                self.out.u32(0x00);
+                Ok(())
+            }
+            BulkOp::CompareBytes => {
+                let (left, right, size, order) =
+                    (self.tmp_i64, self.tmp_i64 + 1, self.tmp_i64 + 2, self.tmp_i64 + 3);
+                self.emit_operands_scalar(operands, 3)?;
+                self.local_set(size);
+                self.local_set(right);
+                self.local_set(left);
+                self.i64_const(0);
+                self.local_set(order);
+                // block $done, loop $next
+                self.op(0x02);
+                self.op(0x40);
+                self.op(0x03);
+                self.op(0x40);
+                self.local_get(size);
+                self.op(0x50);
+                self.op(0x0d);
+                self.out.u32(1);
+                self.local_get(left);
+                self.op(0x31);
+                self.out.u32(0);
+                self.out.u64(0);
+                self.local_get(right);
+                self.op(0x31);
+                self.out.u32(0);
+                self.out.u64(0);
+                self.op(0x52);
+                // if the bytes differ: order = left < right ? -1 : 1, then leave
+                self.op(0x04);
+                self.op(0x40);
+                self.i64_const(u64::MAX);
+                self.i64_const(1);
+                self.local_get(left);
+                self.op(0x31);
+                self.out.u32(0);
+                self.out.u64(0);
+                self.local_get(right);
+                self.op(0x31);
+                self.out.u32(0);
+                self.out.u64(0);
+                self.op(0x54);
+                self.op(0x1b);
+                self.local_set(order);
+                self.op(0x0c);
+                self.out.u32(2);
+                self.op(0x0b);
+                self.add_to_local(left, 1);
+                self.add_to_local(right, 1);
+                self.add_to_local(size, u64::MAX);
+                self.op(0x0c);
+                self.out.u32(0);
+                self.op(0x0b);
+                self.op(0x0b);
+                let info = self.local_info(local)?;
+                let ValueKind::Scalar(scalar) = info.kind else {
+                    return Err(Refusal::IllTyped);
+                };
+                self.local_address(local);
+                self.local_get(order);
+                self.store_scalar_op(scalar, info.align);
+                Ok(())
+            }
+        }
+    }
+
+    /// An atomic access of `scalar`'s width, through the i64 form of the instruction. Narrow
+    /// results are zero-extended, so a signed result still needs `canonicalize`.
+    fn atomic_op(&mut self, atomic: Atomic, scalar: Scalar) {
+        let bytes = abi::scalar_size(scalar);
+        let opcode = match atomic {
+            Atomic::Load => match bytes {
+                1 => 0x14,
+                2 => 0x15,
+                4 => 0x16,
+                _ => 0x11,
+            },
+            Atomic::Store => match bytes {
+                1 => 0x1b,
+                2 => 0x1c,
+                4 => 0x1d,
+                _ => 0x18,
+            },
+            // From each group's full-width i32 form, the i64 forms come in the order 64, then
+            // 8, 16 and 32 bits after the two i32 narrow forms.
+            Atomic::Rmw(group) => match bytes {
+                1 => group + 4,
+                2 => group + 5,
+                4 => group + 6,
+                _ => group + 1,
+            },
+        };
+        self.op(0xfe);
+        self.out.u32(opcode);
+        // An atomic access has to give its natural alignment.
+        self.out.u32(Codegen::align_exp(bytes, bytes));
+        self.out.u64(0);
+    }
+
+    fn add_to_local(&mut self, local: u32, bits: u64) {
+        self.local_get(local);
+        self.i64_const(bits);
+        self.op(0x7c);
+        self.local_set(local);
     }
 
     fn operand_scalar_kind(&self, operand: Operand) -> Result<Scalar, Refusal> {
@@ -1767,7 +2218,7 @@ impl<'a> Codegen<'a> {
                 Some(scalar) => Ok(scalar),
                 None => Err(Refusal::IllTyped),
             },
-            Operand::WideConstant(_, _) => Err(Refusal::Unsupported),
+            Operand::WideConstant(_, _) => Err(Refusal::lacks("wide constant")),
         }
     }
 
@@ -1834,7 +2285,12 @@ impl<'a> Codegen<'a> {
             Statement::Assign(local, rvalue) => {
                 let info = self.local_info(local)?;
                 match info.kind {
-                    ValueKind::Unit => Ok(()),
+                    ValueKind::Unit => match rvalue {
+                        Rvalue::Intrinsic(intrinsic, operands) => {
+                            self.emit_unit_intrinsic(intrinsic, operands)
+                        }
+                        _ => Ok(()),
+                    },
                     ValueKind::Scalar(scalar) => {
                         self.local_address(local);
                         self.emit_scalar_rvalue(rvalue, Some(scalar))?;
@@ -1855,7 +2311,7 @@ impl<'a> Codegen<'a> {
                     }
                     ValueKind::Fixed => {
                         let Operand::Copy(src_local) = value else {
-                            return Err(Refusal::Unsupported);
+                            return Err(Refusal::lacks("constant aggregate store"));
                         };
                         let src_info = self.local_info(src_local)?;
                         match src_info.kind {
@@ -1881,6 +2337,7 @@ impl<'a> Codegen<'a> {
             Statement::Call(dest, function_ref, arguments) => {
                 self.emit_call(dest, function_ref, arguments)
             }
+            Statement::Bulk(local, op, operands) => self.emit_bulk(local, op, operands),
             Statement::Cond(condition, on_true, on_false) => {
                 self.emit_operand_scalar(condition)?;
                 self.i64_const(0);
@@ -1938,6 +2395,7 @@ impl<'a> Codegen<'a> {
                 Ok(())
             }
             Statement::Return(value) => self.emit_return(value),
+            Statement::WithStorage(local, ty, body) => self.emit_with_storage(local, ty, body),
             Statement::Switch(subject, arms, otherwise) => {
                 self.emit_switch(subject, arms, otherwise)
             }
@@ -1952,7 +2410,7 @@ impl<'a> Codegen<'a> {
                 self.op(0x00);
                 Ok(())
             }
-            _ => Err(Refusal::Unsupported),
+            other => Err(Refusal::lacks_value(&other)),
         }
     }
 
@@ -1965,11 +2423,11 @@ impl<'a> Codegen<'a> {
         let target: ItemId = match function_ref {
             FunctionRef::Function(id, generic_args) => {
                 if generic_args.len() != 0 {
-                    return Err(Refusal::Unsupported);
+                    return Err(Refusal::lacks("call with generic arguments"));
                 }
                 id
             }
-            _ => return Err(Refusal::Unsupported),
+            other => return Err(Refusal::lacks_value(&other)),
         };
         let callee = self.find_function(target)?;
         let param_count = self.signatures[callee as usize].mir_params.len();
@@ -1987,7 +2445,7 @@ impl<'a> Codegen<'a> {
                 }
                 Passing::Address => {
                     let Operand::Copy(src_local) = argument else {
-                        return Err(Refusal::Unsupported);
+                        return Err(Refusal::lacks("constant aggregate argument"));
                     };
                     let src_info = self.local_info(src_local)?;
                     match src_info.kind {
@@ -2054,7 +2512,7 @@ impl<'a> Codegen<'a> {
     fn emit_return(&mut self, value: Operand) -> Result<(), Refusal> {
         let passing = self.signature.result_passing;
         let result_info = self.signature.result_info;
-        self.local_get(self.frame_local);
+        self.local_get(self.sp_local);
         self.op(0x24);
         self.out.u32(0);
         match passing {
@@ -2072,7 +2530,7 @@ impl<'a> Codegen<'a> {
                     return Err(Refusal::IllTyped);
                 };
                 let Operand::Copy(src_local) = value else {
-                    return Err(Refusal::Unsupported);
+                    return Err(Refusal::lacks("constant aggregate return"));
                 };
                 let src_info = self.local_info(src_local)?;
                 match src_info.kind {
@@ -2089,6 +2547,29 @@ impl<'a> Codegen<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// Points `local` at frame space for a `ty`, past the storage of each enclosing
+    /// `WithStorage`, for the length of `body`. Siblings reuse the same space.
+    fn emit_with_storage(&mut self, local: Local, ty: Ty, body: Body<'_>) -> Result<(), Refusal> {
+        let info = self.local_info(local)?;
+        let ValueKind::Scalar(scalar) = info.kind else {
+            return Err(Refusal::IllTyped);
+        };
+        let (size, align) = self.ty_size_align(ty)?;
+        let enclosing = self.storage_top;
+        let offset = align_up(enclosing, align);
+        self.local_address(local);
+        self.local_get(self.frame_local);
+        if offset != 0 {
+            self.i64_const(offset);
+            self.op(0x7c);
+        }
+        self.store_scalar_op(scalar, info.align);
+        self.storage_top = offset + size;
+        self.emit_body(body)?;
+        self.storage_top = enclosing;
+        Ok(())
     }
 
     fn emit_body(&mut self, mut body: Body<'_>) -> Result<(), Refusal> {
@@ -2109,6 +2590,72 @@ impl<'a> Codegen<'a> {
     }
 }
 
+/// An atomic instruction, before its width is chosen.
+#[derive(Clone, Copy)]
+enum Atomic {
+    Load,
+    Store,
+    /// A read-modify-write, by the opcode of its full-width i32 form.
+    Rmw(u32),
+}
+
+const RMW_ADD: u32 = 0x1e;
+const RMW_SUB: u32 = 0x25;
+const RMW_AND: u32 = 0x2c;
+const RMW_OR: u32 = 0x33;
+const RMW_XOR: u32 = 0x3a;
+const RMW_XCHG: u32 = 0x41;
+const RMW_CMPXCHG: u32 = 0x48;
+
+/// An atomic's scalar. Wasm has no atomic float access, so a float is refused.
+fn atomic_scalar(ty: Ty) -> Result<Scalar, Refusal> {
+    match abi::scalar_of(ty) {
+        Some(Scalar::Float(_)) => Err(Refusal::lacks("atomic float")),
+        Some(scalar) => Ok(scalar),
+        None => Err(Refusal::lacks("atomic of a type without a scalar")),
+    }
+}
+
+/// The frame offset past the deepest `WithStorage` in `body`, whose storage starts at `base`, and
+/// the largest alignment that its storage needs.
+fn storage_extent(mut body: Body<'_>, base: u64, layouts: &Layouts<'_>) -> Result<(u64, u64), Refusal> {
+    let mut end = base;
+    let mut align = 1;
+    while let Some(statement) = body.next() {
+        let (inner_end, inner_align) = match statement {
+            Statement::WithStorage(_, ty, inner) => {
+                let info = abi::ty_info(ty, layouts)?;
+                let ty_align = if info.align == 0 { 1 } else { info.align };
+                let start = align_up(base, ty_align);
+                let (deepest, deepest_align) = storage_extent(inner, start + info.size, layouts)?;
+                (deepest, deepest_align.max(ty_align))
+            }
+            Statement::Block(inner) => storage_extent(inner, base, layouts)?,
+            Statement::Loop(inner) => storage_extent(inner, base, layouts)?,
+            Statement::WithWitness(_, _, _, _, inner) => storage_extent(inner, base, layouts)?,
+            Statement::Cond(_, on_true, on_false) => {
+                let (a, a_align) = storage_extent(on_true, base, layouts)?;
+                let (b, b_align) = storage_extent(on_false, base, layouts)?;
+                (a.max(b), a_align.max(b_align))
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                let (mut deepest, mut deepest_align) = storage_extent(otherwise, base, layouts)?;
+                let mut arm_iter = arms;
+                while let Some(arm) = arm_iter.next() {
+                    let (arm_end, arm_align) = storage_extent(arm.body.clone(), base, layouts)?;
+                    deepest = deepest.max(arm_end);
+                    deepest_align = deepest_align.max(arm_align);
+                }
+                (deepest, deepest_align)
+            }
+            _ => (base, 1),
+        };
+        end = end.max(inner_end);
+        align = align.max(inner_align);
+    }
+    Ok((end, align))
+}
+
 /// Lowers one MIR function into wasm64 locals and body bytes.
 pub fn compile_function<'a>(
     function: &'a Function<'a>,
@@ -2117,7 +2664,20 @@ pub fn compile_function<'a>(
     ids: &'a [(ItemId, u32)],
     signature: &'a Signature,
 ) -> Result<CompiledFunction, Refusal> {
-    let mut codegen = Codegen::new(function, layouts, signatures, ids, signature)?;
+    compile_function_with_places(function, layouts, signatures, ids, Places::none(), signature)
+}
+
+/// Like `compile_function`, and `places` gives where each static and thread local is that the
+/// function may point to.
+pub fn compile_function_with_places<'a>(
+    function: &'a Function<'a>,
+    layouts: &'a Layouts<'a>,
+    signatures: &'a [Signature],
+    ids: &'a [(ItemId, u32)],
+    places: Places<'a>,
+    signature: &'a Signature,
+) -> Result<CompiledFunction, Refusal> {
+    let mut codegen = Codegen::new(function, layouts, signatures, ids, places, signature)?;
     let body = &function.body;
     codegen.emit_body(body.clone())?;
     codegen.op(0x00);
