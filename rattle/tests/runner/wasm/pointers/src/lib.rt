@@ -1,0 +1,99 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A program calls functions through pointers: to plain functions, to copies of generic functions
+//! at known types, with aggregates as arguments and results, and in an `Option` whose `None` is
+//! the pointer's niche.
+//!
+//! `main` gives the number of the first check that fails, or 42.
+
+use core::hint::black_box;
+use core::mem::size_of;
+
+fn add_one(n: u64) -> u64 {
+    n + 1
+}
+
+fn triple(n: u64) -> u64 {
+    n * 3
+}
+
+fn plus_size<T>(n: u64) -> u64 {
+    n + size_of::<T>() as u64
+}
+
+fn swap<T: Copy>(pair: (T, T)) -> (T, T) {
+    (pair.1, pair.0)
+}
+
+#[inline(never)]
+fn apply(step: fn(u64) -> u64, n: u64) -> u64 {
+    black_box(step)(n)
+}
+
+#[inline(never)]
+fn twice<T>(step: fn(T) -> T, value: T) -> T {
+    let step = black_box(step);
+    step(step(value))
+}
+
+/// The pointer names a generic function at this function's own type, which only its copies know.
+#[inline(never)]
+fn swapper<T: Copy>() -> fn((T, T)) -> (T, T) {
+    swap::<T>
+}
+
+#[inline(never)]
+fn pick(choice: u8) -> Option<fn(u64) -> u64> {
+    match choice {
+        0 => None,
+        1 => Some(add_one),
+        _ => Some(triple),
+    }
+}
+
+pub fn main() -> u8 {
+    if apply(add_one, 41) != 42 {
+        return 1;
+    }
+    if apply(triple, 14) != 42 {
+        return 2;
+    }
+    if apply(plus_size::<u32>, 38) != 42 {
+        return 3;
+    }
+    if apply(plus_size::<[u8; 10]>, 32) != 42 {
+        return 4;
+    }
+    if twice(add_one, 40) != 42 {
+        return 5;
+    }
+    let pair = black_box(swapper::<u64>())((7, 42));
+    if pair.0 != 42 || pair.1 != 7 {
+        return 6;
+    }
+    let pair = twice(swap::<u16>, (3, 4));
+    if pair.0 != 3 || pair.1 != 4 {
+        return 7;
+    }
+    if pick(black_box(0)).is_some() {
+        return 8;
+    }
+    match pick(black_box(1)) {
+        Some(step) => {
+            if step(41) != 42 {
+                return 9;
+            }
+        }
+        None => return 10,
+    }
+    match pick(black_box(2)) {
+        Some(step) => {
+            if step(14) != 42 {
+                return 11;
+            }
+        }
+        None => return 12,
+    }
+    42
+}
