@@ -109,8 +109,7 @@ pub(crate) fn module(
 }
 
 /// The static's bytes and the pointers in them, from the x86-64 backend's writer. Memory has the
-/// same byte order and pointer size on both targets. A pointer to a function or to a table has no
-/// wasm64 form yet.
+/// same byte order and pointer size on both targets. A pointer to a table has no wasm64 form yet.
 fn datum_of(item: &Static<'_>, name: &Name, items: &ItemMap) -> Result<Datum, Failure> {
     let layouts = layouts_of(item.id, &closed(item.terms.clone()), items, &[(item.id, name)])?;
     let (contents, _slots) = match x64_backend::compile_static(item, &layouts) {
@@ -126,14 +125,21 @@ fn datum_of(item: &Static<'_>, name: &Name, items: &ItemMap) -> Result<Datum, Fa
     };
     let mut pointers = Vec::new();
     for pointer in written {
-        let Symbol::Static(target) = pointer.target() else {
-            let reason = format!("a pointer to {:?}", pointer.target());
-            return Err(Failure::NoData(name.clone(), reason));
+        let (target, addend, function) = match pointer.target() {
+            Symbol::Static(target) => (target, pointer.addend(), false),
+            // On x86-64 a function pointer is the address of the code that follows the function's
+            // 8-byte descriptor; on wasm64 it is the function's table slot.
+            Symbol::Descriptors(target) if pointer.addend() == 8 => (target, 0, true),
+            other => {
+                let reason = format!("a pointer to {:?}", other);
+                return Err(Failure::NoData(name.clone(), reason));
+            }
         };
         pointers.push(DataPointer {
             offset: pointer.offset(),
             target,
-            addend: pointer.addend(),
+            addend,
+            function,
         });
     }
     Ok(Datum {

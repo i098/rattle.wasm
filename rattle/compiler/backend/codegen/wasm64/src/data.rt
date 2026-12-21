@@ -15,11 +15,14 @@ pub struct Datum {
 }
 
 /// At `offset` in a datum, eight bytes that hold the address of the datum `target`, plus `addend`.
+/// When `function` is true, `target` is a function and the bytes hold its function table slot,
+/// which is what a function pointer is on wasm64.
 #[derive(Clone, Copy, Debug)]
 pub struct DataPointer {
     pub offset: u64,
     pub target: ItemId,
     pub addend: u64,
+    pub function: bool,
 }
 
 /// The data, placed in memory.
@@ -33,9 +36,9 @@ pub(crate) struct Placed {
     pub end: u64,
 }
 
-/// The data that can be placed: each datum whose pointers all reach data that can be placed. Gives
-/// the ids of the others.
-pub(crate) fn complete(data: &[Datum]) -> (Vec<&Datum>, Vec<ItemId>) {
+/// The data that can be placed: each datum whose pointers all reach data that can be placed or a
+/// function in `functions`, the functions that have a slot. Gives the ids of the others.
+pub(crate) fn complete<'a>(data: &'a [Datum], functions: &[ItemId]) -> (Vec<&'a Datum>, Vec<ItemId>) {
     let mut kept: Vec<bool> = vec![true; data.len()];
     let mut changed = true;
     while changed {
@@ -45,9 +48,13 @@ pub(crate) fn complete(data: &[Datum]) -> (Vec<&Datum>, Vec<ItemId>) {
                 continue;
             }
             for pointer in &data[i].pointers {
-                let reached = match find(data, pointer.target) {
-                    Some(j) => kept[j],
-                    None => false,
+                let reached = if pointer.function {
+                    functions.contains(&pointer.target)
+                } else {
+                    match find(data, pointer.target) {
+                        Some(j) => kept[j],
+                        None => false,
+                    }
                 };
                 if !reached {
                     kept[i] = false;
@@ -78,8 +85,9 @@ fn find(data: &[Datum], id: ItemId) -> Option<usize> {
     None
 }
 
-/// Places `data` from `base` up. Gives `None` if a pointer leaves its datum or reaches no datum.
-pub(crate) fn place(data: &[&Datum], base: u64) -> Option<Placed> {
+/// Places `data` from `base` up. `slots` holds the function in each function table slot from slot 1
+/// on. Gives `None` if a pointer leaves its datum or reaches no datum or slot.
+pub(crate) fn place(data: &[&Datum], base: u64, slots: &[ItemId]) -> Option<Placed> {
     let mut addresses: Vec<(ItemId, u64)> = Vec::new();
     let mut end = base;
     for datum in data {
@@ -99,7 +107,11 @@ pub(crate) fn place(data: &[&Datum], base: u64) -> Option<Placed> {
             if at > datum.bytes.len() as u64 {
                 return None;
             }
-            let target = addresses.iter().find(|it| it.0 == pointer.target)?.1;
+            let target = if pointer.function {
+                slots.iter().position(|it| *it == pointer.target)? as u64 + 1
+            } else {
+                addresses.iter().find(|it| it.0 == pointer.target)?.1
+            };
             let value = target.wrapping_add(pointer.addend);
             let place = start + pointer.offset as usize;
             bytes[place..place + 8].copy_from_slice(&value.to_le_bytes());

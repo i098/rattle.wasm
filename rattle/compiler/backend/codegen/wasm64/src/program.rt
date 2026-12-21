@@ -63,11 +63,6 @@ pub fn compile_program(
     items: &ItemMap,
     main: ItemId,
 ) -> Result<Vec<u8>, ProgramError> {
-    // A function that points to a datum that is not placed is refused when it is compiled.
-    let (placeable, _) = data::complete(data);
-    let Some(placed) = data::place(&placeable, STACK_SIZE) else {
-        return Err(ProgramError::TooLarge);
-    };
     let mut functions: Vec<&Function<'_>> = Vec::new();
     let mut pointed = Vec::new();
     for entry in entries {
@@ -86,7 +81,21 @@ pub fn compile_program(
             }
         }
     }
+    // A function pointer in a datum takes a slot too, when the function has code.
+    for datum in data {
+        for pointer in &datum.pointers {
+            let key = vec![pointer.target.to_bits(), 0];
+            if pointer.function && has_code(&key, entries, declarations, copies) && !pointed.contains(&key) {
+                pointed.push(key);
+            }
+        }
+    }
     let slots = pointers::place(pointed, copies);
+    // A function that points to a datum that is not placed is refused when it is compiled.
+    let (placeable, _) = data::complete(data, &slots.functions);
+    let Some(placed) = data::place(&placeable, STACK_SIZE, &slots.functions) else {
+        return Err(ProgramError::TooLarge);
+    };
     let Some(table_places) = tables::place(&tables, placed.end) else {
         return Err(ProgramError::TooLarge);
     };
