@@ -200,7 +200,7 @@ def selection(ctx):
 
 def is_io_harness(ctx):
     """Whether it only runs its dependencies' tests that have `io` clauses. With none, its theorem and executable are empty files."""
-    return ctx.file.root.owner == Label("//bazel/harness:with_io.rt")
+    return ctx.file.root.owner in [Label("//bazel/harness:with_io.rt"), Label("//bazel/harness:with_io_wasm64.rt")]
 
 def if_io_tests(ctx, interfaces):
     """The options that end a harness's step at once, if its dependencies have no test for it."""
