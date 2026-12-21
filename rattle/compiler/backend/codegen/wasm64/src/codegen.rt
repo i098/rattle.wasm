@@ -16,6 +16,7 @@
 use crate::abi::{self, Passing, Scalar, Signature, TyInfo, ValType, ValueKind};
 use crate::encode::Emit;
 use crate::module::WASM_PAGE;
+use crate::pointers;
 use crate::refusal::Refusal;
 use crate::tables;
 use crate::wasi;
@@ -55,6 +56,20 @@ pub struct CallSite {
     pub target: ItemId,
 }
 
+/// A `call_indirect` whose type index the linker must resolve, as the module's types are only
+/// known when it is assembled.
+#[derive(Clone, Debug, PartialEq, Eq, Drop)]
+pub struct IndirectSite {
+    /// Byte offset of the type index in the function body, just after the `call_indirect` opcode.
+    pub offset: u32,
+    /// Length in bytes of the placeholder index that the code generator emitted.
+    pub length: u32,
+    /// The wasm parameter types of the functions that it may call.
+    pub params: Vec<ValType>,
+    /// The wasm result types of the functions that it may call.
+    pub results: Vec<ValType>,
+}
+
 #[derive(Drop)]
 pub struct CompiledFunction {
     /// The wasm locals this function declares, after its parameters and before its locals vector's
@@ -64,6 +79,8 @@ pub struct CompiledFunction {
     pub code: Vec<u8>,
     /// Every direct call in the body, in the order they appear.
     pub calls: Vec<CallSite>,
+    /// Every call through a function pointer in the body, in the order they appear.
+    pub indirect: Vec<IndirectSite>,
 }
 
 fn align_up(value: u64, align: u64) -> u64 {
@@ -100,7 +117,8 @@ fn sign_extend_bits(masked: u64, width: u32) -> u64 {
 /// instance has its own globals, so each thread can have its own thread locals.
 pub(crate) const THREAD_LOCALS_GLOBAL: u32 = 1;
 
-/// Where the statics, thread locals and tables are, for the functions that point to them.
+/// Where the statics, thread locals, tables and functions are, for the functions that point to
+/// them.
 #[derive(Clone, Copy)]
 pub struct Places<'a> {
     /// The address of each static.
@@ -109,6 +127,9 @@ pub struct Places<'a> {
     pub thread_locals: &'a [(ItemId, u64)],
     /// The address of each table, by the key of its term.
     pub tables: &'a [(Vec<u64>, u64)],
+    /// The slot in the function table of each function that a function points to, by the key
+    /// that `pointers::key_of` gives.
+    pub pointers: &'a [(Vec<u64>, u64)],
 }
 
 impl<'a> Places<'a> {
@@ -117,7 +138,18 @@ impl<'a> Places<'a> {
             statics: &[],
             thread_locals: &[],
             tables: &[],
+            pointers: &[],
         }
+    }
+}
+
+/// How a value of a local's type crosses a call, as `Passing::of` says for its type.
+fn passing_of_local(info: LocalInfo) -> Passing {
+    match info.kind {
+        ValueKind::Unit => Passing::Nothing,
+        ValueKind::Scalar(Scalar::Float(format)) => Passing::Float(format),
+        ValueKind::Scalar(_) => Passing::Word,
+        ValueKind::Fixed => Passing::Address,
     }
 }
 
@@ -151,6 +183,7 @@ struct Codegen<'a> {
     hidden_wasm: Option<u32>,
     control: Vec<bool>,
     calls: Vec<CallSite>,
+    indirect: Vec<IndirectSite>,
 }
 
 impl<'a> Codegen<'a> {
@@ -234,6 +267,7 @@ impl<'a> Codegen<'a> {
             hidden_wasm,
             control: Vec::new(),
             calls: Vec::new(),
+            indirect: Vec::new(),
         };
         cg.emit_prologue()?;
         Ok(cg)
@@ -1753,6 +1787,16 @@ impl<'a> Codegen<'a> {
                     return Err(Refusal::IllTyped);
                 };
                 self.i64_const(address);
+                Ok(())
+            }
+            Rvalue::FunctionPointer(FunctionRef::Function(id, arguments)) => {
+                let Some(key) = pointers::key_of(&self.function.generics, id, arguments) else {
+                    return Err(Refusal::lacks("a pointer to a function at unknown arguments"));
+                };
+                let Some(slot) = pointers::find(self.places.pointers, &key) else {
+                    return Err(Refusal::lacks("a pointer to a generic function that has no copy"));
+                };
+                self.i64_const(slot);
                 Ok(())
             }
             Rvalue::IsSame(left, right) => {
@@ -3732,6 +3776,9 @@ impl<'a> Codegen<'a> {
                 }
                 id
             }
+            FunctionRef::Indirect(pointer) => {
+                return self.emit_call_indirect(dest, pointer, arguments);
+            }
             other => return Err(Refusal::lacks_value(&other)),
         };
         let callee = self.find_function(target)?;
@@ -3743,23 +3790,7 @@ impl<'a> Codegen<'a> {
                 return Err(Refusal::IllTyped);
             };
             let passing = self.signatures[callee as usize].mir_params[i];
-            match passing {
-                Passing::Nothing => {}
-                Passing::Word | Passing::Float(_) => {
-                    self.emit_operand_scalar(argument)?;
-                }
-                Passing::Address => {
-                    let Operand::Copy(src_local) = argument else {
-                        return Err(Refusal::lacks("constant aggregate argument"));
-                    };
-                    let src_info = self.local_info(src_local)?;
-                    match src_info.kind {
-                        ValueKind::Fixed => {}
-                        _ => return Err(Refusal::IllTyped),
-                    }
-                    self.local_address(src_local);
-                }
-            }
+            self.emit_argument(argument, passing)?;
             i += 1;
         }
         if arg_iter.next().is_some() {
@@ -3767,12 +3798,7 @@ impl<'a> Codegen<'a> {
         }
         let hidden = self.signatures[callee as usize].hidden_result;
         if hidden {
-            let dest_info = self.local_info(dest)?;
-            match dest_info.kind {
-                ValueKind::Fixed => {}
-                _ => return Err(Refusal::IllTyped),
-            }
-            self.local_address(dest);
+            self.emit_result_address(dest)?;
         }
         self.op(0x10);
         let offset = self.out.len() as u32;
@@ -3784,7 +3810,101 @@ impl<'a> Codegen<'a> {
             target,
         });
         let result_passing = self.signatures[callee as usize].result_passing;
-        match result_passing {
+        self.store_result(dest, result_passing)
+    }
+
+    /// A call through a function pointer, which is a slot of the function table. Its wasm type
+    /// comes from the types of the operands and of `dest`, as a function's own type comes from the
+    /// types of its parameters and result, so the two agree when the MIR types do. If they do not,
+    /// `call_indirect` traps.
+    fn emit_call_indirect(
+        &mut self,
+        dest: Local,
+        pointer: Operand,
+        arguments: mir::List<'_, Operand>,
+    ) -> Result<(), Refusal> {
+        let mut params: Vec<ValType> = Vec::new();
+        let mut each = arguments.clone();
+        while let Some(argument) = each.next() {
+            let passing = self.operand_passing(argument)?;
+            self.emit_argument(argument, passing)?;
+            if let Some(ty) = passing.param_type() {
+                params.push(ty);
+            }
+        }
+        let info = self.local_info(dest)?;
+        let result_passing = passing_of_local(info);
+        let mut results: Vec<ValType> = Vec::new();
+        match result_passing.result_type() {
+            Some(ty) => results.push(ty),
+            None => {
+                if result_passing == Passing::Address {
+                    self.emit_result_address(dest)?;
+                    params.push(ValType::I64);
+                }
+            }
+        }
+        self.emit_operand_scalar(pointer)?;
+        // i32.wrap_i64: the table is indexed by an `i32`.
+        self.op(0xa7);
+        self.op(0x11);
+        let offset = self.out.len() as u32;
+        self.out.u32(0);
+        let length = self.out.len() as u32 - offset;
+        // Table 0, the function table.
+        self.out.u32(0);
+        self.indirect.push(IndirectSite {
+            offset,
+            length,
+            params,
+            results,
+        });
+        self.store_result(dest, result_passing)
+    }
+
+    /// How an operand crosses a call, as `abi::signature` says for a parameter of its type.
+    fn operand_passing(&self, operand: Operand) -> Result<Passing, Refusal> {
+        match operand {
+            Operand::Copy(local) => Ok(passing_of_local(self.local_info(local)?)),
+            Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => {
+                Ok(Passing::of(abi::ty_info(ty, self.layouts)?))
+            }
+        }
+    }
+
+    fn emit_argument(&mut self, argument: Operand, passing: Passing) -> Result<(), Refusal> {
+        match passing {
+            Passing::Nothing => Ok(()),
+            Passing::Word | Passing::Float(_) => self.emit_operand_scalar(argument),
+            Passing::Address => {
+                let Operand::Copy(src_local) = argument else {
+                    return Err(Refusal::lacks("constant aggregate argument"));
+                };
+                let src_info = self.local_info(src_local)?;
+                match src_info.kind {
+                    ValueKind::Fixed => {}
+                    _ => return Err(Refusal::IllTyped),
+                }
+                self.local_address(src_local);
+                Ok(())
+            }
+        }
+    }
+
+    /// The address that a callee writes its result to, when its result is passed by address.
+    fn emit_result_address(&mut self, dest: Local) -> Result<(), Refusal> {
+        let dest_info = self.local_info(dest)?;
+        match dest_info.kind {
+            ValueKind::Fixed => {}
+            _ => return Err(Refusal::IllTyped),
+        }
+        self.local_address(dest);
+        Ok(())
+    }
+
+    /// Stores a call's result, which is on the value stack, into `dest`.
+    fn store_result(&mut self, dest: Local, passing: Passing) -> Result<(), Refusal> {
+        match passing {
             Passing::Nothing | Passing::Address => {}
             Passing::Word => {
                 let dest_info = self.local_info(dest)?;
@@ -3990,5 +4110,11 @@ pub fn compile_function_with_places<'a>(
     let locals = codegen.declared_locals();
     let code = codegen.out.into_bytes();
     let calls = codegen.calls;
-    Ok(CompiledFunction { locals, code, calls })
+    let indirect = codegen.indirect;
+    Ok(CompiledFunction {
+        locals,
+        code,
+        calls,
+        indirect,
+    })
 }

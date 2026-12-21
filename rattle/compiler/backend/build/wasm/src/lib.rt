@@ -6,7 +6,8 @@
 //!
 //! MIR is already structured, with blocks, loops and exits, so no stackifier is needed. The wasm64
 //! generator has no code for a call with generic arguments, so every level runs the specializer,
-//! which writes a copy of each generic function for the types that it is called with.
+//! which writes a copy of each generic function for the types that it is called with, or that a
+//! function pointer names.
 
 #![targets("x86_64-linux")]
 
@@ -84,7 +85,7 @@ impl Failure {
 
 /// The linked module, whose `_start` runs `program.main`.
 pub fn module(program: Program<'_>, level: Level, pool: &Pool) -> Result<Vec<u8>, Failure> {
-    let units = match level {
+    let specialized = match level {
         Level::Baseline => {
             let pruned = mir(program, Config::baseline(), pool)?;
             specialize::program(&pruned, program, copies_only(), pool)?
@@ -93,18 +94,18 @@ pub fn module(program: Program<'_>, level: Level, pool: &Pool) -> Result<Vec<u8>
             // The specializer reads every function that it is given, so pruning first keeps it
             // to what `main` reaches.
             let pruned = mir(program, Config::baseline(), pool)?;
-            specialize::program(&pruned, program, Policy::new(fuel), pool)?
+            specialize::program(&pruned, program, Policy::with_exposed(fuel), pool)?
         }
         Level::O3 => {
             let optimized = mir(program, Config::o3(Scope::WholeProgram), pool)?;
-            specialize::program(&optimized, program, Policy::new(DEFAULT_FUEL), pool)?
+            specialize::program(&optimized, program, Policy::with_exposed(DEFAULT_FUEL), pool)?
         }
     };
-    compile::module(&units, program.main, program.limits)
+    compile::module(&specialized.units, &specialized.copies, program.main, program.limits)
 }
 
-/// A policy that buys every copy that a call needs and inlines nothing, as x86-64's baseline
-/// inlines nothing.
+/// A policy that buys every copy that a call or a function pointer needs and inlines nothing, as
+/// x86-64's baseline inlines nothing.
 fn copies_only() -> Policy {
     Policy {
         candidate_size: 0,
@@ -114,7 +115,7 @@ fn copies_only() -> Policy {
         loop_size: 0,
         favored_size: 0,
         outside_size: 0,
-        ..Policy::new(u32::MAX)
+        ..Policy::with_exposed(u32::MAX)
     }
 }
 

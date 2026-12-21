@@ -1,0 +1,125 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Function pointers. A function pointer is the number of a slot in the module's function table,
+//! and a call through it is a `call_indirect` of that slot. Slot 0 holds no function, so a pointer
+//! is never 0, as a niche such as `Option<fn()>`'s `None` needs.
+//!
+//! A pointer to a generic function at known arguments points to a copy of it that the specializer
+//! wrote. The program finds that copy by the key of the function and its arguments.
+
+use crate::tables;
+use base::ItemId;
+use mir::{Body, Function, FunctionRef, GenericArg, Generics, List, Rvalue, Statement};
+
+/// The key of `id` at `arguments`: its id, the number of arguments, then each argument's length
+/// and key, so that each key reads in only one way. `None` if an argument is not known.
+pub fn key_of(
+    generics: &Generics<'_>,
+    id: ItemId,
+    arguments: List<'_, GenericArg>,
+) -> Option<Vec<u64>> {
+    let mut key: Vec<u64> = vec![id.to_bits(), arguments.len() as u64];
+    let mut each = arguments;
+    while let Some(argument) = each.next() {
+        let GenericArg::Known(term) = argument else {
+            return None;
+        };
+        let written = tables::key_of(generics, term)?;
+        key.push(written.len() as u64);
+        key.extend_from_slice(&written);
+    }
+    Some(key)
+}
+
+/// The key of the function that `description` calls last, as the specializer's description of a
+/// copy calls the generic function at the copy's arguments.
+pub fn key_of_description(description: &Function<'_>) -> Option<Vec<u64>> {
+    let mut found: Option<Vec<u64>> = None;
+    let mut body = description.body.clone();
+    while let Some(statement) = body.next() {
+        if let Statement::Call(_, FunctionRef::Function(id, arguments), _) = statement {
+            found = key_of(&description.generics, id, arguments);
+        }
+    }
+    found
+}
+
+/// Adds to `keys` the key of each function that a `FunctionPointer` in `function` names, once. A
+/// pointer that has no key is left out: the generator refuses the function when it compiles it.
+pub fn collect(function: &Function<'_>, keys: &mut Vec<Vec<u64>>) {
+    collect_body(&function.generics, function.body.clone(), keys);
+}
+
+/// A `WithWitness` body is not walked: its terms come after the function's, and the generator
+/// refuses `WithWitness`.
+fn collect_body(generics: &Generics<'_>, mut body: Body<'_>, keys: &mut Vec<Vec<u64>>) {
+    while let Some(statement) = body.next() {
+        match statement {
+            Statement::Assign(_, Rvalue::FunctionPointer(FunctionRef::Function(id, arguments))) => {
+                if let Some(key) = key_of(generics, id, arguments) {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+            Statement::WithStorage(_, _, inner) => collect_body(generics, inner, keys),
+            Statement::Block(inner) => collect_body(generics, inner, keys),
+            Statement::Loop(inner) => collect_body(generics, inner, keys),
+            Statement::Cond(_, on_true, on_false) => {
+                collect_body(generics, on_true, keys);
+                collect_body(generics, on_false, keys);
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                let mut arm_iter = arms;
+                while let Some(arm) = arm_iter.next() {
+                    collect_body(generics, arm.body.clone(), keys);
+                }
+                collect_body(generics, otherwise, keys);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The slots of the function table. Slot `n` holds `functions[n - 1]`.
+#[derive(Drop)]
+pub struct Slots {
+    /// Each key with the slot of the function that it names.
+    pub keys: Vec<(Vec<u64>, u64)>,
+    /// The function in each slot from slot 1 on.
+    pub functions: Vec<ItemId>,
+}
+
+/// Gives a slot to each function that `keys` name. A key without arguments names its function;
+/// any other names the copy that `copies` gives for it, and is left out if there is none.
+pub fn place(keys: Vec<Vec<u64>>, copies: &[(Vec<u64>, ItemId)]) -> Slots {
+    let mut slots = Slots {
+        keys: Vec::new(),
+        functions: Vec::new(),
+    };
+    for key in keys {
+        let target = if key[1] == 0 {
+            ItemId::from_bits(key[0])
+        } else {
+            match copies.iter().find(|it| it.0 == key) {
+                Some(copy) => copy.1,
+                None => continue,
+            }
+        };
+        let slot = match slots.functions.iter().position(|it| *it == target) {
+            Some(index) => index as u64 + 1,
+            None => {
+                slots.functions.push(target);
+                slots.functions.len() as u64
+            }
+        };
+        slots.keys.push((key, slot));
+    }
+    slots
+}
+
+/// The slot of the function that `key` names, if it has one.
+pub fn find(slots: &[(Vec<u64>, u64)], key: &[u64]) -> Option<u64> {
+    slots.iter().find(|it| it.0.as_slice() == key).map(|it| it.1)
+}

@@ -13,6 +13,7 @@ use crate::data::{self, Datum};
 use crate::link::{self, LinkError};
 use crate::module::{Entry, Options, Placement, Segment, WASM_PAGE};
 use crate::object::{self, Refused};
+use crate::pointers;
 use crate::runtime;
 use crate::tables;
 use crate::wasi;
@@ -41,11 +42,14 @@ pub enum ProgramError {
 
 /// Compiles `entries` and links them with the runtime, as a WASI command whose `_start` calls
 /// `main`. `declarations` are the functions that have no MIR: a call to one of them does not link.
+/// `copies` gives the copy of a generic function at known arguments, by the key that
+/// `pointers::key_of` gives, for the functions that point to one.
 pub fn compile_program(
     entries: &[Entry<'_>],
     declarations: &[(ItemId, Signature)],
     data: &[Datum],
     thread_locals: &[Room],
+    copies: &[(Vec<u64>, ItemId)],
     main: ItemId,
 ) -> Result<Vec<u8>, ProgramError> {
     // A function that points to a datum that is not placed is refused when it is compiled.
@@ -53,10 +57,12 @@ pub fn compile_program(
     let Some(placed) = data::place(&placeable, STACK_SIZE) else {
         return Err(ProgramError::TooLarge);
     };
-    let mut keys: Vec<Vec<u64>> = Vec::new();
+    let (mut keys, mut pointed) = (Vec::new(), Vec::new());
     for entry in entries {
         tables::collect(entry.function, &mut keys);
+        pointers::collect(entry.function, &mut pointed);
     }
+    let slots = pointers::place(pointed, copies);
     let Some((table_places, tables_end)) = tables::place(keys, placed.end) else {
         return Err(ProgramError::TooLarge);
     };
@@ -68,6 +74,7 @@ pub fn compile_program(
         statics: &placed.addresses,
         thread_locals: &locals.offsets,
         tables: &table_places,
+        pointers: &slots.keys,
     };
     let program = match object::compile_named(entries, declarations, places) {
         Ok(object) => object,
@@ -92,13 +99,14 @@ pub fn compile_program(
         } else {
             Some(locals.first)
         },
+        ..Placement::none()
     };
     let options = Options {
         min_pages: locals.end.div_ceil(WASM_PAGE),
         stack_top: STACK_SIZE,
         ..runtime::options()
     };
-    match link::link_with_data(&objects, &host, &exports, placement, options) {
+    match link::link_with_data(&objects, &host, &exports, placement, &slots.functions, options) {
         Ok(module) => Ok(module),
         Err(error) => Err(ProgramError::Link(error)),
     }

@@ -4,6 +4,10 @@
 //! The specializer, over the whole program at once. It writes a version of each function that
 //! isn't generic, and a copy of a generic function for each list of types that a version calls it
 //! with. The copies' calls have no generic arguments, so the wasm64 generator can compile them.
+//!
+//! A policy that buys exposed callees also gets a copy of each generic function that a function
+//! pointer names at known arguments. Nothing calls such a copy by its id, so the copy is kept by
+//! the key of what it stands for, and pruning keeps each copy that a kept function points to.
 
 use crate::Failure;
 use backend::{Program, hint_of};
@@ -12,6 +16,17 @@ use codegen::{Named, Unit};
 use pool::Pool;
 use pruning::SameId;
 use specializer::{Hint, Library, Policy, Session};
+use std::collections::HashSet;
+use wasm64_backend::pointers;
+
+/// The functions that `main` reaches after the specializer.
+#[derive(Drop)]
+pub(crate) struct Specialized {
+    pub(crate) units: Vec<Unit>,
+    /// The copy that a pointer to a generic function at known arguments names, by the key that
+    /// `pointers::key_of` gives.
+    pub(crate) copies: Vec<(Vec<u64>, ItemId)>,
+}
 
 /// The program's functions after the specializer, and only those that `main` reaches.
 pub(crate) fn program(
@@ -19,12 +34,15 @@ pub(crate) fn program(
     program: Program<'_>,
     policy: Policy,
     pool: &Pool,
-) -> Result<Vec<Unit>, Failure> {
+) -> Result<Specialized, Failure> {
     let shelf = specializing::shelf_of(units, &hints_in(program));
     let library = Library::new(&shelf, Vec::new(), program.limits);
     // The specializing crate names the whole program's instances the same way.
     let mut session = Session::new(ItemId::root("the whole program"), &library, policy);
     let (mut functions, mut declarations) = (Vec::new(), Vec::new());
+    let mut copies: Vec<(Vec<u64>, ItemId)> = Vec::new();
+    // `queue` hands out an exposed copy again if it was handed out before.
+    let mut written_ids: HashSet<ItemId> = HashSet::new();
     for unit in units {
         for named in unit.functions() {
             if named.item().get().generics.parameter_count > 0 {
@@ -39,7 +57,23 @@ pub(crate) fn program(
             };
             functions.push(Named::new(named.id(), named.name().clone(), version));
 
-            while let Some(instance) = session.next_instance() {
+            loop {
+                let is_exposed = session.next_exposed().is_some();
+                session.queue();
+                let Some(instance) = session.next_instance() else {
+                    break;
+                };
+                if is_exposed {
+                    let description = session.describe().expect("a handed instance has one");
+                    if let Some(key) = pointers::key_of_description(&description.get()) {
+                        if !copies.iter().any(|it| it.0 == key) {
+                            copies.push((key, instance.id));
+                        }
+                    }
+                }
+                if !written_ids.insert(instance.id) {
+                    continue;
+                }
                 // The session has origins for each instance that it hands out.
                 let name = session.origins().expect("a handed instance has origins").generic.name;
                 let Ok(mut written) = session.write() else {
@@ -54,10 +88,42 @@ pub(crate) fn program(
     }
 
     let all = [Unit::new(functions, declarations)];
-    match pruning::prune(&all, program.main, pool) {
-        Ok(kept) => Ok(kept),
-        Err(SameId(id)) => Err(Failure::SameId(id)),
+    let mut roots: Vec<ItemId> = Vec::new();
+    loop {
+        let kept = match pruning::prune_from(&all, program.main, roots.clone(), pool) {
+            Ok(kept) => kept,
+            Err(SameId(id)) => return Err(Failure::SameId(id)),
+        };
+        let more = pointed_copies(&kept, &copies, &roots);
+        if more.is_empty() {
+            return Ok(Specialized { units: kept, copies });
+        }
+        roots.extend(more);
     }
+}
+
+/// The copies that a function in `units` points to, apart from `roots`. Each turn of the loop
+/// above adds at least one root, so the loop ends.
+fn pointed_copies(
+    units: &[Unit],
+    copies: &[(Vec<u64>, ItemId)],
+    roots: &[ItemId],
+) -> Vec<ItemId> {
+    let mut keys = Vec::new();
+    for unit in units {
+        for named in unit.functions() {
+            pointers::collect(&named.item().get(), &mut keys);
+        }
+    }
+    let mut more = Vec::new();
+    for key in keys {
+        if let Some(copy) = copies.iter().find(|it| it.0 == key) {
+            if !roots.contains(&copy.1) && !more.contains(&copy.1) {
+                more.push(copy.1);
+            }
+        }
+    }
+    more
 }
 
 fn hints_in(program: Program<'_>) -> Vec<(ItemId, Hint)> {
