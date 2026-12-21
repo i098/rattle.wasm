@@ -161,11 +161,16 @@ clamps to the range of a narrower type. `ChooseBits` gives its operand, as any b
 a NaN.
 
 A 128-bit integer lives in linear memory as two `i64` halves. Bitwise operations, add, subtract,
-wrapping and strict multiply, shifts, comparisons, negation and casts to and from narrower integers
-are lowered on the halves. A strict multiply multiplies the magnitudes. It traps if both high halves
-are not zero, if the high half of a cross product is not zero, or if adding a cross product carries
-out of the high half. A signed multiply also traps if the top bit of the product is set, unless the
-product is -2^127.
+wrapping and strict multiply, division, remainder, shifts, comparisons, negation and casts to and
+from narrower integers are lowered on the halves. A strict multiply multiplies the magnitudes. It
+traps if both high halves are not zero, if the high half of a cross product is not zero, or if adding
+a cross product carries out of the high half. A signed multiply also traps if the top bit of the
+product is set, unless the product is -2^127.
+
+A 128-bit division without high halves is one `i64` division. Else it is long division, one bit
+of the quotient in each of 128 steps. A signed division divides the magnitudes, then negates the
+quotient if exactly one operand is negative, and the remainder if the dividend is. A division by
+zero traps, and so does a strict division of -2^127 by -1.
 
 A system call such as `wasi::fd_write` calls the WASI host import of that name. `src/wasi.rt` lists
 these imports. The `report` system call, with which a panic prints its message,
