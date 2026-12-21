@@ -24,10 +24,15 @@ use base::ItemId;
 use layout::{Kind, Layouts, ShapeId};
 use mir::{
     AbortKind, Arm, BinaryOp, Body, BulkOp, Format, Function, FunctionRef, GenericArg, IntTy, Intrinsic,
-    Local, Mode, Operand, Place, Projection, Rvalue, Statement, Term, Ty, UnaryOp, VectorOp, WideOp,
+    Local, Mode, Operand, Place, Projection, Rounding, Rvalue, Statement, Term, Ty, UnaryOp, VectorOp,
+    WideOp,
 };
 
 mod vectors;
+
+/// The bits of the f64 numbers 1 and 0.5.
+const F64_ONE: u64 = 0x3ff0_0000_0000_0000;
+const F64_HALF: u64 = 0x3fe0_0000_0000_0000;
 
 #[derive(Clone, Copy, Debug)]
 struct LocalInfo {
@@ -878,8 +883,57 @@ impl<'a> Codegen<'a> {
                 }
                 Ok(())
             }
+            UnaryOp::ToWhole(_mode, rounding) => {
+                let single = match scalar {
+                    Scalar::Float(Format::Binary32) => true,
+                    Scalar::Float(Format::Binary64) => false,
+                    _ => return Err(Refusal::IllTyped),
+                };
+                self.emit_operand_scalar(value)?;
+                // ceil, floor, trunc and nearest, which rounds ties to even.
+                let base = if single { 0x8d } else { 0x9b };
+                match rounding {
+                    Rounding::TowardPositive => self.op(base),
+                    Rounding::TowardNegative => self.op(base + 1),
+                    Rounding::TowardZero => self.op(base + 2),
+                    Rounding::TiesEven => self.op(base + 3),
+                    Rounding::TiesAway => {
+                        // Every whole number near a float of either format is exact in an f64.
+                        if single {
+                            self.op(0xbb);
+                        }
+                        self.emit_round_ties_away();
+                        if single {
+                            self.op(0xb6);
+                        }
+                    }
+                }
+                Ok(())
+            }
             other => Err(Refusal::lacks_value(&other)),
         }
+    }
+
+    /// Rounds the f64 on the stack to a whole number, with ties away from zero. It is
+    /// `trunc(x) + copysign(|x - trunc(x)| >= 0.5 ? 1 : 0, x)`: `x - trunc(x)` is exact, and
+    /// adding a zero of `x`'s sign keeps the sign of a result of zero.
+    fn emit_round_ties_away(&mut self) {
+        let x = self.tmp_f64;
+        self.local_tee(x);
+        self.op(0x9d);
+        self.emit_scalar_constant(Scalar::Float(Format::Binary64), F64_ONE);
+        self.emit_scalar_constant(Scalar::Float(Format::Binary64), 0);
+        self.local_get(x);
+        self.local_get(x);
+        self.op(0x9d);
+        self.op(0xa1);
+        self.op(0x99);
+        self.emit_scalar_constant(Scalar::Float(Format::Binary64), F64_HALF);
+        self.op(0x66);
+        self.op(0x1b);
+        self.local_get(x);
+        self.op(0xa6);
+        self.op(0xa0);
     }
 
     // An out-of-bounds load faults as a memory trap, which the runner maps to status 133.
@@ -1654,6 +1708,50 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
+    /// A float to the integer nearest it in the target's range: the float is truncated, and a
+    /// NaN gives 0. Only MIR written by hand casts between integers this way.
+    fn emit_saturating_cast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal> {
+        if self.wide_signed(to).is_some() {
+            return Err(Refusal::lacks("saturating cast to a 128-bit integer"));
+        }
+        let Scalar::Float(format) = self.scalar_kind_of_ty(from)? else {
+            return Err(Refusal::lacks("saturating cast between integers"));
+        };
+        let to_scalar = self.scalar_kind_of_ty(to)?;
+        if to_scalar.is_float() || to_scalar == Scalar::Bool {
+            return Err(Refusal::IllTyped);
+        }
+        let width = to_scalar.bits();
+        let unsigned_64 = !to_scalar.is_signed() && width == 64;
+        self.emit_operand_scalar(value)?;
+        // i64.trunc_sat_f32_s, f32_u, f64_s or f64_u, which also give 0 for a NaN.
+        let index = match format {
+            Format::Binary32 => 4,
+            Format::Binary64 => 6,
+        } + unsigned_64 as u32;
+        self.op(0xfc);
+        self.out.u32(index);
+        if width < 64 {
+            let min = if to_scalar.is_signed() { Self::min_bits(to_scalar, width) } else { 0 };
+            let tmp = self.tmp_i64;
+            self.clamp_toward(tmp, min, 0x53);
+            self.clamp_toward(tmp, Self::max_bits(to_scalar, width), 0x55);
+        }
+        self.canonicalize(to_scalar);
+        Ok(())
+    }
+
+    /// Replaces the `i64` on the stack with `bound` if `compare` of it and `bound` holds.
+    fn clamp_toward(&mut self, tmp: u32, bound: u64, compare: u8) {
+        self.local_set(tmp);
+        self.i64_const(bound);
+        self.local_get(tmp);
+        self.local_get(tmp);
+        self.i64_const(bound);
+        self.op(compare);
+        self.op(0x1b);
+    }
+
     fn emit_bitcast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal> {
         let to_scalar = self.scalar_kind_of_ty(to)?;
         if let Operand::Copy(src_local) = value {
@@ -1782,6 +1880,9 @@ impl<'a> Codegen<'a> {
             Rvalue::TruncatingCast(from, to, value) => self.emit_cast(from, to, value),
             Rvalue::BitCast(from, to, value) => self.emit_bitcast(from, to, value),
             Rvalue::RoundingCast(mode, from, to, value) => self.emit_rounding_cast(mode, from, to, value),
+            Rvalue::SaturatingCast(from, to, value) => self.emit_saturating_cast(from, to, value),
+            // Any bits may stand for a NaN, so the bits that wasm gives are a valid choice.
+            Rvalue::ChooseBits(_format, value) => self.emit_operand_scalar(value),
             Rvalue::Load(place) => {
                 let info = self.emit_place_address(place)?;
                 match info.kind {
@@ -2805,10 +2906,122 @@ impl<'a> Codegen<'a> {
                     self.local_set(rh);
                 }
             }
+            BinaryOp::Mul(Mode::Strict) => self.emit_strict_wide_mul(signed, al, ah, bl, bh, rl, rh)?,
             other => return Err(Refusal::lacks_value(&other)),
         }
         self.store_halves(local, rl, rh);
         Ok(())
+    }
+
+    /// `(rl, rh) = (al, ah) * (bl, bh)`, which traps if the product is out of range. A signed
+    /// product is the product of the magnitudes, negated if exactly one factor is negative.
+    fn emit_strict_wide_mul(
+        &mut self,
+        signed: bool,
+        al: u32,
+        ah: u32,
+        bl: u32,
+        bh: u32,
+        rl: u32,
+        rh: u32,
+    ) -> Result<(), Refusal> {
+        // `emit_widening_mul` takes the first four extra temporaries, and the caller the next two.
+        let (cl, ch, overflow, negative) = (self.extra(6), self.extra(7), self.extra(8), self.extra(9));
+        if signed {
+            // All ones if exactly one factor is negative, else 0.
+            self.local_get(ah);
+            self.local_get(bh);
+            self.op(0x85);
+            self.i64_const(63);
+            self.op(0x87);
+            self.local_set(negative);
+            for (low, high) in [(al, ah), (bl, bh)] {
+                self.local_get(high);
+                self.i64_const(63);
+                self.op(0x87);
+                self.local_set(cl);
+                self.wide_negate_if(cl, low, high, ch);
+            }
+        }
+        // Both high halves nonzero overflow at once.
+        self.local_get(ah);
+        self.op(0x50);
+        self.local_get(bh);
+        self.op(0x50);
+        self.op(0x72);
+        self.op(0x45);
+        self.op(0xad);
+        self.local_set(overflow);
+        self.emit_widening_mul(false, None, None, al, bl, rl, rh)?;
+        // Each cross product lands 64 bits up: its high half overflows, and so does a carry out
+        // of the sum of its low half and `rh`.
+        for (a, b) in [(al, bh), (ah, bl)] {
+            self.emit_widening_mul(false, None, None, a, b, cl, ch)?;
+            self.local_get(overflow);
+            self.local_get(ch);
+            self.op(0x84);
+            self.local_get(rh);
+            self.local_get(cl);
+            self.op(0x7c);
+            self.local_tee(ch);
+            self.local_get(rh);
+            self.op(0x54);
+            self.op(0xad);
+            self.op(0x84);
+            self.local_set(overflow);
+            self.local_get(ch);
+            self.local_set(rh);
+        }
+        if signed {
+            // A magnitude with its top bit set is out of range, except 2^127 when negative.
+            self.local_get(overflow);
+            self.local_get(rh);
+            self.i64_const(63);
+            self.op(0x88);
+            self.local_get(rh);
+            self.i64_const(0x8000_0000_0000_0000);
+            self.op(0x51);
+            self.local_get(rl);
+            self.op(0x50);
+            self.op(0x71);
+            self.local_get(negative);
+            self.op(0xa7);
+            self.op(0x71);
+            self.op(0x45);
+            self.op(0xad);
+            self.op(0x83);
+            self.op(0x84);
+            self.local_set(overflow);
+        }
+        self.local_get(overflow);
+        self.i64_const(0);
+        self.op(0x52);
+        self.trap_if();
+        if signed {
+            self.wide_negate_if(negative, rl, rh, ch);
+        }
+        Ok(())
+    }
+
+    /// Negates the 128-bit `(low, high)` if `sign` is all ones, and keeps it if `sign` is 0:
+    /// it is `(x ^ sign) - sign`, whose low half carries into the high one exactly when it wraps.
+    fn wide_negate_if(&mut self, sign: u32, low: u32, high: u32, spare: u32) {
+        self.local_get(low);
+        self.local_get(sign);
+        self.op(0x85);
+        self.local_tee(spare);
+        self.local_get(sign);
+        self.op(0x7d);
+        self.local_set(low);
+        self.local_get(high);
+        self.local_get(sign);
+        self.op(0x85);
+        self.local_get(low);
+        self.local_get(spare);
+        self.op(0x54);
+        self.op(0xad);
+        self.op(0x7c);
+        self.local_set(high);
     }
 
     /// Sets `amount` to a shift's amount, which may be any integer type.
@@ -3917,12 +4130,13 @@ impl<'a> Codegen<'a> {
         let param_count = self.signatures[callee as usize].mir_params.len();
         let mut arg_iter = arguments.clone();
         let mut i: usize = 0;
+        let mut taken: u64 = 0;
         while i < param_count {
             let Some(argument) = arg_iter.next() else {
                 return Err(Refusal::IllTyped);
             };
             let passing = self.signatures[callee as usize].mir_params[i];
-            self.emit_argument(argument, passing)?;
+            taken += self.emit_argument(argument, passing)?;
             i += 1;
         }
         if arg_iter.next().is_some() {
@@ -3941,6 +4155,7 @@ impl<'a> Codegen<'a> {
             length,
             target,
         });
+        self.free_stack(taken);
         let result_passing = self.signatures[callee as usize].result_passing;
         self.store_result(dest, result_passing)
     }
@@ -3957,9 +4172,10 @@ impl<'a> Codegen<'a> {
     ) -> Result<(), Refusal> {
         let mut params: Vec<ValType> = Vec::new();
         let mut each = arguments.clone();
+        let mut taken: u64 = 0;
         while let Some(argument) = each.next() {
             let passing = self.operand_passing(argument)?;
-            self.emit_argument(argument, passing)?;
+            taken += self.emit_argument(argument, passing)?;
             if let Some(ty) = passing.param_type() {
                 params.push(ty);
             }
@@ -3994,6 +4210,7 @@ impl<'a> Codegen<'a> {
             params,
             results,
         });
+        self.free_stack(taken);
         self.store_result(dest, result_passing)
     }
 
@@ -4007,22 +4224,55 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn emit_argument(&mut self, argument: Operand, passing: Passing) -> Result<(), Refusal> {
+    /// Pushes an argument, and gives the bytes of stack it took, which `free_stack` gives back after
+    /// the call.
+    fn emit_argument(&mut self, argument: Operand, passing: Passing) -> Result<u64, Refusal> {
         match passing {
-            Passing::Nothing => Ok(()),
-            Passing::Word | Passing::Float(_) => self.emit_operand_scalar(argument),
-            Passing::Address => {
-                let Operand::Copy(src_local) = argument else {
-                    return Err(Refusal::lacks("constant aggregate argument"));
-                };
-                let src_info = self.local_info(src_local)?;
-                match src_info.kind {
-                    ValueKind::Fixed => {}
-                    _ => return Err(Refusal::IllTyped),
-                }
-                self.local_address(src_local);
-                Ok(())
+            Passing::Nothing => Ok(0),
+            Passing::Word | Passing::Float(_) => {
+                self.emit_operand_scalar(argument)?;
+                Ok(0)
             }
+            Passing::Address => match argument {
+                Operand::Copy(src_local) => {
+                    let src_info = self.local_info(src_local)?;
+                    match src_info.kind {
+                        ValueKind::Fixed => {}
+                        _ => return Err(Refusal::IllTyped),
+                    }
+                    self.local_address(src_local);
+                    Ok(0)
+                }
+                // A 128-bit constant goes under the stack pointer, so the callee's frame starts
+                // below it. The callee copies it into its frame before anything else can write there.
+                Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => {
+                    let size = abi::ty_info(ty, self.layouts)?.size;
+                    self.op(0x23);
+                    self.out.u32(0);
+                    self.i64_const(16);
+                    self.op(0x7d);
+                    self.op(0x24);
+                    self.out.u32(0);
+                    self.op(0x23);
+                    self.out.u32(0);
+                    self.store_wide_constant(argument, size)?;
+                    self.op(0x23);
+                    self.out.u32(0);
+                    Ok(16)
+                }
+            },
+        }
+    }
+
+    /// Gives back the stack that a call's constant arguments took.
+    fn free_stack(&mut self, bytes: u64) {
+        if bytes != 0 {
+            self.op(0x23);
+            self.out.u32(0);
+            self.i64_const(bytes);
+            self.op(0x7c);
+            self.op(0x24);
+            self.out.u32(0);
         }
     }
 
