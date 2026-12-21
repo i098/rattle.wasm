@@ -36,13 +36,19 @@ pub(crate) fn cast_ids(units: &[codegen::Unit]) -> Vec<ItemId> {
 }
 
 /// A packed function with each call to one of `targets` replaced by a copy of its argument.
-pub(crate) fn rewrite(item: &PackedFunction, targets: &[ItemId]) -> PackedFunction {
-    if targets.is_empty() {
+pub(crate) fn rewrite(
+    item: &PackedFunction,
+    targets: &[ItemId],
+    wrapped: &[(ItemId, ItemId)],
+) -> PackedFunction {
+    if targets.is_empty() && wrapped.is_empty() {
         return item.clone();
     }
     let function = item.get();
     let mut walker = Rewriter {
         targets,
+        wrapped,
+        used: vec![false; wrapped.len()],
         walk: Walk::new(function.body),
         out: BodyBuf::new(),
     };
@@ -70,6 +76,8 @@ pub(crate) fn rewrite(item: &PackedFunction, targets: &[ItemId]) -> PackedFuncti
 #[derive(Drop)]
 struct Rewriter<'t, 'a> {
     targets: &'t [ItemId],
+    wrapped: &'t [(ItemId, ItemId)],
+    used: Vec<bool>,
     walk: Walk<'a, Open<'a>>,
     out: BodyBuf,
 }
@@ -118,6 +126,22 @@ impl<'t, 'a> Rewriter<'t, 'a> {
                     if let (Some(one), None) = (iter.next(), iter.next()) {
                         self.out.push(&Statement::Assign(dest, Rvalue::Operand(one)));
                         return;
+                    }
+                }
+                if args.len() != 0 {
+                    for index in 0..self.wrapped.len() {
+                        if !self.used[index]
+                            && self.wrapped[index].0 == id
+                        {
+                            self.used[index] = true;
+                            let wrapper = self.wrapped[index].1;
+                            self.out.push(&Statement::Call(
+                                dest,
+                                FunctionRef::Function(wrapper, List::empty()),
+                                operands,
+                            ));
+                            return;
+                        }
                     }
                 }
                 self.out

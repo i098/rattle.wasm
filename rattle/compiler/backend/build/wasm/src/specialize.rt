@@ -16,6 +16,7 @@ use base::ItemId;
 use codegen::{Named, Unit};
 use limits::CompilationConfig;
 use crate::transmutes;
+use crate::wrappers;
 use mir::Function;
 use mir_library::Declarations;
 use pool::Pool;
@@ -42,6 +43,9 @@ pub(crate) fn program(
     policy: Policy,
     pool: &Pool,
 ) -> Result<Specialized, Failure> {
+    let prepared = wrappers::prepare(units);
+    let prepared_units = [prepared.unit];
+    let units = prepared_units.as_slice();
     let shelf = specializing::shelf_of(units, &hints_in(program));
     let library = Library::new(&shelf, Vec::new(), program.limits);
     // The specializing crate names the whole program's instances the same way.
@@ -72,7 +76,8 @@ pub(crate) fn program(
                 Ok(mut written) => written.pack(),
                 Err(_idle) => named.item().clone(),
             };
-            let version = transmutes::rewrite(&version, &cast_ids);
+            let calls = calls_of(&prepared.calls, named.id());
+            let version = transmutes::rewrite(&version, &cast_ids, calls);
             functions.push(Named::new(named.id(), named.name().clone(), version));
 
             loop {
@@ -97,7 +102,7 @@ pub(crate) fn program(
                 let Ok(mut written) = session.write() else {
                     return Err(Failure::TooLarge(name.clone()));
                 };
-                let version = transmutes::rewrite(&written.pack(), &cast_ids);
+                let version = transmutes::rewrite(&written.pack(), &cast_ids, &[]);
                 functions.push(Named::new(instance.id, name.clone(), version));
             }
         }
@@ -167,6 +172,15 @@ fn pointed_copies(
         }
     }
     Ok(more)
+}
+
+fn calls_of<'a>(calls: &'a [(ItemId, Vec<(ItemId, ItemId)>)], id: ItemId) -> &'a [(ItemId, ItemId)] {
+    for (owner, list) in calls {
+        if *owner == id {
+            return list.as_slice();
+        }
+    }
+    &[]
 }
 
 fn hints_in(program: Program<'_>) -> Vec<(ItemId, Hint)> {
