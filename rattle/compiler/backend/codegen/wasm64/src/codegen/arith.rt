@@ -309,7 +309,7 @@ impl<'a> Codegen<'a> {
     /// Reverses the order of the bytes of the `i64` on the stack, and with `bits` also the order of
     /// the bits in each byte. Wasm has no instruction for either, so each step swaps the halves of
     /// every group of bits in parallel, from groups of 2 bits up to the two halves of the word.
-    pub(super) fn emit_reverse(&mut self, scratch: u32, bits: bool) {
+    pub(super) fn emit_reverse(&mut self, scratch: I64Local, bits: bool) {
         if bits {
             self.emit_swap_step(scratch, 1, 0x5555_5555_5555_5555);
             self.emit_swap_step(scratch, 2, 0x3333_3333_3333_3333);
@@ -322,7 +322,7 @@ impl<'a> Codegen<'a> {
     }
 
     /// `x = ((x >> shift) & mask) | ((x & mask) << shift)` on the `i64` on the stack.
-    pub(super) fn emit_swap_step(&mut self, scratch: u32, shift: u64, mask: u64) {
+    pub(super) fn emit_swap_step(&mut self, scratch: I64Local, shift: u64, mask: u64) {
         self.local_tee(scratch);
         self.i64_const(shift);
         self.op(0x88);
@@ -378,13 +378,13 @@ impl<'a> Codegen<'a> {
 
     /// Traps unless `local` is within its scalar type's range. Only useful for widths below 64,
     /// where an `i64` operation holds the exact mathematical result.
-    pub(super) fn trap_unless_in_range(&mut self, scalar: Scalar, local: u32) {
+    pub(super) fn trap_unless_in_range(&mut self, scalar: Scalar, local: I64Local) {
         self.push_out_of_range(scalar, local);
         self.trap_if();
     }
 
     /// Pushes whether `local` is outside its scalar type's range, as an `i32`.
-    pub(super) fn push_out_of_range(&mut self, scalar: Scalar, local: u32) {
+    pub(super) fn push_out_of_range(&mut self, scalar: Scalar, local: I64Local) {
         let width = scalar.bits();
         let max = Self::max_bits(scalar, width);
         if scalar.is_signed() {
@@ -417,8 +417,8 @@ impl<'a> Codegen<'a> {
             other => return Err(Refusal::lacks_value(&other)),
         };
         let a = self.tmp_i64;
-        let b = self.tmp_i64 + 1;
-        let r = self.tmp_i64 + 2;
+        let b = self.tmp(1);
+        let r = self.tmp(2);
         self.emit_operand_scalar(left)?;
         self.local_set(a);
         self.emit_operand_scalar(right)?;
@@ -528,12 +528,12 @@ impl<'a> Codegen<'a> {
 
     /// Starts `r = if condition { value } else { r }`; the caller pushes the `i32` condition, then
     /// calls `end_choice`.
-    pub(super) fn begin_choice(&mut self, r: u32, value: u64) {
+    pub(super) fn begin_choice(&mut self, r: I64Local, value: u64) {
         self.i64_const(value);
         self.local_get(r);
     }
 
-    pub(super) fn end_choice(&mut self, r: u32) {
+    pub(super) fn end_choice(&mut self, r: I64Local) {
         self.op(0x1b);
         self.local_set(r);
     }
@@ -552,8 +552,8 @@ impl<'a> Codegen<'a> {
             other => return Err(Refusal::lacks_value(&other)),
         };
         let a = self.tmp_i64;
-        let b = self.tmp_i64 + 1;
-        let r = self.tmp_i64 + 2;
+        let b = self.tmp(1);
+        let r = self.tmp(2);
         self.emit_operand_scalar(left)?;
         self.local_set(a);
         self.emit_operand_scalar(right)?;
@@ -707,7 +707,7 @@ impl<'a> Codegen<'a> {
         right: Operand,
     ) -> Result<(), Refusal> {
         let a = self.tmp_i64;
-        let b = self.tmp_i64 + 1;
+        let b = self.tmp(1);
         self.emit_operand_scalar(left)?;
         self.local_set(a);
         self.emit_operand_scalar(right)?;
@@ -755,7 +755,7 @@ impl<'a> Codegen<'a> {
         right: Operand,
     ) -> Result<(), Refusal> {
         let a = self.tmp_i64;
-        let b = self.tmp_i64 + 1;
+        let b = self.tmp(1);
         self.emit_operand_scalar(left)?;
         self.local_set(a);
         self.emit_operand_scalar(right)?;
@@ -819,11 +819,11 @@ impl<'a> Codegen<'a> {
                 self.emit_operand_scalar(left)?;
                 self.local_set(self.tmp_i64);
                 self.emit_operand_scalar(right)?;
-                self.local_set(self.tmp_i64 + 1);
+                self.local_set(self.tmp(1));
                 self.local_get(self.tmp_i64);
-                self.local_get(self.tmp_i64 + 1);
+                self.local_get(self.tmp(1));
                 self.local_get(self.tmp_i64);
-                self.local_get(self.tmp_i64 + 1);
+                self.local_get(self.tmp(1));
                 self.op(opcode);
                 self.op(0x1b);
                 self.canonicalize(scalar);
@@ -1006,9 +1006,9 @@ impl<'a> Codegen<'a> {
                 self.emit_operand_scalar(right)?;
                 self.i64_const((width - 1) as u64);
                 self.op(0x83);
-                self.local_set(self.tmp_i64 + 1);
+                self.local_set(self.tmp(1));
                 self.local_get(self.tmp_i64);
-                self.local_get(self.tmp_i64 + 1);
+                self.local_get(self.tmp(1));
                 self.op(opcode);
                 self.canonicalize(scalar);
                 return Ok(());
@@ -1023,7 +1023,7 @@ impl<'a> Codegen<'a> {
             if to_scalar.is_float() {
                 return Err(Refusal::lacks("cast from a 128-bit integer to a float"));
             }
-            let (low, high) = (self.tmp_i64, self.tmp_i64 + 1);
+            let (low, high) = (self.tmp_i64, self.tmp(1));
             self.load_halves(value, low, high)?;
             self.local_get(low);
             self.canonicalize(to_scalar);
@@ -1097,8 +1097,8 @@ impl<'a> Codegen<'a> {
         };
         if traps {
             let (tmp, ne) = match to_scalar {
-                Scalar::Float(Format::Binary32) => (self.tmp_f32, 0x5c),
-                _ => (self.tmp_f64, 0x62),
+                Scalar::Float(Format::Binary32) => (AnyLocal::F32(self.tmp_f32), 0x5c),
+                _ => (AnyLocal::F64(self.tmp_f64), 0x62),
             };
             self.local_tee(tmp);
             self.local_get(tmp);
@@ -1142,7 +1142,7 @@ impl<'a> Codegen<'a> {
     }
 
     /// Replaces the `i64` on the stack with `bound` if `compare` of it and `bound` holds.
-    pub(super) fn clamp_toward(&mut self, tmp: u32, bound: u64, compare: u8) {
+    pub(super) fn clamp_toward(&mut self, tmp: I64Local, bound: u64, compare: u8) {
         self.local_set(tmp);
         self.i64_const(bound);
         self.local_get(tmp);
@@ -1206,21 +1206,21 @@ impl<'a> Codegen<'a> {
         self.op(0x0b);
     }
 
-    pub(super) fn i64_binary(&mut self, a: u32, b: u32, opcode: u8, out: u32) {
+    pub(super) fn i64_binary(&mut self, a: I64Local, b: I64Local, opcode: u8, out: I64Local) {
         self.local_get(a);
         self.local_get(b);
         self.op(opcode);
         self.local_set(out);
     }
 
-    pub(super) fn i64_binary_const(&mut self, a: u32, constant: u64, opcode: u8, out: u32) {
+    pub(super) fn i64_binary_const(&mut self, a: I64Local, constant: u64, opcode: u8, out: I64Local) {
         self.local_get(a);
         self.i64_const(constant);
         self.op(opcode);
         self.local_set(out);
     }
 
-    pub(super) fn i64_compare(&mut self, a: u32, b: u32, opcode: u8, out: u32) {
+    pub(super) fn i64_compare(&mut self, a: I64Local, b: I64Local, opcode: u8, out: I64Local) {
         self.local_get(a);
         self.local_get(b);
         self.op(opcode);
@@ -1228,7 +1228,7 @@ impl<'a> Codegen<'a> {
         self.local_set(out);
     }
 
-    pub(super) fn i64_compare_const(&mut self, a: u32, constant: u64, opcode: u8, out: u32) {
+    pub(super) fn i64_compare_const(&mut self, a: I64Local, constant: u64, opcode: u8, out: I64Local) {
         self.local_get(a);
         self.i64_const(constant);
         self.op(opcode);
@@ -1236,13 +1236,13 @@ impl<'a> Codegen<'a> {
         self.local_set(out);
     }
 
-    pub(super) fn if_flag(&mut self, flag: u32) {
+    pub(super) fn if_flag(&mut self, flag: I64Local) {
         self.local_get(flag);
         self.op(0xa7);
         self.push_if_void();
     }
 
-    pub(super) fn push_float_from_bits(&mut self, bits: u32, single: bool) {
+    pub(super) fn push_float_from_bits(&mut self, bits: I64Local, single: bool) {
         self.local_get(bits);
         if single {
             self.op(0xa7);
@@ -1263,8 +1263,8 @@ impl<'a> Codegen<'a> {
 
     pub(super) fn emit_special_float_flag(
         &mut self,
-        bits: u32,
-        out: u32,
+        bits: I64Local,
+        out: I64Local,
         f: u32,
         exp_mask: u64,
         sign_mask: u64,
@@ -1288,10 +1288,10 @@ impl<'a> Codegen<'a> {
 
     pub(super) fn emit_unpack_float(
         &mut self,
-        bits: u32,
-        mantissa: u32,
-        exponent: u32,
-        tmp: u32,
+        bits: I64Local,
+        mantissa: I64Local,
+        exponent: I64Local,
+        tmp: I64Local,
         f: u32,
         bias: i64,
         exp_mask: u64,
@@ -1356,7 +1356,7 @@ impl<'a> Codegen<'a> {
         let emax = bias;
         let min_sub_exp = emin - f as i64;
 
-        let l: Vec<u32> = (0..60).map(|i| self.extra(i)).collect();
+        let l: Vec<I64Local> = (0..60).map(|i| self.extra(i)).collect();
         let (a, b, c, res) = (l[0], l[1], l[2], l[3]);
         let (sign_p, sign_c) = (l[4], l[5]);
         let (ma, mb) = (l[6], l[7]);

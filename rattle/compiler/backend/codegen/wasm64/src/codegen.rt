@@ -20,6 +20,7 @@ use crate::refusal::Refusal;
 use crate::runtime;
 use crate::tables;
 use crate::wasi;
+use locals::*;
 use base::ItemId;
 use layout::{ItemMap, Kind, Layouts, ShapeId};
 use mir::{
@@ -29,6 +30,7 @@ use mir::{
 };
 
 mod arith;
+mod locals;
 mod calls;
 mod memory;
 mod vectors;
@@ -226,17 +228,17 @@ struct Codegen<'a> {
     frame_end: u64,
     /// The high-water mark of `frame_end`, which gives the frame's size.
     frame_high: u64,
-    frame_local: u32,
+    frame_local: I64Local,
     /// The stack pointer at entry, which a return restores.
-    sp_local: u32,
+    sp_local: I64Local,
     /// The frame offset past the storage of each enclosing `WithStorage`.
     storage_top: u64,
-    tmp_i64: u32,
-    tmp_f32: u32,
-    tmp_f64: u32,
+    tmp_i64: I64Local,
+    tmp_f32: F32Local,
+    tmp_f64: F64Local,
     /// How many more `i64` temporaries, after `tmp_f64`, the code uses.
     extra_i64: u32,
-    hidden_wasm: Option<u32>,
+    hidden_wasm: Option<I64Local>,
     control: Vec<bool>,
     calls: Vec<CallSite>,
     indirect: Vec<IndirectSite>,
@@ -274,7 +276,7 @@ struct TermScope {
     /// The term index of the opened witness, which holds the table operand.
     base: u32,
     /// The wasm local that holds the witness's table address.
-    witness: u32,
+    witness: I64Local,
     /// The scope's own terms, at indices `base + 1` onwards.
     terms: Vec<OwnedTerm>,
 }
@@ -283,7 +285,7 @@ struct TermScope {
 #[derive(Clone, Copy)]
 enum ScopeTerm {
     /// The witness whose table is in the scope's wasm local.
-    Witness(u32),
+    Witness(I64Local),
     /// A part of another term's witness table.
     Part(u32, u32),
     /// A term that the generator cannot make a table for yet.
@@ -414,13 +416,13 @@ impl<'a> Codegen<'a> {
         let frame_end = frame_size;
         let frame_high = frame_size;
         let wasm_params = signature.wasm_param_count();
-        let frame_local = wasm_params;
-        let tmp_i64 = frame_local + 1;
-        let sp_local = frame_local + 5;
-        let tmp_f32 = frame_local + 6;
-        let tmp_f64 = frame_local + 7;
+        let frame_local = I64Local(wasm_params + FRAME);
+        let tmp_i64 = I64Local(wasm_params + TMP_I64);
+        let sp_local = I64Local(wasm_params + SP);
+        let tmp_f32 = F32Local(wasm_params + TMP_F32);
+        let tmp_f64 = F64Local(wasm_params + TMP_F64);
         let hidden_wasm = if signature.hidden_result {
-            Some(wasm_params - 1)
+            Some(I64Local(wasm_params - 1))
         } else {
             None
         };
@@ -460,18 +462,9 @@ impl<'a> Codegen<'a> {
 
     fn declared_locals(&self) -> Vec<ValType> {
         let mut locals: Vec<ValType> = Vec::new();
-        // frame pointer
-        locals.push(ValType::I64);
-        // four i64 temporaries
-        locals.push(ValType::I64);
-        locals.push(ValType::I64);
-        locals.push(ValType::I64);
-        locals.push(ValType::I64);
-        // the stack pointer at entry
-        locals.push(ValType::I64);
-        // one f32 temporary and one f64 temporary
-        locals.push(ValType::F32);
-        locals.push(ValType::F64);
+        for ty in FIXED_LOCALS {
+            locals.push(ty);
+        }
         for _ in 0..self.extra_i64 {
             locals.push(ValType::I64);
         }
@@ -480,11 +473,26 @@ impl<'a> Codegen<'a> {
 
     /// The `i64` temporary after the fixed ones with this index, which `declared_locals` then
     /// declares.
-    fn extra(&mut self, index: u32) -> u32 {
+    fn extra(&mut self, index: u32) -> I64Local {
         if index >= self.extra_i64 {
             self.extra_i64 = index + 1;
         }
-        self.tmp_f64 + 1 + index
+        I64Local(self.tmp_f64.0 + 1 + index)
+    }
+
+    /// One of the four fixed `i64` temporaries, `tmp(0)` being `tmp_i64`.
+    fn tmp(&self, index: u32) -> I64Local {
+        assert!(index < TMP_I64_COUNT);
+        I64Local(self.tmp_i64.0 + index)
+    }
+
+    /// The temporary that holds a value of `scalar`'s wasm type.
+    fn scalar_tmp(&self, scalar: Scalar) -> AnyLocal {
+        match scalar {
+            Scalar::Float(Format::Binary32) => AnyLocal::F32(self.tmp_f32),
+            Scalar::Float(Format::Binary64) => AnyLocal::F64(self.tmp_f64),
+            _ => AnyLocal::I64(self.tmp_i64),
+        }
     }
 
     fn op(&mut self, byte: u8) {
@@ -501,19 +509,19 @@ impl<'a> Codegen<'a> {
         self.out.i64(value as i64);
     }
 
-    fn local_get(&mut self, local: u32) {
+    fn local_get<L: WasmLocal + Drop>(&mut self, local: L) {
         self.op(0x20);
-        self.out.u32(local);
+        self.out.u32(local.index());
     }
 
-    fn local_set(&mut self, local: u32) {
+    fn local_set<L: WasmLocal + Drop>(&mut self, local: L) {
         self.op(0x21);
-        self.out.u32(local);
+        self.out.u32(local.index());
     }
 
-    fn local_tee(&mut self, local: u32) {
+    fn local_tee<L: WasmLocal + Drop>(&mut self, local: L) {
         self.op(0x22);
-        self.out.u32(local);
+        self.out.u32(local.index());
     }
 
     fn memory_copy(&mut self) {
@@ -572,13 +580,13 @@ impl<'a> Codegen<'a> {
             match local.kind {
                 ValueKind::Scalar(scalar) => {
                     self.local_address(i as u32);
-                    self.local_get(wasm);
+                    self.local_get(AnyLocal::of(scalar.val_type(), wasm));
                     self.store_scalar_op(scalar, local.align);
                 }
                 ValueKind::Fixed => {
                     if local.size > 0 {
                         self.local_address(i as u32);
-                        self.local_get(wasm);
+                        self.local_get(I64Local(wasm));
                         self.i64_const(local.size);
                         self.memory_copy();
                     }
