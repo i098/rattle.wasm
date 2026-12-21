@@ -15,13 +15,15 @@ use backend::{Program, hint_of};
 use base::ItemId;
 use codegen::{Named, Unit};
 use limits::CompilationConfig;
+use crate::transmutes;
+use crate::wrappers;
 use mir::Function;
 use mir_library::Declarations;
 use pool::Pool;
 use pruning::SameId;
 use specializer::{Hint, Library, Policy, Session};
 use std::collections::HashSet;
-use wasm64_backend::{pointers, tables};
+use wasm64_backend::{ReaderSpec, pointers, tables};
 
 /// The functions that `main` reaches after the specializer.
 #[derive(Drop)]
@@ -30,6 +32,8 @@ pub(crate) struct Specialized {
     /// The copy that a pointer to a generic function at known arguments names, by the key that
     /// `pointers::key_of` gives.
     pub(crate) copies: Vec<(Vec<u64>, ItemId)>,
+    /// Generic trait-constant readers that a version still calls with generic arguments.
+    pub(crate) readers: Vec<ReaderSpec>,
 }
 
 /// The program's functions after the specializer, and only those that `main` reaches.
@@ -39,17 +43,30 @@ pub(crate) fn program(
     policy: Policy,
     pool: &Pool,
 ) -> Result<Specialized, Failure> {
+    let prepared = wrappers::prepare(units);
+    let prepared_units = [prepared.unit];
+    let units = prepared_units.as_slice();
     let shelf = specializing::shelf_of(units, &hints_in(program));
     let library = Library::new(&shelf, Vec::new(), program.limits);
     // The specializing crate names the whole program's instances the same way.
     let mut session = Session::new(ItemId::root("the whole program"), &library, policy);
     let (mut functions, mut declarations) = (Vec::new(), Vec::new());
     let mut copies: Vec<(Vec<u64>, ItemId)> = Vec::new();
+    let mut readers: Vec<ReaderSpec> = Vec::new();
     // `queue` hands out an exposed copy again if it was handed out before.
     let mut written_ids: HashSet<ItemId> = HashSet::new();
+    let cast_ids = transmutes::cast_ids(units);
     for unit in units {
         for named in unit.functions() {
-            if named.item().get().generics.parameter_count > 0 {
+            let original = named.item().get();
+            if original.generics.parameter_count > 0 {
+                if let Some(reader) = mir_library::as_reader(&original) {
+                    readers.push(ReaderSpec {
+                        id: named.id(),
+                        witness: reader.witness,
+                        index: reader.index,
+                    });
+                }
                 // Its copies come from the versions that call it.
                 continue;
             }
@@ -59,6 +76,8 @@ pub(crate) fn program(
                 Ok(mut written) => written.pack(),
                 Err(_idle) => named.item().clone(),
             };
+            let calls = calls_of(&prepared.calls, named.id());
+            let version = transmutes::rewrite(&version, &cast_ids, calls);
             functions.push(Named::new(named.id(), named.name().clone(), version));
 
             loop {
@@ -83,7 +102,8 @@ pub(crate) fn program(
                 let Ok(mut written) = session.write() else {
                     return Err(Failure::TooLarge(name.clone()));
                 };
-                functions.push(Named::new(instance.id, name.clone(), written.pack()));
+                let version = transmutes::rewrite(&written.pack(), &cast_ids, &[]);
+                functions.push(Named::new(instance.id, name.clone(), version));
             }
         }
         for named in unit.declarations() {
@@ -100,7 +120,7 @@ pub(crate) fn program(
         };
         let more = pointed_copies(&kept, &copies, &roots, program.limits)?;
         if more.is_empty() {
-            return Ok(Specialized { units: kept, copies });
+            return Ok(Specialized { units: kept, copies, readers });
         }
         roots.extend(more);
     }
@@ -152,6 +172,15 @@ fn pointed_copies(
         }
     }
     Ok(more)
+}
+
+fn calls_of<'a>(calls: &'a [(ItemId, Vec<(ItemId, ItemId)>)], id: ItemId) -> &'a [(ItemId, ItemId)] {
+    for (owner, list) in calls {
+        if *owner == id {
+            return list.as_slice();
+        }
+    }
+    &[]
 }
 
 fn hints_in(program: Program<'_>) -> Vec<(ItemId, Hint)> {

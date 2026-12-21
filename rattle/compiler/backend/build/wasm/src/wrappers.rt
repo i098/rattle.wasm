@@ -1,0 +1,519 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Moves a generic call out of a function that the specializer leaves as it is.
+//!
+//! A function with a `WithWitness` statement is not specialized, so a generic call in its body
+//! stays a call with generic arguments, which the wasm64 generator refuses. A small non-generic
+//! function around just that call gives the specializer a caller to specialize, and the original
+//! function then calls its copy.
+
+use crate::{transmutes, Failure};
+use base::{ItemId, Name};
+use codegen::{Named, Unit};
+use mir::{
+    AllStatements, Arm, ArmBuf, Body, BodyBuf, Entry, Function, FunctionRef, GenericArg, List,
+    Local, Operand, PackedFunction, Rvalue, Statement, Term, Ty, Walk,
+};
+use std::collections::HashSet;
+use std::mem::replace;
+
+/// The original functions with their generic calls redirected, and the small functions that make
+/// those calls.
+#[derive(Drop)]
+pub(crate) struct Prepared {
+    pub(crate) unit: Unit,
+    pub(crate) calls: Vec<(ItemId, Vec<(ItemId, ItemId)>)>,
+}
+
+pub(crate) fn prepare(units: &[Unit]) -> Prepared {
+    let mut generic: HashSet<ItemId> = HashSet::new();
+    for unit in units {
+        for named in unit.functions() {
+            let function = named.item().get();
+            if function.generics.parameter_count > 0
+                && mir_library::as_reader(&function).is_none()
+            {
+                generic.insert(named.id());
+            }
+        }
+    }
+    let mut functions = Vec::new();
+    let mut declarations = Vec::new();
+    let mut calls: Vec<(ItemId, Vec<(ItemId, ItemId)>)> = Vec::new();
+    for unit in units {
+        for named in unit.functions() {
+            let original = named.item().get();
+            let mut made = named.item().clone();
+            if original.generics.parameter_count > 0 {
+                if let Some(rewritten) = rewrite_tuple_recursion(named.item(), named.id()) {
+                    made = rewritten;
+                }
+            }
+            if original.generics.parameter_count == 0 && has_witness(&original) {
+                let mut replacements = Vec::new();
+                for statement in AllStatements::new(original.body.clone()) {
+                    if let Statement::Call(dest, FunctionRef::Function(target, args), operands) =
+                        statement
+                    {
+                        if args.len() == 0 || !generic.contains(&target) {
+                            continue;
+                        }
+                        if !known_in_terms(&original, args.clone()) {
+                            continue;
+                        }
+                        let mut found_parameters = Vec::new();
+                        let mut found_operands = Vec::new();
+                        let mut ok = true;
+                        for operand in operands.clone() {
+                            match operand {
+                                Operand::Copy(local) => {
+                                    if let Some(ty) = local_type(&original, local) {
+                                        found_parameters.push(ty);
+                                        found_operands.push(Operand::Copy(
+                                            (found_parameters.len() - 1) as Local,
+                                        ));
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                        let Some(result) = local_type(&original, dest) else {
+                            continue;
+                        };
+                        let index = replacements.len();
+                        let wrapper_id = named.id().child("generic-call").child(
+                            &format!("{}", index),
+                        );
+                        let wrapper_name = Name::new(&format!(
+                            "{}::generic-call-{}",
+                            named.name().as_str(),
+                            index
+                        ));
+                        let Some(wrapper) = make_wrapper(
+                            &original,
+                            target,
+                            args.clone(),
+                            found_operands.clone(),
+                            &found_parameters,
+                            result,
+                        ) else {
+                            continue;
+                        };
+                        functions.push(Named::new(wrapper_id, wrapper_name, wrapper));
+                        replacements.push((target, wrapper_id));
+                    }
+                }
+                if !replacements.is_empty() {
+                    calls.push((named.id(), replacements));
+                }
+            }
+            functions.push(Named::new(named.id(), named.name().clone(), made));
+        }
+        for named in unit.declarations() {
+            declarations.push(named.clone());
+        }
+    }
+    Prepared {
+        unit: Unit::new(functions, declarations),
+        calls,
+    }
+}
+
+/// Rewrites a self-call that wraps the first generic parameter in a one-field tuple, such as
+/// `flips_well((value,), levels - 1)`, into a self-call with the same parameter. A one-field
+/// tuple has its field's layout and delegates `Copy` and `PartialEq` to it, so the two calls do
+/// the same work. A shared generic body keeps this recursion at one instance; without it, the
+/// specializer stops the growing recursion and leaves a call with generic arguments that the
+/// wasm64 generator refuses.
+fn rewrite_tuple_recursion(item: &PackedFunction, id: ItemId) -> Option<PackedFunction> {
+    let function = item.get();
+    let parameters = function.generics.parameter_count;
+    if parameters == 0 {
+        return None;
+    }
+    let mut constructs: Vec<(Local, u32, Operand)> = Vec::new();
+    for statement in AllStatements::new(function.body.clone()) {
+        if let Statement::Assign(local, Rvalue::Construct(Ty::Term(term), _, fields)) = statement
+        {
+            let mut rest = fields.clone();
+            if let (Some(one), None) = (rest.next(), rest.next()) {
+                if let Operand::Copy(inner) = one {
+                    constructs.push((local, term, Operand::Copy(inner)));
+                }
+            }
+        }
+    }
+    let mut types: Vec<Ty> = Vec::new();
+    for ty in function.parameters.clone() {
+        types.push(ty);
+    }
+    for ty in function.variables.clone() {
+        types.push(ty);
+    }
+    let generics_for_changed = mir::Generics {
+        parameter_count: function.generics.parameter_count,
+        terms: function.generics.terms.clone(),
+    };
+    let generics = mir::Generics {
+        parameter_count: function.generics.parameter_count,
+        terms: function.generics.terms.clone(),
+    };
+    let mut rewriter = TupleRewriter {
+        id,
+        generics,
+        types,
+        parameters,
+        constructs: &constructs,
+        walk: Walk::new(function.body),
+        out: BodyBuf::new(),
+        changed: false,
+    };
+    loop {
+        if let Some(statement) = rewriter.walk.next() {
+            rewriter.statement(statement);
+        } else if let Some(frame) = rewriter.walk.leave() {
+            rewriter.close(frame);
+        } else {
+            break;
+        }
+    }
+    if !rewriter.changed {
+        return None;
+    }
+    let body = rewriter.out.as_body();
+    let changed = Function {
+        generics: generics_for_changed,
+        parameters: function.parameters,
+        result: function.result,
+        variables: function.variables,
+        entry: function.entry,
+        body,
+    };
+    Some(PackedFunction::new(&changed))
+}
+
+/// Whether `index` names the type `(T,)` of the first generic parameter.
+fn is_tuple_of_first(generics: &mir::Generics<'_>, index: u32) -> bool {
+    let parameters = generics.parameter_count;
+    if index < parameters {
+        return false;
+    }
+    let mut rest = generics.terms.clone();
+    let mut skip = index - parameters;
+    while skip > 0 {
+        if rest.next().is_none() {
+            return false;
+        }
+        skip -= 1;
+    }
+    let Some(Term::Named(id, arguments)) = rest.next() else {
+        return false;
+    };
+    let mut args = arguments;
+    let (Some(0), None) = (args.next(), args.next()) else {
+        return false;
+    };
+    id == ItemId::root("{tuple}").child("_")
+}
+
+/// The inner value of a local that one `Construct` made as a one-field tuple, if it has one
+/// definition and the inner value has the first parameter's type.
+fn type_at(types: &[Ty], local: Local) -> Option<Ty> {
+    let mut index: Local = 0;
+    for ty in types {
+        if index == local {
+            return Some(*ty);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn tuple_inner(
+    types: &[Ty],
+    constructs: &[(Local, u32, Operand)],
+    local: Local,
+    term: u32,
+) -> Option<Operand> {
+    let mut found: Option<Operand> = None;
+    let mut count = 0u32;
+    for (assigned, constructed, inner) in constructs {
+        if *assigned == local && *constructed == term {
+            count += 1;
+            found = Some(*inner);
+        }
+    }
+    if count != 1 {
+        return None;
+    }
+    let Operand::Copy(inner_local) = found? else {
+        return None;
+    };
+    match type_at(types, inner_local) {
+        Some(Ty::Term(0)) => Some(Operand::Copy(inner_local)),
+        _ => None,
+    }
+}
+
+#[derive(Drop)]
+struct TupleRewriter<'t, 'a> {
+    id: ItemId,
+    generics: mir::Generics<'a>,
+    types: Vec<Ty>,
+    parameters: u32,
+    constructs: &'t [(Local, u32, Operand)],
+    walk: Walk<'a, TupleOpen<'a>>,
+    out: BodyBuf,
+    changed: bool,
+}
+
+#[derive(Drop)]
+struct TupleOpen<'a> {
+    inner: TupleInner<'a>,
+    outer: BodyBuf,
+}
+
+#[derive(Drop)]
+enum TupleInner<'a> {
+    Storage(Local, Ty),
+    Witness(Operand, ItemId, List<'a, Term<'a>>, List<'a, Ty>),
+    Block,
+    Loop,
+    OnTrue(Operand, Body<'a>),
+    OnFalse(Operand, BodyBuf),
+    Arm(TupleSwitch<'a>, List<'a, u128>),
+    Otherwise(Operand, ArmBuf),
+}
+
+#[derive(Drop)]
+struct TupleSwitch<'a> {
+    test: Operand,
+    written: ArmBuf,
+    left: List<'a, Arm<'a>>,
+    otherwise: Body<'a>,
+}
+
+impl<'a> TupleSwitch<'a> {
+    fn next_arm(mut self) -> (Body<'a>, TupleInner<'a>) {
+        match self.left.next() {
+            Some(arm) => (arm.body, TupleInner::Arm(self, arm.keys)),
+            None => (self.otherwise, TupleInner::Otherwise(self.test, self.written)),
+        }
+    }
+}
+
+impl<'t, 'a> TupleRewriter<'t, 'a> {
+    fn statement(&mut self, statement: Statement<'a>) {
+        match statement {
+            Statement::Call(dest, FunctionRef::Function(callee, args), operands) => {
+                if callee == self.id {
+                    let mut given: Vec<GenericArg> = Vec::new();
+                    let mut rest = args.clone();
+                    while let Some(argument) = rest.next() {
+                        given.push(argument);
+                    }
+                    if given.len() == self.parameters as usize {
+                        if let Some(GenericArg::Known(term)) = given.first() {
+                            let term = *term;
+                            if is_tuple_of_first(&self.generics, term) {
+                                let mut rewritten: Vec<Operand> = Vec::new();
+                                let mut each = operands.clone();
+                                let mut replaced = false;
+                                while let Some(operand) = each.next() {
+                                    let mut value = operand;
+                                    if let Operand::Copy(local) = operand {
+                                        if let Some(inner) = tuple_inner(
+                                            &self.types,
+                                            self.constructs,
+                                            local,
+                                            term,
+                                        ) {
+                                            value = inner;
+                                            replaced = true;
+                                        }
+                                    }
+                                    rewritten.push(value);
+                                }
+                                if replaced {
+                                    let mut identity: Vec<GenericArg> = Vec::new();
+                                    for index in 0..self.parameters {
+                                        identity.push(GenericArg::Known(index));
+                                    }
+                                    self.out.push(&Statement::Call(
+                                        dest,
+                                        FunctionRef::Function(callee, List::new(&identity)),
+                                        List::new(&rewritten),
+                                    ));
+                                    self.changed = true;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.out.push(&Statement::Call(
+                    dest,
+                    FunctionRef::Function(callee, args),
+                    operands,
+                ));
+            }
+            Statement::Call(dest, callee, operands) => {
+                self.out.push(&Statement::Call(dest, callee, operands));
+            }
+            Statement::WithStorage(pointer, ty, body) => {
+                self.enter(body, TupleInner::Storage(pointer, ty));
+            }
+            Statement::WithWitness(table, id, terms, variables, body) => {
+                self.enter(body, TupleInner::Witness(table, id, terms, variables));
+            }
+            Statement::Cond(test, on_true, on_false) => {
+                self.enter(on_true, TupleInner::OnTrue(test, on_false));
+            }
+            Statement::Switch(test, left, otherwise) => {
+                let switch = TupleSwitch {
+                    test,
+                    written: ArmBuf::new(),
+                    left,
+                    otherwise,
+                };
+                let (body, inner) = switch.next_arm();
+                self.enter(body, inner);
+            }
+            Statement::Block(body) => self.enter(body, TupleInner::Block),
+            Statement::Loop(body) => self.enter(body, TupleInner::Loop),
+            other => self.out.push(&other),
+        }
+    }
+
+    fn enter(&mut self, body: Body<'a>, inner: TupleInner<'a>) {
+        let outer = replace(&mut self.out, BodyBuf::new());
+        self.walk.enter(body, TupleOpen { inner, outer });
+    }
+
+    fn close(&mut self, frame: TupleOpen<'a>) {
+        let TupleOpen { inner, outer } = frame;
+        let mut written = replace(&mut self.out, outer);
+        match inner {
+            TupleInner::Storage(pointer, ty) => self.out.push_storage(pointer, ty, &mut written),
+            TupleInner::Witness(table, id, terms, variables) => {
+                self.out
+                    .push_witness(table, id, &terms, &variables, &mut written);
+            }
+            TupleInner::Block => self.out.push_block(&mut written),
+            TupleInner::Loop => self.out.push_loop(&mut written),
+            TupleInner::OnTrue(test, on_false) => {
+                self.enter(on_false, TupleInner::OnFalse(test, written));
+            }
+            TupleInner::OnFalse(test, mut on_true) => {
+                self.out.push_cond(test, &mut on_true, &mut written);
+            }
+            TupleInner::Arm(mut switch, keys) => {
+                switch.written.push_arm(keys, &mut written);
+                let (body, next) = switch.next_arm();
+                self.enter(body, next);
+            }
+            TupleInner::Otherwise(test, mut arms) => {
+                self.out.push_switch(test, &mut arms, &mut written);
+            }
+        }
+    }
+}
+
+fn has_witness(function: &Function<'_>) -> bool {
+    for statement in AllStatements::new(function.body.clone()) {
+        if let Statement::WithWitness(..) = statement {
+            return true;
+        }
+    }
+    false
+}
+
+fn known_in_terms<'a>(function: &'a Function<'a>, args: List<'a, GenericArg>) -> bool {
+    for arg in args {
+        match arg {
+            GenericArg::Known(index) => {
+                if index < function.generics.parameter_count
+                    || (index - function.generics.parameter_count) as usize
+                        >= function.generics.terms.len()
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn local_type<'a>(function: &Function<'a>, local: Local) -> Option<Ty> {
+    let mut index: Local = 0;
+    for ty in function.parameters.clone() {
+        if index == local {
+            return Some(ty);
+        }
+        index += 1;
+    }
+    for ty in function.variables.clone() {
+        if index == local {
+            return Some(ty);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn make_wrapper<'a>(
+    original: &'a Function<'a>,
+    target: ItemId,
+    args: List<'a, GenericArg>,
+    operands: Vec<Operand>,
+    parameters: &[Ty],
+    result: Ty,
+) -> Option<PackedFunction> {
+    let dest: Local = parameters.len() as Local;
+    let mut body = BodyBuf::new();
+    let operands = List::new(operands.as_slice());
+    body.push(&Statement::Call(
+        dest,
+        FunctionRef::Function(target, args),
+        operands,
+    ));
+    if let Ty::Unit = result {
+        body.push(&Statement::Return(Operand::Constant(Ty::Unit, 0)));
+    } else {
+        body.push(&Statement::Return(Operand::Copy(dest)));
+    }
+    let parameters = List::new(parameters);
+    let variables = [result];
+    let variables = List::new(&variables);
+    let function = Function {
+        generics: mir::Generics {
+            parameter_count: original.generics.parameter_count,
+            terms: original.generics.terms.clone(),
+        },
+        parameters,
+        result,
+        variables,
+        entry: Entry::Start,
+        body: body.as_body(),
+    };
+    Some(PackedFunction::new(&function))
+}
+
+pub(crate) fn rewrite(
+    item: &PackedFunction,
+    casts: &[ItemId],
+    calls: &[(ItemId, ItemId)],
+) -> PackedFunction {
+    transmutes::rewrite(item, casts, calls)
+}

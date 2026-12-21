@@ -7,21 +7,47 @@
 //! for this reason.
 //!
 //! A table at address `A` holds a type's size at `A` and its alignment at `A + 8`, and 0 in both
-//! for any other term. A witness's table holds the address of the table of its part `i` at
-//! `A + 16 + 8 * i`, and the function table slot of its method `i` at `A - 8 * (i + 1)`. The
-//! methods lie below the address because a call through a table knows the method's index but not
-//! how many parts the witness has. A slot is 0 for a method that has no code.
+//! for any other term. Every witness table has address slots for up to 64 trait constants at
+//! `A + CONSTANT_SLOTS_AT`, 16-byte cells for their values at `A + CONSTANT_VALUES_AT`, the
+//! address of the table of its part `i` at `A + PARTS_AT + 8 * i`, and the function table slot of
+//! its method `i` at `A - 8 * (i + 1)`. The methods lie below the address because a call through
+//! a table knows the method's index but not how many parts the witness has. A slot is 0 for a
+//! method that has no code. The head slots are zero in a table that has no constants or parts.
+//!
+//! A built-in bundle witness that a `WithWitness` scope opens gets its table from `_map_pages`
+//! when its first pointer is made, because its parts depend on the outer witness's table and it
+//! must outlive the call that made it.
 
 use base::ItemId;
 use layout::{Concrete, ItemMap, Types, View};
 use mir::{
-    Body, Declaration, Format, Function, Generics, IntTy, List, Rvalue, Statement, Term, TermIndex,
-    Ty,
+    Body, Declaration, Format, Function, FunctionRef, GenericArg, Generics, ImplConstant, IntTy,
+    List, Rvalue, Statement, Term, TermIndex, Ty,
 };
 use std::collections::HashSet;
 
-/// The bytes of a table's size and alignment, before its parts.
+/// The bytes of a table's size and alignment, before its constants and parts.
 pub const HEAD_SIZE: u64 = 16;
+
+/// How many constant slots every witness table has. The slots lie at a fixed offset so that a
+/// witness reached through a table can still find its constants.
+pub const MAX_CONSTANTS: u64 = 64;
+
+/// The address slots that hold the value of each constant, at `A + 16 + 8 * index`.
+pub const CONSTANT_SLOTS_AT: u64 = HEAD_SIZE;
+
+/// The 16-byte cells that hold constant generic arguments, at `A + CONSTANT_VALUES_AT + 16 * i`.
+pub const CONSTANT_VALUES_AT: u64 = CONSTANT_SLOTS_AT + 8 * MAX_CONSTANTS;
+
+/// The address of the first part's table slot, after the constants.
+pub const PARTS_AT: u64 = CONSTANT_VALUES_AT + 16 * MAX_CONSTANTS;
+
+/// Where an impl's constant comes from, as the table writes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Drop)]
+pub enum ResolvedConstant {
+    Static(ItemId),
+    Inline(u64),
+}
 
 /// A program with more tables than this is refused. A part can be a witness with parts of its
 /// own, so the tables of a few terms can be many.
@@ -250,17 +276,21 @@ fn nth<'a>(generics: &Generics<'a>, position: u32) -> Option<Term<'a>> {
     None
 }
 
-/// Adds each term that a `TablePointer` in `body` names, once. A `WithWitness` body is not walked:
-/// its terms come after the function's, and the generator refuses `WithWitness`.
+/// Adds each term that a `TablePointer` or a generic call argument in `body` names, once. A
+/// `WithWitness` body's own terms have no table: the generator takes them from the witness's
+/// table in a wasm local.
 fn collect_body(mut body: Body<'_>, terms: &mut Vec<TermIndex>) {
     while let Some(statement) = body.next() {
         match statement {
-            Statement::Assign(_, Rvalue::TablePointer(term)) => {
-                if !terms.contains(&term) {
-                    terms.push(term);
-                }
+            Statement::Assign(_, Rvalue::TablePointer(term)) => collect_term(term, terms),
+            Statement::Call(_, FunctionRef::Function(_, arguments), _) => {
+                collect_arguments(arguments, terms);
+            }
+            Statement::Assign(_, Rvalue::FunctionPointer(FunctionRef::Function(_, arguments))) => {
+                collect_arguments(arguments, terms);
             }
             Statement::WithStorage(_, _, inner) => collect_body(inner, terms),
+            Statement::WithWitness(_, _, _, _, inner) => collect_body(inner, terms),
             Statement::Block(inner) => collect_body(inner, terms),
             Statement::Loop(inner) => collect_body(inner, terms),
             Statement::Cond(_, on_true, on_false) => {
@@ -279,12 +309,28 @@ fn collect_body(mut body: Body<'_>, terms: &mut Vec<TermIndex>) {
     }
 }
 
+fn collect_term(term: TermIndex, terms: &mut Vec<TermIndex>) {
+    if !terms.contains(&term) {
+        terms.push(term);
+    }
+}
+
+fn collect_arguments(mut arguments: List<'_, GenericArg>, terms: &mut Vec<TermIndex>) {
+    while let Some(argument) = arguments.next() {
+        if let GenericArg::Known(term) = argument {
+            collect_term(term, terms);
+        }
+    }
+}
+
 /// A table's words, by the keys of the terms and the functions that they name.
 #[derive(Clone, Debug, PartialEq, Eq, Drop)]
 pub struct Table {
     pub key: Vec<u64>,
     pub size: u64,
     pub align: u64,
+    /// Where each of a witness's constants is, by its constant index.
+    pub constants: Vec<Option<ResolvedConstant>>,
     /// The key of each part, or `None` for a part that has no key.
     pub parts: Vec<Option<Vec<u64>>>,
     /// The key that `pointers::key_of` would give for each method, or `None` for a method that
@@ -344,12 +390,21 @@ pub fn complete(functions: &[&Function<'_>], items: &ItemMap) -> Option<Vec<Tabl
             key,
             size: 0,
             align: 0,
+            constants: Vec::new(),
             parts: Vec::new(),
             methods: Vec::new(),
         };
         match types.try_view(handle) {
             Some(View::Witness(id)) => {
                 if let Some(Declaration::Impl(declared)) = types.declaration(id) {
+                    let trait_id = declared.trait_id;
+                    let count = declared.constants.len() as u64;
+                    let kept = if count < MAX_CONSTANTS { count } else { MAX_CONSTANTS };
+                    for index in 0..kept as u32 {
+                        table.constants.push(resolve_constant(
+                            &types, handle, trait_id, index,
+                        ));
+                    }
                     for index in 0..declared.parts.len() as u32 {
                         let part = types.part(handle, index).ok();
                         table.parts.push(part.and_then(|it| key_of_handle(&types, it)));
@@ -381,12 +436,62 @@ pub fn complete(functions: &[&Function<'_>], items: &ItemMap) -> Option<Vec<Tabl
                 key,
                 size: 0,
                 align: 0,
+                constants: Vec::new(),
                 parts: Vec::new(),
                 methods: Vec::new(),
             });
         }
     }
     Some(tables)
+}
+
+/// Resolves the impl constant at `index` of `trait_id`, following forwarding witnesses.
+fn resolve_constant(
+    types: &Types<'_>,
+    witness: Concrete,
+    trait_id: ItemId,
+    index: u32,
+) -> Option<ResolvedConstant> {
+    let mut current = witness;
+    let mut trait_id = trait_id;
+    let mut index = index;
+    for _ in 0..64 {
+        let View::Witness(id) = types.try_view(current)? else {
+            return None;
+        };
+        let Some(Declaration::Impl(declared)) = types.declaration(id) else {
+            return None;
+        };
+        if declared.trait_id != trait_id {
+            return None;
+        }
+        let mut constants = declared.constants;
+        let mut constant = None;
+        let mut at: u32 = 0;
+        while let Some(next) = constants.next() {
+            if at == index {
+                constant = Some(next);
+                break;
+            }
+            at += 1;
+        }
+        match constant? {
+            ImplConstant::InStatic(id) => return Some(ResolvedConstant::Static(id)),
+            ImplConstant::ConstParameter(parameter) => {
+                let argument = types.argument(current, parameter).ok()?;
+                match types.try_view(argument)? {
+                    View::Const(value) => return Some(ResolvedConstant::Inline(value)),
+                    _ => return None,
+                }
+            }
+            ImplConstant::Forwarded(parameter, next_trait, next_index) => {
+                current = types.argument(current, parameter).ok()?;
+                trait_id = next_trait;
+                index = next_index;
+            }
+        }
+    }
+    None
 }
 
 /// The key that `pointers::key_of` gives for `id` at `arguments`.
@@ -416,7 +521,7 @@ pub fn place(tables: &[Table], start: u64) -> Option<Placed> {
     let mut addresses: Vec<(Vec<u64>, u64)> = Vec::new();
     for table in tables {
         let below = (table.methods.len() as u64).checked_mul(8)?;
-        let above = (table.parts.len() as u64).checked_mul(8)?.checked_add(HEAD_SIZE)?;
+        let above = (table.parts.len() as u64).checked_mul(8)?.checked_add(PARTS_AT)?;
         let at = address.checked_add(below)?;
         addresses.push((table.key.clone(), at));
         address = at.checked_add(above)?;
@@ -429,10 +534,16 @@ pub fn place(tables: &[Table], start: u64) -> Option<Placed> {
 }
 
 /// The bytes of `tables` from `placed.start`, as `place` placed them. `slots` gives the slot of
-/// each method by its key.
-pub fn write(tables: &[Table], placed: &Placed, slots: &[(Vec<u64>, u64)]) -> Vec<u8> {
+/// each method by its key, and `statics` the address of each static.
+pub fn write(
+    tables: &[Table],
+    placed: &Placed,
+    slots: &[(Vec<u64>, u64)],
+    statics: &[(ItemId, u64)],
+) -> Vec<u8> {
     let mut bytes: Vec<u8> = Vec::new();
     for table in tables {
+        let base = find(&placed.addresses, &table.key).unwrap_or(0);
         let mut index = table.methods.len();
         while index > 0 {
             index -= 1;
@@ -444,6 +555,27 @@ pub fn write(tables: &[Table], placed: &Placed, slots: &[(Vec<u64>, u64)]) -> Ve
         }
         bytes.extend_from_slice(&table.size.to_le_bytes());
         bytes.extend_from_slice(&table.align.to_le_bytes());
+        for index in 0..MAX_CONSTANTS {
+            let address = match table.constants.get(index as usize).and_then(|it| *it) {
+                Some(ResolvedConstant::Static(id)) => {
+                    statics.iter().find(|it| it.0 == id).map(|it| it.1).unwrap_or(0)
+                }
+                Some(ResolvedConstant::Inline(_)) => {
+                    base + CONSTANT_VALUES_AT + 16 * index
+                }
+                None => 0,
+            };
+            bytes.extend_from_slice(&address.to_le_bytes());
+        }
+        for index in 0..MAX_CONSTANTS {
+            match table.constants.get(index as usize).and_then(|it| *it) {
+                Some(ResolvedConstant::Inline(value)) => {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                    bytes.extend_from_slice(&[0; 8]);
+                }
+                _ => bytes.extend_from_slice(&[0; 16]),
+            }
+        }
         for part in &table.parts {
             let address = match part {
                 Some(key) => find(&placed.addresses, key).unwrap_or(0),

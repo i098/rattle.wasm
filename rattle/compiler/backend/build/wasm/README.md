@@ -7,13 +7,13 @@
 |---|---|---|
 | `Baseline` | Prune, as `Config::baseline` | The specializer, which inlines nothing, then prune again, then the wasm64 generator |
 | `Dev` | Prune, as `Config::baseline` | The specializer, then prune again, then the wasm64 generator |
-| `O3` | The passes and the MIR optimizer of `Config::o3(Scope::WholeProgram)` | The same as dev |
+| `O3` | The passes and the MIR optimizer of `Config::o3(Scope::WholeProgram)`, with optimizer inlining off | The same as baseline |
 
 ## Big ideas
 
-- **The MIR stages are the backend's own.** `backend::mir_of` runs the passes and the optimizer that a `Config` picks, and gives up as `backend::build` does. So a level means the same as for x86-64.
+- **The MIR stages are the backend's own.** `backend::mir_of` runs the passes and the optimizer that a `Config` picks, and gives up as `backend::build` does. A level means the same as for x86-64, except that `O3` inlines nothing, in the MIR optimizer or in the specializer: wasmtime refuses a function body over 7,654,321 bytes, and inlining the scalar float functions into the SIMD float checks of `simd/floats` and `simd/faithful` makes bodies larger than that.
 - **No stackifier is needed.** MIR control flow is already structured, as blocks, loops and exits, and the wasm64 generator maps those to wasm's `block`, `loop` and `br`.
-- **The specializer runs on the whole program at once.** The wasm64 generator has no code for a call with generic arguments. So each level writes a copy of each generic function for the types that it is called with, as an x86-64 dev build does.
+- **The specializer runs on the whole program at once.** The wasm64 generator has no code for a call with generic arguments. So each level writes a copy of each generic function for the types that it is called with, as an x86-64 dev build does. Before that, `src/wrappers.rt` moves a generic call out of a function with a `WithWitness` statement into a generated non-generic function, and rewrites a self-call that wraps the first parameter in a one-field tuple back to the same parameter, so the specializer can make the copy.
 - **A function pointer names a copy.** The specializer also buys a copy of each generic function that a function pointer or a `dyn` table names at known types. Nothing calls that copy by its id, so pruning keeps each copy that a kept function or one of its tables points to, and the wasm64 generator finds the copy by the function and its types.
 - **One object holds every function.** A failure names the function that the wasm64 generator refused, or the function without MIR that a call names.
 

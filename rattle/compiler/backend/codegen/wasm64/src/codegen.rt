@@ -21,11 +21,11 @@ use crate::runtime;
 use crate::tables;
 use crate::wasi;
 use base::ItemId;
-use layout::{Kind, Layouts, ShapeId};
+use layout::{ItemMap, Kind, Layouts, ShapeId};
 use mir::{
     AbortKind, Arm, BinaryOp, Body, BulkOp, Format, Function, FunctionRef, GenericArg, IntTy, Intrinsic,
-    Local, Mode, Operand, Place, Projection, Rounding, Rvalue, Statement, Term, Ty, UnaryOp, VectorOp,
-    WideOp,
+    Local, Mode, Operand, Place, Projection, Rounding, Rvalue, Statement, Term, TermBuf, Ty, UnaryOp,
+    VectorOp, WideOp,
 };
 
 mod vectors;
@@ -133,6 +133,17 @@ fn sign_extend_bits(masked: u64, width: u32) -> u64 {
 /// instance has its own globals, so each thread can have its own thread locals.
 pub(crate) const THREAD_LOCALS_GLOBAL: u32 = 1;
 
+/// A trait constant reader that a program can call through its generic arguments. The generator
+/// lowers such a call as a read of the witness's constant.
+#[derive(Clone, Copy, Debug)]
+pub struct ReaderSpec {
+    pub id: ItemId,
+    /// The index of the witness among the reader's generic parameters.
+    pub witness: u32,
+    /// The constant's index in its trait.
+    pub index: u32,
+}
+
 /// Where the statics, thread locals, tables and functions are, for the functions that point to
 /// them.
 #[derive(Clone, Copy)]
@@ -146,6 +157,12 @@ pub struct Places<'a> {
     /// The slot in the function table of each function that a function points to, by the key
     /// that `pointers::key_of` gives.
     pub pointers: &'a [(Vec<u64>, u64)],
+    /// Whether the program starts threads, so its memory is shared and a wait may block on it.
+    pub threads: bool,
+    /// Trait constant readers that generic code calls.
+    pub readers: &'a [ReaderSpec],
+    /// The item declarations, for laying out types that a witness scope opens.
+    pub items: Option<&'a ItemMap>,
 }
 
 impl<'a> Places<'a> {
@@ -155,8 +172,23 @@ impl<'a> Places<'a> {
             thread_locals: &[],
             tables: &[],
             pointers: &[],
+            threads: false,
+            readers: &[],
+            items: None,
         }
     }
+}
+
+/// The generic argument at `index`, if the call gives one.
+fn generic_argument(mut arguments: mir::List<'_, GenericArg>, index: u32) -> Option<GenericArg> {
+    let mut at: u32 = 0;
+    while let Some(argument) = arguments.next() {
+        if at == index {
+            return Some(argument);
+        }
+        at += 1;
+    }
+    None
 }
 
 /// How a value of a local's type crosses a call, as `Passing::of` says for its type.
@@ -186,6 +218,10 @@ struct Codegen<'a> {
     out: Emit,
     frame_size: u64,
     frame_align: u64,
+    /// The end of the frame that the body has allocated so far.
+    frame_end: u64,
+    /// The high-water mark of `frame_end`, which gives the frame's size.
+    frame_high: u64,
     frame_local: u32,
     /// The stack pointer at entry, which a return restores.
     sp_local: u32,
@@ -206,6 +242,111 @@ struct Codegen<'a> {
     /// The lane that an operand that is a vector stands for, while a lane-wise operation computes
     /// that lane. Any other operand stands for itself in every lane.
     lane: Option<u64>,
+    /// The enclosing `WithWitness` scopes, outermost first.
+    term_scopes: Vec<TermScope>,
+    /// The layouts of the enclosing `WithWitness` scopes' opened terms, outermost first.
+    scope_layouts: Vec<Layouts<'a>>,
+}
+
+/// A term of a `WithWitness` scope, without borrowing its list.
+#[derive(Drop)]
+enum OwnedTerm {
+    Type(Ty),
+    FixedArray(Ty, u64),
+    FixedSimd(Ty, u32),
+    MaybeUninit(Ty),
+    Named(ItemId, Vec<u32>),
+    Const(u64),
+    Array(u32, u32),
+    Simd(u32, u32),
+    Impl(ItemId, Vec<u32>),
+    Part(u32, u32),
+    Apply(u32, Vec<u32>),
+}
+
+/// A `WithWitness` body's terms, which follow the function's terms and the witness it opens.
+#[derive(Drop)]
+struct TermScope {
+    /// The term index of the opened witness, which holds the table operand.
+    base: u32,
+    /// The wasm local that holds the witness's table address.
+    witness: u32,
+    /// The scope's own terms, at indices `base + 1` onwards.
+    terms: Vec<OwnedTerm>,
+}
+
+/// What a term opened by a `WithWitness` stands for.
+#[derive(Clone, Copy)]
+enum ScopeTerm {
+    /// The witness whose table is in the scope's wasm local.
+    Witness(u32),
+    /// A part of another term's witness table.
+    Part(u32, u32),
+    /// A term that the generator cannot make a table for yet.
+    Other,
+}
+
+fn copy_term_indices(mut list: mir::List<'_, mir::TermIndex>) -> Vec<u32> {
+    let mut out = Vec::new();
+    while let Some(index) = list.next() {
+        out.push(index);
+    }
+    out
+}
+
+fn own_term(term: Term<'_>) -> OwnedTerm {
+    match term {
+        Term::Type(ty) => OwnedTerm::Type(ty),
+        Term::FixedArray(ty, count) => OwnedTerm::FixedArray(ty, count),
+        Term::FixedSimd(ty, count) => OwnedTerm::FixedSimd(ty, count),
+        Term::MaybeUninit(ty) => OwnedTerm::MaybeUninit(ty),
+        Term::Named(id, arguments) => OwnedTerm::Named(id, copy_term_indices(arguments)),
+        Term::Const(value) => OwnedTerm::Const(value),
+        Term::Array(element, length) => OwnedTerm::Array(element, length),
+        Term::Simd(lane, count) => OwnedTerm::Simd(lane, count),
+        Term::Impl(id, arguments) => OwnedTerm::Impl(id, copy_term_indices(arguments)),
+        Term::Part(witness, index) => OwnedTerm::Part(witness, index),
+        Term::Apply(witness, arguments) => OwnedTerm::Apply(witness, copy_term_indices(arguments)),
+    }
+}
+
+/// Pushes a witness scope's term into a synthetic generic list, replacing a witness part with
+/// `placeholder`.
+fn push_scope_term(buf: &mut TermBuf, term: &OwnedTerm, placeholder: Ty) {
+    match term {
+        OwnedTerm::Type(ty) => {
+            buf.push(&Term::Type(*ty));
+        }
+        OwnedTerm::FixedArray(ty, count) => {
+            buf.push(&Term::FixedArray(*ty, *count));
+        }
+        OwnedTerm::FixedSimd(ty, count) => {
+            buf.push(&Term::FixedSimd(*ty, *count));
+        }
+        OwnedTerm::MaybeUninit(ty) => {
+            buf.push(&Term::MaybeUninit(*ty));
+        }
+        OwnedTerm::Named(id, args) => {
+            let list = mir::List::new(args.as_slice());
+            buf.push(&Term::Named(*id, list));
+        }
+        OwnedTerm::Const(value) => {
+            buf.push(&Term::Const(*value));
+        }
+        OwnedTerm::Array(element, length) => {
+            buf.push(&Term::Array(*element, *length));
+        }
+        OwnedTerm::Simd(lane, count) => {
+            buf.push(&Term::Simd(*lane, *count));
+        }
+        OwnedTerm::Impl(id, args) => {
+            let list = mir::List::new(args.as_slice());
+            buf.push(&Term::Impl(*id, list));
+        }
+        OwnedTerm::Part(_, _) | OwnedTerm::Apply(_, _) => {
+            buf.push(&Term::Type(placeholder));
+        }
+    }
 }
 
 impl<'a> Codegen<'a> {
@@ -266,6 +407,8 @@ impl<'a> Codegen<'a> {
 
         let frame_align = if max_align > 16 { max_align } else { 16 };
         let frame_size = align_up(buffer_offset + buffer_size, frame_align);
+        let frame_end = frame_size;
+        let frame_high = frame_size;
         let wasm_params = signature.wasm_param_count();
         let frame_local = wasm_params;
         let tmp_i64 = frame_local + 1;
@@ -290,6 +433,8 @@ impl<'a> Codegen<'a> {
             out: Emit::new(),
             frame_size,
             frame_align,
+            frame_end,
+            frame_high,
             frame_local,
             sp_local,
             storage_top: locals_end,
@@ -303,8 +448,9 @@ impl<'a> Codegen<'a> {
             indirect: Vec::new(),
             buffer_offset,
             lane: None,
+            term_scopes: Vec::new(),
+            scope_layouts: Vec::new(),
         };
-        cg.emit_prologue()?;
         Ok(cg)
     }
 
@@ -606,8 +752,89 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn active_layouts(&self) -> &Layouts<'_> {
+        match self.scope_layouts.last() {
+            Some(layouts) => layouts,
+            None => self.layouts,
+        }
+    }
+
+    fn layout_for_shape(&self, shape: ShapeId) -> &Layouts<'_> {
+        for i in (0..self.scope_layouts.len()).rev() {
+            if self.scope_layouts[i].has_shape(shape) {
+                return &self.scope_layouts[i];
+            }
+        }
+        self.layouts
+    }
+
+    fn shape_of_ty(&self, ty: Ty) -> Option<ShapeId> {
+        for i in (0..self.scope_layouts.len()).rev() {
+            if let Some(shape) = self.scope_layouts[i].shape(ty) {
+                return Some(shape);
+            }
+        }
+        self.layouts.shape(ty)
+    }
+
+    fn ty_info_active(&self, ty: Ty) -> Result<TyInfo, Refusal> {
+        abi::ty_info(ty, self.active_layouts())
+    }
+
+    fn shape_kind(&self, shape: ShapeId) -> Kind {
+        self.layout_for_shape(shape).kind(shape)
+    }
+
+    fn shape_layout(&self, shape: ShapeId) -> layout::Layout {
+        self.layout_for_shape(shape).layout(shape)
+    }
+
+    fn shape_offset(&self, shape: ShapeId, variant: u32, index: u64) -> Option<u64> {
+        self.layout_for_shape(shape).find_shape(shape)?.offset(variant, index)
+    }
+
+    fn shape_field(&self, shape: ShapeId, variant: u32, index: u64) -> Option<ShapeId> {
+        self.layout_for_shape(shape).field(shape, variant, index)
+    }
+
+    fn shape_field_shape(&self, shape: ShapeId, variant: u32, index: u64) -> Option<ShapeId> {
+        self.layout_for_shape(shape).field(shape, variant, index)
+    }
+
+    fn shape_variant_count(&self, shape: ShapeId) -> Option<u32> {
+        Some(self.layout_for_shape(shape).find_shape(shape)?.variant_count())
+    }
+
+    fn shape_field_count(&self, shape: ShapeId, variant: u32) -> Option<u64> {
+        self.layout_for_shape(shape).find_shape(shape)?.field_count(variant)
+    }
+
+    fn shape_element(&self, shape: ShapeId) -> Option<ShapeId> {
+        self.layout_for_shape(shape).element(shape)
+    }
+
+    fn shape_tag_at(&self, shape: ShapeId, variant: u32) -> Option<u64> {
+        self.layout_for_shape(shape).find_shape(shape)?.tag_of_variant(variant)
+    }
+
+    fn shape_tag(&self, shape: ShapeId) -> Option<(u64, u64)> {
+        let tag = self.layout_for_shape(shape).find_shape(shape)?.tag();
+        Some((tag.offset(), tag.size()))
+    }
+
+    fn shape_untagged(&self, shape: ShapeId) -> Option<u32> {
+        self.layout_for_shape(shape).find_shape(shape)?.untagged()
+    }
+
+    fn shape_is_simd_or_array(&self, shape: ShapeId) -> Option<u64> {
+        match self.shape_kind(shape) {
+            Kind::Array(count) | Kind::Simd(count) => Some(count),
+            _ => None,
+        }
+    }
+
     fn scalar_kind_of_ty(&self, ty: Ty) -> Result<Scalar, Refusal> {
-        let info = abi::ty_info(ty, self.layouts)?;
+        let info = self.ty_info_active(ty)?;
         match info.kind {
             ValueKind::Scalar(scalar) => Ok(scalar),
             _ => Err(Refusal::IllTyped),
@@ -615,13 +842,13 @@ impl<'a> Codegen<'a> {
     }
 
     fn ty_size_align(&self, ty: Ty) -> Result<(u64, u64), Refusal> {
-        let info = abi::ty_info(ty, self.layouts)?;
+        let info = self.ty_info_active(ty)?;
         let align = if info.align == 0 { 1 } else { info.align };
         Ok((info.size, align))
     }
 
     fn kind_of_shape(&self, shape: ShapeId) -> ValueKind {
-        match self.layouts.kind(shape) {
+        match self.shape_kind(shape) {
             Kind::Scalar(ty) => match abi::scalar_of(ty) {
                 Some(scalar) => ValueKind::Scalar(scalar),
                 None => ValueKind::Fixed,
@@ -631,7 +858,7 @@ impl<'a> Codegen<'a> {
     }
 
     fn shape_place_info(&self, shape: ShapeId, unaligned: bool) -> PlaceInfo {
-        let layout = self.layouts.layout(shape);
+        let layout = self.shape_layout(shape);
         PlaceInfo {
             kind: self.kind_of_shape(shape),
             size: layout.size(),
@@ -642,7 +869,7 @@ impl<'a> Codegen<'a> {
     }
 
     fn place_info_of_ty(&self, ty: Ty) -> Result<PlaceInfo, Refusal> {
-        let info = abi::ty_info(ty, self.layouts)?;
+        let info = self.ty_info_active(ty)?;
         let align = if info.align == 0 { 1 } else { info.align };
         Ok(PlaceInfo {
             kind: info.kind,
@@ -1848,6 +2075,117 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    /// How many terms the function's own generics have, parameters included.
+    fn outer_term_count(&self) -> u32 {
+        self.function.generics.parameter_count + self.function.generics.terms.len() as u32
+    }
+
+    /// How many terms are in scope, including any opened by enclosing `WithWitness` statements.
+    fn current_term_count(&self) -> u32 {
+        match self.term_scopes.last() {
+            Some(scope) => scope.base + 1 + scope.terms.len() as u32,
+            None => self.outer_term_count(),
+        }
+    }
+
+    /// The arguments of a witness term opened by an enclosing `WithWitness` scope.
+    fn scope_impl(&self, index: u32) -> Option<(ItemId, Vec<u32>)> {
+        for scope in self.term_scopes.iter().rev() {
+            let end = scope.base + 1 + scope.terms.len() as u32;
+            if index > scope.base && index < end {
+                match &scope.terms[(index - scope.base - 1) as usize] {
+                    OwnedTerm::Impl(id, args) => return Some((*id, args.clone())),
+                    _ => return None,
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether `id` is the built-in bundle witness with `arity` parts.
+    fn is_bundle(id: ItemId, arity: usize) -> bool {
+        let mut expected = ItemId::root("{bundle}");
+        for _ in 0..arity {
+            expected = expected.child("_");
+        }
+        id == expected
+    }
+
+    /// Pushes the address of a new bundle table whose parts are the tables of `args`.
+    /// The table lives in pages from the runtime, since it depends on the outer witness's
+    /// table and outlives this call.
+    fn emit_bundle_table(&mut self, args: &[u32]) -> Result<(), Refusal> {
+        let needed = tables::PARTS_AT + 8 * args.len() as u64;
+        let size = needed.checked_next_multiple_of(4096).ok_or(Refusal::TooLarge)?;
+        let address = self.extra(self.extra_i64);
+        self.i64_const(size);
+        self.call_routine(runtime::map_pages_id());
+        self.local_set(address);
+        let mut at: usize = 0;
+        while at < args.len() {
+            self.local_get(address);
+            self.i64_const(tables::PARTS_AT + 8 * at as u64);
+            // i64.add
+            self.op(0x7c);
+            let arg = args[at];
+            self.emit_term_table(arg)?;
+            self.store_scalar_op(Scalar::Unsigned(IntTy::U64), 8);
+            at += 1;
+        }
+        self.local_get(address);
+        Ok(())
+    }
+
+    /// What the term at `index` is when it comes from an enclosing `WithWitness` scope.
+    fn scope_term(&self, index: u32) -> Option<ScopeTerm> {
+        for scope in self.term_scopes.iter().rev() {
+            let end = scope.base + 1 + scope.terms.len() as u32;
+            if index >= scope.base && index < end {
+                if index == scope.base {
+                    return Some(ScopeTerm::Witness(scope.witness));
+                }
+                let term = &scope.terms[(index - scope.base - 1) as usize];
+                return Some(match term {
+                    OwnedTerm::Part(witness, part) => ScopeTerm::Part(*witness, *part),
+                    _ => ScopeTerm::Other,
+                });
+            }
+        }
+        None
+    }
+
+    /// Pushes the table address of a term, including one opened by a `WithWitness` scope.
+    fn emit_term_table(&mut self, index: u32) -> Result<(), Refusal> {
+        if index < self.outer_term_count() {
+            let Some(address) = self.table_address(index)? else {
+                return Err(Refusal::IllTyped);
+            };
+            self.i64_const(address);
+            return Ok(());
+        }
+        match self.scope_term(index) {
+            Some(ScopeTerm::Witness(local)) => {
+                self.local_get(local);
+                Ok(())
+            }
+            Some(ScopeTerm::Part(witness, part)) => {
+                self.emit_term_table(witness)?;
+                self.load_table_word(tables::PARTS_AT + 8 * part as u64);
+                Ok(())
+            }
+            Some(ScopeTerm::Other) => {
+                let Some((id, args)) = self.scope_impl(index) else {
+                    return Err(Refusal::lacks("a table for a term that a witness opened"));
+                };
+                if !Self::is_bundle(id, args.len()) {
+                    return Err(Refusal::lacks("a table for a term that a witness opened"));
+                }
+                self.emit_bundle_table(&args)
+            }
+            None => Err(Refusal::lacks("a table for a term that a witness opened")),
+        }
+    }
+
     /// The address of the term's table, or `None` if no `TablePointer` in the program names it.
     fn table_address(&self, index: u32) -> Result<Option<u64>, Refusal> {
         let key = self.term_key(index)?;
@@ -1860,6 +2198,9 @@ impl<'a> Codegen<'a> {
     fn emit_table_arg(&mut self, arg: GenericArg) -> Result<(), Refusal> {
         match arg {
             GenericArg::Known(index) => {
+                if index >= self.outer_term_count() {
+                    return self.emit_term_table(index);
+                }
                 let address = self.table_address(index)?.unwrap_or(0);
                 self.i64_const(address);
                 Ok(())
@@ -1867,7 +2208,7 @@ impl<'a> Codegen<'a> {
             GenericArg::FromTable(table) => self.emit_operand_scalar(table),
             GenericArg::TablePart(table, index) => {
                 self.emit_operand_scalar(table)?;
-                self.load_table_word(tables::HEAD_SIZE + 8 * index as u64);
+                self.load_table_word(tables::PARTS_AT + 8 * index as u64);
                 Ok(())
             }
         }
@@ -1884,7 +2225,7 @@ impl<'a> Codegen<'a> {
     /// Pushes the slot of a witness's method, which lies below the witness's table.
     fn emit_method_slot(&mut self, witness: GenericArg, index: u32) -> Result<(), Refusal> {
         if let GenericArg::Known(term) = witness {
-            if self.table_address(term)?.is_none() {
+            if term < self.outer_term_count() && self.table_address(term)?.is_none() {
                 return Err(Refusal::lacks("a method of a known witness that has no table"));
             }
         }
@@ -1913,6 +2254,917 @@ impl<'a> Codegen<'a> {
         None
     }
 
+    fn push_if_void(&mut self) {
+        self.op(0x04);
+        self.op(0x40);
+    }
+
+    fn push_else(&mut self) {
+        self.op(0x05);
+    }
+
+    fn push_end(&mut self) {
+        self.op(0x0b);
+    }
+
+    fn i64_binary(&mut self, a: u32, b: u32, opcode: u8, out: u32) {
+        self.local_get(a);
+        self.local_get(b);
+        self.op(opcode);
+        self.local_set(out);
+    }
+
+    fn i64_binary_const(&mut self, a: u32, constant: u64, opcode: u8, out: u32) {
+        self.local_get(a);
+        self.i64_const(constant);
+        self.op(opcode);
+        self.local_set(out);
+    }
+
+    fn i64_compare(&mut self, a: u32, b: u32, opcode: u8, out: u32) {
+        self.local_get(a);
+        self.local_get(b);
+        self.op(opcode);
+        self.op(0xad);
+        self.local_set(out);
+    }
+
+    fn i64_compare_const(&mut self, a: u32, constant: u64, opcode: u8, out: u32) {
+        self.local_get(a);
+        self.i64_const(constant);
+        self.op(opcode);
+        self.op(0xad);
+        self.local_set(out);
+    }
+
+    fn if_flag(&mut self, flag: u32) {
+        self.local_get(flag);
+        self.op(0xa7);
+        self.push_if_void();
+    }
+
+    fn push_float_from_bits(&mut self, bits: u32, single: bool) {
+        self.local_get(bits);
+        if single {
+            self.op(0xa7);
+            self.op(0xbe);
+        } else {
+            self.op(0xbf);
+        }
+    }
+
+    fn push_bits_from_float(&mut self, single: bool) {
+        if single {
+            self.op(0xbc);
+            self.op(0xad);
+        } else {
+            self.op(0xbd);
+        }
+    }
+
+    fn emit_special_float_flag(
+        &mut self,
+        bits: u32,
+        out: u32,
+        f: u32,
+        exp_mask: u64,
+        sign_mask: u64,
+    ) {
+        self.local_get(bits);
+        self.i64_const(f as u64);
+        self.op(0x88);
+        self.i64_const(exp_mask);
+        self.op(0x83);
+        self.i64_const(exp_mask);
+        self.op(0x51);
+        self.local_get(bits);
+        self.i64_const(!sign_mask);
+        self.op(0x83);
+        self.i64_const(0);
+        self.op(0x51);
+        self.op(0x72);
+        self.op(0xad);
+        self.local_set(out);
+    }
+
+    fn emit_unpack_float(
+        &mut self,
+        bits: u32,
+        mantissa: u32,
+        exponent: u32,
+        tmp: u32,
+        f: u32,
+        bias: i64,
+        exp_mask: u64,
+        frac_mask: u64,
+        min_sub_exp: i64,
+    ) {
+        self.local_get(bits);
+        self.i64_const(f as u64);
+        self.op(0x88);
+        self.i64_const(exp_mask);
+        self.op(0x83);
+        self.local_set(tmp);
+        self.local_get(bits);
+        self.i64_const(frac_mask);
+        self.op(0x83);
+        self.local_set(mantissa);
+        self.i64_const(min_sub_exp as u64);
+        self.local_set(exponent);
+        self.local_get(tmp);
+        self.i64_const(0);
+        self.op(0x52);
+        self.push_if_void();
+        self.local_get(mantissa);
+        self.i64_const(1u64 << f);
+        self.op(0x84);
+        self.local_set(mantissa);
+        self.local_get(tmp);
+        self.i64_const((bias + f as i64) as u64);
+        self.op(0x7d);
+        self.local_set(exponent);
+        self.push_end();
+    }
+
+    /// Fused multiply-add, rounded once. Special operands and a zero addend reduce to wasm's own
+    /// rounded multiply and add; every other finite case is summed as exact integers and rounded
+    /// once, since wasm has no fused multiply-add instruction.
+    fn emit_mul_add(
+        &mut self,
+        mode: Mode,
+        ty: Ty,
+        a_operand: Operand,
+        b_operand: Operand,
+        c_operand: Operand,
+    ) -> Result<(), Refusal> {
+        let scalar = self.scalar_kind_of_ty(ty)?;
+        let (single, f, ebits, bias) = match scalar {
+            Scalar::Float(Format::Binary32) => (true, 23u32, 8u32, 127i64),
+            Scalar::Float(Format::Binary64) => (false, 52u32, 11u32, 1023i64),
+            _ => return Err(Refusal::IllTyped),
+        };
+        if mode == Mode::Wrapping || mode == Mode::Saturating {
+            return Err(Refusal::IllTyped);
+        }
+        let p = f + 1;
+        let exp_mask = (1u64 << ebits) - 1;
+        let frac_mask = (1u64 << f) - 1;
+        let sign_shift = f + ebits;
+        let sign_mask = 1u64 << sign_shift;
+        let inf_bits = exp_mask << f;
+        let canon_nan = inf_bits | (1u64 << (f - 1));
+        let emin = 1 - bias;
+        let emax = bias;
+        let min_sub_exp = emin - f as i64;
+
+        let l: Vec<u32> = (0..60).map(|i| self.extra(i)).collect();
+        let (a, b, c, res) = (l[0], l[1], l[2], l[3]);
+        let (sign_p, sign_c) = (l[4], l[5]);
+        let (ma, mb) = (l[6], l[7]);
+        let (ea, eb) = (l[8], l[9]);
+        let (mc, ec) = (l[10], l[11]);
+        let (mp_lo, mp_hi) = (l[12], l[13]);
+        let (ep, lp, top_p) = (l[14], l[15], l[16]);
+        let (lc, top_c) = (l[17], l[18]);
+        let (t_top, anchor) = (l[19], l[20]);
+        let shift = l[21];
+        let (xp_lo, xp_hi, sp) = (l[22], l[23], l[24]);
+        let (xc_lo, xc_hi, sc) = (l[25], l[26], l[27]);
+        let (sign_res, mag_lo, mag_hi, sticky, has) = (l[28], l[29], l[30], l[31], l[32]);
+        let (t0, t1, t2, t3, t4, t5, t6, t7) = (l[33], l[34], l[35], l[36], l[37], l[38], l[39], l[40]);
+        let (t8, t9, t10, t11, t12, t13) = (l[41], l[42], l[43], l[44], l[45], l[46]);
+        let (fa, fb, fc) = (l[47], l[48], l[49]);
+        let (k_top, et, q, half, low, up) = (l[50], l[51], l[52], l[53], l[54], l[55]);
+        let (t14, t15, t16, t17) = (l[56], l[57], l[58], l[59]);
+
+        // Load the three operands as their bit patterns in i64.
+        self.emit_operand_scalar(a_operand)?;
+        self.push_bits_from_float(single);
+        self.local_set(a);
+        self.emit_operand_scalar(b_operand)?;
+        self.push_bits_from_float(single);
+        self.local_set(b);
+        self.emit_operand_scalar(c_operand)?;
+        self.push_bits_from_float(single);
+        self.local_set(c);
+
+        self.emit_special_float_flag(a, fa, f, exp_mask, sign_mask);
+        self.emit_special_float_flag(b, fb, f, exp_mask, sign_mask);
+        self.emit_special_float_flag(c, fc, f, exp_mask, sign_mask);
+        self.local_get(fa);
+        self.local_get(fb);
+        self.op(0x84);
+        self.local_get(fc);
+        self.op(0x84);
+        self.op(0xa7);
+        self.push_if_void();
+
+        // A zero or non-finite operand makes the product or sum exact in one rounding.
+        self.push_float_from_bits(a, single);
+        self.push_float_from_bits(b, single);
+        self.op(if single { 0x94 } else { 0xa2 });
+        self.push_float_from_bits(c, single);
+        self.op(if single { 0x92 } else { 0xa0 });
+        self.push_bits_from_float(single);
+        self.local_set(res);
+        self.push_else();
+
+        // Integer path: all three operands are finite and nonzero.
+        // Signs.
+        self.i64_binary(a, b, 0x85, t0);
+        self.i64_binary_const(t0, sign_shift as u64, 0x88, t0);
+        self.i64_binary_const(t0, 1, 0x83, sign_p);
+        self.i64_binary_const(c, sign_shift as u64, 0x88, t0);
+        self.i64_binary_const(t0, 1, 0x83, sign_c);
+
+        self.emit_unpack_float(a, ma, ea, t0, f, bias, exp_mask, frac_mask, min_sub_exp);
+        self.emit_unpack_float(b, mb, eb, t0, f, bias, exp_mask, frac_mask, min_sub_exp);
+        self.emit_unpack_float(c, mc, ec, t0, f, bias, exp_mask, frac_mask, min_sub_exp);
+
+        // Full 64x64 product of the two significands into (mp_lo, mp_hi).
+        self.i64_binary_const(ma, 0xffff_ffff, 0x83, t0);
+        self.i64_binary_const(ma, 32, 0x88, t1);
+        self.i64_binary_const(mb, 0xffff_ffff, 0x83, t2);
+        self.i64_binary_const(mb, 32, 0x88, t3);
+        self.i64_binary(t0, t2, 0x7e, t4);
+        self.i64_binary(t0, t3, 0x7e, t5);
+        self.i64_binary(t1, t2, 0x7e, t6);
+        self.i64_binary(t1, t3, 0x7e, t7);
+        // mid = (p00 >> 32) + (p01 & 0xffffffff) + (p10 & 0xffffffff)
+        self.i64_binary_const(t4, 32, 0x88, t8);
+        self.i64_binary_const(t5, 0xffff_ffff, 0x83, t9);
+        self.i64_binary_const(t6, 0xffff_ffff, 0x83, t10);
+        self.i64_binary(t8, t9, 0x7c, t8);
+        self.i64_binary(t8, t10, 0x7c, t8);
+        self.i64_binary_const(t4, 0xffff_ffff, 0x83, t9);
+        self.i64_binary_const(t8, 32, 0x86, t10);
+        self.i64_binary(t9, t10, 0x84, mp_lo);
+        self.i64_binary_const(t5, 32, 0x88, t9);
+        self.i64_binary_const(t6, 32, 0x88, t10);
+        self.i64_binary(t7, t9, 0x7c, t7);
+        self.i64_binary(t7, t10, 0x7c, t7);
+        self.i64_binary_const(t8, 32, 0x88, t9);
+        self.i64_binary(t7, t9, 0x7c, mp_hi);
+        self.i64_binary(ea, eb, 0x7c, ep);
+
+        // Bit lengths and top exponents of product and addend.
+        // lp = 128 - clz(mp_hi) if mp_hi != 0, else 64 - clz(mp_lo)
+        self.local_get(mp_hi);
+        self.i64_const(0);
+        self.op(0x52);
+        self.push_if_void();
+        self.i64_const(128);
+        self.local_get(mp_hi);
+        self.op(0x79);
+        self.op(0x7d);
+        self.local_set(lp);
+        self.push_else();
+        self.i64_const(64);
+        self.local_get(mp_lo);
+        self.op(0x79);
+        self.op(0x7d);
+        self.local_set(lp);
+        self.push_end();
+        self.local_get(ep);
+        self.local_get(lp);
+        self.op(0x7c);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.local_set(top_p);
+        self.i64_const(64);
+        self.local_get(mc);
+        self.op(0x79);
+        self.op(0x7d);
+        self.local_set(lc);
+        self.local_get(ec);
+        self.local_get(lc);
+        self.op(0x7c);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.local_set(top_c);
+        // T = max(top_p, top_c), signed.
+        self.local_get(top_c);
+        self.local_set(t_top);
+        self.local_get(top_p);
+        self.local_get(top_c);
+        self.op(0x55);
+        self.push_if_void();
+        self.local_get(top_p);
+        self.local_set(t_top);
+        self.push_end();
+        self.i64_binary_const(t_top, 126, 0x7d, anchor);
+
+        // Align the product to the 128-bit window [anchor, anchor + 127].
+        self.local_get(mp_lo);
+        self.local_set(xp_lo);
+        self.local_get(mp_hi);
+        self.local_set(xp_hi);
+        self.i64_const(0);
+        self.local_set(sp);
+        self.i64_binary(ep, anchor, 0x7d, shift);
+        self.local_get(shift);
+        self.i64_const(0);
+        self.op(0x59);
+        self.push_if_void();
+        // shift >= 0
+        self.local_get(shift);
+        self.i64_const(0);
+        self.op(0x51);
+        self.push_if_void();
+        self.local_get(mp_hi);
+        self.local_set(xp_hi);
+        self.push_else();
+        self.local_get(shift);
+        self.i64_const(64);
+        self.op(0x53);
+        self.push_if_void();
+        // 0 < shift < 64
+        self.local_get(mp_lo);
+        self.local_get(shift);
+        self.op(0x86);
+        self.local_set(xp_lo);
+        self.local_get(mp_hi);
+        self.local_get(shift);
+        self.op(0x86);
+        self.local_get(mp_lo);
+        self.i64_const(64);
+        self.local_get(shift);
+        self.op(0x7d);
+        self.op(0x88);
+        self.op(0x84);
+        self.local_set(xp_hi);
+        self.push_else();
+        // shift >= 64
+        self.i64_const(0);
+        self.local_set(xp_lo);
+        self.local_get(mp_lo);
+        self.local_get(shift);
+        self.i64_const(64);
+        self.op(0x7d);
+        self.op(0x86);
+        self.local_set(xp_hi);
+        self.push_end();
+        self.push_end();
+        self.push_else();
+        // shift < 0: r = -shift
+        self.i64_const(0);
+        self.local_get(shift);
+        self.op(0x7d);
+        self.local_set(t0);
+        self.local_get(t0);
+        self.i64_const(128);
+        self.op(0x59);
+        self.push_if_void();
+        self.i64_const(0);
+        self.local_set(xp_lo);
+        self.i64_const(0);
+        self.local_set(xp_hi);
+        self.i64_const(1);
+        self.local_set(sp);
+        self.push_else();
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x51);
+        self.push_if_void();
+        self.local_get(mp_hi);
+        self.local_set(xp_lo);
+        self.i64_const(0);
+        self.local_set(xp_hi);
+        self.i64_compare_const(mp_lo, 0, 0x52, sp);
+        self.push_else();
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x55);
+        self.push_if_void();
+        // 64 < r < 128: k = r - 64 in 1..63
+        self.i64_binary_const(t0, 64, 0x7d, t1);
+        self.local_get(mp_hi);
+        self.local_get(t1);
+        self.op(0x88);
+        self.local_set(xp_lo);
+        self.i64_const(0);
+        self.local_set(xp_hi);
+        self.local_get(mp_hi);
+        self.i64_const(64);
+        self.local_get(t1);
+        self.op(0x7d);
+        self.op(0x86);
+        self.local_get(mp_lo);
+        self.op(0x84);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.local_set(sp);
+        self.push_else();
+        // 1..63
+        self.local_get(mp_lo);
+        self.local_get(t0);
+        self.op(0x88);
+        self.local_get(mp_hi);
+        self.i64_const(64);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.op(0x86);
+        self.op(0x84);
+        self.local_set(xp_lo);
+        self.local_get(mp_hi);
+        self.local_get(t0);
+        self.op(0x88);
+        self.local_set(xp_hi);
+        self.local_get(mp_lo);
+        self.i64_const(64);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.op(0x86);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.local_set(sp);
+        self.push_end();
+        self.push_end();
+        self.push_end();
+        self.push_end();
+
+        // Align the addend.
+        self.i64_const(0);
+        self.local_set(xc_lo);
+        self.i64_const(0);
+        self.local_set(xc_hi);
+        self.i64_const(0);
+        self.local_set(sc);
+        self.i64_binary(ec, anchor, 0x7d, shift);
+        self.local_get(shift);
+        self.i64_const(0);
+        self.op(0x59);
+        self.push_if_void();
+        self.local_get(shift);
+        self.i64_const(0);
+        self.op(0x51);
+        self.push_if_void();
+        self.local_get(mc);
+        self.local_set(xc_lo);
+        self.push_else();
+        self.local_get(shift);
+        self.i64_const(64);
+        self.op(0x53);
+        self.push_if_void();
+        self.local_get(mc);
+        self.local_get(shift);
+        self.op(0x86);
+        self.local_set(xc_lo);
+        self.local_get(mc);
+        self.i64_const(64);
+        self.local_get(shift);
+        self.op(0x7d);
+        self.op(0x88);
+        self.local_set(xc_hi);
+        self.push_else();
+        // shift >= 64
+        self.i64_const(0);
+        self.local_set(xc_lo);
+        self.i64_const(0);
+        self.local_set(xc_hi);
+        self.local_get(shift);
+        self.i64_const(128);
+        self.op(0x53);
+        self.push_if_void();
+        self.local_get(mc);
+        self.local_get(shift);
+        self.i64_const(64);
+        self.op(0x7d);
+        self.op(0x86);
+        self.local_set(xc_hi);
+        self.push_else();
+        // The addend lies below the window, so only its nonzero residue survives.
+        self.i64_const(1);
+        self.local_set(sc);
+        self.push_end();
+        self.push_end();
+        self.push_end();
+        self.push_else();
+        self.i64_const(0);
+        self.local_get(shift);
+        self.op(0x7d);
+        self.local_set(t0);
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x59);
+        self.push_if_void();
+        self.i64_const(0);
+        self.local_set(xc_lo);
+        self.i64_const(0);
+        self.local_set(xc_hi);
+        self.i64_const(1);
+        self.local_set(sc);
+        self.push_else();
+        self.local_get(mc);
+        self.local_get(t0);
+        self.op(0x88);
+        self.local_set(xc_lo);
+        self.i64_const(0);
+        self.local_set(xc_hi);
+        self.local_get(mc);
+        self.i64_const(64);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.op(0x86);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.local_set(sc);
+        self.push_end();
+        self.push_end();
+
+        // Combine magnitudes.
+        self.i64_const(1);
+        self.local_set(has);
+        self.local_get(sign_p);
+        self.local_get(sign_c);
+        self.op(0x51);
+        self.push_if_void();
+        // Same sign: add.
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x7c);
+        self.local_set(t0);
+        self.local_get(t0);
+        self.local_set(mag_lo);
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x54);
+        self.op(0xad);
+        self.local_set(t1);
+        self.local_get(xp_hi);
+        self.local_get(xc_hi);
+        self.op(0x7c);
+        self.local_get(t1);
+        self.op(0x7c);
+        self.local_set(mag_hi);
+        self.local_get(sp);
+        self.local_get(sc);
+        self.op(0x84);
+        self.local_set(sticky);
+        self.local_get(sign_p);
+        self.local_set(sign_res);
+        self.push_else();
+        // Opposite signs: compare magnitudes.
+        self.local_get(xp_hi);
+        self.local_get(xc_hi);
+        self.op(0x51);
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x51);
+        self.op(0x71);
+        self.push_if_void();
+        // Exact cancellation gives +0.
+        self.i64_const(0);
+        self.local_set(res);
+        self.i64_const(0);
+        self.local_set(has);
+        self.push_else();
+        // greater_xp = xp_hi > xc_hi || (xp_hi == xc_hi && xp_lo > xc_lo)
+        self.local_get(xp_hi);
+        self.local_get(xc_hi);
+        self.op(0x56);
+        self.local_get(xp_hi);
+        self.local_get(xc_hi);
+        self.op(0x51);
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x56);
+        self.op(0x71);
+        self.op(0x72);
+        self.push_if_void();
+        // |product| > |c|
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x7d);
+        self.local_set(mag_lo);
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x54);
+        self.op(0xad);
+        self.local_set(t0);
+        self.local_get(xp_hi);
+        self.local_get(xc_hi);
+        self.op(0x7d);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.local_set(mag_hi);
+        self.local_get(sc);
+        self.local_set(sticky);
+        self.if_flag(sc);
+        self.local_get(mag_lo);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.local_set(t1);
+        self.local_get(mag_lo);
+        self.i64_const(0);
+        self.op(0x51);
+        self.op(0xad);
+        self.local_set(t2);
+        self.local_get(t1);
+        self.local_set(mag_lo);
+        self.local_get(mag_hi);
+        self.local_get(t2);
+        self.op(0x7d);
+        self.local_set(mag_hi);
+        self.push_end();
+        self.local_get(sign_p);
+        self.local_set(sign_res);
+        self.push_else();
+        // |c| > |product|
+        self.local_get(xc_lo);
+        self.local_get(xp_lo);
+        self.op(0x7d);
+        self.local_set(mag_lo);
+        self.local_get(xc_lo);
+        self.local_get(xp_lo);
+        self.op(0x54);
+        self.op(0xad);
+        self.local_set(t0);
+        self.local_get(xc_hi);
+        self.local_get(xp_hi);
+        self.op(0x7d);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.local_set(mag_hi);
+        self.local_get(sp);
+        self.local_set(sticky);
+        self.if_flag(sp);
+        self.local_get(mag_lo);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.local_set(t1);
+        self.local_get(mag_lo);
+        self.i64_const(0);
+        self.op(0x51);
+        self.op(0xad);
+        self.local_set(t2);
+        self.local_get(t1);
+        self.local_set(mag_lo);
+        self.local_get(mag_hi);
+        self.local_get(t2);
+        self.op(0x7d);
+        self.local_set(mag_hi);
+        self.push_end();
+        self.local_get(sign_c);
+        self.local_set(sign_res);
+        self.push_end();
+        self.push_end();
+        self.push_end();
+
+        // Round the exact sum in (mag_hi:mag_lo) * 2^anchor + sticky residue.
+        self.if_flag(has);
+        // top bit index k of the 128-bit magnitude.
+        self.local_get(mag_hi);
+        self.i64_const(0);
+        self.op(0x52);
+        self.push_if_void();
+        self.i64_const(63);
+        self.local_get(mag_hi);
+        self.op(0x79);
+        self.op(0x7d);
+        self.i64_const(64);
+        self.op(0x7c);
+        self.local_set(k_top);
+        self.push_else();
+        self.i64_const(63);
+        self.local_get(mag_lo);
+        self.op(0x79);
+        self.op(0x7d);
+        self.local_set(k_top);
+        self.push_end();
+        // Et = max(anchor + k, emin)
+        self.local_get(anchor);
+        self.local_get(k_top);
+        self.op(0x7c);
+        self.local_set(et);
+        self.local_get(et);
+        self.i64_const(emin as u64);
+        self.op(0x53);
+        self.push_if_void();
+        self.i64_const(emin as u64);
+        self.local_set(et);
+        self.push_end();
+        // shift = (p - 1) - (Et - anchor)
+        self.i64_const((p - 1) as u64);
+        self.local_get(et);
+        self.local_get(anchor);
+        self.op(0x7d);
+        self.op(0x7d);
+        self.local_set(shift);
+        self.local_get(shift);
+        self.i64_const(0);
+        self.op(0x59);
+        self.push_if_void();
+        // shift >= 0: exact left shift, no rounding needed.
+        self.local_get(mag_lo);
+        self.local_get(shift);
+        self.op(0x86);
+        self.local_set(q);
+        self.push_else();
+        // shift < 0: right shift r bits, tracking half bit and lower nonzero bits.
+        self.i64_const(0);
+        self.local_get(shift);
+        self.op(0x7d);
+        self.local_set(t0);
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x53);
+        self.push_if_void();
+        self.local_get(mag_lo);
+        self.local_get(t0);
+        self.op(0x88);
+        self.local_get(mag_hi);
+        self.i64_const(64);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.op(0x86);
+        self.op(0x84);
+        self.local_set(q);
+        self.push_else();
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x51);
+        self.push_if_void();
+        self.local_get(mag_hi);
+        self.local_set(q);
+        self.push_else();
+        self.local_get(mag_hi);
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x7d);
+        self.op(0x88);
+        self.local_set(q);
+        self.push_end();
+        self.push_end();
+        // half = bit (r-1) of magnitude
+        self.local_get(t0);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.local_set(t1);
+        self.local_get(t1);
+        self.i64_const(64);
+        self.op(0x53);
+        self.push_if_void();
+        self.local_get(mag_lo);
+        self.local_get(t1);
+        self.op(0x88);
+        self.i64_const(1);
+        self.op(0x83);
+        self.local_set(half);
+        self.push_else();
+        self.local_get(mag_hi);
+        self.local_get(t1);
+        self.i64_const(64);
+        self.op(0x7d);
+        self.op(0x88);
+        self.i64_const(1);
+        self.op(0x83);
+        self.local_set(half);
+        self.push_end();
+        // low = any bit below (r-1) nonzero
+        self.i64_const(0);
+        self.local_set(low);
+        self.local_get(t1);
+        self.i64_const(0);
+        self.op(0x55);
+        self.push_if_void();
+        self.local_get(t1);
+        self.i64_const(64);
+        self.op(0x53);
+        self.push_if_void();
+        self.local_get(mag_lo);
+        self.i64_const(1);
+        self.local_get(t1);
+        self.op(0x86);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.op(0x83);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.local_set(low);
+        self.push_else();
+        self.local_get(mag_hi);
+        self.i64_const(1);
+        self.local_get(t1);
+        self.i64_const(64);
+        self.op(0x7d);
+        self.op(0x86);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.op(0x83);
+        self.local_get(mag_lo);
+        self.op(0x84);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.local_set(low);
+        self.push_end();
+        self.push_end();
+        // up = half && (low || sticky || (q & 1))
+        self.local_get(half);
+        self.local_get(low);
+        self.local_get(sticky);
+        self.op(0x84);
+        self.local_get(q);
+        self.i64_const(1);
+        self.op(0x83);
+        self.op(0x84);
+        self.op(0x83);
+        self.op(0xa7);
+        self.push_if_void();
+        self.local_get(q);
+        self.i64_const(1);
+        self.op(0x7c);
+        self.local_set(q);
+        self.push_end();
+        self.push_end();
+
+        // Carry out of the rounded significand.
+        self.local_get(q);
+        self.i64_const(1u64 << p);
+        self.op(0x59);
+        self.push_if_void();
+        self.i64_binary_const(q, 1, 0x88, q);
+        self.local_get(et);
+        self.i64_const(1);
+        self.op(0x7c);
+        self.local_set(et);
+        self.push_end();
+
+        // Encode sign, exponent and fraction.
+        self.local_get(et);
+        self.i64_const(emax as u64);
+        self.op(0x55);
+        self.push_if_void();
+        self.local_get(sign_res);
+        self.i64_const(sign_shift as u64);
+        self.op(0x86);
+        self.i64_const(inf_bits);
+        self.op(0x84);
+        self.local_set(res);
+        self.push_else();
+        self.local_get(q);
+        self.i64_const(1u64 << (p - 1));
+        self.op(0x59);
+        self.push_if_void();
+        self.local_get(sign_res);
+        self.i64_const(sign_shift as u64);
+        self.op(0x86);
+        self.local_get(et);
+        self.i64_const(bias as u64);
+        self.op(0x7c);
+        self.i64_const(f as u64);
+        self.op(0x86);
+        self.op(0x84);
+        self.local_get(q);
+        self.i64_const(frac_mask);
+        self.op(0x83);
+        self.op(0x84);
+        self.local_set(res);
+        self.push_else();
+        self.local_get(sign_res);
+        self.i64_const(sign_shift as u64);
+        self.op(0x86);
+        self.local_get(q);
+        self.op(0x84);
+        self.local_set(res);
+        self.push_end();
+        self.push_end();
+
+        self.push_end(); // has
+        self.push_end(); // special/else
+
+        // A NaN result gets the canonical NaN bits (unless a strict plain float faults).
+        self.local_get(res);
+        self.i64_const(f as u64);
+        self.op(0x88);
+        self.i64_const(exp_mask);
+        self.op(0x83);
+        self.i64_const(exp_mask);
+        self.op(0x51);
+        self.local_get(res);
+        self.i64_const(frac_mask);
+        self.op(0x83);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0x71);
+        self.push_if_void();
+        if mode == Mode::Strict && ty == Ty::Float(if single { Format::Binary32 } else { Format::Binary64 }) {
+            self.trap_overflow();
+        } else {
+            self.i64_const(canon_nan);
+            self.local_set(res);
+        }
+        self.push_end();
+
+        self.push_float_from_bits(res, single);
+        Ok(())
+    }
+
     fn emit_scalar_rvalue(
         &mut self,
         rvalue: Rvalue<'_>,
@@ -1927,6 +3179,7 @@ impl<'a> Codegen<'a> {
             Rvalue::BitCast(from, to, value) => self.emit_bitcast(from, to, value),
             Rvalue::RoundingCast(mode, from, to, value) => self.emit_rounding_cast(mode, from, to, value),
             Rvalue::SaturatingCast(from, to, value) => self.emit_saturating_cast(from, to, value),
+            Rvalue::MulAdd(mode, ty, a, b, c) => self.emit_mul_add(mode, ty, a, b, c),
             // Any bits may stand for a NaN, so the bits that wasm gives are a valid choice.
             Rvalue::ChooseBits(_format, value) => self.emit_operand_scalar(value),
             Rvalue::Load(place) => {
@@ -1969,6 +3222,11 @@ impl<'a> Codegen<'a> {
                     self.load_table_word(0);
                     return Ok(());
                 };
+                if index >= self.outer_term_count() {
+                    self.emit_table_arg(arg)?;
+                    self.load_table_word(0);
+                    return Ok(());
+                }
                 let (size, _align) = self.ty_size_align(Ty::Term(index))?;
                 self.i64_const(size);
                 Ok(())
@@ -1979,6 +3237,11 @@ impl<'a> Codegen<'a> {
                     self.load_table_word(8);
                     return Ok(());
                 };
+                if index >= self.outer_term_count() {
+                    self.emit_table_arg(arg)?;
+                    self.load_table_word(8);
+                    return Ok(());
+                }
                 let (_size, align) = self.ty_size_align(Ty::Term(index))?;
                 self.i64_const(align);
                 Ok(())
@@ -2014,13 +3277,7 @@ impl<'a> Codegen<'a> {
                 }
                 Ok(())
             }
-            Rvalue::TablePointer(term) => {
-                let Some(address) = self.table_address(term)? else {
-                    return Err(Refusal::IllTyped);
-                };
-                self.i64_const(address);
-                Ok(())
-            }
+            Rvalue::TablePointer(term) => self.emit_term_table(term),
             Rvalue::FunctionPointer(FunctionRef::Function(id, arguments)) => {
                 let Some(key) = pointers::key_of(&self.function.generics, id, arguments) else {
                     return Err(Refusal::lacks("a pointer to a function at unknown arguments"));
@@ -2038,10 +3295,13 @@ impl<'a> Codegen<'a> {
                 self.emit_method_slot(witness, index)
             }
             Rvalue::IsSame(left, right) => {
+                let outer = self.outer_term_count();
                 if let (GenericArg::Known(a), GenericArg::Known(b)) = (left, right) {
-                    let same = a == b || self.term_key(a)? == self.term_key(b)?;
-                    self.i64_const(if same { 1 } else { 0 });
-                    return Ok(());
+                    if a < outer && b < outer {
+                        let same = a == b || self.term_key(a)? == self.term_key(b)?;
+                        self.i64_const(if same { 1 } else { 0 });
+                        return Ok(());
+                    }
                 }
                 self.emit_table_arg(left)?;
                 self.emit_table_arg(right)?;
@@ -2055,17 +3315,13 @@ impl<'a> Codegen<'a> {
                 let Some(shape) = src_info.shape else {
                     return Err(Refusal::IllTyped);
                 };
-                let layouts = self.layouts;
-                let Some(shape_object) = layouts.find_shape(shape) else {
+                let Some(offset) = self.shape_offset(shape, variant, index as u64) else {
                     return Err(Refusal::IllTyped);
                 };
-                let Some(offset) = shape_object.offset(variant, index as u64) else {
+                let Some(field_shape) = self.shape_field(shape, variant, index as u64) else {
                     return Err(Refusal::IllTyped);
                 };
-                let Some(field_shape) = layouts.field(shape, variant, index as u64) else {
-                    return Err(Refusal::IllTyped);
-                };
-                let field_layout = layouts.layout(field_shape);
+                let field_layout = self.shape_layout(field_shape);
                 let field_kind = self.kind_of_shape(field_shape);
                 let ValueKind::Scalar(field_scalar) = field_kind else {
                     return Err(Refusal::IllTyped);
@@ -2129,6 +3385,22 @@ impl<'a> Codegen<'a> {
                         }
                         self.emit_operand_scalar(size)?;
                         self.call_routine(runtime::map_pages_id());
+                        Ok(())
+                    }
+                    Intrinsic::Spawn => {
+                        let mut iter = operands.clone();
+                        let (Some(entry), Some(argument), Some(stack_size)) =
+                            (iter.next(), iter.next(), iter.next())
+                        else {
+                            return Err(Refusal::IllTyped);
+                        };
+                        if iter.next().is_some() {
+                            return Err(Refusal::IllTyped);
+                        }
+                        self.emit_operand_scalar(entry)?;
+                        self.emit_operand_scalar(argument)?;
+                        self.emit_operand_scalar(stack_size)?;
+                        self.call_routine(runtime::spawn_id());
                         Ok(())
                     }
                     // The contract lets it give null for no reason, and the caller then maps anew.
@@ -2276,13 +3548,14 @@ impl<'a> Codegen<'a> {
                 self.op(0x1a);
                 Ok(())
             }
-            // This generator has no `Spawn`, so a program has one thread and nothing else can
-            // change the word or wake it. A wait with no timeout then returns at once, as a
-            // spurious wake-up, which the semantics allows; a timed wait sleeps out its time.
-            // `memory.atomic.wait32` would trap on the unshared memory of such a program.
+            // A program that starts no threads has no other thread to change the word or wake it,
+            // and its memory is unshared, where `memory.atomic.wait32` would trap. A wait with no
+            // timeout then returns at once, as a spurious wake-up the semantics allows; a timed
+            // wait sleeps out its time.
             Intrinsic::Wait => match operands.len() {
-                2 => Ok(()),
-                3 => self.emit_lone_timed_wait(operands),
+                2 if !self.places.threads => Ok(()),
+                3 if !self.places.threads => self.emit_lone_timed_wait(operands),
+                2 | 3 => self.emit_shared_wait(operands),
                 _ => Err(Refusal::IllTyped),
             },
             Intrinsic::Wake => {
@@ -2364,6 +3637,32 @@ impl<'a> Codegen<'a> {
             // proc_exit does not return; the value keeps the wasm stack well typed.
             self.i64_const(0);
         }
+        Ok(())
+    }
+
+    /// `wait(word, expected[, nanoseconds])` in a program with threads, as wasm's
+    /// `memory.atomic.wait32`. A missing timeout passes -1, which waits until a wake.
+    fn emit_shared_wait(&mut self, operands: mir::List<'_, Operand>) -> Result<(), Refusal> {
+        let mut iter = operands.clone();
+        let (Some(word), Some(expected)) = (iter.next(), iter.next()) else {
+            return Err(Refusal::IllTyped);
+        };
+        self.emit_operand_scalar(word)?;
+        self.emit_operand_scalar(expected)?;
+        self.op(0xa7);
+        match iter.next() {
+            Some(nanoseconds) => self.emit_operand_scalar(nanoseconds)?,
+            None => self.i64_const(0xffff_ffff_ffff_ffff),
+        }
+        if iter.next().is_some() {
+            return Err(Refusal::IllTyped);
+        }
+        // memory.atomic.wait32, with a 4-byte alignment.
+        self.op(0xfe);
+        self.out.u32(0x01);
+        self.out.u32(2);
+        self.out.u64(0);
+        self.op(0x1a);
         Ok(())
     }
 
@@ -2509,14 +3808,10 @@ impl<'a> Codegen<'a> {
                     let Some(shape) = info.shape else {
                         return Err(Refusal::IllTyped);
                     };
-                    let layouts = self.layouts;
-                    let Some(shape_object) = layouts.find_shape(shape) else {
+                    let Some(offset) = self.shape_offset(shape, variant, index as u64) else {
                         return Err(Refusal::IllTyped);
                     };
-                    let Some(offset) = shape_object.offset(variant, index as u64) else {
-                        return Err(Refusal::IllTyped);
-                    };
-                    let Some(field_shape) = layouts.field(shape, variant, index as u64) else {
+                    let Some(field_shape) = self.shape_field(shape, variant, index as u64) else {
                         return Err(Refusal::IllTyped);
                     };
                     let next_info = self.shape_place_info(field_shape, info.unaligned);
@@ -2530,18 +3825,14 @@ impl<'a> Codegen<'a> {
                     let Some(shape) = info.shape else {
                         return Err(Refusal::IllTyped);
                     };
-                    let layouts = self.layouts;
-                    let Some(shape_object) = layouts.find_shape(shape) else {
+                    let _count = match self.shape_is_simd_or_array(shape) {
+                        Some(count) => count,
+                        None => return Err(Refusal::IllTyped),
+                    };
+                    let Some(element_shape) = self.shape_element(shape) else {
                         return Err(Refusal::IllTyped);
                     };
-                    let count = match layouts.kind(shape) {
-                        Kind::Array(count) | Kind::Simd(count) => count,
-                        _ => return Err(Refusal::IllTyped),
-                    };
-                    let Some(element_shape) = layouts.element(shape) else {
-                        return Err(Refusal::IllTyped);
-                    };
-                    let stride = layouts.layout(element_shape).size();
+                    let stride = self.shape_layout(element_shape).size();
                     let next_info = self.shape_place_info(element_shape, info.unaligned);
                     self.emit_operand_scalar(index_operand)?;
                     self.i64_const(stride);
@@ -2616,17 +3907,13 @@ impl<'a> Codegen<'a> {
                 let Some(shape) = src_info.shape else {
                     return Err(Refusal::IllTyped);
                 };
-                let layouts = self.layouts;
-                let Some(shape_object) = layouts.find_shape(shape) else {
+                let Some(offset) = self.shape_offset(shape, variant, index as u64) else {
                     return Err(Refusal::IllTyped);
                 };
-                let Some(offset) = shape_object.offset(variant, index as u64) else {
+                let Some(field_shape) = self.shape_field(shape, variant, index as u64) else {
                     return Err(Refusal::IllTyped);
                 };
-                let Some(field_shape) = layouts.field(shape, variant, index as u64) else {
-                    return Err(Refusal::IllTyped);
-                };
-                let field_layout = layouts.layout(field_shape);
+                let field_layout = self.shape_layout(field_shape);
                 let field_kind = self.kind_of_shape(field_shape);
                 match field_kind {
                     ValueKind::Fixed => {}
@@ -2698,8 +3985,8 @@ impl<'a> Codegen<'a> {
         match ty {
             Ty::Int(IntTy::U128) => Some(false),
             Ty::Int(IntTy::I128) => Some(true),
-            Ty::Term(_) => match self.layouts.shape(ty) {
-                Some(shape) => match self.layouts.kind(shape) {
+            Ty::Term(_) => match self.shape_of_ty(ty) {
+                Some(shape) => match self.shape_kind(shape) {
                     Kind::Scalar(Ty::Int(IntTy::U128)) => Some(false),
                     Kind::Scalar(Ty::Int(IntTy::I128)) => Some(true),
                     _ => None,
@@ -2719,8 +4006,8 @@ impl<'a> Codegen<'a> {
         if bits != 0 {
             return false;
         }
-        match self.layouts.shape(ty) {
-            Some(shape) => self.layouts.kind(shape) == Kind::MaybeUninit,
+        match self.shape_of_ty(ty) {
+            Some(shape) => self.shape_kind(shape) == Kind::MaybeUninit,
             None => false,
         }
     }
@@ -2730,7 +4017,7 @@ impl<'a> Codegen<'a> {
             return false;
         };
         matches!(
-            self.layouts.kind(shape),
+            self.shape_kind(shape),
             Kind::Scalar(Ty::Int(IntTy::U128)) | Kind::Scalar(Ty::Int(IntTy::I128))
         )
     }
@@ -3031,8 +4318,8 @@ impl<'a> Codegen<'a> {
                 }
             }
             BinaryOp::Add(mode) | BinaryOp::Sub(mode) => {
-                if mode != Mode::Wrapping && mode != Mode::Strict {
-                    return Err(Refusal::lacks("saturating 128-bit arithmetic"));
+                if mode == Mode::AnyNan {
+                    return Err(Refusal::lacks_value(&op));
                 }
                 let add = matches!(op, BinaryOp::Add(_));
                 let opcode = if add { 0x7c } else { 0x7d };
@@ -3055,7 +4342,7 @@ impl<'a> Codegen<'a> {
                 self.op(0xad);
                 self.op(opcode);
                 self.local_set(rh);
-                if mode == Mode::Strict {
+                if mode == Mode::Strict || mode == Mode::Saturating {
                     if signed {
                         self.local_get(ah);
                         self.local_get(if add { rh } else { bh });
@@ -3071,7 +4358,37 @@ impl<'a> Codegen<'a> {
                     } else {
                         self.push_wide_less(false, al, ah, bl, bh);
                     }
-                    self.trap_if();
+                    if mode == Mode::Strict {
+                        self.trap_if();
+                    } else {
+                        let overflow = self.extra(20);
+                        self.op(0xad);
+                        self.local_set(overflow);
+                        self.local_get(overflow);
+                        self.i64_const(0);
+                        self.op(0x52);
+                        self.op(0x04);
+                        self.op(0x40);
+                        if signed {
+                            self.local_get(ah);
+                            self.i64_const(0);
+                            self.op(0x53);
+                            self.op(0x04);
+                            self.op(0x40);
+                            self.set_wide_constant(signed, true, rl, rh);
+                            self.op(0x05);
+                            self.set_wide_constant(signed, false, rl, rh);
+                            self.op(0x0b);
+                        } else if add {
+                            self.set_wide_constant(false, false, rl, rh);
+                        } else {
+                            self.i64_const(0);
+                            self.local_set(rl);
+                            self.i64_const(0);
+                            self.local_set(rh);
+                        }
+                        self.op(0x0b);
+                    }
                 }
             }
             BinaryOp::Mul(Mode::Wrapping) => {
@@ -3087,6 +4404,36 @@ impl<'a> Codegen<'a> {
                 }
             }
             BinaryOp::Mul(Mode::Strict) => self.emit_strict_wide_mul(signed, al, ah, bl, bh, rl, rh)?,
+            BinaryOp::Mul(Mode::Saturating) => {
+                let (sat_low, sat_high, overflow) =
+                    (self.extra(23), self.extra(24), self.extra(22));
+                self.emit_wide_mul_128(signed, al, ah, bl, bh, sat_low, sat_high, overflow)?;
+                self.local_get(overflow);
+                self.i64_const(0);
+                self.op(0x52);
+                self.op(0x04);
+                self.op(0x40);
+                if signed {
+                    self.local_get(ah);
+                    self.local_get(bh);
+                    self.op(0x85);
+                    self.i64_const(0);
+                    self.op(0x53);
+                    self.op(0x04);
+                    self.op(0x40);
+                    self.set_wide_constant(true, true, sat_low, sat_high);
+                    self.op(0x05);
+                    self.set_wide_constant(true, false, sat_low, sat_high);
+                    self.op(0x0b);
+                } else {
+                    self.set_wide_constant(false, false, sat_low, sat_high);
+                }
+                self.op(0x0b);
+                self.local_get(sat_low);
+                self.local_set(rl);
+                self.local_get(sat_high);
+                self.local_set(rh);
+            }
             BinaryOp::Div(mode) | BinaryOp::Rem(mode) => {
                 if mode == Mode::Saturating || mode == Mode::AnyNan {
                     return Err(Refusal::lacks_value(&op));
@@ -3471,13 +4818,7 @@ impl<'a> Codegen<'a> {
 
     /// The offset and scalar of field `index` of the struct `shape`.
     fn scalar_field(&self, shape: ShapeId, index: u64) -> Result<(u64, Scalar), Refusal> {
-        let layouts = self.layouts;
-        let Some(shape_object) = layouts.find_shape(shape) else {
-            return Err(Refusal::IllTyped);
-        };
-        let (Some(offset), Some(field)) =
-            (shape_object.offset(0, index), layouts.field(shape, 0, index))
-        else {
+        let (Some(offset), Some(field)) = (self.shape_offset(shape, 0, index), self.shape_field(shape, 0, index)) else {
             return Err(Refusal::IllTyped);
         };
         match self.kind_of_shape(field) {
@@ -3498,6 +4839,332 @@ impl<'a> Codegen<'a> {
         self.store_scalar_op(scalar, 1);
     }
 
+    /// Sets `(rl, rh)` to the 128-bit signed or unsigned minimum or maximum.
+    fn set_wide_constant(&mut self, signed: bool, minimum: bool, rl: u32, rh: u32) {
+        let high = if !signed {
+            0xffff_ffff_ffff_ffff
+        } else if minimum {
+            0x8000_0000_0000_0000
+        } else {
+            0x7fff_ffff_ffff_ffff
+        };
+        let low = if minimum || !signed {
+            if minimum { 0 } else { 0xffff_ffff_ffff_ffff }
+        } else {
+            0xffff_ffff_ffff_ffff
+        };
+        self.i64_const(low);
+        self.local_set(rl);
+        self.i64_const(high);
+        self.local_set(rh);
+    }
+
+    /// The signedness of a shape that is a 128-bit integer, or `None` for any other shape.
+    fn shape_wide_signed(&self, shape: ShapeId) -> Option<bool> {
+        match self.shape_kind(shape) {
+            Kind::Scalar(Ty::Int(IntTy::U128)) => Some(false),
+            Kind::Scalar(Ty::Int(IntTy::I128)) => Some(true),
+            _ => None,
+        }
+    }
+
+    /// The signedness of an operand that is a 128-bit integer, or `None` for any other operand.
+    fn wide_operand_signed(&self, operand: Operand) -> Result<Option<bool>, Refusal> {
+        match operand {
+            Operand::Copy(src) => {
+                let info = self.local_info(src)?;
+                if info.kind != ValueKind::Fixed || info.size != 16 {
+                    return Ok(None);
+                }
+                Ok(info.shape.and_then(|shape| self.shape_wide_signed(shape)))
+            }
+            Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => Ok(self.wide_signed(ty)),
+        }
+    }
+
+    /// Stores the two halves of a 128-bit value into the field at `offset` of `local`.
+    fn store_halves_field(&mut self, local: Local, offset: u64, low: u32, high: u32) {
+        for (from, extra) in [(low, 0u64), (high, 8u64)] {
+            self.local_address(local);
+            let at = offset + extra;
+            if at != 0 {
+                self.i64_const(at);
+                self.op(0x7c);
+            }
+            self.local_get(from);
+            self.op(0x37);
+            self.out.u32(3);
+            self.out.u64(0);
+        }
+    }
+
+    /// Multiplies two 128-bit integers into `(rl, rh)`, with `overflow` set to whether the full
+    /// product is out of range. Uses the first sixteen extra temporaries, so the caller's locals
+    /// must come after them.
+    fn emit_wide_mul_128(
+        &mut self,
+        signed: bool,
+        al: u32,
+        ah: u32,
+        bl: u32,
+        bh: u32,
+        rl: u32,
+        rh: u32,
+        overflow: u32,
+    ) -> Result<(), Refusal> {
+        let (cross_low, cross_high, new_high) = (self.extra(4), self.extra(5), self.extra(6));
+        let (a_low, a_high, b_low, b_high) =
+            (self.extra(7), self.extra(8), self.extra(9), self.extra(10));
+        let (neg, spare, sign_a, sign_b, fits) =
+            (self.extra(11), self.extra(12), self.extra(13), self.extra(14), self.extra(15));
+        if signed {
+            for (high, sign) in [(ah, sign_a), (bh, sign_b)] {
+                self.local_get(high);
+                self.i64_const(63);
+                self.op(0x87);
+                self.local_set(sign);
+            }
+            self.local_get(sign_a);
+            self.local_get(sign_b);
+            self.op(0x85);
+            self.local_set(neg);
+        }
+        for (from, into) in [(al, a_low), (ah, a_high), (bl, b_low), (bh, b_high)] {
+            self.local_get(from);
+            self.local_set(into);
+        }
+        if signed {
+            self.wide_negate_if(sign_a, a_low, a_high, spare);
+            self.wide_negate_if(sign_b, b_low, b_high, spare);
+        }
+        self.i64_const(0);
+        self.local_set(overflow);
+        self.emit_widening_mul(false, None, None, a_low, b_low, rl, rh)?;
+        // The cross products are shifted 64 bits: their low halves add to the high word, and a
+        // carry or any high half overflows past 128 bits.
+        for (x, y) in [(a_low, b_high), (a_high, b_low)] {
+            self.emit_widening_mul(false, None, None, x, y, cross_low, cross_high)?;
+            self.local_get(rh);
+            self.local_get(cross_low);
+            self.op(0x7c);
+            self.local_set(new_high);
+            self.local_get(overflow);
+            self.local_get(new_high);
+            self.local_get(rh);
+            self.op(0x54);
+            self.op(0xad);
+            self.local_get(cross_high);
+            self.i64_const(0);
+            self.op(0x52);
+            self.op(0xad);
+            self.op(0x84);
+            self.op(0x84);
+            self.local_set(overflow);
+            self.local_get(new_high);
+            self.local_set(rh);
+        }
+        // The product of the high halves starts at bit 128.
+        self.local_get(overflow);
+        self.local_get(a_high);
+        self.i64_const(0);
+        self.op(0x52);
+        self.local_get(b_high);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0x71);
+        self.op(0xad);
+        self.op(0x84);
+        self.local_set(overflow);
+        if signed {
+            // A negative product's magnitude fits up to 2^127, and a positive one only below it.
+            self.local_get(rh);
+            self.op(0x50);
+            self.local_get(rl);
+            self.i64_const(0x8000_0000_0000_0000);
+            self.op(0x83);
+            self.op(0x50);
+            self.local_get(neg);
+            self.i64_const(0);
+            self.op(0x52);
+            self.local_get(rl);
+            self.i64_const(0x8000_0000_0000_0000);
+            self.op(0x51);
+            self.op(0x71);
+            self.op(0x72);
+            self.op(0x71);
+            self.op(0xad);
+            self.local_set(fits);
+            self.local_get(overflow);
+            self.i64_const(0);
+            self.op(0x52);
+            self.op(0xad);
+            self.local_get(fits);
+            self.op(0x50);
+            self.op(0xad);
+            self.op(0x84);
+            self.local_set(overflow);
+            self.wide_negate_if(neg, rl, rh, spare);
+        }
+        Ok(())
+    }
+
+    /// Integer arithmetic with two results for 128-bit operands: the wrapped value and whether it
+    /// overflowed. `WideningMul` is not lowered at this width.
+    fn assign_wide_128(
+        &mut self,
+        local: Local,
+        dst_info: LocalInfo,
+        shape: ShapeId,
+        op: WideOp,
+        operands: mir::List<'_, Operand>,
+    ) -> Result<(), Refusal> {
+        let Some(first_shape) = self.shape_field(shape, 0, 0) else {
+            return Err(Refusal::IllTyped);
+        };
+        let Some(field_signed) = self.shape_wide_signed(first_shape) else {
+            return Err(Refusal::lacks("wide operation on 128-bit integers"));
+        };
+        let Some(first_offset) = self.shape_offset(shape, 0, 0) else {
+            return Err(Refusal::IllTyped);
+        };
+        let (second_offset, second) = self.scalar_field(shape, 1)?;
+        if second != Scalar::Bool {
+            return Err(Refusal::IllTyped);
+        }
+        let mut iter = operands.clone();
+        let (Some(left), Some(right)) = (iter.next(), iter.next()) else {
+            return Err(Refusal::IllTyped);
+        };
+        let third = iter.next();
+        let fourth = iter.next();
+        if iter.next().is_some() {
+            return Err(Refusal::IllTyped);
+        }
+        let Some(signed) = self.wide_operand_signed(left)? else {
+            return Err(Refusal::lacks("wide operation on 128-bit integers"));
+        };
+        if signed != field_signed || self.wide_operand_signed(right)? != Some(signed) {
+            return Err(Refusal::IllTyped);
+        }
+        match (op, third, fourth) {
+            (WideOp::OverflowingAdd | WideOp::OverflowingSub, _, None)
+            | (WideOp::OverflowingMul, None, None) => {}
+            _ => return Err(Refusal::lacks("wide operation on 128-bit integers")),
+        }
+        let (al, ah, bl, bh) = (self.tmp_i64, self.tmp_i64 + 1, self.tmp_i64 + 2, self.tmp_i64 + 3);
+        self.load_halves(left, al, ah)?;
+        let (rl, rh, overflow) = (self.extra(23), self.extra(24), self.extra(25));
+        if op == WideOp::OverflowingMul {
+            self.load_halves(right, bl, bh)?;
+            self.emit_wide_mul_128(signed, al, ah, bl, bh, rl, rh, overflow)?;
+        } else {
+            self.load_halves(right, bl, bh)?;
+            let carry = self.extra(26);
+            if let Some(operand) = third {
+                self.emit_operand_scalar(operand)?;
+                self.local_set(carry);
+            } else {
+                self.i64_const(0);
+                self.local_set(carry);
+            }
+            let before = self.extra(27);
+            let low_carry = self.extra(28);
+            let add = op == WideOp::OverflowingAdd;
+            let opcode = if add { 0x7c } else { 0x7d };
+            // Low half with its carry or borrow out in `low_carry`.
+            self.local_get(al);
+            self.local_get(bl);
+            self.op(opcode);
+            self.local_set(rl);
+            if add {
+                self.local_get(rl);
+                self.local_get(al);
+            } else {
+                self.local_get(al);
+                self.local_get(bl);
+            }
+            self.op(0x54);
+            self.op(0xad);
+            self.local_set(low_carry);
+            self.local_get(rl);
+            self.local_set(before);
+            self.local_get(before);
+            self.local_get(carry);
+            self.op(opcode);
+            self.local_set(rl);
+            if add {
+                self.local_get(rl);
+                self.local_get(before);
+            } else {
+                self.local_get(before);
+                self.local_get(carry);
+            }
+            self.op(0x54);
+            self.op(0xad);
+            self.local_get(low_carry);
+            self.op(0x84);
+            self.local_set(low_carry);
+            // High half with the low half's carry or borrow.
+            self.local_get(ah);
+            self.local_get(bh);
+            self.op(opcode);
+            self.local_set(rh);
+            if add {
+                self.local_get(rh);
+                self.local_get(ah);
+            } else {
+                self.local_get(ah);
+                self.local_get(bh);
+            }
+            self.op(0x54);
+            self.op(0xad);
+            self.local_set(overflow);
+            self.local_get(rh);
+            self.local_set(before);
+            self.local_get(before);
+            self.local_get(low_carry);
+            self.op(opcode);
+            self.local_set(rh);
+            if add {
+                self.local_get(rh);
+                self.local_get(before);
+            } else {
+                self.local_get(before);
+                self.local_get(low_carry);
+            }
+            self.op(0x54);
+            self.op(0xad);
+            self.local_get(overflow);
+            self.op(0x84);
+            if signed {
+                if add {
+                    self.local_get(ah);
+                    self.local_get(rh);
+                    self.op(0x85);
+                    self.local_get(bh);
+                    self.local_get(rh);
+                    self.op(0x85);
+                } else {
+                    self.local_get(ah);
+                    self.local_get(bh);
+                    self.op(0x85);
+                    self.local_get(ah);
+                    self.local_get(rh);
+                    self.op(0x85);
+                }
+                self.op(0x83);
+                self.i64_const(63);
+                self.op(0x87);
+                self.i64_const(1);
+                self.op(0x83);
+            }
+            self.local_set(overflow);
+        }
+        self.store_halves_field(local, first_offset, rl, rh);
+        self.store_field(local, second_offset, second, overflow);
+        Ok(())
+    }
+
     /// Integer arithmetic with two results, which go to the struct `local`: the wrapped value and
     /// whether it overflowed, or the low half and the high half of a product.
     fn assign_wide(
@@ -3510,6 +5177,13 @@ impl<'a> Codegen<'a> {
         let Some(shape) = dst_info.shape else {
             return Err(Refusal::IllTyped);
         };
+        let first_is_wide = match self.shape_field(shape, 0, 0) {
+            Some(field) => self.shape_wide_signed(field).is_some(),
+            None => false,
+        };
+        if first_is_wide {
+            return self.assign_wide_128(local, dst_info, shape, op, operands);
+        }
         let (first_offset, first) = self.scalar_field(shape, 0)?;
         let (second_offset, second) = self.scalar_field(shape, 1)?;
         let mut iter = operands.clone();
@@ -3838,15 +5512,14 @@ impl<'a> Codegen<'a> {
         let Some(shape) = dst_info.shape else {
             return Err(Refusal::IllTyped);
         };
-        let layouts = self.layouts;
-        match layouts.kind(shape) {
+        match self.shape_kind(shape) {
             Kind::Array(_) | Kind::Simd(_) => {}
             _ => return Err(Refusal::IllTyped),
         }
-        let Some(element_shape) = layouts.element(shape) else {
+        let Some(element_shape) = self.shape_element(shape) else {
             return Err(Refusal::IllTyped);
         };
-        let element = layouts.layout(element_shape);
+        let element = self.shape_layout(element_shape);
         let stride = element.size();
         let total = dst_info.size;
         if stride == 0 || total == 0 {
@@ -3934,17 +5607,16 @@ impl<'a> Codegen<'a> {
         variant: u32,
         fields: mir::List<'_, Operand>,
     ) -> Result<(), Refusal> {
-        let layouts = self.layouts;
-        let Some(shape) = layouts.shape(ty) else {
+        let Some(shape) = self.shape_of_ty(ty) else {
             return Err(Refusal::lacks("type without a shape"));
         };
-        let Some(shape_object) = layouts.find_shape(shape) else {
+        let Some(variant_count) = self.shape_variant_count(shape) else {
             return Err(Refusal::IllTyped);
         };
-        if variant >= shape_object.variant_count() {
+        if variant >= variant_count {
             return Err(Refusal::IllTyped);
         }
-        let Some(field_count) = shape_object.field_count(variant) else {
+        let Some(field_count) = self.shape_field_count(shape, variant) else {
             return Err(Refusal::IllTyped);
         };
         let mut field_iter = fields.clone();
@@ -3953,13 +5625,13 @@ impl<'a> Codegen<'a> {
             let Some(operand) = field_iter.next() else {
                 return Err(Refusal::IllTyped);
             };
-            let Some(offset) = shape_object.offset(variant, index as u64) else {
+            let Some(offset) = self.shape_offset(shape, variant, index) else {
                 return Err(Refusal::IllTyped);
             };
-            let Some(field_shape) = layouts.field(shape, variant, index) else {
+            let Some(field_shape) = self.shape_field(shape, variant, index) else {
                 return Err(Refusal::IllTyped);
             };
-            let field_layout = layouts.layout(field_shape);
+            let field_layout = self.shape_layout(field_shape);
             let field_kind = self.kind_of_shape(field_shape);
             match field_kind {
                 ValueKind::Scalar(field_scalar) => {
@@ -4007,15 +5679,17 @@ impl<'a> Codegen<'a> {
             return Err(Refusal::IllTyped);
         }
         // The untagged variant's fields hold the tag's bytes, so only a tagged variant writes them.
-        if let Some(number) = shape_object.tag_of_variant(variant) {
-            let tag = shape_object.tag();
+        if let Some(number) = self.shape_tag_at(shape, variant) {
+            let Some((tag_offset, tag_size)) = self.shape_tag(shape) else {
+                return Err(Refusal::IllTyped);
+            };
             self.local_address(dest);
-            if tag.offset() != 0 {
-                self.i64_const(tag.offset());
+            if tag_offset != 0 {
+                self.i64_const(tag_offset);
                 self.op(0x7c);
             }
-            self.i64_const(mask_bits(number, (tag.size() * 8) as u32));
-            self.store_tag_op(tag.size())?;
+            self.i64_const(mask_bits(number, (tag_size * 8) as u32));
+            self.store_tag_op(tag_size)?;
         }
         Ok(())
     }
@@ -4039,26 +5713,24 @@ impl<'a> Codegen<'a> {
         let Some(shape) = shape else {
             return Err(Refusal::IllTyped);
         };
-        let layouts = self.layouts;
-        let Some(shape_object) = layouts.find_shape(shape) else {
+        let Some((tag_offset, tag_size)) = self.shape_tag(shape) else {
             return Err(Refusal::IllTyped);
         };
-        let tag = shape_object.tag();
-        let otherwise = shape_object.untagged().unwrap_or(0) as u64;
-        if tag.size() == 0 {
+        let otherwise = self.shape_untagged(shape).unwrap_or(0) as u64;
+        if tag_size == 0 {
             self.op(0x1a);
             self.i64_const(otherwise);
             return Ok(());
         }
-        let opcode = match tag.size() {
+        let opcode = match tag_size {
             1 => 0x31,
             2 => 0x33,
             4 => 0x35,
             8 => 0x29,
             _ => return Err(Refusal::IllTyped),
         };
-        if tag.offset() != 0 {
-            self.i64_const(tag.offset());
+        if tag_offset != 0 {
+            self.i64_const(tag_offset);
             self.op(0x7c);
         }
         self.op(opcode);
@@ -4069,14 +5741,17 @@ impl<'a> Codegen<'a> {
         self.local_set(number);
         self.i64_const(otherwise);
         self.local_set(found);
-        for variant in 0..shape_object.variant_count() {
-            let Some(tagged) = shape_object.tag_of_variant(variant) else {
+        let Some(variant_count) = self.shape_variant_count(shape) else {
+            return Err(Refusal::IllTyped);
+        };
+        for variant in 0..variant_count {
+            let Some(tagged) = self.shape_tag_at(shape, variant) else {
                 continue;
             };
             self.i64_const(variant as u64);
             self.local_get(found);
             self.local_get(number);
-            self.i64_const(mask_bits(tagged, (tag.size() * 8) as u32));
+            self.i64_const(mask_bits(tagged, (tag_size * 8) as u32));
             self.op(0x51);
             self.op(0x1b);
             self.local_set(found);
@@ -4353,6 +6028,9 @@ impl<'a> Codegen<'a> {
             Statement::Call(dest, function_ref, arguments) => {
                 self.emit_call(dest, function_ref, arguments)
             }
+            Statement::ReadConstant(dest, witness, _, index) => {
+                self.emit_read_constant(dest, witness, index)
+            }
             Statement::Bulk(local, op, operands) => self.emit_bulk(local, op, operands),
             Statement::Vector(local, op) => self.emit_vector(local, op),
             Statement::Cond(condition, on_true, on_false) => {
@@ -4413,6 +6091,9 @@ impl<'a> Codegen<'a> {
             }
             Statement::Return(value) => self.emit_return(value),
             Statement::WithStorage(local, ty, body) => self.emit_with_storage(local, ty, body),
+            Statement::WithWitness(table, trait_id, terms, variables, body) => {
+                self.emit_with_witness(table, trait_id, terms, variables, body)
+            }
             Statement::Switch(subject, arms, otherwise) => {
                 self.emit_switch(subject, arms, otherwise)
             }
@@ -4429,6 +6110,44 @@ impl<'a> Codegen<'a> {
             }
             other => Err(Refusal::lacks_value(&other)),
         }
+    }
+
+    /// Copies the value of a witness's constant into `dest`.
+    fn emit_read_constant(
+        &mut self,
+        dest: Local,
+        witness: GenericArg,
+        index: u32,
+    ) -> Result<(), Refusal> {
+        let info = self.local_info(dest)?;
+        if info.kind == ValueKind::Unit || info.size == 0 {
+            return Ok(());
+        }
+        if index as u64 >= tables::MAX_CONSTANTS {
+            return Err(Refusal::lacks("a trait constant past the table's slots"));
+        }
+        if let GenericArg::Known(term) = witness {
+            if term < self.outer_term_count() && self.table_address(term)?.is_none() {
+                return Err(Refusal::lacks("a table for a witness whose constant is read"));
+            }
+        }
+        let slot = tables::CONSTANT_SLOTS_AT + 8 * index as u64;
+        self.emit_table_arg(witness)?;
+        self.load_table_word(slot);
+        let tmp = self.tmp_i64;
+        self.local_set(tmp);
+        self.local_get(tmp);
+        self.i64_const(0);
+        self.op(0x51);
+        self.op(0x04);
+        self.op(0x40);
+        self.op(0x00);
+        self.op(0x0b);
+        self.local_address(dest);
+        self.local_get(tmp);
+        self.i64_const(info.size);
+        self.memory_copy();
+        Ok(())
     }
 
     /// Copies one local's bytes into another's, as every local has a frame slot.
@@ -4456,6 +6175,15 @@ impl<'a> Codegen<'a> {
         let target: ItemId = match function_ref {
             FunctionRef::Function(id, generic_args) => {
                 if generic_args.len() != 0 {
+                    if let Some(reader) = self.places.readers.iter().find(|it| it.id == id) {
+                        if arguments.len() != 0 {
+                            return Err(Refusal::IllTyped);
+                        }
+                        let Some(witness) = generic_argument(generic_args, reader.witness) else {
+                            return Err(Refusal::IllTyped);
+                        };
+                        return self.emit_read_constant(dest, witness, reader.index);
+                    }
                     return Err(Refusal::lacks("call with generic arguments"));
                 }
                 id
@@ -4564,7 +6292,7 @@ impl<'a> Codegen<'a> {
         match operand {
             Operand::Copy(local) => Ok(passing_of_local(self.local_info(local)?)),
             Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => {
-                Ok(Passing::of(abi::ty_info(ty, self.layouts)?))
+                Ok(Passing::of(self.ty_info_active(ty)?))
             }
         }
     }
@@ -4591,7 +6319,7 @@ impl<'a> Codegen<'a> {
                 // A 128-bit constant goes under the stack pointer, so the callee's frame starts
                 // below it. The callee copies it into its frame before anything else can write there.
                 Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => {
-                    let size = abi::ty_info(ty, self.layouts)?.size;
+                    let size = self.ty_info_active(ty)?.size;
                     self.op(0x23);
                     self.out.u32(0);
                     self.i64_const(16);
@@ -4709,6 +6437,124 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    /// Opens a witness for `body`: the witness's table address stays in a wasm local, and the
+    /// scope's terms follow the terms already in force.
+    fn emit_with_witness(
+        &mut self,
+        table: Operand,
+        _trait_id: ItemId,
+        terms: mir::List<'_, Term<'_>>,
+        variables: mir::List<'_, Ty>,
+        body: Body<'_>,
+    ) -> Result<(), Refusal> {
+        let base = self.current_term_count();
+        let witness = self.extra(self.extra_i64);
+        self.emit_operand_scalar(table)?;
+        self.local_set(witness);
+        let mut owned: Vec<OwnedTerm> = Vec::new();
+        let mut rest = terms;
+        while let Some(term) = rest.next() {
+            owned.push(own_term(term));
+        }
+        self.term_scopes.push(TermScope {
+            base,
+            witness,
+            terms: owned,
+        });
+        let local_base = self.locals.len();
+        let saved_end = self.frame_end;
+        let wide_layout = match self.scope_layouts_with(Ty::Int(IntTy::U128)) {
+            Ok(layouts) => layouts,
+            Err(refusal) => {
+                self.term_scopes.pop();
+                return Err(refusal);
+            }
+        };
+        let small_layout = match self.scope_layouts_with(Ty::Unit) {
+            Ok(layouts) => layouts,
+            Err(refusal) => {
+                self.term_scopes.pop();
+                return Err(refusal);
+            }
+        };
+        let mut vars = variables;
+        while let Some(ty) = vars.next() {
+            let wide = match abi::ty_info(ty, &wide_layout) {
+                Ok(info) => info,
+                Err(refusal) => {
+                    self.locals.truncate(local_base);
+                    self.frame_end = saved_end;
+                    self.term_scopes.pop();
+                    return Err(refusal);
+                }
+            };
+            let small = match abi::ty_info(ty, &small_layout) {
+                Ok(info) => info,
+                Err(_) => {
+                    self.locals.truncate(local_base);
+                    self.frame_end = saved_end;
+                    self.term_scopes.pop();
+                    return Err(Refusal::lacks("a variable whose layout depends on a witness"));
+                }
+            };
+            if wide.kind != small.kind || wide.size != small.size || wide.align != small.align {
+                self.locals.truncate(local_base);
+                self.frame_end = saved_end;
+                self.term_scopes.pop();
+                return Err(Refusal::lacks("a variable whose layout depends on a witness"));
+            }
+            let align = if wide.align == 0 { 1 } else { wide.align };
+            if align > self.frame_align {
+                self.frame_align = align;
+            }
+            let offset = align_up(self.frame_end, align);
+            self.locals.push(LocalInfo {
+                kind: wide.kind,
+                offset,
+                size: wide.size,
+                align,
+                shape: wide.shape,
+            });
+            self.frame_end = offset + wide.size;
+            if self.frame_end > self.frame_high {
+                self.frame_high = self.frame_end;
+            }
+        }
+        self.scope_layouts.push(wide_layout);
+        let result = self.emit_body(body);
+        self.scope_layouts.pop();
+        self.locals.truncate(local_base);
+        self.frame_end = saved_end;
+        self.term_scopes.pop();
+        result
+    }
+
+    fn scope_layouts_with(&self, placeholder: Ty) -> Result<Layouts<'a>, Refusal> {
+        let Some(items) = self.places.items else {
+            return Err(Refusal::lacks("a variable that a witness opens"));
+        };
+        let mut buf = TermBuf::new();
+        let mut outer = self.function.generics.terms.clone();
+        while let Some(term) = outer.next() {
+            buf.push(&term);
+        }
+        for scope in &self.term_scopes {
+            buf.push(&Term::Type(Ty::Unit));
+            for term in &scope.terms {
+                push_scope_term(&mut buf, term, placeholder);
+            }
+        }
+        let synthetic = mir::Generics {
+            parameter_count: self.function.generics.parameter_count,
+            terms: buf.as_list(),
+        };
+        let mut borrowed = items;
+        match Layouts::new(&synthetic, &mut borrowed) {
+            Ok(layouts) => Ok(layouts),
+            Err(_) => Err(Refusal::lacks("a variable whose layout a witness opens has no shape")),
+        }
+    }
+
     /// Points `local` at frame space for a `ty`, past the storage of each enclosing
     /// `WithStorage`, for the length of `body`. Siblings reuse the same space.
     fn emit_with_storage(&mut self, local: Local, ty: Ty, body: Body<'_>) -> Result<(), Refusal> {
@@ -4729,6 +6575,24 @@ impl<'a> Codegen<'a> {
         self.storage_top = offset + size;
         self.emit_body(body)?;
         self.storage_top = enclosing;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), Refusal> {
+        let body = self.out.bytes().to_vec();
+        self.out = Emit::new();
+        self.frame_size = align_up(self.frame_high, self.frame_align);
+        self.emit_prologue()?;
+        let shift = self.out.bytes().len() as u32;
+        for i in 0..self.calls.len() {
+            self.calls[i].offset += shift;
+        }
+        for i in 0..self.indirect.len() {
+            self.indirect[i].offset += shift;
+        }
+        self.out.raw(&body);
+        self.op(0x00);
+        self.op(0x0b);
         Ok(())
     }
 
@@ -4840,8 +6704,7 @@ pub fn compile_function_with_places<'a>(
     let mut codegen = Codegen::new(function, layouts, signatures, ids, places, signature)?;
     let body = &function.body;
     codegen.emit_body(body.clone())?;
-    codegen.op(0x00);
-    codegen.op(0x0b);
+    codegen.finish()?;
     let locals = codegen.declared_locals();
     let code = codegen.out.into_bytes();
     let calls = codegen.calls;

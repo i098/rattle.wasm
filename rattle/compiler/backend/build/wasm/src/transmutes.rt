@@ -1,0 +1,211 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Rewrites calls to the `std::object::unproved` pointer casts into plain copies.
+//!
+//! Those three functions per pointer kind only transmute their argument. The quick specializer
+//! leaves a function with a `WithWitness` statement as it is, so a generic call inside it, or
+//! beside it, stays a call with generic arguments, which the wasm64 generator refuses. A copy of
+//! the argument has the same bytes as the transmute gives.
+
+use base::ItemId;
+use mir::{
+    Arm, ArmBuf, Body, BodyBuf, Function, FunctionRef, List, Local, Operand, PackedFunction,
+    Rvalue, Statement, Term, Ty, Walk,
+};
+use std::mem::replace;
+
+/// The item ids of the functions whose calls become copies.
+pub(crate) fn cast_ids(units: &[codegen::Unit]) -> Vec<ItemId> {
+    let mut ids = Vec::new();
+    for unit in units {
+        for named in unit.functions() {
+            let name = named.name().as_str();
+            if name == "std::object::unproved::rc::into_box"
+                || name == "std::object::unproved::rc::from_box"
+                || name == "std::object::unproved::rc::from_opened"
+                || name == "std::object::unproved::sync::into_box"
+                || name == "std::object::unproved::sync::from_box"
+                || name == "std::object::unproved::sync::from_opened"
+            {
+                ids.push(named.id());
+            }
+        }
+    }
+    ids
+}
+
+/// A packed function with each call to one of `targets` replaced by a copy of its argument.
+pub(crate) fn rewrite(
+    item: &PackedFunction,
+    targets: &[ItemId],
+    wrapped: &[(ItemId, ItemId)],
+) -> PackedFunction {
+    if targets.is_empty() && wrapped.is_empty() {
+        return item.clone();
+    }
+    let function = item.get();
+    let mut walker = Rewriter {
+        targets,
+        wrapped,
+        used: vec![false; wrapped.len()],
+        walk: Walk::new(function.body),
+        out: BodyBuf::new(),
+    };
+    loop {
+        if let Some(statement) = walker.walk.next() {
+            walker.statement(statement);
+        } else if let Some(frame) = walker.walk.leave() {
+            walker.close(frame);
+        } else {
+            break;
+        }
+    }
+    let body = walker.out.as_body();
+    let changed = Function {
+        generics: function.generics,
+        parameters: function.parameters,
+        result: function.result,
+        variables: function.variables,
+        entry: function.entry,
+        body,
+    };
+    PackedFunction::new(&changed)
+}
+
+#[derive(Drop)]
+struct Rewriter<'t, 'a> {
+    targets: &'t [ItemId],
+    wrapped: &'t [(ItemId, ItemId)],
+    used: Vec<bool>,
+    walk: Walk<'a, Open<'a>>,
+    out: BodyBuf,
+}
+
+#[derive(Drop)]
+struct Open<'a> {
+    inner: Inner<'a>,
+    outer: BodyBuf,
+}
+
+#[derive(Drop)]
+enum Inner<'a> {
+    Storage(Local, Ty),
+    Witness(Operand, ItemId, List<'a, Term<'a>>, List<'a, Ty>),
+    Block,
+    Loop,
+    OnTrue(Operand, Body<'a>),
+    OnFalse(Operand, BodyBuf),
+    Arm(Switch<'a>, List<'a, u128>),
+    Otherwise(Operand, ArmBuf),
+}
+
+#[derive(Drop)]
+struct Switch<'a> {
+    test: Operand,
+    written: ArmBuf,
+    left: List<'a, Arm<'a>>,
+    otherwise: Body<'a>,
+}
+
+impl<'a> Switch<'a> {
+    fn next_arm(mut self) -> (Body<'a>, Inner<'a>) {
+        match self.left.next() {
+            Some(arm) => (arm.body, Inner::Arm(self, arm.keys)),
+            None => (self.otherwise, Inner::Otherwise(self.test, self.written)),
+        }
+    }
+}
+
+impl<'t, 'a> Rewriter<'t, 'a> {
+    fn statement(&mut self, statement: Statement<'a>) {
+        match statement {
+            Statement::Call(dest, FunctionRef::Function(id, args), operands) => {
+                if self.targets.contains(&id) {
+                    let mut iter = operands.clone();
+                    if let (Some(one), None) = (iter.next(), iter.next()) {
+                        self.out.push(&Statement::Assign(dest, Rvalue::Operand(one)));
+                        return;
+                    }
+                }
+                if args.len() != 0 {
+                    for index in 0..self.wrapped.len() {
+                        if !self.used[index]
+                            && self.wrapped[index].0 == id
+                        {
+                            self.used[index] = true;
+                            let wrapper = self.wrapped[index].1;
+                            self.out.push(&Statement::Call(
+                                dest,
+                                FunctionRef::Function(wrapper, List::empty()),
+                                operands,
+                            ));
+                            return;
+                        }
+                    }
+                }
+                self.out
+                    .push(&Statement::Call(dest, FunctionRef::Function(id, args), operands));
+            }
+            Statement::Call(dest, callee, operands) => {
+                self.out.push(&Statement::Call(dest, callee, operands));
+            }
+            Statement::WithStorage(pointer, ty, body) => {
+                self.enter(body, Inner::Storage(pointer, ty));
+            }
+            Statement::WithWitness(table, id, terms, variables, body) => {
+                self.enter(body, Inner::Witness(table, id, terms, variables));
+            }
+            Statement::Cond(test, on_true, on_false) => {
+                self.enter(on_true, Inner::OnTrue(test, on_false));
+            }
+            Statement::Switch(test, left, otherwise) => {
+                let switch = Switch {
+                    test,
+                    written: ArmBuf::new(),
+                    left,
+                    otherwise,
+                };
+                let (body, inner) = switch.next_arm();
+                self.enter(body, inner);
+            }
+            Statement::Block(body) => self.enter(body, Inner::Block),
+            Statement::Loop(body) => self.enter(body, Inner::Loop),
+            other => self.out.push(&other),
+        }
+    }
+
+    fn enter(&mut self, body: Body<'a>, inner: Inner<'a>) {
+        let outer = replace(&mut self.out, BodyBuf::new());
+        let frame = Open { inner, outer };
+        self.walk.enter(body, frame);
+    }
+
+    fn close(&mut self, frame: Open<'a>) {
+        let Open { inner, outer } = frame;
+        let mut written = replace(&mut self.out, outer);
+        match inner {
+            Inner::Storage(pointer, ty) => self.out.push_storage(pointer, ty, &mut written),
+            Inner::Witness(table, id, terms, variables) => {
+                self.out
+                    .push_witness(table, id, &terms, &variables, &mut written);
+            }
+            Inner::Block => self.out.push_block(&mut written),
+            Inner::Loop => self.out.push_loop(&mut written),
+            Inner::OnTrue(test, on_false) => {
+                self.enter(on_false, Inner::OnFalse(test, written));
+            }
+            Inner::OnFalse(test, mut on_true) => {
+                self.out.push_cond(test, &mut on_true, &mut written);
+            }
+            Inner::Arm(mut switch, keys) => {
+                switch.written.push_arm(keys, &mut written);
+                let (body, next) = switch.next_arm();
+                self.enter(body, next);
+            }
+            Inner::Otherwise(test, mut arms) => {
+                self.out.push_switch(test, &mut arms, &mut written);
+            }
+        }
+    }
+}

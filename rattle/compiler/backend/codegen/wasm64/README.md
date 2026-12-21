@@ -85,13 +85,25 @@ A table at address `A` holds these 8-byte words:
 | `A - 8 * (i + 1)` | The function table slot of the witness's method `i`, or 0 if the method has no code |
 | `A` | The type's size, or 0 for a witness or a constant |
 | `A + 8` | The type's alignment, or 0 |
-| `A + 16 + 8 * i` | The address of the table of the witness's part `i` |
+| `A + 16 + 8 * i` | The address slot of the witness's trait constant `i`, up to 64 |
+| `A + 528 + 16 * i` | The 16-byte value cell of the witness's trait constant `i`, up to 64 |
+| `A + 1552 + 8 * i` | The address of the table of the witness's part `i` |
 
 The methods lie below `A` because a call through a table knows the method's index in its trait,
 but not how many parts the witness has. A method of a generic impl is the copy that the
 specializer wrote for the witness's arguments. A call through a `dyn` loads the slot and does a
 `call_indirect`, as a call through a function pointer does. The tables follow the data of statics
-in the same data segment.
+in the same data segment. A trait constant resolves at link time to its address slot or inline
+value cell, and a `ReadConstant` of a generic impl reads it through the table.
+
+A `WithWitness` scope binds its witness in a wasm local and its terms in a `TermScope`. A term
+opened by that scope lowers when it is a part of the witness or a built-in bundle witness. A
+bundle witness's table is made at runtime from pages that `_map_pages` gives, because its parts
+depend on the outer witness's table and the table must outlive the call. Any other witness-opened
+term is refused. A local whose type names a witness-opened term gets its layout from the scope's
+types instead of the static layouts. The function prologue is deferred until the body is known,
+because witness-scope locals can grow the frame after code generation starts, and every recorded
+call site offset moves past the prologue.
 
 `src/pointers.rt` gives each function that a function pointer names one slot in the function
 table, from slot 1. A function pointer is its slot number as an `i64`, so a pointer is never 0, as
@@ -207,11 +219,12 @@ count take the 96 bytes under the frame. A futex wake is `memory.atomic.notify`.
 
 Vector operations that only MIR written by hand makes (`LaneIndices`, `GetLane`, `SetLane`,
 `ShuffleBy`, `Swizzle` within blocks, `ToBools`, masked loads and stores, gathers, scatters and the
-SHA-256 steps), vectors of 128-bit lanes, pointers to functions at unknown arguments, witnesses, calls with
-generic arguments, generic methods through a table,
-coroutine labels, casts between 128-bit integers and floats, saturating casts between integers,
-fused multiply-add (`MulAdd`) and widening carryless multiplication are refused with
-`Refusal::Unsupported`, which names the MIR construct, rather than miscompiled.
+SHA-256 steps), vectors of 128-bit lanes, pointers to functions at unknown arguments, calls with
+generic arguments, generic methods through a table, witness-opened terms other than parts and
+built-in bundles, coroutine labels, casts between 128-bit integers and floats, saturating casts
+between integers and widening carryless multiplication are refused with `Refusal::Unsupported`,
+which names the MIR construct, rather than miscompiled. The build's specializer removes generic
+calls before code generation, including calls inside functions with a `WithWitness` statement.
 
 ## Tests
 
