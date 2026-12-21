@@ -37,7 +37,8 @@ functions it defines and the functions it imports, each definition's locals and 
 every direct call site. A call site records the byte offset and length of the placeholder function
 index and the callee's `ItemId`. Objects end with a 64-bit FNV-1a checksum; `decode_object`
 refuses short, truncated, trailing, wrong-magic, wrong-checksum, malformed LEB128 and unknown
-value-type inputs with explicit `ObjectError` variants.
+value-type inputs with explicit `ObjectError` variants. `compile_named` is `compile_object`, but its
+refusal also names the function that it is about.
 
 `src/link.rt` joins objects into one memory64 module. It assigns imported host functions the first
 function indices and each definition the next, rejects duplicate definitions, undefined imports,
