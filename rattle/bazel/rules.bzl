@@ -558,8 +558,17 @@ def rattle_join(name, crate, image, stack_size = 0, table_space = 0, foreign_sta
     """Adds a crate's code to an image that links its `rattle_exports`. No verdict covers the result."""
     _hosted_binary(name = name, crate = crate, image = image, tags = tags, **(_sizes(stack_size, table_space, foreign_stack) | kwargs))
 
-def _harness(name, root, with_tests, proofs, attributes):
-    sources = [root, Label("//bazel/harness:protocol.rt")]
+def _harness(name, stem, with_tests, proofs, attributes):
+    # A crate claims only the targets its root names, and a harness may claim no target that its crate lacks. So
+    # only a wasm64 build reads the root that names wasm64-wasi, and a crate that claims x86-64 alone still has tests.
+    root = select({
+        Label("//bazel:wasm64_wasi"): Label("//bazel/harness:%s_wasm64.rt" % stem),
+        "//conditions:default": Label("//bazel/harness:%s.rt" % stem),
+    })
+    sources = select({
+        Label("//bazel:wasm64_wasi"): [Label("//bazel/harness:%s_wasm64.rt" % stem)],
+        "//conditions:default": [Label("//bazel/harness:%s.rt" % stem)],
+    }) + [Label("//bazel/harness:protocol.rt")]
     rattle_binary(name, [with_tests, Label("//library/std")], root = root, srcs = sources, specs = [], proofs = proofs, **attributes)
 
 def rattle_test(name, crate, **kwargs):
@@ -575,7 +584,7 @@ def rattle_test(name, crate, **kwargs):
 
     own = {key: kwargs.pop(key) for key in ["args", "flaky", "size", "timeout"] if key in kwargs}
     harness, io_harness = _identifier(name) + "_harness", _identifier(name) + "_io_harness"
-    _harness(harness, Label("//bazel/harness:plain.rt"), with_tests, [], kwargs)
-    _harness(io_harness, Label("//bazel/harness:with_io.rt"), with_tests, [Label("//bazel/harness:proofs/Lib.antt")], kwargs)
+    _harness(harness, "plain", with_tests, [], kwargs)
+    _harness(io_harness, "with_io", with_tests, [Label("//bazel/harness:proofs/Lib.antt")], kwargs)
     tags = {it: None for it in ["runs_program"] + kwargs.get("tags", [])}.keys()
     _crate_test(name = name, crate = with_tests, harness = harness, io_harness = io_harness, tags = tags, **own)
