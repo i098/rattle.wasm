@@ -18,8 +18,8 @@
 //! of the next one in its first 8 bytes and its end in the next 8. A word of the program's
 //! placement holds the address of the first range, or 0. A range that a program gives back joins
 //! the ranges next to it, so a larger mapping fits where smaller ones were. `_map_pages` takes the
-//! first range that is large enough from its start, zeroes it, and grows the memory only when no
-//! range fits. A program with threads locks the list with an atomic compare-exchange at the word
+//! first range that is large enough, from its start or, for a mapping of 2 MiB or more, from its
+//! first 2 MiB multiple, zeroes it, and grows the memory only when no range fits. A program with threads locks the list with an atomic compare-exchange at the word
 //! after its head; the runtime starts each thread through `wasi` `thread-spawn`, and a spawned
 //! thread runs `wasi_thread_start` with its thread locals in its own wasm instance's global.
 //!
@@ -56,6 +56,11 @@ const ENVIRON_SIZES_GET_ID: u64 = 2103;
 
 /// The unit of the free list, in bytes. A mapping starts at a multiple of it.
 const PAGE: u64 = 4096;
+
+/// A mapping of at least this size starts at a multiple of it, as Linux aligns anonymous mappings
+/// to its huge page size. The heap's segments are this large and this aligned, and without it the
+/// heap maps twice their size to find an aligned one in it.
+const HUGE: u64 = 2097152;
 
 /// The symbol of the WASI `_start` entry point.
 pub fn start_id() -> ItemId
@@ -286,7 +291,7 @@ fn build(
             id: map_pages_id(),
             params: vec![ValType::I64],
             results: vec![ValType::I64],
-            locals: vec![ValType::I64; 6],
+            locals: vec![ValType::I64; 8],
             code: map_pages_code(head, &mut map_calls, locked),
             calls: map_calls,
             indirect: Vec::new(),
@@ -593,6 +598,8 @@ const I64_EQ: u8 = 0x51;
 const I64_NE: u8 = 0x52;
 const I64_GT_U: u8 = 0x56;
 const I64_GE_U: u8 = 0x5a;
+const I64_LE_U: u8 = 0x58;
+const I32_AND: u8 = 0x71;
 const I64_ADD: u8 = 0x7c;
 const I64_SUB: u8 = 0x7d;
 const I64_MUL: u8 = 0x7e;
@@ -645,7 +652,7 @@ fn round_up(out: &mut Emit) {
 }
 
 /// `_map_pages(size)`. Locals: 0 `size`, 1 `need`, 2 `prev`, 3 `range`, 4 its end, 5 the memory's
-/// end, 6 the bytes that the memory grows by.
+/// end, 6 the bytes that the memory grows by, 7 the alignment of the mapping, 8 its start.
 fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8> {
     let mut out = Emit::new();
     // A size of 0 maps nothing, as on Linux, and neither does one whose rounding passes the
@@ -666,6 +673,15 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
     local(&mut out, LOCAL_GET, 0);
     round_up(&mut out);
     local(&mut out, LOCAL_SET, 1);
+    const64(&mut out, PAGE as i64);
+    local(&mut out, LOCAL_SET, 7);
+    local(&mut out, LOCAL_GET, 1);
+    const64(&mut out, HUGE as i64);
+    out.byte(I64_GE_U);
+    empty_block(&mut out, IF);
+    const64(&mut out, HUGE as i64);
+    local(&mut out, LOCAL_SET, 7);
+    out.byte(END);
     if locked {
         lock(&mut out, head);
     }
@@ -685,11 +701,27 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
     out.u32(1);
     local(&mut out, LOCAL_GET, 3);
     access(&mut out, I64_LOAD, END_AT);
-    local(&mut out, LOCAL_TEE, 4);
+    local(&mut out, LOCAL_SET, 4);
+    // The first aligned start in the range. Addresses stay far below the largest u64, so these
+    // sums do not wrap.
     local(&mut out, LOCAL_GET, 3);
+    local(&mut out, LOCAL_GET, 7);
+    out.byte(I64_ADD);
+    const64(&mut out, 1);
     out.byte(I64_SUB);
+    const64(&mut out, 0);
+    local(&mut out, LOCAL_GET, 7);
+    out.byte(I64_SUB);
+    out.byte(I64_AND);
+    local(&mut out, LOCAL_TEE, 8);
     local(&mut out, LOCAL_GET, 1);
-    out.byte(I64_GE_U);
+    out.byte(I64_ADD);
+    local(&mut out, LOCAL_GET, 4);
+    out.byte(I64_LE_U);
+    empty_block(&mut out, IF);
+    local(&mut out, LOCAL_GET, 8);
+    local(&mut out, LOCAL_GET, 3);
+    out.byte(I64_EQ);
     empty_block(&mut out, IF);
     local(&mut out, LOCAL_GET, 4);
     local(&mut out, LOCAL_GET, 3);
@@ -721,8 +753,38 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
     out.byte(I64_ADD);
     access(&mut out, I64_STORE, NEXT);
     out.byte(END);
-    // A mapping starts as zeros, and the list wrote to these bytes.
+    out.byte(ELSE);
+    // Its middle: the range keeps the bytes before the mapping, and the bytes after it, if any,
+    // become a range after it.
+    local(&mut out, LOCAL_GET, 8);
+    local(&mut out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
+    local(&mut out, LOCAL_GET, 4);
+    out.byte(I64_NE);
+    empty_block(&mut out, IF);
+    local(&mut out, LOCAL_GET, 8);
+    local(&mut out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
     local(&mut out, LOCAL_GET, 3);
+    access(&mut out, I64_LOAD, NEXT);
+    access(&mut out, I64_STORE, NEXT);
+    local(&mut out, LOCAL_GET, 8);
+    local(&mut out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
+    local(&mut out, LOCAL_GET, 4);
+    access(&mut out, I64_STORE, END_AT);
+    local(&mut out, LOCAL_GET, 3);
+    local(&mut out, LOCAL_GET, 8);
+    local(&mut out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
+    access(&mut out, I64_STORE, NEXT);
+    out.byte(END);
+    local(&mut out, LOCAL_GET, 3);
+    local(&mut out, LOCAL_GET, 8);
+    access(&mut out, I64_STORE, END_AT);
+    out.byte(END);
+    // A mapping starts as zeros, and the list wrote to these bytes.
+    local(&mut out, LOCAL_GET, 8);
     out.byte(I32_CONST);
     out.i64(0);
     local(&mut out, LOCAL_GET, 1);
@@ -732,7 +794,7 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
     if locked {
         unlock(&mut out, head);
     }
-    local(&mut out, LOCAL_GET, 3);
+    local(&mut out, LOCAL_GET, 8);
     out.byte(RETURN);
     out.byte(END);
     local(&mut out, LOCAL_GET, 3);
@@ -742,17 +804,35 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
     out.byte(END);
     out.byte(END);
 
-    // No range fits, and `prev` is the last range or the head. The memory grows by the bytes
-    // that the last range lacks if it ends where the memory does, else by `need`.
+    // No range fits, and `prev` is the last range or the head. An aligned mapping grows the
+    // memory by `need` past the first aligned address from its end, so that the next pass finds
+    // it whole; the last range may start before that address. Any other grows the memory by the
+    // bytes that the last range lacks if it ends where the memory does, else by `need`.
     memory_op(&mut out, MEMORY_SIZE);
     const64(&mut out, 16);
     out.byte(I64_SHL);
     local(&mut out, LOCAL_SET, 5);
+    local(&mut out, LOCAL_GET, 5);
+    local(&mut out, LOCAL_GET, 7);
+    out.byte(I64_ADD);
+    const64(&mut out, 1);
+    out.byte(I64_SUB);
+    const64(&mut out, 0);
+    local(&mut out, LOCAL_GET, 7);
+    out.byte(I64_SUB);
+    out.byte(I64_AND);
     local(&mut out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
+    local(&mut out, LOCAL_GET, 5);
+    out.byte(I64_SUB);
     local(&mut out, LOCAL_SET, 6);
     local(&mut out, LOCAL_GET, 2);
     const64(&mut out, head as i64);
     out.byte(I64_NE);
+    local(&mut out, LOCAL_GET, 7);
+    const64(&mut out, PAGE as i64);
+    out.byte(I64_EQ);
+    out.byte(I32_AND);
     empty_block(&mut out, IF);
     local(&mut out, LOCAL_GET, 2);
     access(&mut out, I64_LOAD, END_AT);
