@@ -25,7 +25,7 @@
 
 ## Tests
 
-Each test builds a program at baseline, dev and O3, and runs each module in wasmtime, which must exit with 42. A program that panics must trap, and its standard error must start with the panic's message. A program whose multiply overflows must trap, and print nothing.
+Each test builds a program at baseline, dev and O3, and runs each module in wasmtime, which must exit with 42. A program that panics must trap, and its standard error must start with the panic's message. A program whose 128-bit multiply overflows, or that divides by zero, must trap and print nothing.
 
 | Test | The program |
 |---|---|
@@ -39,6 +39,8 @@ Each test builds a program at baseline, dev and O3, and runs each module in wasm
 | `//tests/runner/wasm:wasm_dyns_test` | Calls methods through `dyn` tables, and drops and frees boxes through them |
 | `//tests/runner/wasm:wasm_vectors_test` | Works on vectors a lane at a time: arithmetic, masks, reductions and moved lanes |
 | `//tests/runner/wasm:wasm_report_test` | Panics, and prints its message to standard error |
-| `//tests/runner/wasm:wasm_scalars_test` | Multiplies 128-bit integers, passes 128-bit constants to a function, rounds floats to whole numbers and casts floats to integers |
+| `//tests/runner/wasm:wasm_scalars_test` | Multiplies and divides 128-bit integers, passes 128-bit constants to a function, rounds floats to whole numbers and casts floats to integers |
 | `//tests/runner/wasm:wasm_carry_test` | Traps when a 128-bit multiply overflows only through a carry |
 | `//tests/runner/wasm:wasm_signed_test` | Traps when a signed 128-bit multiply overflows only in its top bit |
+| `//tests/runner/wasm:wasm_divide_zero_test` | Traps when it divides a 128-bit integer by zero |
+| `//tests/runner/wasm:wasm_divide_min_test` | Traps when it divides the least `i128` by -1 |
