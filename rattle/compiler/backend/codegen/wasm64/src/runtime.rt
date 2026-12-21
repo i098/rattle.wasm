@@ -19,13 +19,22 @@
 //! placement holds the address of the first range, or 0. A range that a program gives back joins
 //! the ranges next to it, so a larger mapping fits where smaller ones were. `_map_pages` takes the
 //! first range that is large enough from its start, zeroes it, and grows the memory only when no
-//! range fits. Nothing locks the list, as a program has one thread until `Spawn` is lowered.
+//! range fits. A program with threads locks the list with an atomic compare-exchange at the word
+//! after its head; the runtime starts each thread through `wasi` `thread-spawn`, and a spawned
+//! thread runs `wasi_thread_start` with its thread locals in its own wasm instance's global.
+//!
+//! Each spawned thread gets a page-aligned region from `_map_pages`: a 64-byte job header, then its
+//! stack (the requested size, or `default_stack` when the size is 0), then its copy of the thread
+//! locals, aligned to their largest alignment from the region base. `wasi_thread_start` loads the
+//! entry and argument from the header, sets the stack pointer and thread-local global, calls the
+//! entry through the function table, and gives the region back to `_unmap_pages`.
 
 use crate::abi::ValType;
-use crate::codegen::CallSite;
+use crate::codegen::{CallSite, IndirectSite};
 use crate::encode::Emit;
 use crate::module::{Export, HostImport, Options, Segment};
 use crate::object::{FunctionObject, Import, Object};
+use crate::wasi;
 use base::ItemId;
 
 const START_ID: u64 = 2003;
@@ -34,6 +43,9 @@ const OVERFLOW_ID: u64 = 2005;
 const PROC_EXIT_ID: u64 = 2006;
 const MAP_PAGES_ID: u64 = 2007;
 const UNMAP_PAGES_ID: u64 = 2008;
+const THREAD_START_ID: u64 = 2009;
+const SPAWN_ID: u64 = 2010;
+const FREE_PAGES_ID: u64 = 2011;
 
 // Host calls that fill in the input bounds. These ids match the first four entries of the WASI
 // table in `wasi.rt`.
@@ -83,6 +95,35 @@ pub fn unmap_pages_id() -> ItemId
     ItemId::from_bits(UNMAP_PAGES_ID)
 }
 
+/// The symbol of `_spawn`, `[entry: i64, argument: i64, stack_size: i64] -> [i64]`, which starts a
+/// wasi-threads thread and gives 1, or 0 if it could not.
+pub fn spawn_id() -> ItemId
+{
+    ItemId::from_bits(SPAWN_ID)
+}
+
+/// The symbol of the exported `wasi_thread_start` entry, `[thread_id: i32, start_arg: i32] -> []`.
+fn thread_start_id() -> ItemId
+{
+    ItemId::from_bits(THREAD_START_ID)
+}
+
+/// The internal routine that puts pages back on the free list without locking it.
+fn free_pages_id() -> ItemId
+{
+    ItemId::from_bits(FREE_PAGES_ID)
+}
+
+/// The page layout and default stack of a program that can start threads. `locals_align` is the
+/// largest alignment of any thread local, and `has_locals` says whether the program has any.
+#[derive(Clone, Copy, Debug)]
+pub struct ThreadConfig {
+    pub locals_size: u64,
+    pub locals_align: u64,
+    pub has_locals: bool,
+    pub default_stack: u64,
+}
+
 /// The import of a runtime routine that compiled code calls, if `id` names one.
 pub fn routine_import(id: ItemId) -> Option<Import> {
     if id == map_pages_id() {
@@ -97,6 +138,12 @@ pub fn routine_import(id: ItemId) -> Option<Import> {
             params: vec![ValType::I64, ValType::I64],
             results: Vec::new(),
         })
+    } else if id == spawn_id() {
+        Some(Import {
+            id,
+            params: vec![ValType::I64, ValType::I64, ValType::I64],
+            results: vec![ValType::I64],
+        })
     } else {
         None
     }
@@ -108,7 +155,7 @@ pub fn routine_import(id: ItemId) -> Option<Import> {
 /// `_start`, `_panic` and `_overflow`, but not `_map_pages` or `_unmap_pages`, so a program that
 /// maps pages does not link with it. Link it with `link_with_host` and `host_imports`.
 pub fn object(main: ItemId) -> Object {
-    build(main, None, None, None)
+    build(main, None, None, None, None)
 }
 
 /// Like `object`, and `_start` copies `segment` to its address first. The object also defines
@@ -120,7 +167,20 @@ pub fn object_with_data(
     free_pages: u64,
     input_bounds: Option<u64>,
 ) -> Object {
-    build(main, segment, Some(free_pages), input_bounds)
+    build(main, segment, Some(free_pages), input_bounds, None)
+}
+
+/// Like `object_with_data`, and also defines `_spawn` and `wasi_thread_start` for a program that
+/// starts threads. The module must then import wasi-threads' shared memory and the free list is
+/// protected by an atomic lock at `free_pages + 8`.
+pub fn object_with_threads(
+    main: ItemId,
+    segment: Option<Segment<'_>>,
+    free_pages: u64,
+    input_bounds: Option<u64>,
+    threads: ThreadConfig,
+) -> Object {
+    build(main, segment, Some(free_pages), input_bounds, Some(threads))
 }
 
 fn build(
@@ -128,6 +188,7 @@ fn build(
     segment: Option<Segment<'_>>,
     free_pages: Option<u64>,
     input_bounds: Option<u64>,
+    threads: Option<ThreadConfig>,
 ) -> Object {
     let mut start_code = Emit::new();
     let mut start_calls: Vec<CallSite> = Vec::new();
@@ -182,6 +243,14 @@ fn build(
             });
         }
     }
+    let locked = threads.is_some();
+    if locked {
+        imports.push(Import {
+            id: wasi::thread_spawn_id(),
+            params: vec![ValType::I32],
+            results: vec![ValType::I32],
+        });
+    }
 
     let mut definitions: Vec<FunctionObject> = Vec::new();
     definitions.push(FunctionObject {
@@ -218,19 +287,64 @@ fn build(
             params: vec![ValType::I64],
             results: vec![ValType::I64],
             locals: vec![ValType::I64; 6],
-            code: map_pages_code(head, &mut map_calls),
+            code: map_pages_code(head, &mut map_calls, locked),
             calls: map_calls,
             indirect: Vec::new(),
         });
-        definitions.push(FunctionObject {
-            id: unmap_pages_id(),
-            params: vec![ValType::I64, ValType::I64],
-            results: Vec::new(),
-            locals: vec![ValType::I64; 4],
-            code: unmap_pages_code(head),
-            calls: Vec::new(),
-            indirect: Vec::new(),
-        });
+        if locked {
+            definitions.push(FunctionObject {
+                id: free_pages_id(),
+                params: vec![ValType::I64, ValType::I64],
+                results: Vec::new(),
+                locals: vec![ValType::I64; 4],
+                code: free_pages_code(head),
+                calls: Vec::new(),
+                indirect: Vec::new(),
+            });
+            let mut unmap_calls: Vec<CallSite> = Vec::new();
+            definitions.push(FunctionObject {
+                id: unmap_pages_id(),
+                params: vec![ValType::I64, ValType::I64],
+                results: Vec::new(),
+                locals: Vec::new(),
+                code: unmap_wrapper_code(head, &mut unmap_calls),
+                calls: unmap_calls,
+                indirect: Vec::new(),
+            });
+        } else {
+            definitions.push(FunctionObject {
+                id: unmap_pages_id(),
+                params: vec![ValType::I64, ValType::I64],
+                results: Vec::new(),
+                locals: vec![ValType::I64; 4],
+                code: free_pages_code(head),
+                calls: Vec::new(),
+                indirect: Vec::new(),
+            });
+        }
+        if let Some(config) = threads {
+            let mut spawn_calls: Vec<CallSite> = Vec::new();
+            definitions.push(FunctionObject {
+                id: spawn_id(),
+                params: vec![ValType::I64, ValType::I64, ValType::I64],
+                results: vec![ValType::I64],
+                locals: vec![ValType::I64; 5],
+                code: spawn_code(config, &mut spawn_calls),
+                calls: spawn_calls,
+                indirect: Vec::new(),
+            });
+            let mut start_calls: Vec<CallSite> = Vec::new();
+            let mut start_indirect: Vec<IndirectSite> = Vec::new();
+            definitions.push(FunctionObject {
+                id: thread_start_id(),
+                params: vec![ValType::I32, ValType::I32],
+                results: Vec::new(),
+                locals: vec![ValType::I64; 6],
+                code: thread_start_code(config, &mut start_calls, &mut start_indirect),
+                calls: start_calls,
+                indirect: start_indirect,
+            });
+        }
     }
 
     Object {
@@ -268,6 +382,14 @@ pub fn start_export<'a>() -> Export<'a> {
     Export {
         name: "_start",
         id: start_id(),
+    }
+}
+
+/// The export that wasi-threads calls in each new thread instance.
+pub fn thread_start_export<'a>() -> Export<'a> {
+    Export {
+        name: "wasi_thread_start",
+        id: thread_start_id(),
     }
 }
 
@@ -474,6 +596,8 @@ const I64_GE_U: u8 = 0x5a;
 const I64_ADD: u8 = 0x7c;
 const I64_SUB: u8 = 0x7d;
 const I64_MUL: u8 = 0x7e;
+const I64_LT_S: u8 = 0x53;
+const I64_EXTEND_I32_S: u8 = 0xac;
 const I64_AND: u8 = 0x83;
 const I64_SHL: u8 = 0x86;
 const I64_SHR_U: u8 = 0x88;
@@ -522,7 +646,7 @@ fn round_up(out: &mut Emit) {
 
 /// `_map_pages(size)`. Locals: 0 `size`, 1 `need`, 2 `prev`, 3 `range`, 4 its end, 5 the memory's
 /// end, 6 the bytes that the memory grows by.
-fn map_pages_code(head: u64, calls: &mut Vec<CallSite>) -> Vec<u8> {
+fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8> {
     let mut out = Emit::new();
     // A size of 0 maps nothing, as on Linux, and neither does one whose rounding passes the
     // largest u64.
@@ -542,6 +666,9 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>) -> Vec<u8> {
     local(&mut out, LOCAL_GET, 0);
     round_up(&mut out);
     local(&mut out, LOCAL_SET, 1);
+    if locked {
+        lock(&mut out, head);
+    }
 
     // Each pass looks for a range of `need` bytes, then grows the memory and gives the new
     // pages back, so that the next pass finds them.
@@ -602,6 +729,9 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>) -> Vec<u8> {
     out.byte(0xfc);
     out.u32(11);
     out.byte(0x00);
+    if locked {
+        unlock(&mut out, head);
+    }
     local(&mut out, LOCAL_GET, 3);
     out.byte(RETURN);
     out.byte(END);
@@ -652,6 +782,9 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>) -> Vec<u8> {
     const64(&mut out, -1);
     out.byte(I64_EQ);
     empty_block(&mut out, IF);
+    if locked {
+        unlock(&mut out, head);
+    }
     const64(&mut out, 0);
     out.byte(RETURN);
     out.byte(END);
@@ -661,12 +794,246 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>) -> Vec<u8> {
     out.byte(I64_SHL);
     local(&mut out, LOCAL_GET, 5);
     out.byte(I64_SUB);
-    call(&mut out, calls, unmap_pages_id());
+    if locked {
+        call(&mut out, calls, free_pages_id());
+    } else {
+        call(&mut out, calls, unmap_pages_id());
+    }
     out.byte(BR);
     out.u32(0);
     out.byte(END);
     // Every pass ends in a return or a branch back.
     out.byte(0x00);
+    out.byte(END);
+    out.into_bytes()
+}
+
+/// Takes the free-list lock at the word after `head`, retrying until its compare-exchange changes
+/// 0 to 1. Leaves the stack as it found it.
+fn lock(out: &mut Emit, head: u64) {
+    empty_block(out, LOOP);
+    const64(out, (head + 8) as i64);
+    out.byte(I32_CONST);
+    out.i64(0);
+    out.byte(I32_CONST);
+    out.i64(1);
+    // i32.atomic.rmw.cmpxchg, with a 4-byte alignment.
+    out.byte(0xfe);
+    out.u32(0x48);
+    out.u32(2);
+    out.u64(0);
+    // Old value 0 means the lock was free; loop while it was not.
+    out.byte(0x45);
+    out.byte(0x45);
+    out.byte(BR_IF);
+    out.u32(0);
+    out.byte(END);
+}
+
+/// Releases the free-list lock.
+fn unlock(out: &mut Emit, head: u64) {
+    const64(out, (head + 8) as i64);
+    out.byte(I32_CONST);
+    out.i64(0);
+    // i32.atomic.store, with a 4-byte alignment.
+    out.byte(0xfe);
+    out.u32(0x17);
+    out.u32(2);
+    out.u64(0);
+}
+
+fn atomic_i64_load(out: &mut Emit, offset: u64) {
+    out.byte(0xfe);
+    out.u32(0x11);
+    out.u32(3);
+    out.u64(offset);
+}
+
+fn atomic_i64_store(out: &mut Emit, offset: u64) {
+    out.byte(0xfe);
+    out.u32(0x18);
+    out.u32(3);
+    out.u64(offset);
+}
+
+/// The locking `_unmap_pages`: takes the lock, gives the pages back through `_free_pages`, and
+/// releases it.
+fn unmap_wrapper_code(head: u64, calls: &mut Vec<CallSite>) -> Vec<u8> {
+    let mut out = Emit::new();
+    lock(&mut out, head);
+    local(&mut out, LOCAL_GET, 0);
+    local(&mut out, LOCAL_GET, 1);
+    call(&mut out, calls, free_pages_id());
+    unlock(&mut out, head);
+    out.byte(END);
+    out.into_bytes()
+}
+
+/// `_spawn(entry, argument, stack_size)`. Locals: 0 `entry`, 1 `argument`, 2 `stack_size`, 3
+/// `stack_bytes`, 4 `region`, 5 `total`, 6 `thread_id`, 7 scratch.
+fn spawn_code(config: ThreadConfig, calls: &mut Vec<CallSite>) -> Vec<u8> {
+    let mut out = Emit::new();
+    let align = config.locals_align.max(1);
+    let overhead = 64u64
+        .saturating_add(config.locals_size)
+        .saturating_add(align - 1);
+    let most_stack = if overhead > u64::MAX - 15 {
+        0
+    } else {
+        u64::MAX - 15 - overhead
+    };
+    // A stack size of 0 means the default.
+    local(&mut out, LOCAL_GET, 2);
+    out.byte(I64_EQZ);
+    empty_block(&mut out, IF);
+    out.byte(I64_CONST);
+    out.i64_bits(config.default_stack);
+    local(&mut out, LOCAL_SET, 2);
+    out.byte(END);
+    // Refuse a size whose rounding and region bytes would wrap.
+    local(&mut out, LOCAL_GET, 2);
+    out.byte(I64_CONST);
+    out.i64_bits(most_stack);
+    out.byte(I64_GT_U);
+    empty_block(&mut out, IF);
+    const64(&mut out, 0);
+    out.byte(RETURN);
+    out.byte(END);
+    // stack_bytes = (stack_size + 15) & ~15.
+    local(&mut out, LOCAL_GET, 2);
+    const64(&mut out, 15);
+    out.byte(I64_ADD);
+    out.byte(I64_CONST);
+    out.i64_bits(!15u64);
+    out.byte(I64_AND);
+    local(&mut out, LOCAL_SET, 3);
+    local(&mut out, LOCAL_GET, 3);
+    out.byte(I64_CONST);
+    out.i64_bits(overhead);
+    out.byte(I64_ADD);
+    local(&mut out, LOCAL_SET, 5);
+    local(&mut out, LOCAL_GET, 5);
+    call(&mut out, calls, map_pages_id());
+    local(&mut out, LOCAL_SET, 4);
+    local(&mut out, LOCAL_GET, 4);
+    out.byte(I64_EQZ);
+    empty_block(&mut out, IF);
+    const64(&mut out, 0);
+    out.byte(RETURN);
+    out.byte(END);
+    // wasi-threads takes the start argument as i32.
+    local(&mut out, LOCAL_GET, 4);
+    out.byte(I64_CONST);
+    out.i64_bits(0xffff_ffff);
+    out.byte(I64_GT_U);
+    empty_block(&mut out, IF);
+    local(&mut out, LOCAL_GET, 4);
+    local(&mut out, LOCAL_GET, 5);
+    call(&mut out, calls, unmap_pages_id());
+    const64(&mut out, 0);
+    out.byte(RETURN);
+    out.byte(END);
+    // The job header: entry at 0, argument at 8, stack top at 16, locals pointer at 24, region
+    // base at 32, region size at 40.
+    local(&mut out, LOCAL_GET, 4);
+    local(&mut out, LOCAL_GET, 0);
+    atomic_i64_store(&mut out, 0);
+    local(&mut out, LOCAL_GET, 4);
+    local(&mut out, LOCAL_GET, 1);
+    atomic_i64_store(&mut out, 8);
+    local(&mut out, LOCAL_GET, 4);
+    local(&mut out, LOCAL_GET, 4);
+    const64(&mut out, 64);
+    out.byte(I64_ADD);
+    local(&mut out, LOCAL_GET, 3);
+    out.byte(I64_ADD);
+    atomic_i64_store(&mut out, 16);
+    local(&mut out, LOCAL_GET, 4);
+    if config.has_locals {
+        local(&mut out, LOCAL_GET, 4);
+        const64(&mut out, 64);
+        out.byte(I64_ADD);
+        local(&mut out, LOCAL_GET, 3);
+        out.byte(I64_ADD);
+        if align > 1 {
+            const64(&mut out, (align - 1) as i64);
+            out.byte(I64_ADD);
+            out.byte(I64_CONST);
+            out.i64_bits(!(align - 1));
+            out.byte(I64_AND);
+        }
+    } else {
+        const64(&mut out, 0);
+    }
+    atomic_i64_store(&mut out, 24);
+    local(&mut out, LOCAL_GET, 4);
+    local(&mut out, LOCAL_GET, 4);
+    atomic_i64_store(&mut out, 32);
+    local(&mut out, LOCAL_GET, 4);
+    local(&mut out, LOCAL_GET, 5);
+    atomic_i64_store(&mut out, 40);
+    // thread-spawn(region as i32): a positive thread id or a negative errno.
+    local(&mut out, LOCAL_GET, 4);
+    out.byte(0xa7);
+    call(&mut out, calls, wasi::thread_spawn_id());
+    out.byte(I64_EXTEND_I32_S);
+    local(&mut out, LOCAL_SET, 6);
+    local(&mut out, LOCAL_GET, 6);
+    const64(&mut out, 0);
+    out.byte(I64_LT_S);
+    empty_block(&mut out, IF);
+    local(&mut out, LOCAL_GET, 4);
+    local(&mut out, LOCAL_GET, 5);
+    call(&mut out, calls, unmap_pages_id());
+    const64(&mut out, 0);
+    out.byte(RETURN);
+    out.byte(END);
+    const64(&mut out, 1);
+    out.byte(END);
+    out.into_bytes()
+}
+
+/// `wasi_thread_start(thread_id, start_arg)`. Locals: 0 `thread_id`, 1 `start_arg`, 2 `base`, 3
+/// `entry`, 4 `argument`, 5 `stack_top`, 6 `locals`, 7 `size`.
+fn thread_start_code(
+    config: ThreadConfig,
+    calls: &mut Vec<CallSite>,
+    indirect: &mut Vec<IndirectSite>,
+) -> Vec<u8> {
+    let mut out = Emit::new();
+    local(&mut out, LOCAL_GET, 1);
+    out.byte(I64_EXTEND_I32_U);
+    local(&mut out, LOCAL_SET, 2);
+    for (offset, slot) in [(0u64, 3u32), (8, 4), (16, 5), (24, 6), (40, 7)] {
+        local(&mut out, LOCAL_GET, 2);
+        atomic_i64_load(&mut out, offset);
+        local(&mut out, LOCAL_SET, slot);
+    }
+    local(&mut out, LOCAL_GET, 5);
+    out.byte(0x24);
+    out.u32(0);
+    if config.has_locals {
+        local(&mut out, LOCAL_GET, 6);
+        out.byte(0x24);
+        out.u32(1);
+    }
+    local(&mut out, LOCAL_GET, 4);
+    local(&mut out, LOCAL_GET, 3);
+    out.byte(0xa7);
+    out.byte(0x11);
+    let offset = out.len() as u32;
+    out.u32(0);
+    let length = out.len() as u32 - offset;
+    out.u32(0);
+    indirect.push(IndirectSite {
+        offset,
+        length,
+        params: vec![ValType::I64],
+        results: Vec::new(),
+    });
+    local(&mut out, LOCAL_GET, 2);
+    local(&mut out, LOCAL_GET, 7);
+    call(&mut out, calls, unmap_pages_id());
     out.byte(END);
     out.into_bytes()
 }
@@ -677,7 +1044,7 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>) -> Vec<u8> {
 /// A program gives back pages from a multiple of the page size, and either a multiple of it or up
 /// to the end of a mapping. A mapping took a multiple of `PAGE`, so the range ends at `start` +
 /// `size` rounded up to `PAGE`.
-fn unmap_pages_code(head: u64) -> Vec<u8> {
+fn free_pages_code(head: u64) -> Vec<u8> {
     let mut out = Emit::new();
     local(&mut out, LOCAL_GET, 1);
     out.byte(I64_EQZ);

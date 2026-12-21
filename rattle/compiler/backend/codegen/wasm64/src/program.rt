@@ -11,7 +11,7 @@ use crate::abi::Signature;
 use crate::codegen::Places;
 use crate::data::{self, Datum};
 use crate::link::{self, LinkError};
-use crate::module::{Entry, Options, Placement, Segment, WASM_PAGE};
+use crate::module::{Entry, Export, Options, Placement, Segment, WASM_PAGE};
 use crate::object::{self, Refused};
 use crate::pointers;
 use crate::runtime;
@@ -19,10 +19,16 @@ use crate::tables;
 use crate::wasi;
 use base::ItemId;
 use layout::ItemMap;
-use mir::Function;
+use mir::{Body, Function, Intrinsic, Rvalue, Statement};
 
 /// The main thread's stack, in bytes. It is the default size of a thread's stack on Linux.
 pub const STACK_SIZE: u64 = 8 * 1024 * 1024;
+
+/// The most pages that a shared memory declares. A shared memory's maximum is fixed when the
+/// module is built, and wasmtime does not enforce `-W max-memory-size` on shared memories, so this
+/// bounds a program with threads. It holds the largest stack that the thread tests ask for with
+/// room for their other mappings.
+const THREADED_MAX_PAGES: u64 = 131072;
 
 /// The room that a thread local takes. A thread local starts as zeros.
 #[derive(Clone, Copy, Debug)]
@@ -96,15 +102,23 @@ pub fn compile_program(
     let Some(free_pages) = locals.end.checked_next_multiple_of(8) else {
         return Err(ProgramError::TooLarge);
     };
-    let Some(heap) = free_pages.checked_add(8) else {
+    // The 8-byte head of the free list, then its 8-byte lock word when threads are possible.
+    let Some(heap) = free_pages.checked_add(16) else {
         return Err(ProgramError::TooLarge);
     };
+    let mut threads = false;
+    for entry in entries {
+        if spawns(entry.function.body.clone()) {
+            threads = true;
+        }
+    }
 
     let places = Places {
         statics: &placed.addresses,
         thread_locals: &locals.offsets,
         tables: &table_places.addresses,
         pointers: &slots.keys,
+        threads,
     };
     let program = match object::compile_named(entries, declarations, places) {
         Ok(object) => object,
@@ -124,9 +138,28 @@ pub fn compile_program(
         .iter()
         .find(|it| it.0 == ItemId::input_bounds())
         .map(|it| it.1);
-    let objects = [program, runtime::object_with_data(main, segment, free_pages, input_bounds)];
+    let runtime_object = if threads {
+        runtime::object_with_threads(
+            main,
+            segment,
+            free_pages,
+            input_bounds,
+            runtime::ThreadConfig {
+                locals_size: locals.size,
+                locals_align: locals.largest,
+                has_locals: !thread_locals.is_empty(),
+                default_stack: STACK_SIZE,
+            },
+        )
+    } else {
+        runtime::object_with_data(main, segment, free_pages, input_bounds)
+    };
+    let objects = [program, runtime_object];
     let host = wasi::used_host_imports(&objects);
-    let exports = [runtime::start_export()];
+    let mut exports: Vec<Export<'_>> = vec![runtime::start_export()];
+    if threads {
+        exports.push(runtime::thread_start_export());
+    }
     let placement = Placement {
         segment,
         first_thread_local: if thread_locals.is_empty() {
@@ -138,13 +171,43 @@ pub fn compile_program(
     };
     let options = Options {
         min_pages: heap.div_ceil(WASM_PAGE),
+        max_pages: if threads { Some(THREADED_MAX_PAGES) } else { None },
         stack_top: STACK_SIZE,
+        import_shared_memory: threads,
         ..runtime::options()
     };
-    match link::link_with_data(&objects, &host, &exports, placement, &slots.functions, options) {
+    match link::link_with_data(&objects, &host, exports.as_slice(), placement, &slots.functions, options) {
         Ok(module) => Ok(module),
         Err(error) => Err(ProgramError::Link(error)),
     }
+}
+
+/// Whether `body` contains a `Spawn`, which makes the program use shared memory and wasi-threads.
+fn spawns(mut body: Body<'_>) -> bool {
+    for statement in body {
+        let nested = match statement {
+            Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::Spawn, _)) => return true,
+            Statement::WithStorage(_, _, inner) | Statement::Block(inner) | Statement::Loop(inner) => {
+                spawns(inner)
+            }
+            Statement::WithWitness(_, _, _, _, inner) => spawns(inner),
+            Statement::Cond(_, on_true, on_false) => spawns(on_true) || spawns(on_false),
+            Statement::Switch(_, arms, otherwise) => {
+                let mut found = spawns(otherwise);
+                for arm in arms {
+                    if spawns(arm.body.clone()) {
+                        found = true;
+                    }
+                }
+                found
+            }
+            _ => false,
+        };
+        if nested {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether the function that a method's key names is in the program, so that a slot can hold it.
@@ -174,6 +237,10 @@ struct ThreadLocals {
     offsets: Vec<(ItemId, u64)>,
     /// The address past the main thread's thread locals.
     end: u64,
+    /// The total size of one copy of the thread locals.
+    size: u64,
+    /// The largest alignment of any thread local.
+    largest: u64,
 }
 
 /// Places `rooms` from `start` up, so that each thread's copy keeps its alignment if the copy
@@ -195,5 +262,7 @@ fn place_thread_locals(rooms: &[Room], start: u64) -> Option<ThreadLocals> {
         first,
         offsets,
         end: first.checked_add(size)?,
+        size,
+        largest,
     })
 }

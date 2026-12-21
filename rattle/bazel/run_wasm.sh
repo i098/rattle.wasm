@@ -16,10 +16,10 @@ runfiles=${RUNFILES_DIR:-${TEST_SRCDIR:-$0.runfiles}}
 wasmtime=$runfiles/%wasmtime%
 module=$runfiles/%module%
 
-# Wasm frames share the native stack, so they get half of what `ulimit -s` allows.
-stack=()
-limit=$(ulimit -s)
-[[ $limit =~ ^[0-9]+$ ]] && stack=(-W max-wasm-stack=$((limit * 512)))
+# The wasm stack limit is one limit for every thread, and a spawned thread can ask for a stack
+# larger than the main thread's `ulimit -s`: deep_join asks for 128 MiB under `-s 1024`. 256 MiB
+# covers the largest thread stack that the wasm64 tests ask for.
+stack=(-W max-wasm-stack=268435456)
 
 # A test's limit on address space, in KiB, is the most that the linear memory may grow to, as one on
 # wasmtime would leave wasmtime itself without room. `memory.grow` past it gives -1, as `mmap` gives ENOMEM.

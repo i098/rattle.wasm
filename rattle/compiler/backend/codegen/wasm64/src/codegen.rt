@@ -146,6 +146,8 @@ pub struct Places<'a> {
     /// The slot in the function table of each function that a function points to, by the key
     /// that `pointers::key_of` gives.
     pub pointers: &'a [(Vec<u64>, u64)],
+    /// Whether the program starts threads, so its memory is shared and a wait may block on it.
+    pub threads: bool,
 }
 
 impl<'a> Places<'a> {
@@ -155,6 +157,7 @@ impl<'a> Places<'a> {
             thread_locals: &[],
             tables: &[],
             pointers: &[],
+            threads: false,
         }
     }
 }
@@ -3043,6 +3046,22 @@ impl<'a> Codegen<'a> {
                         self.call_routine(runtime::map_pages_id());
                         Ok(())
                     }
+                    Intrinsic::Spawn => {
+                        let mut iter = operands.clone();
+                        let (Some(entry), Some(argument), Some(stack_size)) =
+                            (iter.next(), iter.next(), iter.next())
+                        else {
+                            return Err(Refusal::IllTyped);
+                        };
+                        if iter.next().is_some() {
+                            return Err(Refusal::IllTyped);
+                        }
+                        self.emit_operand_scalar(entry)?;
+                        self.emit_operand_scalar(argument)?;
+                        self.emit_operand_scalar(stack_size)?;
+                        self.call_routine(runtime::spawn_id());
+                        Ok(())
+                    }
                     // The contract lets it give null for no reason, and the caller then maps anew.
                     Intrinsic::RemapPages => {
                         self.i64_const(0);
@@ -3188,13 +3207,14 @@ impl<'a> Codegen<'a> {
                 self.op(0x1a);
                 Ok(())
             }
-            // This generator has no `Spawn`, so a program has one thread and nothing else can
-            // change the word or wake it. A wait with no timeout then returns at once, as a
-            // spurious wake-up, which the semantics allows; a timed wait sleeps out its time.
-            // `memory.atomic.wait32` would trap on the unshared memory of such a program.
+            // A program that starts no threads has no other thread to change the word or wake it,
+            // and its memory is unshared, where `memory.atomic.wait32` would trap. A wait with no
+            // timeout then returns at once, as a spurious wake-up the semantics allows; a timed
+            // wait sleeps out its time.
             Intrinsic::Wait => match operands.len() {
-                2 => Ok(()),
-                3 => self.emit_lone_timed_wait(operands),
+                2 if !self.places.threads => Ok(()),
+                3 if !self.places.threads => self.emit_lone_timed_wait(operands),
+                2 | 3 => self.emit_shared_wait(operands),
                 _ => Err(Refusal::IllTyped),
             },
             Intrinsic::Wake => {
@@ -3276,6 +3296,32 @@ impl<'a> Codegen<'a> {
             // proc_exit does not return; the value keeps the wasm stack well typed.
             self.i64_const(0);
         }
+        Ok(())
+    }
+
+    /// `wait(word, expected[, nanoseconds])` in a program with threads, as wasm's
+    /// `memory.atomic.wait32`. A missing timeout passes -1, which waits until a wake.
+    fn emit_shared_wait(&mut self, operands: mir::List<'_, Operand>) -> Result<(), Refusal> {
+        let mut iter = operands.clone();
+        let (Some(word), Some(expected)) = (iter.next(), iter.next()) else {
+            return Err(Refusal::IllTyped);
+        };
+        self.emit_operand_scalar(word)?;
+        self.emit_operand_scalar(expected)?;
+        self.op(0xa7);
+        match iter.next() {
+            Some(nanoseconds) => self.emit_operand_scalar(nanoseconds)?,
+            None => self.i64_const(0xffff_ffff_ffff_ffff),
+        }
+        if iter.next().is_some() {
+            return Err(Refusal::IllTyped);
+        }
+        // memory.atomic.wait32, with a 4-byte alignment.
+        self.op(0xfe);
+        self.out.u32(0x01);
+        self.out.u32(2);
+        self.out.u64(0);
+        self.op(0x1a);
         Ok(())
     }
 
