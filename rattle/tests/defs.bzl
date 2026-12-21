@@ -11,10 +11,16 @@ load("//bazel:rules.bzl", "CrateInfo", "rattle_binary", "rattle_join")
 PANICKED = 132
 OVERFLOWED = 133
 
-def _script(ctx, text, files):
+# A wasm64 program runs under wasmtime, which neither the interpreter nor a signal reaches.
+_NATIVE_ONLY = select({
+    Label("//bazel:wasm64_wasi"): [Label("@platforms//:incompatible")],
+    "//conditions:default": [],
+})
+
+def _script(ctx, text, files, more = []):
     script = ctx.actions.declare_file(ctx.label.name + ".sh")
     ctx.actions.write(script, "#!/bin/sh\n" + text, is_executable = True)
-    return [DefaultInfo(executable = script, runfiles = ctx.runfiles(files))]
+    return [DefaultInfo(executable = script, runfiles = ctx.runfiles(files).merge_all(more))]
 
 _SIGNAL = """ &
 while [ ! -s $TEST_TMPDIR/output ] && kill -0 $!; do sleep 0.01; done
@@ -38,7 +44,7 @@ echo "exited with $status"
         signal = _SIGNAL.format(ctx.attr.signal) if ctx.attr.signal else "",
         status = ctx.attr.status,
     )
-    return _script(ctx, text, [program] + ctx.files.input + ctx.files.output)
+    return _script(ctx, text, [program] + ctx.files.input + ctx.files.output, [ctx.attr.program[DefaultInfo].default_runfiles])
 
 _run_test = rule(
     implementation = _run_test_impl,
@@ -149,10 +155,11 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
             variables = variables,
             signal = signal,
             size = "small",
+            target_compatible_with = _NATIVE_ONLY if signal else [],
             tags = ["manual", "needs_loopback", "runs_program"] if loopback else ["manual", "needs_processor", "runs_program"] if kwargs.get("processor") else kwargs.get("tags", []) + ["runs_program"],
         )
     if interpret and not input:
-        interpreter_test(name = name + "_interpreter_test", program = name, status = status, output = output)
+        interpreter_test(name = name + "_interpreter_test", program = name, status = status, output = output, target_compatible_with = _NATIVE_ONLY)
 
 def joined_test(name, status = 0, **kwargs):
     """Joins a library to an image that has a foreign `main`. NAME_test runs that, as for a program."""

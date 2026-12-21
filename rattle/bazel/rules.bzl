@@ -24,6 +24,7 @@ load(":foreign.bzl", "FOREIGN_ATTRIBUTES", "ForeignInfo", "compile_shims", "fore
 load(":limits.bzl", "LIMIT_ATTRIBUTES", "limit_words")
 load(":malloc.bzl", "MALLOC_TUNING")
 load(":proofs.bzl", "PROOF_ATTRIBUTES", "ProofInfo", "crate_name", "crate_words", "if_io_tests", "is_io_harness", "is_library", "prove_and_compile", "prove_crate")
+load(":target.bzl", "TARGET_ATTRIBUTES", "for_the_compiler")
 
 CrateInfo = provider(
     doc = "A compiled crate.",
@@ -49,7 +50,7 @@ _DEFAULT_FUEL = -1
 # Every unproved program waits for the library's code at O3.
 _LIBRARY_THREADS = 8
 
-def _run_step(ctx, step, extension, arguments, inputs, other_outputs = [], least_threads = 1):
+def _run_step(ctx, step, extension, arguments, inputs, other_outputs = [], least_threads = 1, tool = None):
     threads = max(ctx.attr.threads, least_threads)
     output = ctx.actions.declare_file("%s.%s" % (ctx.label.name, extension))
 
@@ -58,12 +59,12 @@ def _run_step(ctx, step, extension, arguments, inputs, other_outputs = [], least
     common.add_all(crate_words(ctx))
     common.add("--threads", threads)
     common.add("--output", output)
-    if output.extension == "unproved":
+    if output.extension in ("unproved", "wasm"):
         common.add("--unproved")
     common.add_all(limit_words(ctx))
 
     ctx.actions.run(
-        executable = ctx.executable._rattle,
+        executable = tool or ctx.executable._rattle,
         arguments = [common, arguments],
         inputs = inputs,
         outputs = [output] + other_outputs,
@@ -171,12 +172,17 @@ def _check_level(ctx):
 def _profile(ctx):
     return getattr(ctx.files, "profile", [])
 
-def _level_options(ctx):
+def _level_words(ctx):
+    """The level alone, as a wasm64 program takes it: `wasm_build` builds it whole, with no profile."""
     _check_level(ctx)
     if ctx.attr.baseline:
         return ["--baseline"]
+    return ["-O3"] if ctx.attr.o3 else _fuel_options(ctx)
 
-    words = ["-O3"] if ctx.attr.o3 else _fuel_options(ctx)
+def _level_options(ctx):
+    words = _level_words(ctx)
+    if ctx.attr.baseline:
+        return words
     if ctx.attr.whole_program:
         words.append("--whole-program")
     if not getattr(ctx.attr, "fallback", True):
@@ -232,11 +238,32 @@ def _build_whole(ctx, crate):
     inputs = depset([interface for _, interface in crates] + _profile(ctx), transitive = [crate.bodies])
     return _run_step(ctx, "build", "unproved", ctx.actions.args().add_all(words), inputs)
 
+def _rlocation(ctx, file):
+    """The path of a file below the runfiles folder."""
+    path = file.short_path
+    return path.removeprefix("../") if path.startswith("../") else "%s/%s" % (ctx.workspace_name, path)
+
+def _wasm_program(ctx, crate):
+    """A module of all the crates at the program's level, with no verdict, and a launcher that runs it under wasmtime."""
+    arguments = ctx.actions.args().add_all(_level_words(ctx) + _runtime_options(ctx)).add_all(crate.bodies)
+    module = _run_step(ctx, "link", "wasm", arguments, crate.bodies, tool = ctx.executable.wasm_tool)
+
+    wasmtime, launcher = ctx.file._wasmtime, ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.expand_template(
+        template = ctx.file._wasm_launcher,
+        output = launcher,
+        substitutions = {"%module%": _rlocation(ctx, module), "%wasmtime%": _rlocation(ctx, wasmtime)},
+        is_executable = True,
+    )
+    return DefaultInfo(executable = launcher, files = depset([launcher, module]), runfiles = ctx.runfiles([module, wasmtime]))
+
 def _binary_impl(ctx):
     if foreign_info(ctx).shims:
         fail("a crate below this program calls foreign code, so the program needs `cc_deps = []`")
 
     crate, listed, checks = _compile(ctx), [], []
+    if ctx.attr.wasm_tool:
+        return [crate, _wasm_program(ctx, crate)]
     if ctx.attr.proved:
         checks = ctx.attr.with_tests[ProofInfo].checks
 
@@ -259,7 +286,8 @@ def _test_impl(ctx):
     command = " ".join([file.short_path for file in files[:-1]])
     text = '#!/bin/sh\nWASMTIME=%s\nexport WASMTIME\nexec %s "$@"\n' % (wasmtime.short_path, command)
     ctx.actions.write(script, text, is_executable = True)
-    return [DefaultInfo(executable = script, runfiles = ctx.runfiles(files))]
+    harnesses = [ctx.attr.harness[DefaultInfo].default_runfiles, ctx.attr.io_harness[DefaultInfo].default_runfiles]
+    return [DefaultInfo(executable = script, runfiles = ctx.runfiles(files).merge_all(harnesses))]
 
 def _dev_impl(ctx):
     return [dev_script(ctx, [dep[CrateInfo].interface for dep in ctx.attr.deps], _for_constants(ctx))]
@@ -293,7 +321,7 @@ def _conditional_binary_impl(ctx):
     published = _publish(ctx, executable)
     return [crate, DefaultInfo(executable = published, files = depset([published, listed])), OutputGroupInfo(_validation = proof.checks)]
 
-_STEP_ATTRIBUTES = LIMIT_ATTRIBUTES | {
+_STEP_ATTRIBUTES = LIMIT_ATTRIBUTES | TARGET_ATTRIBUTES | {
     "large": attr.bool(doc = "Its proving steps reserve more memory. Outside the library and the compiler, its theorem also has fewer threads."),
     "proof_megabytes": attr.int(doc = "The memory that each step of proving reserves, or only the theorem of a large crate, if that needs more than most."),
     "threads": attr.int(doc = "Threads for each step, though proving uses at least 12. Raise it for a large crate.", default = 1),
@@ -345,7 +373,11 @@ _RUNTIME_CONFIG = {
 _library = rule(implementation = _library_impl, attrs = _ATTRIBUTES)
 _binary = rule(
     implementation = _binary_impl,
-    attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK,
+    attrs = _ATTRIBUTES | _RUNTIME_CONFIG | _LEVEL | _FALLBACK | {
+        "wasm_tool": attr.label(doc = "What writes a wasm64 program's module. `rattle_binary` sets it.", executable = True, cfg = for_the_compiler),
+        "_wasm_launcher": attr.label(default = "//bazel:run_wasm.sh", allow_single_file = True),
+        "_wasmtime": attr.label(default = "@wasmtime//:wasmtime", allow_single_file = True),
+    },
     executable = True,
 )
 _crate_test = rule(
@@ -463,6 +495,13 @@ def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core 
     _add_dev(name, attributes)
     _library(name = name, **_with_tests(name, test_deps, unproved_tests, _with_shims(name, cc_deps, rust_deps, attributes)))
 
+# `rattle_wasm` is a `rattle_binary` too, so a program names it only when it is built for wasm64-wasi.
+# Otherwise the tool would depend on itself, and the transition builds it for x86-64 in any case.
+_WASM_TOOL = select({
+    Label("//bazel:wasm64_wasi"): Label("//compiler/cli/wasm:rattle_wasm"),
+    "//conditions:default": None,
+})
+
 def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = [], stack_size = 0, table_space = 0, foreign_stack = 0, test_deps = [], unproved_tests = [], **kwargs):
     """A crate with a `main`, linked into a Linux executable.
 
@@ -480,7 +519,7 @@ def rattle_binary(name, deps = [], cc_deps = None, rust_deps = None, axioms = []
     if cc_deps == None and rust_deps == None:
         if foreign_stack or foreign:
             fail("%s calls no foreign code, so it has no use for `foreign_stack` or foreign `axioms`" % name)
-        _binary(name = name, **(_with_tests(name, test_deps, unproved_tests, attributes) | config))
+        _binary(name = name, wasm_tool = _WASM_TOOL, **(_with_tests(name, test_deps, unproved_tests, attributes) | config))
         return
 
     if attributes.get("proved", True) != bool(foreign):
