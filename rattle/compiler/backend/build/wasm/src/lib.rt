@@ -1,0 +1,100 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Builds a program for wasm64-wasi at a [`Level`]. The MIR stages are the backend's own, so a
+//! level means here what it means for x86-64; the wasm64 generator then compiles the result.
+//!
+//! MIR is already structured, with blocks, loops and exits, so no stackifier is needed. The wasm64
+//! generator has no code for a call with generic arguments, so dev and O3 builds run the
+//! specializer, which writes a copy of each generic function for the types that it is called with.
+
+#![targets("x86_64-linux")]
+
+mod compile;
+mod specialize;
+
+use backend::{Config, DEFAULT_FUEL, Program, Scope};
+use base::{ItemId, Name};
+use codegen::BuildError;
+use pool::Pool;
+use specializer::Policy;
+use wasm64_backend::{LinkError, Refusal};
+
+/// How much a build does before the wasm64 generator, as for x86-64.
+#[derive(Clone, Copy, Debug)]
+pub enum Level {
+    /// Only pruning. A call with generic arguments is refused.
+    Baseline,
+    /// The specializer, with this fuel for inlining.
+    Dev(u32),
+    /// The whole-program passes and the MIR optimizer, then the specializer.
+    O3,
+}
+
+impl Level {
+    pub fn dev() -> Level {
+        Level::Dev(DEFAULT_FUEL)
+    }
+}
+
+/// Why a build gives no module.
+#[derive(Debug, Drop)]
+pub enum Failure {
+    /// A stage before code generation failed.
+    Build(BuildError),
+    /// Two functions have this id.
+    SameId(ItemId),
+    /// The specializer can't write a copy of this generic function, as it is too large.
+    TooLarge(Name),
+    /// Some type of this function has no layout.
+    NoLayout(Name),
+    /// The wasm64 generator has no code for this function.
+    Refused(Name, Refusal),
+    /// A call names this function, which has no MIR.
+    NoCode(Name),
+    Link(LinkError),
+}
+
+impl Failure {
+    /// The failure in a few words, for a person.
+    pub fn message(&self) -> String {
+        match self {
+            Failure::Build(error) => format!("the build failed: {:?}", error),
+            Failure::SameId(id) => format!("two functions have the id {:?}", id),
+            Failure::TooLarge(name) => {
+                format!("a copy of `{}` is too large to write", name.as_str())
+            }
+            Failure::NoLayout(name) => format!("a type of `{}` has no layout", name.as_str()),
+            Failure::Refused(name, refusal) => {
+                format!("the wasm64 generator refused `{}`: {:?}", name.as_str(), refusal)
+            }
+            Failure::NoCode(name) => format!("`{}` has no MIR to compile", name.as_str()),
+            Failure::Link(error) => format!("the module does not link: {:?}", error),
+        }
+    }
+}
+
+/// The linked module, whose `_start` runs `program.main`.
+pub fn module(program: Program<'_>, level: Level, pool: &Pool) -> Result<Vec<u8>, Failure> {
+    let units = match level {
+        Level::Baseline => mir(program, Config::baseline(), pool)?,
+        Level::Dev(fuel) => {
+            // The specializer reads every function that it is given, so pruning first keeps it
+            // to what `main` reaches.
+            let pruned = mir(program, Config::baseline(), pool)?;
+            specialize::program(&pruned, program, Policy::new(fuel), pool)?
+        }
+        Level::O3 => {
+            let optimized = mir(program, Config::o3(Scope::WholeProgram), pool)?;
+            specialize::program(&optimized, program, Policy::new(DEFAULT_FUEL), pool)?
+        }
+    };
+    compile::module(&units, program.main, program.limits)
+}
+
+fn mir(program: Program<'_>, config: Config, pool: &Pool) -> Result<Vec<codegen::Unit>, Failure> {
+    match backend::mir_of(program, config, pool) {
+        Ok(units) => Ok(units),
+        Err(error) => Err(Failure::Build(error)),
+    }
+}

@@ -1,0 +1,71 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The specializer, over the whole program at once. It writes a version of each function that
+//! isn't generic, and a copy of a generic function for each list of types that a version calls it
+//! with. The copies' calls have no generic arguments, so the wasm64 generator can compile them.
+
+use crate::Failure;
+use backend::{Program, hint_of};
+use base::ItemId;
+use codegen::{Named, Unit};
+use pool::Pool;
+use pruning::SameId;
+use specializer::{Hint, Library, Policy, Session};
+
+/// The program's functions after the specializer, and only those that `main` reaches.
+pub(crate) fn program(
+    units: &[Unit],
+    program: Program<'_>,
+    policy: Policy,
+    pool: &Pool,
+) -> Result<Vec<Unit>, Failure> {
+    let shelf = specializing::shelf_of(units, &hints_in(program));
+    let library = Library::new(&shelf, Vec::new(), program.limits);
+    // The specializing crate names the whole program's instances the same way.
+    let mut session = Session::new(ItemId::root("the whole program"), &library, policy);
+    let (mut functions, mut declarations) = (Vec::new(), Vec::new());
+    for unit in units {
+        for named in unit.functions() {
+            if named.item().get().generics.parameter_count > 0 {
+                // Its copies come from the versions that call it.
+                continue;
+            }
+            // Without a version, the function stays as it is. A call with generic arguments is
+            // then refused by the wasm64 generator, which names the function.
+            let version = match session.function(named.id()) {
+                Ok(mut written) => written.pack(),
+                Err(_idle) => named.item().clone(),
+            };
+            functions.push(Named::new(named.id(), named.name().clone(), version));
+
+            while let Some(instance) = session.next_instance() {
+                // The session has origins for each instance that it hands out.
+                let name = session.origins().expect("a handed instance has origins").generic.name;
+                let Ok(mut written) = session.write() else {
+                    return Err(Failure::TooLarge(name.clone()));
+                };
+                functions.push(Named::new(instance.id, name.clone(), written.pack()));
+            }
+        }
+        for named in unit.declarations() {
+            declarations.push(named.clone());
+        }
+    }
+
+    let all = [Unit::new(functions, declarations)];
+    match pruning::prune(&all, program.main, pool) {
+        Ok(kept) => Ok(kept),
+        Err(SameId(id)) => Err(Failure::SameId(id)),
+    }
+}
+
+fn hints_in(program: Program<'_>) -> Vec<(ItemId, Hint)> {
+    let mut hints = Vec::new();
+    for bodies in program.hints {
+        for function in bodies.functions() {
+            hints.push((function.id, hint_of(function)));
+        }
+    }
+    hints
+}

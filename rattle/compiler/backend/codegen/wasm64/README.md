@@ -55,7 +55,8 @@ and stack global unchanged.
 memory section is omitted so the imported memory is the module's only one. wasmtime's wasi-threads
 instantiates the module again for each thread and shares that imported memory across instances.
 
-The driver does not call the object writer or linker yet.
+`compiler/backend/build/wasm` compiles a whole program into one object and links it. The driver
+does not call it yet.
 
 ## Runtime and test runner
 

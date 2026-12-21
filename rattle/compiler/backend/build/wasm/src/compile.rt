@@ -1,0 +1,107 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The wasm64 generator over a whole program: one object with each function that has code, then
+//! the link with the runtime and the WASI calls that the code makes.
+
+use crate::Failure;
+use base::{ItemId, Name};
+use codegen::Unit;
+use layout::{ItemMap, Layouts};
+use limits::CompilationConfig;
+use mir::Function;
+use mir_library::Declarations;
+use wasm64_backend::abi::{self, Signature};
+use wasm64_backend::{Entry, LinkError, Refused, compile_named, link_with_host, runtime, wasi};
+
+pub(crate) fn module(
+    units: &[Unit],
+    main: ItemId,
+    limits: CompilationConfig,
+) -> Result<Vec<u8>, Failure> {
+    let mut declarations = Declarations::new(limits);
+    for unit in units {
+        for named in unit.declarations() {
+            declarations.insert(named.clone());
+        }
+    }
+    let items = declarations.items();
+
+    // A generic function gets no code, so a call that names it is refused with its caller. A
+    // function without MIR is imported, so that the link names it if a call needs it.
+    let (mut names, mut functions) = (Vec::new(), Vec::new());
+    let mut bodiless: Vec<(ItemId, Function<'_>)> = Vec::new();
+    for unit in units {
+        for named in unit.functions() {
+            let function = named.item().get();
+            names.push((named.id(), named.name()));
+            if function.generics.parameter_count > 0 {
+                continue;
+            }
+            if function.body.is_empty() {
+                bodiless.push((named.id(), function));
+            } else {
+                functions.push((named.id(), function));
+            }
+        }
+    }
+
+    let mut layouts = Vec::new();
+    for (id, function) in &functions {
+        layouts.push(layouts_of(*id, function, items, &names)?);
+    }
+    let mut imports: Vec<(ItemId, Signature)> = Vec::new();
+    for (id, function) in &bodiless {
+        let laid_out = layouts_of(*id, function, items, &names)?;
+        let Ok(signature) = abi::signature(function, &laid_out) else {
+            return Err(Failure::NoLayout(name_of(*id, &names)));
+        };
+        imports.push((*id, signature));
+    }
+
+    let mut entries = Vec::new();
+    for i in 0..functions.len() {
+        entries.push(Entry {
+            id: functions[i].0,
+            function: &functions[i].1,
+            layouts: &layouts[i],
+        });
+    }
+    let program = match compile_named(&entries, &imports) {
+        Ok(object) => object,
+        Err(Refused { id, refusal }) => return Err(Failure::Refused(name_of(id, &names), refusal)),
+    };
+
+    let objects = [program, runtime::object(main)];
+    // The runtime's `proc_exit` has the id of the WASI call, so the host imports it once.
+    let host = wasi::used_host_imports(&objects);
+    let exports = [runtime::start_export()];
+    match link_with_host(&objects, &host, &exports, runtime::options()) {
+        Ok(bytes) => Ok(bytes),
+        Err(LinkError::Undefined(id)) => Err(Failure::NoCode(name_of(id, &names))),
+        Err(error) => Err(Failure::Link(error)),
+    }
+}
+
+fn layouts_of<'a>(
+    id: ItemId,
+    function: &Function<'_>,
+    items: &'a ItemMap,
+    names: &[(ItemId, &Name)],
+) -> Result<Layouts<'a>, Failure> {
+    let mut borrowed = items;
+    match Layouts::new(&function.generics, &mut borrowed) {
+        Ok(layouts) => Ok(layouts),
+        Err(_missing) => Err(Failure::NoLayout(name_of(id, names))),
+    }
+}
+
+/// The function's name, for a failure. The runtime's own functions have none.
+fn name_of(id: ItemId, names: &[(ItemId, &Name)]) -> Name {
+    for (known, name) in names {
+        if *known == id {
+            return (*name).clone();
+        }
+    }
+    Name::new(&format!("{:?}", id))
+}
