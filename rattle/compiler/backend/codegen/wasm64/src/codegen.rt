@@ -2088,6 +2088,54 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    /// The arguments of a witness term opened by an enclosing `WithWitness` scope.
+    fn scope_impl(&self, index: u32) -> Option<(ItemId, Vec<u32>)> {
+        for scope in self.term_scopes.iter().rev() {
+            let end = scope.base + 1 + scope.terms.len() as u32;
+            if index > scope.base && index < end {
+                match &scope.terms[(index - scope.base - 1) as usize] {
+                    OwnedTerm::Impl(id, args) => return Some((*id, args.clone())),
+                    _ => return None,
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether `id` is the built-in bundle witness with `arity` parts.
+    fn is_bundle(id: ItemId, arity: usize) -> bool {
+        let mut expected = ItemId::root("{bundle}");
+        for _ in 0..arity {
+            expected = expected.child("_");
+        }
+        id == expected
+    }
+
+    /// Pushes the address of a new bundle table whose parts are the tables of `args`.
+    /// The table lives in pages from the runtime, since it depends on the outer witness's
+    /// table and outlives this call.
+    fn emit_bundle_table(&mut self, args: &[u32]) -> Result<(), Refusal> {
+        let needed = tables::PARTS_AT + 8 * args.len() as u64;
+        let size = needed.checked_next_multiple_of(4096).ok_or(Refusal::TooLarge)?;
+        let address = self.extra(self.extra_i64);
+        self.i64_const(size);
+        self.call_routine(runtime::map_pages_id());
+        self.local_set(address);
+        let mut at: usize = 0;
+        while at < args.len() {
+            self.local_get(address);
+            self.i64_const(tables::PARTS_AT + 8 * at as u64);
+            // i64.add
+            self.op(0x7c);
+            let arg = args[at];
+            self.emit_term_table(arg)?;
+            self.store_scalar_op(Scalar::Unsigned(IntTy::U64), 8);
+            at += 1;
+        }
+        self.local_get(address);
+        Ok(())
+    }
+
     /// What the term at `index` is when it comes from an enclosing `WithWitness` scope.
     fn scope_term(&self, index: u32) -> Option<ScopeTerm> {
         for scope in self.term_scopes.iter().rev() {
@@ -2125,9 +2173,16 @@ impl<'a> Codegen<'a> {
                 self.load_table_word(tables::PARTS_AT + 8 * part as u64);
                 Ok(())
             }
-            Some(ScopeTerm::Other) | None => {
-                Err(Refusal::lacks("a table for a term that a witness opened"))
+            Some(ScopeTerm::Other) => {
+                let Some((id, args)) = self.scope_impl(index) else {
+                    return Err(Refusal::lacks("a table for a term that a witness opened"));
+                };
+                if !Self::is_bundle(id, args.len()) {
+                    return Err(Refusal::lacks("a table for a term that a witness opened"));
+                }
+                self.emit_bundle_table(&args)
             }
+            None => Err(Refusal::lacks("a table for a term that a witness opened")),
         }
     }
 
