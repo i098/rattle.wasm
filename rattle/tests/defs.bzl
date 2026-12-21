@@ -17,6 +17,11 @@ _NATIVE_ONLY = select({
     "//conditions:default": [],
 })
 
+_IS_WASM = select({
+    Label("//bazel:wasm64_wasi"): True,
+    "//conditions:default": False,
+})
+
 def _script(ctx, text, files, more = []):
     script = ctx.actions.declare_file(ctx.label.name + ".sh")
     ctx.actions.write(script, "#!/bin/sh\n" + text, is_executable = True)
@@ -29,14 +34,21 @@ wait $!"""
 
 def _run_test_impl(ctx):
     program = ctx.executable.program
+
+    # `ulimit -v` would limit wasmtime's own address space, which it runs out of before the program does,
+    # so a wasm64 program gets the limit as the size that its launcher lets the linear memory reach.
+    ulimits, variables = ctx.attr.ulimits, ctx.attr.variables
+    if ctx.attr.wasm:
+        ulimits = [limit for limit in ctx.attr.ulimits if not limit.startswith("-v ")]
+        variables = variables | {"RATTLE_MEMORY_KIB": limit.removeprefix("-v ") for limit in ctx.attr.ulimits if limit.startswith("-v ")}
     text = """
 {limits}{variables}{program} {arguments} < {input} > $TEST_TMPDIR/output{signal}
 status=$?
 echo "exited with $status"
 [ $status = {status} ] && cmp {output} $TEST_TMPDIR/output
 """.format(
-        limits = "".join(["ulimit %s || exit\n" % limit for limit in ctx.attr.ulimits]),
-        variables = "".join(["%s='%s' " % it for it in ctx.attr.variables.items()]),
+        limits = "".join(["ulimit %s || exit\n" % limit for limit in ulimits]),
+        variables = "".join(["%s='%s' " % it for it in variables.items()]),
         program = program.short_path,
         arguments = " ".join(["'%s'" % word for word in ctx.attr.arguments]) or "$TEST_TMPDIR",
         input = ctx.file.input.short_path if ctx.file.input else "/dev/null",
@@ -57,6 +69,7 @@ _run_test = rule(
         "status": attr.int(),
         "ulimits": attr.string_list(),
         "variables": attr.string_dict(),
+        "wasm": attr.bool(),
     },
     test = True,
 )
@@ -157,6 +170,7 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
             arguments = arguments,
             variables = variables,
             signal = signal,
+            wasm = _IS_WASM,
             size = "small",
             target_compatible_with = _NATIVE_ONLY if signal else [],
             tags = ["manual", "needs_loopback", "runs_program"] if loopback else ["manual", "needs_processor", "runs_program"] if kwargs.get("processor") else kwargs.get("tags", []) + ["runs_program"],

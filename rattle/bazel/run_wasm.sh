@@ -21,10 +21,16 @@ stack=()
 limit=$(ulimit -s)
 [[ $limit =~ ^[0-9]+$ ]] && stack=(-W max-wasm-stack=$((limit * 512)))
 
+# A test's limit on address space, in KiB, is the most that the linear memory may grow to, as one on
+# wasmtime would leave wasmtime itself without room. `memory.grow` past it gives -1, as `mmap` gives ENOMEM.
+memory=()
+[[ ${RATTLE_MEMORY_KIB-} =~ ^[0-9]+$ ]] && memory=(-W max-memory-size=$((RATTLE_MEMORY_KIB * 1024)))
+unset RATTLE_MEMORY_KIB
+
 errors=$(mktemp)
 trap 'rm -f "$errors"' EXIT
 status=0
-"$wasmtime" run -S threads=y -S inherit-env=y -W shared-memory=y "${stack[@]}" --dir . --dir /::/ \
+"$wasmtime" run -S threads=y -S inherit-env=y -W shared-memory=y "${stack[@]}" "${memory[@]}" --dir . --dir /::/ \
   "$module" "$@" 2> "$errors" || status=$?
 cat "$errors" >&2
 if [ $status = 134 ]; then
