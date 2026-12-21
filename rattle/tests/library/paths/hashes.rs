@@ -3,6 +3,8 @@
 
 //! A hasher gets the same bytes from two paths only if they are equal.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 

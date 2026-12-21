@@ -3,6 +3,8 @@
 
 //! A range over owned text or elements may have references at its ends.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::Bound::{Excluded, Included, Unbounded};

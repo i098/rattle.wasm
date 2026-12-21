@@ -3,6 +3,8 @@
 
 //! Raw memory in constants.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::mem::{MaybeUninit, transmute, zeroed};
 
 const BYTES: [u8; 4] = unsafe { transmute(0x0403_0201u32) };

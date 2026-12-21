@@ -3,6 +3,8 @@
 
 //! `as_deref` looks through a pointer to a `dyn`, a guard and a `Cow`.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::error::Error;

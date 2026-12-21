@@ -3,6 +3,8 @@
 
 //! A prefix counts by its characters.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::fmt::{self, Display, Formatter};
 
 struct Section;

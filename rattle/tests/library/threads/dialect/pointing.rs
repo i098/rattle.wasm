@@ -3,6 +3,8 @@
 
 //! A scoped thread calls a function pointer on what it borrows.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::thread;
 
 fn on_a_thread<T: Sync, R: Send>(item: &T, read: fn(&T) -> R) -> R {

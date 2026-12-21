@@ -3,6 +3,8 @@
 
 //! Where an integer's first and last set bits are, and how many bits it needs.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::fmt::LowerHex;
 
 const FIRST: Option<u32> = 0x0c40_u16.lowest_one();

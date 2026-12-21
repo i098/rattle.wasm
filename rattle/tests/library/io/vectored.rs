@@ -3,6 +3,8 @@
 
 //! Each kind of stream reads into a list of buffers, and writes from one.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Cursor, IoSlice, IoSliceMut, LineWriter, Read, Write};

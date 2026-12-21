@@ -3,6 +3,8 @@
 
 //! A `TypeId` gives its hasher a single `u64`, which depends only on the type.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::any::TypeId;
 use std::hash::{Hash, Hasher};
 

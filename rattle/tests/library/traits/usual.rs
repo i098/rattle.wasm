@@ -3,6 +3,8 @@
 
 //! Impls and names that generic code and derives expect.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map};
 use std::convert::Infallible;

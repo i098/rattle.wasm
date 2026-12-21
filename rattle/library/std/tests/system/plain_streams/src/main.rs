@@ -3,6 +3,8 @@
 
 //! Impls of the streams' traits, and code that is generic in them, need no proofs.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::io::{self, BufRead, BufReader, BufWriter, Cursor, LineWriter, Read, Seek, SeekFrom, Write};
 
 /// It gives one byte at a time.

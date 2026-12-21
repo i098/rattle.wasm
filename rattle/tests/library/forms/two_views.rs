@@ -3,6 +3,8 @@
 
 //! A function reads an argument through the trait that its bound names.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};

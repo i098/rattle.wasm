@@ -3,6 +3,8 @@
 
 //! What `count` returns on what an iterator has left, and what it drops.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, LinkedList};
 
 struct Loud(u8);

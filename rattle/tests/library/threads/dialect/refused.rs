@@ -3,6 +3,8 @@
 
 //! No host has room for these stacks, so each spawn is refused and drops its closure.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::sync::Arc;
 use std::thread::{self, Builder};
 

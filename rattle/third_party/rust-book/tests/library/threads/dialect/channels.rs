@@ -1,6 +1,8 @@
 // Modified by Anthropic, 2026-12-14
 // See NOTICE for its origin and license.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{self, RecvError, RecvTimeoutError, SendError, Sender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};

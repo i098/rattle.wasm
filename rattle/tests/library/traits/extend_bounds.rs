@@ -3,6 +3,8 @@
 
 //! Generic code names `Extend` with no other bound on the items.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::collections::{LinkedList, VecDeque};
 
 fn by_bound<T, C: Extend<T>>(collection: &mut C, items: Vec<T>) {

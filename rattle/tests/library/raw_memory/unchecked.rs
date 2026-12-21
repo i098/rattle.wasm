@@ -3,6 +3,8 @@
 
 //! Unsafe views of slices and strings.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::ffi::CString;
 
 #[repr(align(16))]

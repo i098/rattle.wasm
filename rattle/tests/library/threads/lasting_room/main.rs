@@ -3,6 +3,8 @@
 
 //! A thread local with nothing to drop can be read by another one's destructor.
 
+#![targets("x86_64-linux", "wasm64-wasi")]
+
 use std::cell::Cell;
 use std::mem::MaybeUninit;
 
