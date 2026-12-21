@@ -829,6 +829,29 @@ fn caller_object() -> Object {
     compile_object(&entries, &declarations).unwrap()
 }
 
+/// `call_through(pointer, a, b)` calls the function that `pointer` points to with `a` and `b`.
+fn pointer_caller_object() -> Object {
+    let items = ItemMap::new(CompilationConfig::default());
+    let terms = TermBuf::new();
+    let params = [Ty::NonNull, i64_ty(), i64_ty()];
+    let vars = [i64_ty()];
+    let arguments = [Operand::Copy(1), Operand::Copy(2)];
+    let mut body = BodyBuf::new();
+    body.push(&Statement::Call(
+        3,
+        mir::FunctionRef::Indirect(Operand::Copy(0)),
+        List::new(&arguments),
+    ));
+    body.push(&Statement::Return(Operand::Copy(3)));
+    let (function, layouts) = add_setup(&items, &terms, &body, &params, &vars);
+    let entries = [Entry {
+        id: ItemId::root("call_through"),
+        function: &function,
+        layouts: &layouts,
+    }];
+    compile_object(&entries, &[]).unwrap()
+}
+
 fn unary_add_object() -> Object {
     let items = ItemMap::new(CompilationConfig::default());
     let terms = TermBuf::new();
@@ -858,6 +881,7 @@ fn tiny_definition(id: ItemId) -> FunctionObject {
         locals: Vec::new(),
         code,
         calls: Vec::new(),
+        indirect: Vec::new(),
     }
 }
 
@@ -937,7 +961,29 @@ fn object_round_trip_and_damage_are_checked() {
     assert_eq!(decoded.definitions[0].calls.len(), 1);
     assert_eq!(decoded.definitions[0].calls[0], object.definitions[0].calls[0]);
     assert!(encode_object(&decoded) == bytes);
+    assert_damage_is_refused(&bytes);
+}
 
+#[test]
+fn object_keeps_an_indirect_call_site() {
+    let object = pointer_caller_object();
+    let bytes = encode_object(&object);
+    let decoded = decode_object(bytes.as_slice()).unwrap();
+    assert_eq!(decoded.definitions.len(), 1);
+    let sites = &decoded.definitions[0].indirect;
+    assert_eq!(sites.len(), 1);
+    // The pointer is not an argument of the functions that it may call.
+    assert_val_types(sites[0].params.as_slice(), &[ValType::I64, ValType::I64]);
+    assert_val_types(sites[0].results.as_slice(), &[ValType::I64]);
+    let code = &decoded.definitions[0].code;
+    assert_eq!(code[sites[0].offset as usize - 1], 0x11);
+    assert!(decoded.definitions[0].indirect == object.definitions[0].indirect);
+    assert!(encode_object(&decoded) == bytes);
+    assert_damage_is_refused(&bytes);
+}
+
+/// Each flipped bit and each cut of `bytes` is refused.
+fn assert_damage_is_refused(bytes: &Vec<u8>) {
     let mut i = 0;
     while i < bytes.len() {
         let mut damaged = bytes.clone();
@@ -1381,6 +1427,7 @@ fn status_object(status: u8) -> Object {
         locals: Vec::new(),
         code,
         calls: Vec::new(),
+        indirect: Vec::new(),
     });
     Object {
         imports: Vec::new(),

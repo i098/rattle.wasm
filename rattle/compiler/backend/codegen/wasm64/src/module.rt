@@ -94,12 +94,17 @@ pub struct Segment<'a> {
     pub bytes: &'a [u8],
 }
 
-/// What a program keeps in memory above its stack.
+/// What a program keeps in memory above its stack, and its function table.
 #[derive(Clone, Copy)]
 pub struct Placement<'a> {
     pub segment: Option<Segment<'a>>,
     /// The address of the main thread's first thread local, which global 1 holds at the start.
     pub first_thread_local: Option<u64>,
+    /// The types that `call_indirect` names by their index here. They come first in the module's
+    /// types.
+    pub call_types: &'a [(Vec<ValType>, Vec<ValType>)],
+    /// The function index in each slot of the function table from slot 1 on. Slot 0 holds none.
+    pub elements: &'a [u32],
 }
 
 impl<'a> Placement<'a> {
@@ -107,7 +112,13 @@ impl<'a> Placement<'a> {
         Placement {
             segment: None,
             first_thread_local: None,
+            call_types: &[],
+            elements: &[],
         }
+    }
+
+    fn has_table(&self) -> bool {
+        self.call_types.len() > 0 || self.elements.len() > 0
     }
 }
 
@@ -318,7 +329,7 @@ pub fn assemble_module_with_data(
             return Err(Refusal::TooLarge);
         }
     }
-    let mut type_table: Vec<(Vec<ValType>, Vec<ValType>)> = Vec::new();
+    let mut type_table: Vec<(Vec<ValType>, Vec<ValType>)> = data.call_types.to_vec();
     let mut import_types: Vec<u32> = Vec::new();
     for i in 0..imports.len() {
         let params = imports[i].params.clone();
@@ -394,11 +405,21 @@ pub fn assemble_module_with_data(
         section(&mut out, 2, &imports_payload);
     }
     section(&mut out, 3, &functions_payload);
+    if data.has_table() {
+        let mut table_payload = Emit::new();
+        encode_table(data.elements, &mut table_payload);
+        section(&mut out, 4, &table_payload);
+    }
     if !options.import_shared_memory {
         section(&mut out, 5, &memory_payload);
     }
     section(&mut out, 6, &global_payload);
     section(&mut out, 7, &exports_payload);
+    if data.elements.len() > 0 {
+        let mut elements_payload = Emit::new();
+        encode_elements(data.elements, &mut elements_payload);
+        section(&mut out, 9, &elements_payload);
+    }
     if data.segment.is_some() {
         // `memory.init` in the code needs the data count section before the code.
         let mut count_payload = Emit::new();
@@ -412,6 +433,32 @@ pub fn assemble_module_with_data(
         section(&mut out, 11, &data_payload);
     }
     Ok(out.into_bytes())
+}
+
+/// One `funcref` table with a slot for each element and slot 0, whose size cannot change.
+fn encode_table(elements: &[u32], out: &mut Emit) {
+    let size = elements.len() as u32 + 1;
+    out.u32(1);
+    out.byte(0x70);
+    out.byte(0x01);
+    out.u32(size);
+    out.u32(size);
+}
+
+/// One active segment that puts `elements` in table 0 from slot 1 on. A table is not shared, so
+/// each thread's instance fills its own in the same way, and a slot names the same function in
+/// every thread.
+fn encode_elements(elements: &[u32], out: &mut Emit) {
+    out.u32(1);
+    // Flag 0: active, in table 0, with function indices.
+    out.u32(0);
+    out.byte(0x41);
+    out.byte(0x01);
+    out.byte(0x0b);
+    out.u32(elements.len() as u32);
+    for index in elements {
+        out.u32(*index);
+    }
 }
 
 fn encode_data(segment: Segment<'_>, out: &mut Emit) {
