@@ -8,7 +8,7 @@
 //! that holds the runtime's first free range of pages, then the heap that `map_pages` grows.
 
 use crate::abi::Signature;
-use crate::codegen::Places;
+use crate::codegen::{Places, ReaderSpec};
 use crate::data::{self, Datum};
 use crate::link::{self, LinkError};
 use crate::module::{Entry, Export, Options, Placement, Segment, WASM_PAGE};
@@ -59,6 +59,7 @@ pub fn compile_program(
     data: &[Datum],
     thread_locals: &[Room],
     copies: &[(Vec<u64>, ItemId)],
+    readers: &[ReaderSpec],
     items: &ItemMap,
     main: ItemId,
 ) -> Result<Vec<u8>, ProgramError> {
@@ -94,7 +95,12 @@ pub fn compile_program(
     let mut bytes = placed.bytes.clone();
     if !tables.is_empty() {
         bytes.resize((table_places.start - STACK_SIZE) as usize, 0);
-        bytes.extend_from_slice(&tables::write(&tables, &table_places, &slots.keys));
+        bytes.extend_from_slice(&tables::write(
+            &tables,
+            &table_places,
+            &slots.keys,
+            &placed.addresses,
+        ));
     }
     let Some(locals) = place_thread_locals(thread_locals, tables_end) else {
         return Err(ProgramError::TooLarge);
@@ -119,6 +125,8 @@ pub fn compile_program(
         tables: &table_places.addresses,
         pointers: &slots.keys,
         threads,
+        readers,
+        items: Some(items),
     };
     let program = match object::compile_named(entries, declarations, places) {
         Ok(object) => object,
