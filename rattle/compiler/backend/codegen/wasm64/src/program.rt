@@ -3,8 +3,9 @@
 
 //! Whole programs: `main` and every function that it may call, as one WASI command module.
 //!
-//! The memory holds the main thread's stack first, then the data of statics, then the main
-//! thread's thread locals, then the heap that `map_pages` grows.
+//! The memory holds the main thread's stack first, then the data of statics, then the tables that
+//! `TablePointer` points to, then the main thread's thread locals, then the heap that `map_pages`
+//! grows.
 
 use crate::abi::Signature;
 use crate::codegen::Places;
@@ -13,6 +14,7 @@ use crate::link::{self, LinkError};
 use crate::module::{Entry, Options, Placement, Segment, WASM_PAGE};
 use crate::object::{self, Refused};
 use crate::runtime;
+use crate::tables;
 use crate::wasi;
 use base::ItemId;
 
@@ -32,7 +34,7 @@ pub struct Room {
 pub enum ProgramError {
     /// The generator has no code for a function.
     Refused(Refused),
-    /// The data or the thread locals pass the end of a 64-bit memory.
+    /// The data, the tables or the thread locals pass the end of a 64-bit memory.
     TooLarge,
     Link(LinkError),
 }
@@ -51,13 +53,21 @@ pub fn compile_program(
     let Some(placed) = data::place(&placeable, STACK_SIZE) else {
         return Err(ProgramError::TooLarge);
     };
-    let Some(locals) = place_thread_locals(thread_locals, placed.end) else {
+    let mut keys: Vec<Vec<u64>> = Vec::new();
+    for entry in entries {
+        tables::collect(entry.function, &mut keys);
+    }
+    let Some((table_places, tables_end)) = tables::place(keys, placed.end) else {
+        return Err(ProgramError::TooLarge);
+    };
+    let Some(locals) = place_thread_locals(thread_locals, tables_end) else {
         return Err(ProgramError::TooLarge);
     };
 
     let places = Places {
         statics: &placed.addresses,
         thread_locals: &locals.offsets,
+        tables: &table_places,
     };
     let program = match object::compile_named(entries, declarations, places) {
         Ok(object) => object,

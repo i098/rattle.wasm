@@ -1,0 +1,230 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The tables that `TablePointer` points to. A program has one table for each term that its
+//! functions name in a `TablePointer`, so two table pointers are equal exactly when they name
+//! the same term. `IsSame` compares tables by address for this reason.
+//!
+//! A table has no words yet: the generator lowers no MIR that reads from a table.
+
+use base::ItemId;
+use mir::{Body, Format, Function, Generics, IntTy, List, Rvalue, Statement, Term, TermIndex, Ty};
+
+/// The bytes that each table takes, so that no two tables have the same address.
+pub const TABLE_SIZE: u64 = 8;
+
+/// A key longer than this is refused. Terms can share parts, so a key can be much longer than
+/// the list of terms that it comes from.
+const MAX_KEY: usize = 4096;
+
+const UNIT: u64 = 1;
+const BOOL: u64 = 2;
+const USIZE: u64 = 3;
+const ISIZE: u64 = 4;
+const RAW_POINTER: u64 = 5;
+const NON_NULL: u64 = 6;
+const INT: u64 = 7;
+const FLOAT: u64 = 8;
+const MAYBE_NAN: u64 = 9;
+const ARRAY: u64 = 10;
+const SIMD: u64 = 11;
+const MAYBE_UNINIT: u64 = 12;
+const NAMED: u64 = 13;
+const IMPL: u64 = 14;
+const CONST: u64 = 15;
+
+/// The term at `index` of `generics`, written out in full, so that two functions that name the
+/// same term give the same key. A `Type` of a term is that term, and a `FixedArray` or a
+/// `FixedSimd` is written as the `Array` or the `Simd` of a `Const`.
+///
+/// Gives `None` for a generic parameter, a witness's part, a witness with more arguments, a term
+/// that names a term at or after its own index, and a key longer than `MAX_KEY`.
+pub fn key_of(generics: &Generics<'_>, index: TermIndex) -> Option<Vec<u64>> {
+    let mut key: Vec<u64> = Vec::new();
+    write_term(generics, index, u32::MAX, &mut key)?;
+    Some(key)
+}
+
+/// Each term names only earlier terms, so `below` falls at each step and the walk ends.
+fn write_term(
+    generics: &Generics<'_>,
+    index: TermIndex,
+    below: TermIndex,
+    key: &mut Vec<u64>,
+) -> Option<()> {
+    if index >= below || key.len() > MAX_KEY {
+        return None;
+    }
+    let parameters = generics.parameter_count;
+    if index < parameters {
+        return None;
+    }
+    match nth(generics, index - parameters)? {
+        Term::Type(ty) => write_ty(generics, ty, index, key),
+        Term::FixedArray(element, length) => {
+            key.push(ARRAY);
+            write_ty(generics, element, index, key)?;
+            key.push(CONST);
+            key.push(length);
+            Some(())
+        }
+        Term::FixedSimd(lane, count) => {
+            key.push(SIMD);
+            write_ty(generics, lane, index, key)?;
+            key.push(CONST);
+            key.push(count as u64);
+            Some(())
+        }
+        Term::MaybeUninit(ty) => {
+            key.push(MAYBE_UNINIT);
+            write_ty(generics, ty, index, key)
+        }
+        Term::Named(id, arguments) => write_applied(generics, NAMED, id, arguments, index, key),
+        Term::Impl(id, arguments) => write_applied(generics, IMPL, id, arguments, index, key),
+        Term::Const(value) => {
+            key.push(CONST);
+            key.push(value);
+            Some(())
+        }
+        Term::Array(element, length) => {
+            key.push(ARRAY);
+            write_term(generics, element, index, key)?;
+            write_term(generics, length, index, key)
+        }
+        Term::Simd(lane, count) => {
+            key.push(SIMD);
+            write_term(generics, lane, index, key)?;
+            write_term(generics, count, index, key)
+        }
+        Term::Part(_, _) => None,
+        Term::Apply(_, _) => None,
+    }
+}
+
+fn write_applied(
+    generics: &Generics<'_>,
+    tag: u64,
+    id: ItemId,
+    arguments: List<'_, TermIndex>,
+    below: TermIndex,
+    key: &mut Vec<u64>,
+) -> Option<()> {
+    key.push(tag);
+    key.push(id.to_bits());
+    key.push(arguments.len() as u64);
+    let mut rest = arguments;
+    while let Some(argument) = rest.next() {
+        write_term(generics, argument, below, key)?;
+    }
+    Some(())
+}
+
+/// A scalar is two words, its tag and a detail, so that each key reads in only one way.
+fn write_ty(generics: &Generics<'_>, ty: Ty, below: TermIndex, key: &mut Vec<u64>) -> Option<()> {
+    let (tag, detail) = match ty {
+        Ty::Unit => (UNIT, 0),
+        Ty::Bool => (BOOL, 0),
+        Ty::Usize => (USIZE, 0),
+        Ty::Isize => (ISIZE, 0),
+        Ty::RawPointer => (RAW_POINTER, 0),
+        Ty::NonNull => (NON_NULL, 0),
+        Ty::Int(int) => (INT, int_code(int)),
+        Ty::Float(format) => (FLOAT, format_code(format)),
+        Ty::MaybeNan(format) => (MAYBE_NAN, format_code(format)),
+        Ty::Term(index) => return write_term(generics, index, below, key),
+    };
+    key.push(tag);
+    key.push(detail);
+    Some(())
+}
+
+fn int_code(int: IntTy) -> u64 {
+    match int {
+        IntTy::U8 => 0,
+        IntTy::U16 => 1,
+        IntTy::U32 => 2,
+        IntTy::U64 => 3,
+        IntTy::U128 => 4,
+        IntTy::I8 => 5,
+        IntTy::I16 => 6,
+        IntTy::I32 => 7,
+        IntTy::I64 => 8,
+        IntTy::I128 => 9,
+    }
+}
+
+fn format_code(format: Format) -> u64 {
+    match format {
+        Format::Binary32 => 0,
+        Format::Binary64 => 1,
+    }
+}
+
+fn nth<'a>(generics: &Generics<'a>, position: u32) -> Option<Term<'a>> {
+    let mut terms = generics.terms.clone();
+    let mut at: u32 = 0;
+    while let Some(term) = terms.next() {
+        if at == position {
+            return Some(term);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Adds to `keys` the key of each term that a `TablePointer` in `function` names, once. A term
+/// that has no key is left out: the generator refuses the function when it compiles it.
+pub fn collect(function: &Function<'_>, keys: &mut Vec<Vec<u64>>) {
+    collect_body(&function.generics, function.body.clone(), keys);
+}
+
+/// A `WithWitness` body is not walked: its terms come after the function's, and the generator
+/// refuses `WithWitness`.
+fn collect_body(generics: &Generics<'_>, mut body: Body<'_>, keys: &mut Vec<Vec<u64>>) {
+    while let Some(statement) = body.next() {
+        match statement {
+            Statement::Assign(_, Rvalue::TablePointer(term)) => {
+                if let Some(key) = key_of(generics, term) {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+            Statement::WithStorage(_, _, inner) => collect_body(generics, inner, keys),
+            Statement::Block(inner) => collect_body(generics, inner, keys),
+            Statement::Loop(inner) => collect_body(generics, inner, keys),
+            Statement::Cond(_, on_true, on_false) => {
+                collect_body(generics, on_true, keys);
+                collect_body(generics, on_false, keys);
+            }
+            Statement::Switch(_, arms, otherwise) => {
+                let mut arm_iter = arms;
+                while let Some(arm) = arm_iter.next() {
+                    collect_body(generics, arm.body.clone(), keys);
+                }
+                collect_body(generics, otherwise, keys);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Places a table for each key from `start` up. Gives each key with its table's address, and the
+/// address past the last table.
+pub fn place(keys: Vec<Vec<u64>>, start: u64) -> Option<(Vec<(Vec<u64>, u64)>, u64)> {
+    if keys.is_empty() {
+        return Some((Vec::new(), start));
+    }
+    let mut address = start.checked_next_multiple_of(TABLE_SIZE)?;
+    let mut placed: Vec<(Vec<u64>, u64)> = Vec::new();
+    for key in keys {
+        placed.push((key, address));
+        address = address.checked_add(TABLE_SIZE)?;
+    }
+    Some((placed, address))
+}
+
+/// The address of the table whose key is `key`, if a function names it in a `TablePointer`.
+pub fn find(tables: &[(Vec<u64>, u64)], key: &[u64]) -> Option<u64> {
+    tables.iter().find(|it| it.0.as_slice() == key).map(|it| it.1)
+}

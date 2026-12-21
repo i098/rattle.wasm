@@ -25,7 +25,9 @@ pointer size 8 and alignment 8.
 
 `src/module.rt` builds the module sections in order: type (1), import (2, only when there are host
 imports), function (3), memory (5, memory64 limits flags `0x04`/`0x05`), global (6, mutable `i64`
-stack pointer initialized to the stack top), export (7) and code (10). Imported host functions come
+stack pointer initialized to the stack top, and a second mutable `i64` that holds the address of
+the thread's first thread local when the program has thread locals), export (7), data count (12,
+only with data), code (10) and data (11, one passive segment). Imported host functions come
 first in the function index space, then defined functions. Function types are deduplicated. Locals
 are run-length encoded. Host imports are the only place an `i32` value type appears; the module
 itself uses `i64` for pointers and 64-bit values.
@@ -55,14 +57,25 @@ and stack global unchanged.
 memory section is omitted so the imported memory is the module's only one. wasmtime's wasi-threads
 instantiates the module again for each thread and shares that imported memory across instances.
 
-`compiler/backend/build/wasm` compiles a whole program into one object and links it. The driver
-does not call it yet.
+`src/program.rt` compiles a whole program into one object and links it with the runtime. The
+memory holds the main thread's 8 MiB stack first, then the data of statics, then the tables, then
+the main thread's thread locals, then the heap that `map_pages` grows. A static whose pointers
+reach a function or a witness table has no wasm64 form yet, and a function that takes its address
+is refused. `compiler/backend/build/wasm` builds a crate's program at baseline, dev or O3 with it.
+Each level runs the specializer first, as the generator has no code for a call with generic
+arguments; baseline inlines nothing. The driver does not call it yet.
+
+`src/tables.rt` gives each term that a `TablePointer` names one 8-byte table, so two table
+pointers are equal exactly when their terms are the same. Its key writes a term out in full, so
+two functions that name the same term find the same table. `IsSame` compares two tables by
+address, and two known terms by key. A table has no words yet.
 
 ## Runtime and test runner
 
 `src/runtime.rt` is the wasm64 runtime object. It imports the program's `main` as `[] -> [i64]` and
-WASI's `proc_exit` as `[i32] -> []`, and defines `_start`, `_panic` and `_overflow`. `_start` calls
-`main` and passes its returned status to `proc_exit`. `_panic` traps with `unreachable`; `_overflow`
+WASI's `proc_exit` as `[i32] -> []`, and defines `_start`, `_panic` and `_overflow`. `_start`
+copies the data segment into memory with `memory.init` when there is one, calls `main` and passes
+its returned status to `proc_exit`. `_panic` traps with `unreachable`; `_overflow`
 and the strict arithmetic checks emit an out-of-bounds `i64.load` from address `-1`, which faults
 as a memory trap. `host_imports` names the WASI `proc_exit` host import and `start_export` names
 `_start`. `options` exports the module's linear memory, as a WASI command requires, with a 64 KiB
@@ -84,19 +97,32 @@ and `wasi_thread_start` with signature `(i32, i32) -> ()`.
 ## MIR coverage
 
 `src/codegen.rt` lowers assignments, loads/stores, address-of, projections (fields, elements,
-further offsets, unaligned), scalar and fixed locals, struct construction and extraction, direct
-calls (including aggregate arguments, hidden results and calls within the module), conditionals,
-blocks, loops, exits, switches, returns, traps (`Abort`/`Unreachable`), scalar unary and binary
-operations, casts and bitcasts, `select`, `black_box`, `transmute`, size/alignment queries, and
-constants.
+further offsets, unaligned), scalar and fixed locals, struct and enum construction and extraction,
+enum tags, direct calls (including aggregate arguments, hidden results and calls within the
+module), conditionals, blocks, loops, exits, switches, storage blocks (`WithStorage`), returns,
+traps (`Abort`/`Unreachable`), scalar unary and binary operations, casts, rounding casts and
+bitcasts, `select`, `black_box`, `transmute` (also to and from aggregates), size/alignment
+queries, constants, the addresses of statics, thread locals and tables, comparisons of tables,
+bulk memory operations, atomics, repeated arrays, and the vector operations that keep each lane's
+bytes in place (`FromArray`, `ToArray` and `Reinterpret`).
 
 Strict integer arithmetic emits overflow checks and traps on overflow through an out-of-bounds
 memory load, matching the interpreter's fault behavior and the runner's status 133. A user abort
-emits `unreachable` and traps with status 132. Wrapping arithmetic wraps. Saturating integer
-arithmetic, vectors, bulk memory
-operations, witnesses, coroutine labels, `WithStorage`, multi-variant enum construction,
-generics with unresolved layouts, fn pointers and most intrinsics are refused with
-`Refusal::Unsupported` rather than miscompiled.
+emits `unreachable` and traps with status 132. Wrapping arithmetic wraps, and saturating
+arithmetic clamps to the type's range. The two-result operations (overflowing add, subtract and
+multiply, and widening multiply) give the value with its overflow flag or high half.
+
+A 128-bit integer lives in linear memory as two `i64` halves. Bitwise operations, add, subtract,
+wrapping multiply, shifts, comparisons, negation and casts to and from narrower integers are
+lowered on the halves.
+
+A futex wait returns at once, as a spurious wake-up, which the semantics allows: a program has one
+thread until `Spawn` is lowered. A futex wake is `memory.atomic.notify`.
+
+Lane-wise vector operations, function pointers, witnesses, calls with generic arguments,
+coroutine labels, casts between 128-bit integers and floats, and widening carryless
+multiplication are refused with `Refusal::Unsupported`, which names the MIR construct, rather than
+miscompiled.
 
 ## Tests
 
