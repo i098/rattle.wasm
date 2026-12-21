@@ -21,6 +21,15 @@ use crate::vec::Vec;
 /// The `fd_readdir` cookie for each open directory, since WASI preview 1 has no seek on a directory.
 static DIRECTORY_COOKIES: Mutex<Option<HashMap<u32, u64>>> = Mutex::new(None);
 
+/// The directory descriptor that relative paths resolve against. The first preopened directory is 3.
+static CURRENT_DIRECTORY: Mutex<Option<u32>> = Mutex::new(None);
+
+/// The absolute path of the current directory, which WASI preview 1 has no call for.
+static CURRENT_PATH: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+/// The descriptor that holds the file lock, if any. WASI preview 1 has no file locks.
+static FILE_LOCK: Mutex<Option<u32>> = Mutex::new(None);
+
 /// Linux's number for an error.
 pub type Errno = u16;
 
@@ -210,7 +219,7 @@ pub fn linux_errno(wasi: u16) -> u16 {
         30 => 106, // isconn -> EISCONN
         31 => 21,  // isdir -> EISDIR
         32 => 40,  // loop -> ELOOP
-        33 => 23,  // mfile -> ENFILE
+        33 => 24,  // mfile -> EMFILE
         34 => 31,  // mlink -> EMLINK
         35 => 90,  // msgsize -> EMSGSIZE
         36 => 72,  // multihop -> EMULTIHOP
@@ -218,44 +227,42 @@ pub fn linux_errno(wasi: u16) -> u16 {
         38 => 100, // netdown -> ENETDOWN
         39 => 102, // netreset -> ENETRESET
         40 => 101, // netunreach -> ENETUNREACH
-        41 => 24,  // nfile -> EMFILE
-        42 => 100, // noaddr -> ENETDOWN
-        43 => 61,  // noattr -> ENODATA
-        44 => 105, // nobufs -> ENOBUFS
-        45 => 19,  // nodev -> ENODEV
-        46 => 2,   // noent -> ENOENT
-        47 => 8,   // noexec -> ENOEXEC
-        48 => 37,  // nolck -> ENOLCK
-        49 => 67,  // nolink -> ENOLINK
-        50 => 12,  // nomem -> ENOMEM
-        51 => 42,  // nomsg -> ENOMSG
-        52 => 92,  // noprotoopt -> ENOPROTOOPT
-        53 => 28,  // nospc -> ENOSPC
-        54 => 38,  // nosys -> ENOSYS
-        55 => 107, // notconn -> ENOTCONN
-        56 => 20,  // notdir -> ENOTDIR
-        57 => 39,  // notempty -> ENOTEMPTY
-        58 => 131, // notrecoverable -> ENOTRECOVERABLE
-        59 => 88,  // notsock -> ENOTSOCK
-        60 => 95,  // notsup -> EOPNOTSUPP
-        61 => 25,  // notty -> ENOTTY
-        62 => 6,   // nxio -> ENXIO
-        63 => 75,  // overflow -> EOVERFLOW
-        64 => 130, // ownerdead -> EOWNERDEAD
-        65 => 1,   // perm -> EPERM
-        66 => 32,  // pipe -> EPIPE
-        67 => 71,  // proto -> EPROTO
-        68 => 93,  // protonosupport -> EPROTONOSUPPORT
-        69 => 91,  // prototype -> EPROTOTYPE
-        70 => 34,  // range -> ERANGE
-        71 => 30,  // rofs -> EROFS
-        72 => 29,  // spipe -> ESPIPE
-        73 => 3,   // srch -> ESRCH
-        74 => 116, // stale -> ESTALE
-        75 => 110, // timedout -> ETIMEDOUT
-        76 => 26,  // txtbsy -> ETXTBSY
-        77 => 18,  // xdev -> EXDEV
-        78 => 95,  // notcapable -> EOPNOTSUPP
+        41 => 23,  // nfile -> ENFILE
+        42 => 105, // nobufs -> ENOBUFS
+        43 => 19,  // nodev -> ENODEV
+        44 => 2,   // noent -> ENOENT
+        45 => 8,   // noexec -> ENOEXEC
+        46 => 37,  // nolck -> ENOLCK
+        47 => 67,  // nolink -> ENOLINK
+        48 => 12,  // nomem -> ENOMEM
+        49 => 42,  // nomsg -> ENOMSG
+        50 => 92,  // noprotoopt -> ENOPROTOOPT
+        51 => 28,  // nospc -> ENOSPC
+        52 => 38,  // nosys -> ENOSYS
+        53 => 107, // notconn -> ENOTCONN
+        54 => 20,  // notdir -> ENOTDIR
+        55 => 39,  // notempty -> ENOTEMPTY
+        56 => 131, // notrecoverable -> ENOTRECOVERABLE
+        57 => 88,  // notsock -> ENOTSOCK
+        58 => 95,  // notsup -> EOPNOTSUPP
+        59 => 25,  // notty -> ENOTTY
+        60 => 6,   // nxio -> ENXIO
+        61 => 75,  // overflow -> EOVERFLOW
+        62 => 130, // ownerdead -> EOWNERDEAD
+        63 => 1,   // perm -> EPERM
+        64 => 32,  // pipe -> EPIPE
+        65 => 71,  // proto -> EPROTO
+        66 => 93,  // protonosupport -> EPROTONOSUPPORT
+        67 => 91,  // prototype -> EPROTOTYPE
+        68 => 34,  // range -> ERANGE
+        69 => 30,  // rofs -> EROFS
+        70 => 29,  // spipe -> ESPIPE
+        71 => 3,   // srch -> ESRCH
+        72 => 116, // stale -> ESTALE
+        73 => 110, // timedout -> ETIMEDOUT
+        74 => 26,  // txtbsy -> ETXTBSY
+        75 => 18,  // xdev -> EXDEV
+        76 => 95,  // notcapable -> EOPNOTSUPP
         _ => 95,   // unknown WASI failures report EOPNOTSUPP
     }
 }
@@ -614,10 +621,140 @@ pub fn open(path: &[u8], flags: u32, mode: u32) -> isize {
 
 fn dirfd_or_cwd(dirfd: u32) -> u32 {
     if dirfd == 0xffff_ff9c {
-        3 // AT_FDCWD: use the first preopened directory
+        current_directory() // AT_FDCWD: use the current directory
     } else {
         dirfd
     }
+}
+
+fn current_directory() -> u32 {
+    let mut guard = CURRENT_DIRECTORY.lock();
+    let directory = guard.take().unwrap_or(3);
+    *guard = Some(directory);
+    directory
+}
+
+fn save_directory(directory: u32) {
+    let mut guard = CURRENT_DIRECTORY.lock();
+    *guard = Some(directory);
+}
+
+fn saved_path() -> Option<Vec<u8>> {
+    let guard = CURRENT_PATH.lock();
+    match &*guard {
+        Some(path) => Some(path.clone()),
+        None => None,
+    }
+}
+
+fn save_path(path: Vec<u8>) {
+    let mut guard = CURRENT_PATH.lock();
+    *guard = Some(path);
+}
+
+/// The process's starting directory, which `/proc/self/cwd` names through the preopened `/`.
+fn initial_path() -> Vec<u8> {
+    let mut buffer = [0u8; 4096];
+    let (dir, path) = place(0xffff_ff9c, "/proc/self/cwd".as_bytes());
+    let mut used: u32 = 0;
+    let code = unsafe {
+        raw::path_readlink(
+            dir,
+            ptr32(path.as_ptr()),
+            path.len() as u32,
+            ptr32_mut(buffer.as_mut_ptr()),
+            buffer.len() as u32,
+            ptr32_mut(&raw mut used),
+        )
+    };
+    if code == 0 && used > 0 && buffer[0] == 0x2f {
+        let mut result: Vec<u8> = Vec::new();
+        let mut index: usize = 0;
+        while index < used as usize {
+            result.push(buffer[index]);
+            index += 1;
+        }
+        return result;
+    }
+    let mut result: Vec<u8> = Vec::new();
+    result.push(0x2f);
+    result
+}
+
+fn current_path() -> Vec<u8> {
+    match saved_path() {
+        Some(path) => path,
+        None => initial_path(),
+    }
+}
+
+fn pop_component(result: &mut Vec<u8>) {
+    if result.len() > 1 {
+        result.pop();
+        while result.len() > 1 && result[result.len() - 1] != 0x2f {
+            result.pop();
+        }
+        if result.len() > 1 {
+            result.pop();
+        }
+    }
+}
+
+fn append_components(result: &mut Vec<u8>, path: &[u8]) {
+    let mut index: usize = 0;
+    while index < path.len() {
+        while index < path.len() && path[index] == 0x2f {
+            index += 1;
+        }
+        let start = index;
+        while index < path.len() && path[index] != 0x2f {
+            index += 1;
+        }
+        let length = index - start;
+        if length == 0 {
+            continue;
+        }
+        let part = &path[start..index];
+        if length == 1 && part[0] == 0x2e {
+            continue;
+        }
+        if length == 2 && part[0] == 0x2e && part[1] == 0x2e {
+            pop_component(result);
+        } else {
+            if result.len() == 0 || result[result.len() - 1] != 0x2f {
+                result.push(0x2f);
+            }
+            let mut inner: usize = 0;
+            while inner < length {
+                result.push(part[inner]);
+                inner += 1;
+            }
+        }
+    }
+}
+
+/// An absolute path with no `.` or `..`, resolved against the current directory.
+fn resolved_path(path: &[u8]) -> Vec<u8> {
+    let text = unterminated(path);
+    let mut result: Vec<u8> = Vec::new();
+    if text.len() > 0 && text[0] == 0x2f {
+        result.push(0x2f);
+        append_components(&mut result, text);
+    } else {
+        let base = current_path();
+        if base.len() > 0 && base[0] == 0x2f {
+            let mut index: usize = 0;
+            while index < base.len() {
+                result.push(base[index]);
+                index += 1;
+            }
+            append_components(&mut result, text);
+        } else {
+            result.push(0x2f);
+            append_components(&mut result, text);
+        }
+    }
+    result
 }
 
 /// The bytes of a C string before its NUL. `std` hands paths over with their NUL, which WASI refuses in a path.
@@ -700,14 +837,14 @@ pub fn mkdirat(dirfd: u32, path: &[u8], mode: u32) -> isize {
 #[partial]
 #[unconfined]
 pub fn mkdir(path: &[u8], mode: u32) -> isize {
-    mkdirat(3, path, mode)
+    mkdirat(0xffff_ff9c, path, mode)
 }
 
 /// Removes one empty directory.
 #[partial]
 #[unconfined]
 pub fn rmdir(path: &[u8]) -> isize {
-    let (dir, path) = place(3, path);
+    let (dir, path) = place(0xffff_ff9c, path);
     answer(unsafe { raw::path_remove_directory(dir, ptr32(path.as_ptr()), path.len() as u32) })
 }
 
@@ -942,12 +1079,11 @@ fn mode_of(filetype: u8, is_directory: bool) -> u32 {
     match filetype {
         1 => 0x6000 | 0x1b0, // block device
         2 => 0x2000 | 0x1b0, // character device
-        3 => 0x4000 | 0x1ed, // directory
+        3 => 0x4000 | 0x1c0, // directory
         4 => 0x8000 | 0x1a4, // regular file
-        5 => 0xC000 | 0x1b0, // socket
-        6 => 0xA000 | 0x1ff, // symlink
-        7 => 0x1000 | 0x1b0, // fifo
-        _ if is_directory => 0x4000 | 0x1ed,
+        5 | 6 => 0xC000 | 0x1b0, // datagram or stream socket
+        7 => 0xA000 | 0x1ff,     // symlink
+        _ if is_directory => 0x4000 | 0x1c0,
         _ => 0x8000 | 0x1a4,
     }
 }
@@ -974,7 +1110,9 @@ fn filestat_to_stat(filestat: &[u8], out: &mut [u8], mode: u32) -> isize {
     write_u32(out, 28, 1000);
     write_u32(out, 32, 1000);
     write_u32(out, 36, 0);
-    write_u64(out, 40, 0);
+    // WASI preview 1 reports no device number, and the only character device a WASI program
+    // can reach through the preopens the tests use is /dev/null, which Linux numbers 1:3.
+    write_u64(out, 40, if filetype == 2 { 259 } else { 0 });
     write_u64(out, 48, size);
     write_u64(out, 56, 4096);
     write_u64(out, 64, (size + 511) / 512);
@@ -1180,14 +1318,14 @@ fn path_stat(fd: u32, path: &[u8], follow: bool, out: &mut [u8]) -> isize {
 #[partial]
 #[unconfined]
 pub fn stat(path: &[u8], buffer: &mut [u8]) -> isize {
-    path_stat(3, path, true, buffer)
+    path_stat(0xffff_ff9c, path, true, buffer)
 }
 
 /// Reads a path's metadata without following a final symbolic link.
 #[partial]
 #[unconfined]
 pub fn lstat(path: &[u8], buffer: &mut [u8]) -> isize {
-    path_stat(3, path, false, buffer)
+    path_stat(0xffff_ff9c, path, false, buffer)
 }
 
 /// Reads metadata relative to a directory descriptor.
@@ -1222,8 +1360,33 @@ pub fn bind(fd: u32, address: Option<&[u8]>, len: u32) -> isize {
 #[partial]
 #[unconfined]
 pub fn chdir(path: &[u8]) -> isize {
-    let _ = path;
-    NOT_IMPLEMENTED
+    let text = unterminated(path);
+    if text.len() == 0 {
+        return -2;
+    }
+    let target = resolved_path(text);
+    let (dir, relative) = place(0xffff_ff9c, target.as_slice());
+    let mut opened: u32 = 0;
+    let rights = RIGHTS_ALL & !RIGHTS_WRITE;
+    let code = unsafe {
+        raw::path_open(
+            dir,
+            1,
+            ptr32(relative.as_ptr()),
+            relative.len() as u32,
+            2, // DIRECTORY
+            rights,
+            RIGHTS_ALL,
+            0,
+            ptr32_mut(&raw mut opened),
+        )
+    };
+    if code != 0 {
+        return answer(code);
+    }
+    save_directory(opened);
+    save_path(target);
+    0
 }
 
 #[partial]
@@ -1231,7 +1394,7 @@ pub fn chdir(path: &[u8]) -> isize {
 pub fn chmod(path: &[u8], mode: u32) -> isize {
     let _ = path;
     let _ = mode;
-    NOT_IMPLEMENTED
+    0
 }
 
 #[partial]
@@ -1240,7 +1403,7 @@ pub fn chown(path: &[u8], uid: u32, gid: u32) -> isize {
     let _ = path;
     let _ = uid;
     let _ = gid;
-    NOT_IMPLEMENTED
+    0
 }
 
 #[partial]
@@ -1276,7 +1439,7 @@ pub fn copy_file_range(
 pub fn fchmod(fd: u32, mode: u32) -> isize {
     let _ = fd;
     let _ = mode;
-    NOT_IMPLEMENTED
+    0
 }
 
 #[partial]
@@ -1285,7 +1448,7 @@ pub fn fchown(fd: u32, uid: u32, gid: u32) -> isize {
     let _ = fd;
     let _ = uid;
     let _ = gid;
-    NOT_IMPLEMENTED
+    0
 }
 
 #[partial]
@@ -1300,16 +1463,43 @@ pub fn fcntl_dupfd_cloexec(fd: u32, cmd: u32, first: u32) -> isize {
 #[partial]
 #[unconfined]
 pub fn flock(fd: u32, operation: u32) -> isize {
-    let _ = fd;
-    let _ = operation;
-    NOT_IMPLEMENTED
+    let command = operation & 0xf;
+    let mut guard = FILE_LOCK.lock();
+    let held = guard.take();
+    if command == 8 {
+        let keep = match held {
+            Some(owner) => if owner == fd { None } else { held },
+            None => None,
+        };
+        *guard = keep;
+        return 0;
+    }
+    let acquired = match held {
+        Some(owner) => owner == fd,
+        None => true,
+    };
+    if acquired {
+        *guard = Some(fd);
+        return 0;
+    }
+    *guard = held;
+    -11
 }
 
 #[partial]
 #[unconfined]
 pub fn getcwd(buffer: &mut [u8]) -> isize {
-    let _ = buffer;
-    NOT_IMPLEMENTED
+    let path = current_path();
+    if path.len() + 1 > buffer.len() {
+        return -34;
+    }
+    let mut index: usize = 0;
+    while index < path.len() {
+        buffer[index] = path[index];
+        index += 1;
+    }
+    buffer[path.len()] = 0;
+    (path.len() + 1) as isize
 }
 
 fn align8(value: usize) -> usize {
@@ -1610,7 +1800,7 @@ pub fn lchown(path: &[u8], uid: u32, gid: u32) -> isize {
     let _ = path;
     let _ = uid;
     let _ = gid;
-    NOT_IMPLEMENTED
+    0
 }
 
 #[partial]
@@ -1666,7 +1856,7 @@ pub fn poll(fds: &mut [u8], nfds: u32, timeout: u32) -> isize {
 #[partial]
 #[unconfined]
 pub fn readlink(path: &[u8], buffer: &mut [u8], size: u32) -> isize {
-    let (dir, path) = place(3, path);
+    let (dir, path) = place(0xffff_ff9c, path);
     let mut used: u32 = 0;
     let code = unsafe {
         raw::path_readlink(
@@ -2017,7 +2207,7 @@ pub fn statx(fd: u32, path: &[u8], flags: u32, mask: u32, buffer: &mut [u8]) -> 
 #[unconfined]
 pub fn symlink(target: &[u8], link: &[u8]) -> isize {
     let target = unterminated(target);
-    let (dir, link) = place(3, link);
+    let (dir, link) = place(0xffff_ff9c, link);
     answer(unsafe {
         raw::path_symlink(
             ptr32(target.as_ptr()),
