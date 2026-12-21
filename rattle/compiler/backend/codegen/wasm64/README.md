@@ -58,11 +58,17 @@ memory section is omitted so the imported memory is the module's only one. wasmt
 instantiates the module again for each thread and shares that imported memory across instances.
 
 `src/program.rt` compiles a whole program into one object and links it with the runtime. The
-memory holds the main thread's 8 MiB stack first, then the data of statics, then the main thread's
-thread locals, then the heap that `map_pages` grows. A static whose pointers reach a function or a
-witness table has no wasm64 form yet, and a function that takes its address is refused.
-`compiler/backend/build/wasm` builds a crate's program at baseline, dev or O3 with it. The driver
-does not call it yet.
+memory holds the main thread's 8 MiB stack first, then the data of statics, then the tables, then
+the main thread's thread locals, then the heap that `map_pages` grows. A static whose pointers
+reach a function or a witness table has no wasm64 form yet, and a function that takes its address
+is refused. `compiler/backend/build/wasm` builds a crate's program at baseline, dev or O3 with it.
+Each level runs the specializer first, as the generator has no code for a call with generic
+arguments; baseline inlines nothing. The driver does not call it yet.
+
+`src/tables.rt` gives each term that a `TablePointer` names one 8-byte table, so two table
+pointers are equal exactly when their terms are the same. Its key writes a term out in full, so
+two functions that name the same term find the same table. `IsSame` compares two tables by
+address, and two known terms by key. A table has no words yet.
 
 ## Runtime and test runner
 
@@ -96,9 +102,9 @@ enum tags, direct calls (including aggregate arguments, hidden results and calls
 module), conditionals, blocks, loops, exits, switches, storage blocks (`WithStorage`), returns,
 traps (`Abort`/`Unreachable`), scalar unary and binary operations, casts, rounding casts and
 bitcasts, `select`, `black_box`, `transmute` (also to and from aggregates), size/alignment
-queries, constants, the addresses of statics and thread locals, bulk memory operations, atomics,
-repeated arrays, and the vector operations that keep each lane's bytes in place (`FromArray`,
-`ToArray` and `Reinterpret`).
+queries, constants, the addresses of statics, thread locals and tables, comparisons of tables,
+bulk memory operations, atomics, repeated arrays, and the vector operations that keep each lane's
+bytes in place (`FromArray`, `ToArray` and `Reinterpret`).
 
 Strict integer arithmetic emits overflow checks and traps on overflow through an out-of-bounds
 memory load, matching the interpreter's fault behavior and the runner's status 133. A user abort
