@@ -1913,6 +1913,917 @@ impl<'a> Codegen<'a> {
         None
     }
 
+    fn push_if_void(&mut self) {
+        self.op(0x04);
+        self.op(0x40);
+    }
+
+    fn push_else(&mut self) {
+        self.op(0x05);
+    }
+
+    fn push_end(&mut self) {
+        self.op(0x0b);
+    }
+
+    fn i64_binary(&mut self, a: u32, b: u32, opcode: u8, out: u32) {
+        self.local_get(a);
+        self.local_get(b);
+        self.op(opcode);
+        self.local_set(out);
+    }
+
+    fn i64_binary_const(&mut self, a: u32, constant: u64, opcode: u8, out: u32) {
+        self.local_get(a);
+        self.i64_const(constant);
+        self.op(opcode);
+        self.local_set(out);
+    }
+
+    fn i64_compare(&mut self, a: u32, b: u32, opcode: u8, out: u32) {
+        self.local_get(a);
+        self.local_get(b);
+        self.op(opcode);
+        self.op(0xad);
+        self.local_set(out);
+    }
+
+    fn i64_compare_const(&mut self, a: u32, constant: u64, opcode: u8, out: u32) {
+        self.local_get(a);
+        self.i64_const(constant);
+        self.op(opcode);
+        self.op(0xad);
+        self.local_set(out);
+    }
+
+    fn if_flag(&mut self, flag: u32) {
+        self.local_get(flag);
+        self.op(0xa7);
+        self.push_if_void();
+    }
+
+    fn push_float_from_bits(&mut self, bits: u32, single: bool) {
+        self.local_get(bits);
+        if single {
+            self.op(0xa7);
+            self.op(0xbe);
+        } else {
+            self.op(0xbf);
+        }
+    }
+
+    fn push_bits_from_float(&mut self, single: bool) {
+        if single {
+            self.op(0xbc);
+            self.op(0xad);
+        } else {
+            self.op(0xbd);
+        }
+    }
+
+    fn emit_special_float_flag(
+        &mut self,
+        bits: u32,
+        out: u32,
+        f: u32,
+        exp_mask: u64,
+        sign_mask: u64,
+    ) {
+        self.local_get(bits);
+        self.i64_const(f as u64);
+        self.op(0x88);
+        self.i64_const(exp_mask);
+        self.op(0x83);
+        self.i64_const(exp_mask);
+        self.op(0x51);
+        self.local_get(bits);
+        self.i64_const(!sign_mask);
+        self.op(0x83);
+        self.i64_const(0);
+        self.op(0x51);
+        self.op(0x72);
+        self.op(0xad);
+        self.local_set(out);
+    }
+
+    fn emit_unpack_float(
+        &mut self,
+        bits: u32,
+        mantissa: u32,
+        exponent: u32,
+        tmp: u32,
+        f: u32,
+        bias: i64,
+        exp_mask: u64,
+        frac_mask: u64,
+        min_sub_exp: i64,
+    ) {
+        self.local_get(bits);
+        self.i64_const(f as u64);
+        self.op(0x88);
+        self.i64_const(exp_mask);
+        self.op(0x83);
+        self.local_set(tmp);
+        self.local_get(bits);
+        self.i64_const(frac_mask);
+        self.op(0x83);
+        self.local_set(mantissa);
+        self.i64_const(min_sub_exp as u64);
+        self.local_set(exponent);
+        self.local_get(tmp);
+        self.i64_const(0);
+        self.op(0x52);
+        self.push_if_void();
+        self.local_get(mantissa);
+        self.i64_const(1u64 << f);
+        self.op(0x84);
+        self.local_set(mantissa);
+        self.local_get(tmp);
+        self.i64_const((bias + f as i64) as u64);
+        self.op(0x7d);
+        self.local_set(exponent);
+        self.push_end();
+    }
+
+    /// Fused multiply-add, rounded once. Special operands and a zero addend reduce to wasm's own
+    /// rounded multiply and add; every other finite case is summed as exact integers and rounded
+    /// once, since wasm has no fused multiply-add instruction.
+    fn emit_mul_add(
+        &mut self,
+        mode: Mode,
+        ty: Ty,
+        a_operand: Operand,
+        b_operand: Operand,
+        c_operand: Operand,
+    ) -> Result<(), Refusal> {
+        let scalar = self.scalar_kind_of_ty(ty)?;
+        let (single, f, ebits, bias) = match scalar {
+            Scalar::Float(Format::Binary32) => (true, 23u32, 8u32, 127i64),
+            Scalar::Float(Format::Binary64) => (false, 52u32, 11u32, 1023i64),
+            _ => return Err(Refusal::IllTyped),
+        };
+        if mode == Mode::Wrapping || mode == Mode::Saturating {
+            return Err(Refusal::IllTyped);
+        }
+        let p = f + 1;
+        let exp_mask = (1u64 << ebits) - 1;
+        let frac_mask = (1u64 << f) - 1;
+        let sign_shift = f + ebits;
+        let sign_mask = 1u64 << sign_shift;
+        let inf_bits = exp_mask << f;
+        let canon_nan = inf_bits | (1u64 << (f - 1));
+        let emin = 1 - bias;
+        let emax = bias;
+        let min_sub_exp = emin - f as i64;
+
+        let l: Vec<u32> = (0..60).map(|i| self.extra(i)).collect();
+        let (a, b, c, res) = (l[0], l[1], l[2], l[3]);
+        let (sign_p, sign_c) = (l[4], l[5]);
+        let (ma, mb) = (l[6], l[7]);
+        let (ea, eb) = (l[8], l[9]);
+        let (mc, ec) = (l[10], l[11]);
+        let (mp_lo, mp_hi) = (l[12], l[13]);
+        let (ep, lp, top_p) = (l[14], l[15], l[16]);
+        let (lc, top_c) = (l[17], l[18]);
+        let (t_top, anchor) = (l[19], l[20]);
+        let shift = l[21];
+        let (xp_lo, xp_hi, sp) = (l[22], l[23], l[24]);
+        let (xc_lo, xc_hi, sc) = (l[25], l[26], l[27]);
+        let (sign_res, mag_lo, mag_hi, sticky, has) = (l[28], l[29], l[30], l[31], l[32]);
+        let (t0, t1, t2, t3, t4, t5, t6, t7) = (l[33], l[34], l[35], l[36], l[37], l[38], l[39], l[40]);
+        let (t8, t9, t10, t11, t12, t13) = (l[41], l[42], l[43], l[44], l[45], l[46]);
+        let (fa, fb, fc) = (l[47], l[48], l[49]);
+        let (k_top, et, q, half, low, up) = (l[50], l[51], l[52], l[53], l[54], l[55]);
+        let (t14, t15, t16, t17) = (l[56], l[57], l[58], l[59]);
+
+        // Load the three operands as their bit patterns in i64.
+        self.emit_operand_scalar(a_operand)?;
+        self.push_bits_from_float(single);
+        self.local_set(a);
+        self.emit_operand_scalar(b_operand)?;
+        self.push_bits_from_float(single);
+        self.local_set(b);
+        self.emit_operand_scalar(c_operand)?;
+        self.push_bits_from_float(single);
+        self.local_set(c);
+
+        self.emit_special_float_flag(a, fa, f, exp_mask, sign_mask);
+        self.emit_special_float_flag(b, fb, f, exp_mask, sign_mask);
+        self.emit_special_float_flag(c, fc, f, exp_mask, sign_mask);
+        self.local_get(fa);
+        self.local_get(fb);
+        self.op(0x84);
+        self.local_get(fc);
+        self.op(0x84);
+        self.op(0xa7);
+        self.push_if_void();
+
+        // A zero or non-finite operand makes the product or sum exact in one rounding.
+        self.push_float_from_bits(a, single);
+        self.push_float_from_bits(b, single);
+        self.op(if single { 0x94 } else { 0xa2 });
+        self.push_float_from_bits(c, single);
+        self.op(if single { 0x92 } else { 0xa0 });
+        self.push_bits_from_float(single);
+        self.local_set(res);
+        self.push_else();
+
+        // Integer path: all three operands are finite and nonzero.
+        // Signs.
+        self.i64_binary(a, b, 0x85, t0);
+        self.i64_binary_const(t0, sign_shift as u64, 0x88, t0);
+        self.i64_binary_const(t0, 1, 0x83, sign_p);
+        self.i64_binary_const(c, sign_shift as u64, 0x88, t0);
+        self.i64_binary_const(t0, 1, 0x83, sign_c);
+
+        self.emit_unpack_float(a, ma, ea, t0, f, bias, exp_mask, frac_mask, min_sub_exp);
+        self.emit_unpack_float(b, mb, eb, t0, f, bias, exp_mask, frac_mask, min_sub_exp);
+        self.emit_unpack_float(c, mc, ec, t0, f, bias, exp_mask, frac_mask, min_sub_exp);
+
+        // Full 64x64 product of the two significands into (mp_lo, mp_hi).
+        self.i64_binary_const(ma, 0xffff_ffff, 0x83, t0);
+        self.i64_binary_const(ma, 32, 0x88, t1);
+        self.i64_binary_const(mb, 0xffff_ffff, 0x83, t2);
+        self.i64_binary_const(mb, 32, 0x88, t3);
+        self.i64_binary(t0, t2, 0x7e, t4);
+        self.i64_binary(t0, t3, 0x7e, t5);
+        self.i64_binary(t1, t2, 0x7e, t6);
+        self.i64_binary(t1, t3, 0x7e, t7);
+        // mid = (p00 >> 32) + (p01 & 0xffffffff) + (p10 & 0xffffffff)
+        self.i64_binary_const(t4, 32, 0x88, t8);
+        self.i64_binary_const(t5, 0xffff_ffff, 0x83, t9);
+        self.i64_binary_const(t6, 0xffff_ffff, 0x83, t10);
+        self.i64_binary(t8, t9, 0x7c, t8);
+        self.i64_binary(t8, t10, 0x7c, t8);
+        self.i64_binary_const(t4, 0xffff_ffff, 0x83, t9);
+        self.i64_binary_const(t8, 32, 0x86, t10);
+        self.i64_binary(t9, t10, 0x84, mp_lo);
+        self.i64_binary_const(t5, 32, 0x88, t9);
+        self.i64_binary_const(t6, 32, 0x88, t10);
+        self.i64_binary(t7, t9, 0x7c, t7);
+        self.i64_binary(t7, t10, 0x7c, t7);
+        self.i64_binary_const(t8, 32, 0x88, t9);
+        self.i64_binary(t7, t9, 0x7c, mp_hi);
+        self.i64_binary(ea, eb, 0x7c, ep);
+
+        // Bit lengths and top exponents of product and addend.
+        // lp = 128 - clz(mp_hi) if mp_hi != 0, else 64 - clz(mp_lo)
+        self.local_get(mp_hi);
+        self.i64_const(0);
+        self.op(0x52);
+        self.push_if_void();
+        self.i64_const(128);
+        self.local_get(mp_hi);
+        self.op(0x79);
+        self.op(0x7d);
+        self.local_set(lp);
+        self.push_else();
+        self.i64_const(64);
+        self.local_get(mp_lo);
+        self.op(0x79);
+        self.op(0x7d);
+        self.local_set(lp);
+        self.push_end();
+        self.local_get(ep);
+        self.local_get(lp);
+        self.op(0x7c);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.local_set(top_p);
+        self.i64_const(64);
+        self.local_get(mc);
+        self.op(0x79);
+        self.op(0x7d);
+        self.local_set(lc);
+        self.local_get(ec);
+        self.local_get(lc);
+        self.op(0x7c);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.local_set(top_c);
+        // T = max(top_p, top_c), signed.
+        self.local_get(top_c);
+        self.local_set(t_top);
+        self.local_get(top_p);
+        self.local_get(top_c);
+        self.op(0x55);
+        self.push_if_void();
+        self.local_get(top_p);
+        self.local_set(t_top);
+        self.push_end();
+        self.i64_binary_const(t_top, 126, 0x7d, anchor);
+
+        // Align the product to the 128-bit window [anchor, anchor + 127].
+        self.local_get(mp_lo);
+        self.local_set(xp_lo);
+        self.local_get(mp_hi);
+        self.local_set(xp_hi);
+        self.i64_const(0);
+        self.local_set(sp);
+        self.i64_binary(ep, anchor, 0x7d, shift);
+        self.local_get(shift);
+        self.i64_const(0);
+        self.op(0x59);
+        self.push_if_void();
+        // shift >= 0
+        self.local_get(shift);
+        self.i64_const(0);
+        self.op(0x51);
+        self.push_if_void();
+        self.local_get(mp_hi);
+        self.local_set(xp_hi);
+        self.push_else();
+        self.local_get(shift);
+        self.i64_const(64);
+        self.op(0x53);
+        self.push_if_void();
+        // 0 < shift < 64
+        self.local_get(mp_lo);
+        self.local_get(shift);
+        self.op(0x86);
+        self.local_set(xp_lo);
+        self.local_get(mp_hi);
+        self.local_get(shift);
+        self.op(0x86);
+        self.local_get(mp_lo);
+        self.i64_const(64);
+        self.local_get(shift);
+        self.op(0x7d);
+        self.op(0x88);
+        self.op(0x84);
+        self.local_set(xp_hi);
+        self.push_else();
+        // shift >= 64
+        self.i64_const(0);
+        self.local_set(xp_lo);
+        self.local_get(mp_lo);
+        self.local_get(shift);
+        self.i64_const(64);
+        self.op(0x7d);
+        self.op(0x86);
+        self.local_set(xp_hi);
+        self.push_end();
+        self.push_end();
+        self.push_else();
+        // shift < 0: r = -shift
+        self.i64_const(0);
+        self.local_get(shift);
+        self.op(0x7d);
+        self.local_set(t0);
+        self.local_get(t0);
+        self.i64_const(128);
+        self.op(0x59);
+        self.push_if_void();
+        self.i64_const(0);
+        self.local_set(xp_lo);
+        self.i64_const(0);
+        self.local_set(xp_hi);
+        self.i64_const(1);
+        self.local_set(sp);
+        self.push_else();
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x51);
+        self.push_if_void();
+        self.local_get(mp_hi);
+        self.local_set(xp_lo);
+        self.i64_const(0);
+        self.local_set(xp_hi);
+        self.i64_compare_const(mp_lo, 0, 0x52, sp);
+        self.push_else();
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x55);
+        self.push_if_void();
+        // 64 < r < 128: k = r - 64 in 1..63
+        self.i64_binary_const(t0, 64, 0x7d, t1);
+        self.local_get(mp_hi);
+        self.local_get(t1);
+        self.op(0x88);
+        self.local_set(xp_lo);
+        self.i64_const(0);
+        self.local_set(xp_hi);
+        self.local_get(mp_hi);
+        self.i64_const(64);
+        self.local_get(t1);
+        self.op(0x7d);
+        self.op(0x86);
+        self.local_get(mp_lo);
+        self.op(0x84);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.local_set(sp);
+        self.push_else();
+        // 1..63
+        self.local_get(mp_lo);
+        self.local_get(t0);
+        self.op(0x88);
+        self.local_get(mp_hi);
+        self.i64_const(64);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.op(0x86);
+        self.op(0x84);
+        self.local_set(xp_lo);
+        self.local_get(mp_hi);
+        self.local_get(t0);
+        self.op(0x88);
+        self.local_set(xp_hi);
+        self.local_get(mp_lo);
+        self.i64_const(64);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.op(0x86);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.local_set(sp);
+        self.push_end();
+        self.push_end();
+        self.push_end();
+        self.push_end();
+
+        // Align the addend.
+        self.i64_const(0);
+        self.local_set(xc_lo);
+        self.i64_const(0);
+        self.local_set(xc_hi);
+        self.i64_const(0);
+        self.local_set(sc);
+        self.i64_binary(ec, anchor, 0x7d, shift);
+        self.local_get(shift);
+        self.i64_const(0);
+        self.op(0x59);
+        self.push_if_void();
+        self.local_get(shift);
+        self.i64_const(0);
+        self.op(0x51);
+        self.push_if_void();
+        self.local_get(mc);
+        self.local_set(xc_lo);
+        self.push_else();
+        self.local_get(shift);
+        self.i64_const(64);
+        self.op(0x53);
+        self.push_if_void();
+        self.local_get(mc);
+        self.local_get(shift);
+        self.op(0x86);
+        self.local_set(xc_lo);
+        self.local_get(mc);
+        self.i64_const(64);
+        self.local_get(shift);
+        self.op(0x7d);
+        self.op(0x88);
+        self.local_set(xc_hi);
+        self.push_else();
+        // shift >= 64
+        self.i64_const(0);
+        self.local_set(xc_lo);
+        self.i64_const(0);
+        self.local_set(xc_hi);
+        self.local_get(shift);
+        self.i64_const(128);
+        self.op(0x53);
+        self.push_if_void();
+        self.local_get(mc);
+        self.local_get(shift);
+        self.i64_const(64);
+        self.op(0x7d);
+        self.op(0x86);
+        self.local_set(xc_hi);
+        self.push_else();
+        // The addend lies below the window, so only its nonzero residue survives.
+        self.i64_const(1);
+        self.local_set(sc);
+        self.push_end();
+        self.push_end();
+        self.push_end();
+        self.push_else();
+        self.i64_const(0);
+        self.local_get(shift);
+        self.op(0x7d);
+        self.local_set(t0);
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x59);
+        self.push_if_void();
+        self.i64_const(0);
+        self.local_set(xc_lo);
+        self.i64_const(0);
+        self.local_set(xc_hi);
+        self.i64_const(1);
+        self.local_set(sc);
+        self.push_else();
+        self.local_get(mc);
+        self.local_get(t0);
+        self.op(0x88);
+        self.local_set(xc_lo);
+        self.i64_const(0);
+        self.local_set(xc_hi);
+        self.local_get(mc);
+        self.i64_const(64);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.op(0x86);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.local_set(sc);
+        self.push_end();
+        self.push_end();
+
+        // Combine magnitudes.
+        self.i64_const(1);
+        self.local_set(has);
+        self.local_get(sign_p);
+        self.local_get(sign_c);
+        self.op(0x51);
+        self.push_if_void();
+        // Same sign: add.
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x7c);
+        self.local_set(t0);
+        self.local_get(t0);
+        self.local_set(mag_lo);
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x54);
+        self.op(0xad);
+        self.local_set(t1);
+        self.local_get(xp_hi);
+        self.local_get(xc_hi);
+        self.op(0x7c);
+        self.local_get(t1);
+        self.op(0x7c);
+        self.local_set(mag_hi);
+        self.local_get(sp);
+        self.local_get(sc);
+        self.op(0x84);
+        self.local_set(sticky);
+        self.local_get(sign_p);
+        self.local_set(sign_res);
+        self.push_else();
+        // Opposite signs: compare magnitudes.
+        self.local_get(xp_hi);
+        self.local_get(xc_hi);
+        self.op(0x51);
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x51);
+        self.op(0x71);
+        self.push_if_void();
+        // Exact cancellation gives +0.
+        self.i64_const(0);
+        self.local_set(res);
+        self.i64_const(0);
+        self.local_set(has);
+        self.push_else();
+        // greater_xp = xp_hi > xc_hi || (xp_hi == xc_hi && xp_lo > xc_lo)
+        self.local_get(xp_hi);
+        self.local_get(xc_hi);
+        self.op(0x56);
+        self.local_get(xp_hi);
+        self.local_get(xc_hi);
+        self.op(0x51);
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x56);
+        self.op(0x71);
+        self.op(0x72);
+        self.push_if_void();
+        // |product| > |c|
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x7d);
+        self.local_set(mag_lo);
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x54);
+        self.op(0xad);
+        self.local_set(t0);
+        self.local_get(xp_hi);
+        self.local_get(xc_hi);
+        self.op(0x7d);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.local_set(mag_hi);
+        self.local_get(sc);
+        self.local_set(sticky);
+        self.if_flag(sc);
+        self.local_get(mag_lo);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.local_set(t1);
+        self.local_get(mag_lo);
+        self.i64_const(0);
+        self.op(0x51);
+        self.op(0xad);
+        self.local_set(t2);
+        self.local_get(t1);
+        self.local_set(mag_lo);
+        self.local_get(mag_hi);
+        self.local_get(t2);
+        self.op(0x7d);
+        self.local_set(mag_hi);
+        self.push_end();
+        self.local_get(sign_p);
+        self.local_set(sign_res);
+        self.push_else();
+        // |c| > |product|
+        self.local_get(xc_lo);
+        self.local_get(xp_lo);
+        self.op(0x7d);
+        self.local_set(mag_lo);
+        self.local_get(xc_lo);
+        self.local_get(xp_lo);
+        self.op(0x54);
+        self.op(0xad);
+        self.local_set(t0);
+        self.local_get(xc_hi);
+        self.local_get(xp_hi);
+        self.op(0x7d);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.local_set(mag_hi);
+        self.local_get(sp);
+        self.local_set(sticky);
+        self.if_flag(sp);
+        self.local_get(mag_lo);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.local_set(t1);
+        self.local_get(mag_lo);
+        self.i64_const(0);
+        self.op(0x51);
+        self.op(0xad);
+        self.local_set(t2);
+        self.local_get(t1);
+        self.local_set(mag_lo);
+        self.local_get(mag_hi);
+        self.local_get(t2);
+        self.op(0x7d);
+        self.local_set(mag_hi);
+        self.push_end();
+        self.local_get(sign_c);
+        self.local_set(sign_res);
+        self.push_end();
+        self.push_end();
+        self.push_end();
+
+        // Round the exact sum in (mag_hi:mag_lo) * 2^anchor + sticky residue.
+        self.if_flag(has);
+        // top bit index k of the 128-bit magnitude.
+        self.local_get(mag_hi);
+        self.i64_const(0);
+        self.op(0x52);
+        self.push_if_void();
+        self.i64_const(63);
+        self.local_get(mag_hi);
+        self.op(0x79);
+        self.op(0x7d);
+        self.i64_const(64);
+        self.op(0x7c);
+        self.local_set(k_top);
+        self.push_else();
+        self.i64_const(63);
+        self.local_get(mag_lo);
+        self.op(0x79);
+        self.op(0x7d);
+        self.local_set(k_top);
+        self.push_end();
+        // Et = max(anchor + k, emin)
+        self.local_get(anchor);
+        self.local_get(k_top);
+        self.op(0x7c);
+        self.local_set(et);
+        self.local_get(et);
+        self.i64_const(emin as u64);
+        self.op(0x53);
+        self.push_if_void();
+        self.i64_const(emin as u64);
+        self.local_set(et);
+        self.push_end();
+        // shift = (p - 1) - (Et - anchor)
+        self.i64_const((p - 1) as u64);
+        self.local_get(et);
+        self.local_get(anchor);
+        self.op(0x7d);
+        self.op(0x7d);
+        self.local_set(shift);
+        self.local_get(shift);
+        self.i64_const(0);
+        self.op(0x59);
+        self.push_if_void();
+        // shift >= 0: exact left shift, no rounding needed.
+        self.local_get(mag_lo);
+        self.local_get(shift);
+        self.op(0x86);
+        self.local_set(q);
+        self.push_else();
+        // shift < 0: right shift r bits, tracking half bit and lower nonzero bits.
+        self.i64_const(0);
+        self.local_get(shift);
+        self.op(0x7d);
+        self.local_set(t0);
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x53);
+        self.push_if_void();
+        self.local_get(mag_lo);
+        self.local_get(t0);
+        self.op(0x88);
+        self.local_get(mag_hi);
+        self.i64_const(64);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.op(0x86);
+        self.op(0x84);
+        self.local_set(q);
+        self.push_else();
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x51);
+        self.push_if_void();
+        self.local_get(mag_hi);
+        self.local_set(q);
+        self.push_else();
+        self.local_get(mag_hi);
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x7d);
+        self.op(0x88);
+        self.local_set(q);
+        self.push_end();
+        self.push_end();
+        // half = bit (r-1) of magnitude
+        self.local_get(t0);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.local_set(t1);
+        self.local_get(t1);
+        self.i64_const(64);
+        self.op(0x53);
+        self.push_if_void();
+        self.local_get(mag_lo);
+        self.local_get(t1);
+        self.op(0x88);
+        self.i64_const(1);
+        self.op(0x83);
+        self.local_set(half);
+        self.push_else();
+        self.local_get(mag_hi);
+        self.local_get(t1);
+        self.i64_const(64);
+        self.op(0x7d);
+        self.op(0x88);
+        self.i64_const(1);
+        self.op(0x83);
+        self.local_set(half);
+        self.push_end();
+        // low = any bit below (r-1) nonzero
+        self.i64_const(0);
+        self.local_set(low);
+        self.local_get(t1);
+        self.i64_const(0);
+        self.op(0x55);
+        self.push_if_void();
+        self.local_get(t1);
+        self.i64_const(64);
+        self.op(0x53);
+        self.push_if_void();
+        self.local_get(mag_lo);
+        self.i64_const(1);
+        self.local_get(t1);
+        self.op(0x86);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.op(0x83);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.local_set(low);
+        self.push_else();
+        self.local_get(mag_hi);
+        self.i64_const(1);
+        self.local_get(t1);
+        self.i64_const(64);
+        self.op(0x7d);
+        self.op(0x86);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.op(0x83);
+        self.local_get(mag_lo);
+        self.op(0x84);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.local_set(low);
+        self.push_end();
+        self.push_end();
+        // up = half && (low || sticky || (q & 1))
+        self.local_get(half);
+        self.local_get(low);
+        self.local_get(sticky);
+        self.op(0x84);
+        self.local_get(q);
+        self.i64_const(1);
+        self.op(0x83);
+        self.op(0x84);
+        self.op(0x83);
+        self.op(0xa7);
+        self.push_if_void();
+        self.local_get(q);
+        self.i64_const(1);
+        self.op(0x7c);
+        self.local_set(q);
+        self.push_end();
+        self.push_end();
+
+        // Carry out of the rounded significand.
+        self.local_get(q);
+        self.i64_const(1u64 << p);
+        self.op(0x59);
+        self.push_if_void();
+        self.i64_binary_const(q, 1, 0x88, q);
+        self.local_get(et);
+        self.i64_const(1);
+        self.op(0x7c);
+        self.local_set(et);
+        self.push_end();
+
+        // Encode sign, exponent and fraction.
+        self.local_get(et);
+        self.i64_const(emax as u64);
+        self.op(0x55);
+        self.push_if_void();
+        self.local_get(sign_res);
+        self.i64_const(sign_shift as u64);
+        self.op(0x86);
+        self.i64_const(inf_bits);
+        self.op(0x84);
+        self.local_set(res);
+        self.push_else();
+        self.local_get(q);
+        self.i64_const(1u64 << (p - 1));
+        self.op(0x59);
+        self.push_if_void();
+        self.local_get(sign_res);
+        self.i64_const(sign_shift as u64);
+        self.op(0x86);
+        self.local_get(et);
+        self.i64_const(bias as u64);
+        self.op(0x7c);
+        self.i64_const(f as u64);
+        self.op(0x86);
+        self.op(0x84);
+        self.local_get(q);
+        self.i64_const(frac_mask);
+        self.op(0x83);
+        self.op(0x84);
+        self.local_set(res);
+        self.push_else();
+        self.local_get(sign_res);
+        self.i64_const(sign_shift as u64);
+        self.op(0x86);
+        self.local_get(q);
+        self.op(0x84);
+        self.local_set(res);
+        self.push_end();
+        self.push_end();
+
+        self.push_end(); // has
+        self.push_end(); // special/else
+
+        // A NaN result gets the canonical NaN bits (unless a strict plain float faults).
+        self.local_get(res);
+        self.i64_const(f as u64);
+        self.op(0x88);
+        self.i64_const(exp_mask);
+        self.op(0x83);
+        self.i64_const(exp_mask);
+        self.op(0x51);
+        self.local_get(res);
+        self.i64_const(frac_mask);
+        self.op(0x83);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0x71);
+        self.push_if_void();
+        if mode == Mode::Strict && ty == Ty::Float(if single { Format::Binary32 } else { Format::Binary64 }) {
+            self.trap_overflow();
+        } else {
+            self.i64_const(canon_nan);
+            self.local_set(res);
+        }
+        self.push_end();
+
+        self.push_float_from_bits(res, single);
+        Ok(())
+    }
+
     fn emit_scalar_rvalue(
         &mut self,
         rvalue: Rvalue<'_>,
@@ -1927,6 +2838,7 @@ impl<'a> Codegen<'a> {
             Rvalue::BitCast(from, to, value) => self.emit_bitcast(from, to, value),
             Rvalue::RoundingCast(mode, from, to, value) => self.emit_rounding_cast(mode, from, to, value),
             Rvalue::SaturatingCast(from, to, value) => self.emit_saturating_cast(from, to, value),
+            Rvalue::MulAdd(mode, ty, a, b, c) => self.emit_mul_add(mode, ty, a, b, c),
             // Any bits may stand for a NaN, so the bits that wasm gives are a valid choice.
             Rvalue::ChooseBits(_format, value) => self.emit_operand_scalar(value),
             Rvalue::Load(place) => {
