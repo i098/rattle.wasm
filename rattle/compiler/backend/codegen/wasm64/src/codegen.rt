@@ -15,9 +15,9 @@
 
 use crate::abi::{self, Passing, Scalar, Signature, TyInfo, ValType, ValueKind};
 use crate::encode::Emit;
-use crate::module::WASM_PAGE;
 use crate::pointers;
 use crate::refusal::Refusal;
+use crate::runtime;
 use crate::tables;
 use crate::wasi;
 use base::ItemId;
@@ -2081,7 +2081,9 @@ impl<'a> Codegen<'a> {
                         if iter.next().is_some() {
                             return Err(Refusal::IllTyped);
                         }
-                        self.emit_map_pages(size)
+                        self.emit_operand_scalar(size)?;
+                        self.call_routine(runtime::map_pages_id());
+                        Ok(())
                     }
                     // The contract lets it give null for no reason, and the caller then maps anew.
                     Intrinsic::RemapPages => {
@@ -2185,33 +2187,17 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
-    /// `memory.grow` by enough 64 KiB pages for `size` bytes, so a mapping is the memory's old end.
-    /// A memory never shrinks, so `UnmapPages` keeps the pages.
-    fn emit_map_pages(&mut self, size: Operand) -> Result<(), Refusal> {
-        // The page count rounds up without adding to `size`, which may be near the largest u64.
-        self.emit_operand_scalar(size)?;
-        self.local_tee(self.tmp_i64);
-        self.i64_const(16);
-        self.op(0x88);
-        self.local_get(self.tmp_i64);
-        self.i64_const(WASM_PAGE - 1);
-        self.op(0x83);
-        self.i64_const(0);
-        self.op(0x52);
-        self.op(0xad);
-        self.op(0x7c);
-        self.op(0x40);
+    /// A call to a routine of the runtime object, which the linker resolves.
+    fn call_routine(&mut self, target: ItemId) {
+        self.op(0x10);
+        let offset = self.out.len() as u32;
         self.out.u32(0);
-        // A refusal is -1, which becomes null.
-        self.local_tee(self.tmp_i64);
-        self.i64_const(16);
-        self.op(0x86);
-        self.i64_const(0);
-        self.local_get(self.tmp_i64);
-        self.i64_const(u64::MAX);
-        self.op(0x52);
-        self.op(0x1b);
-        Ok(())
+        let length = self.out.len() as u32 - offset;
+        self.calls.push(CallSite {
+            offset,
+            length,
+            target,
+        });
     }
 
     /// An intrinsic whose result is `()`, which may still change memory or the host.
@@ -2221,7 +2207,12 @@ impl<'a> Codegen<'a> {
         operands: mir::List<'_, Operand>,
     ) -> Result<(), Refusal> {
         match intrinsic {
-            Intrinsic::Prefetch | Intrinsic::SpinLoop | Intrinsic::UnmapPages => Ok(()),
+            Intrinsic::Prefetch | Intrinsic::SpinLoop => Ok(()),
+            Intrinsic::UnmapPages => {
+                self.emit_operands_scalar(operands, 2)?;
+                self.call_routine(runtime::unmap_pages_id());
+                Ok(())
+            }
             Intrinsic::AtomicStore(_, ty) => {
                 let scalar = atomic_scalar(ty)?;
                 self.emit_operands_scalar(operands, 2)?;

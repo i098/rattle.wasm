@@ -4,8 +4,8 @@
 //! Whole programs: `main` and every function that it may call, as one WASI command module.
 //!
 //! The memory holds the main thread's stack first, then the data of statics, then the tables that
-//! `TablePointer` points to and their parts, then the main thread's thread locals, then the heap
-//! that `map_pages` grows.
+//! `TablePointer` points to and their parts, then the main thread's thread locals, then the word
+//! that holds the runtime's first free range of pages, then the heap that `map_pages` grows.
 
 use crate::abi::Signature;
 use crate::codegen::Places;
@@ -93,6 +93,12 @@ pub fn compile_program(
     let Some(locals) = place_thread_locals(thread_locals, tables_end) else {
         return Err(ProgramError::TooLarge);
     };
+    let Some(free_pages) = locals.end.checked_next_multiple_of(8) else {
+        return Err(ProgramError::TooLarge);
+    };
+    let Some(heap) = free_pages.checked_add(8) else {
+        return Err(ProgramError::TooLarge);
+    };
 
     let places = Places {
         statics: &placed.addresses,
@@ -113,7 +119,7 @@ pub fn compile_program(
             bytes: &bytes,
         })
     };
-    let objects = [program, runtime::object_with_data(main, segment)];
+    let objects = [program, runtime::object_with_data(main, segment, free_pages)];
     let host = wasi::used_host_imports(&objects);
     let exports = [runtime::start_export()];
     let placement = Placement {
@@ -126,7 +132,7 @@ pub fn compile_program(
         ..Placement::none()
     };
     let options = Options {
-        min_pages: locals.end.div_ceil(WASM_PAGE),
+        min_pages: heap.div_ceil(WASM_PAGE),
         stack_top: STACK_SIZE,
         ..runtime::options()
     };

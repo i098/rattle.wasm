@@ -65,7 +65,8 @@ instantiates the module again for each thread and shares that imported memory ac
 
 `src/program.rt` compiles a whole program into one object and links it with the runtime. The
 memory holds the main thread's 8 MiB stack first, then the data of statics, then the tables, then
-the main thread's thread locals, then the heap that `map_pages` grows. A static whose pointers
+the main thread's thread locals, then one 8-byte word that holds the first range of free pages,
+then the heap. A static whose pointers
 reach a function or a witness table has no wasm64 form yet. `compiler/backend/build/wasm` builds a
 crate's program at baseline, dev or O3 with it.
 Each level runs the specializer first, as the generator has no code for a call with generic
@@ -102,7 +103,17 @@ argument's term key.
 ## Runtime and test runner
 
 `src/runtime.rt` is the wasm64 runtime object. It imports the program's `main` as `[] -> [i64]` and
-WASI's `proc_exit` as `[i32] -> []`, and defines `_start`, `_panic` and `_overflow`. `_start`
+WASI's `proc_exit` as `[i32] -> []`, and defines `_start`, `_panic` and `_overflow`. The object of
+a program also defines `_map_pages` and `_unmap_pages`, which `MapPages` and `UnmapPages` call.
+They keep a list of the free ranges of the heap in address order. Each range starts and ends at a
+multiple of 4096 bytes, the page size of the semantics. A range holds the address of the next
+range at its offset 0, and its end at offset 8. `_unmap_pages` adds the pages a program gives back
+to the list, and joins them to the free ranges next to them. `_map_pages` takes the first range
+that is large enough, from its start, and fills the pages with zeros. It grows the memory only
+when no range is large enough, and adds the new pages to the list first, so that they join a free
+range at the end of the heap. A size of 0, or one that rounds up past `u64::MAX`, gives a null
+pointer, as does a memory that cannot grow. The routines take no lock, as a program has one thread
+until `Spawn` is lowered. `_start`
 copies the data segment into memory with `memory.init` when there is one, calls `main` and passes
 its returned status to `proc_exit`. `_panic` traps with `unreachable`; `_overflow`
 and the strict arithmetic checks emit an out-of-bounds `i64.load` from address `-1`, which faults
@@ -200,7 +211,8 @@ bazel --output_base=<base> test --define checked=off \
 The unit tests check LEB128 encoding, ABI scalar and aggregate layouts, function signatures and
 passing classes, the exact lowering of the `add` function, memory64 module sections and exports,
 internal calls, switch lowerings, strict overflow checks, panic and overflow trap bytes, the runtime
-object's entry and trap routines, host import signatures and explicit refusals. Object tests cover
+object's entry and trap routines, the call of `MapPages` to the runtime, host import signatures
+and explicit refusals. Object tests cover
 round trips (also of an indirect call site), single-bit damage at every byte, truncation at every
 length and each decoder error.
 Link tests cover cross-object call relocation in both object orders, longer LEB128 call indices,
@@ -211,3 +223,6 @@ succeeds, a panic traps with status 132, and overflow, division by zero and stac
 with status 133. The threads runner test links a wasm64 fixture that imports a shared memory64
 memory, calls `wasi::thread-spawn`, waits for `wasi_thread_start` to write to the shared memory,
 and passes through the Bazel runner under wasmtime with `-S threads=y -W shared-memory=y`.
+The pages runner test maps pages, gives them back and maps them again. It checks that a mapping
+gets the pages given back, as zeros, joined to the free pages next to them, and that a size too
+large for the memory gives a null pointer.

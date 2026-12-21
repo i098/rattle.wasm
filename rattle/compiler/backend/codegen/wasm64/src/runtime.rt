@@ -1,7 +1,8 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
 
-//! The wasm64 runtime: process entry, panic and overflow traps.
+//! The wasm64 runtime: process entry, panic and overflow traps, and the pages that `map_pages`
+//! gives.
 //!
 //! Runtime symbols use reserved `ItemId` bits above the input pointers, so they keep one identity
 //! across separately compiled objects. `_start` is the WASI entry point: it copies the module's
@@ -10,6 +11,15 @@
 //! `_panic` traps with `unreachable`; `_overflow` loads from address `-1`, which faults past the
 //! end of linear memory. The test runner reads wasmtime's trap message and maps the `unreachable`
 //! trap to status 132 and any other wasm trap to status 133.
+//!
+//! A wasm memory only grows, so `_map_pages` and `_unmap_pages` keep the pages a program gives
+//! back and map them again. A free list holds them, in order of address, as ranges whose ends are
+//! multiples of 4096, the page size of the interpreter and of Linux. Each range keeps the address
+//! of the next one in its first 8 bytes and its end in the next 8. A word of the program's
+//! placement holds the address of the first range, or 0. A range that a program gives back joins
+//! the ranges next to it, so a larger mapping fits where smaller ones were. `_map_pages` takes the
+//! first range that is large enough from its start, zeroes it, and grows the memory only when no
+//! range fits. Nothing locks the list, as a program has one thread until `Spawn` is lowered.
 
 use crate::abi::ValType;
 use crate::codegen::CallSite;
@@ -22,6 +32,11 @@ const START_ID: u64 = 2003;
 const PANIC_ID: u64 = 2004;
 const OVERFLOW_ID: u64 = 2005;
 const PROC_EXIT_ID: u64 = 2006;
+const MAP_PAGES_ID: u64 = 2007;
+const UNMAP_PAGES_ID: u64 = 2008;
+
+/// The unit of the free list, in bytes. A mapping starts at a multiple of it.
+const PAGE: u64 = 4096;
 
 /// The symbol of the WASI `_start` entry point.
 pub fn start_id() -> ItemId
@@ -47,17 +62,56 @@ pub fn proc_exit_id() -> ItemId
     ItemId::from_bits(PROC_EXIT_ID)
 }
 
+/// The symbol of `_map_pages`, `[size: i64] -> [i64]`, which gives the address of `size` zeroed
+/// bytes, or 0 if the memory cannot grow.
+pub fn map_pages_id() -> ItemId
+{
+    ItemId::from_bits(MAP_PAGES_ID)
+}
+
+/// The symbol of `_unmap_pages`, `[start: i64, size: i64] -> []`, which gives back pages that
+/// `_map_pages` gave.
+pub fn unmap_pages_id() -> ItemId
+{
+    ItemId::from_bits(UNMAP_PAGES_ID)
+}
+
+/// The import of a runtime routine that compiled code calls, if `id` names one.
+pub fn routine_import(id: ItemId) -> Option<Import> {
+    if id == map_pages_id() {
+        Some(Import {
+            id,
+            params: vec![ValType::I64],
+            results: vec![ValType::I64],
+        })
+    } else if id == unmap_pages_id() {
+        Some(Import {
+            id,
+            params: vec![ValType::I64, ValType::I64],
+            results: Vec::new(),
+        })
+    } else {
+        None
+    }
+}
+
 /// The runtime object for a program whose entry point is `main`.
 ///
 /// The object imports `main` as `[] -> [i64]` and `proc_exit` as `[i32] -> []`. It defines
-/// `_start`, `_panic` and `_overflow`. Link it with `link_with_host` and `host_imports`.
+/// `_start`, `_panic` and `_overflow`, but not `_map_pages` or `_unmap_pages`, so a program that
+/// maps pages does not link with it. Link it with `link_with_host` and `host_imports`.
 pub fn object(main: ItemId) -> Object {
-    object_with_data(main, None)
+    build(main, None, None)
 }
 
-/// Like `object`, and `_start` copies `segment` to its address first. Link the object with the
-/// same segment.
-pub fn object_with_data(main: ItemId, segment: Option<Segment<'_>>) -> Object {
+/// Like `object`, and `_start` copies `segment` to its address first. The object also defines
+/// `_map_pages` and `_unmap_pages`, whose free list starts at the 8-byte word at `free_pages`,
+/// which holds 0 at the start. Link the object with the same segment.
+pub fn object_with_data(main: ItemId, segment: Option<Segment<'_>>, free_pages: u64) -> Object {
+    build(main, segment, Some(free_pages))
+}
+
+fn build(main: ItemId, segment: Option<Segment<'_>>, free_pages: Option<u64>) -> Object {
     let mut start_code = Emit::new();
     let mut start_calls: Vec<CallSite> = Vec::new();
     if let Some(segment) = segment {
@@ -123,6 +177,27 @@ pub fn object_with_data(main: ItemId, segment: Option<Segment<'_>>) -> Object {
         calls: Vec::new(),
         indirect: Vec::new(),
     });
+    if let Some(head) = free_pages {
+        let mut map_calls: Vec<CallSite> = Vec::new();
+        definitions.push(FunctionObject {
+            id: map_pages_id(),
+            params: vec![ValType::I64],
+            results: vec![ValType::I64],
+            locals: vec![ValType::I64; 6],
+            code: map_pages_code(head, &mut map_calls),
+            calls: map_calls,
+            indirect: Vec::new(),
+        });
+        definitions.push(FunctionObject {
+            id: unmap_pages_id(),
+            params: vec![ValType::I64, ValType::I64],
+            results: Vec::new(),
+            locals: vec![ValType::I64; 4],
+            code: unmap_pages_code(head),
+            calls: Vec::new(),
+            indirect: Vec::new(),
+        });
+    }
 
     Object {
         imports,
@@ -183,4 +258,316 @@ fn overflow_code() -> Vec<u8> {
     code.byte(0x1a);
     code.byte(0x0b);
     code.into_bytes()
+}
+
+// The opcodes of the page routines.
+const BLOCK: u8 = 0x02;
+const LOOP: u8 = 0x03;
+const IF: u8 = 0x04;
+const ELSE: u8 = 0x05;
+const END: u8 = 0x0b;
+const BR: u8 = 0x0c;
+const BR_IF: u8 = 0x0d;
+const RETURN: u8 = 0x0f;
+const LOCAL_GET: u8 = 0x20;
+const LOCAL_SET: u8 = 0x21;
+const LOCAL_TEE: u8 = 0x22;
+const I64_LOAD: u8 = 0x29;
+const I64_STORE: u8 = 0x37;
+const MEMORY_SIZE: u8 = 0x3f;
+const MEMORY_GROW: u8 = 0x40;
+const I32_CONST: u8 = 0x41;
+const I64_CONST: u8 = 0x42;
+const I64_EQZ: u8 = 0x50;
+const I64_EQ: u8 = 0x51;
+const I64_NE: u8 = 0x52;
+const I64_GT_U: u8 = 0x56;
+const I64_GE_U: u8 = 0x5a;
+const I64_ADD: u8 = 0x7c;
+const I64_SUB: u8 = 0x7d;
+const I64_AND: u8 = 0x83;
+const I64_SHL: u8 = 0x86;
+const I64_SHR_U: u8 = 0x88;
+const I64_EXTEND_I32_U: u8 = 0xad;
+
+// A range of the free list keeps the next range's address at offset 0 and its end at offset 8.
+// The word at the head is like a range's first word, so `prev` may be the head or a range.
+const NEXT: u64 = 0;
+const END_AT: u64 = 8;
+
+fn local(out: &mut Emit, op: u8, index: u32) {
+    out.byte(op);
+    out.u32(index);
+}
+
+fn const64(out: &mut Emit, value: i64) {
+    out.byte(I64_CONST);
+    out.i64(value);
+}
+
+/// An 8-byte load or store, with its alignment and the offset of its field.
+fn access(out: &mut Emit, op: u8, offset: u64) {
+    out.byte(op);
+    out.u32(3);
+    out.u64(offset);
+}
+
+fn empty_block(out: &mut Emit, op: u8) {
+    out.byte(op);
+    out.byte(0x40);
+}
+
+fn memory_op(out: &mut Emit, op: u8) {
+    out.byte(op);
+    out.byte(0x00);
+}
+
+/// Rounds the i64 on the stack up to a multiple of `PAGE`. The caller makes sure that it does not
+/// pass the largest u64.
+fn round_up(out: &mut Emit) {
+    const64(out, (PAGE - 1) as i64);
+    out.byte(I64_ADD);
+    const64(out, !(PAGE - 1) as i64);
+    out.byte(I64_AND);
+}
+
+/// `_map_pages(size)`. Locals: 0 `size`, 1 `need`, 2 `prev`, 3 `range`, 4 its end, 5 the memory's
+/// end, 6 the bytes that the memory grows by.
+fn map_pages_code(head: u64, calls: &mut Vec<CallSite>) -> Vec<u8> {
+    let mut out = Emit::new();
+    // A size of 0 maps nothing, as on Linux, and neither does one whose rounding passes the
+    // largest u64.
+    local(&mut out, LOCAL_GET, 0);
+    out.byte(I64_EQZ);
+    empty_block(&mut out, IF);
+    const64(&mut out, 0);
+    out.byte(RETURN);
+    out.byte(END);
+    local(&mut out, LOCAL_GET, 0);
+    const64(&mut out, !(PAGE - 1) as i64);
+    out.byte(I64_GT_U);
+    empty_block(&mut out, IF);
+    const64(&mut out, 0);
+    out.byte(RETURN);
+    out.byte(END);
+    local(&mut out, LOCAL_GET, 0);
+    round_up(&mut out);
+    local(&mut out, LOCAL_SET, 1);
+
+    // Each pass looks for a range of `need` bytes, then grows the memory and gives the new
+    // pages back, so that the next pass finds them.
+    empty_block(&mut out, LOOP);
+    const64(&mut out, head as i64);
+    local(&mut out, LOCAL_SET, 2);
+    empty_block(&mut out, BLOCK);
+    empty_block(&mut out, LOOP);
+    local(&mut out, LOCAL_GET, 2);
+    access(&mut out, I64_LOAD, NEXT);
+    local(&mut out, LOCAL_TEE, 3);
+    out.byte(I64_EQZ);
+    out.byte(BR_IF);
+    out.u32(1);
+    local(&mut out, LOCAL_GET, 3);
+    access(&mut out, I64_LOAD, END_AT);
+    local(&mut out, LOCAL_TEE, 4);
+    local(&mut out, LOCAL_GET, 3);
+    out.byte(I64_SUB);
+    local(&mut out, LOCAL_GET, 1);
+    out.byte(I64_GE_U);
+    empty_block(&mut out, IF);
+    local(&mut out, LOCAL_GET, 4);
+    local(&mut out, LOCAL_GET, 3);
+    out.byte(I64_SUB);
+    local(&mut out, LOCAL_GET, 1);
+    out.byte(I64_EQ);
+    empty_block(&mut out, IF);
+    // The whole range: `prev` skips it.
+    local(&mut out, LOCAL_GET, 2);
+    local(&mut out, LOCAL_GET, 3);
+    access(&mut out, I64_LOAD, NEXT);
+    access(&mut out, I64_STORE, NEXT);
+    out.byte(ELSE);
+    // Its start: the rest is a range at `range + need`, at least `PAGE` long, in its place.
+    local(&mut out, LOCAL_GET, 3);
+    local(&mut out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
+    local(&mut out, LOCAL_GET, 3);
+    access(&mut out, I64_LOAD, NEXT);
+    access(&mut out, I64_STORE, NEXT);
+    local(&mut out, LOCAL_GET, 3);
+    local(&mut out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
+    local(&mut out, LOCAL_GET, 4);
+    access(&mut out, I64_STORE, END_AT);
+    local(&mut out, LOCAL_GET, 2);
+    local(&mut out, LOCAL_GET, 3);
+    local(&mut out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
+    access(&mut out, I64_STORE, NEXT);
+    out.byte(END);
+    // A mapping starts as zeros, and the list wrote to these bytes.
+    local(&mut out, LOCAL_GET, 3);
+    out.byte(I32_CONST);
+    out.i64(0);
+    local(&mut out, LOCAL_GET, 1);
+    out.byte(0xfc);
+    out.u32(11);
+    out.byte(0x00);
+    local(&mut out, LOCAL_GET, 3);
+    out.byte(RETURN);
+    out.byte(END);
+    local(&mut out, LOCAL_GET, 3);
+    local(&mut out, LOCAL_SET, 2);
+    out.byte(BR);
+    out.u32(0);
+    out.byte(END);
+    out.byte(END);
+
+    // No range fits, and `prev` is the last range or the head. The memory grows by the bytes
+    // that the last range lacks if it ends where the memory does, else by `need`.
+    memory_op(&mut out, MEMORY_SIZE);
+    const64(&mut out, 16);
+    out.byte(I64_SHL);
+    local(&mut out, LOCAL_SET, 5);
+    local(&mut out, LOCAL_GET, 1);
+    local(&mut out, LOCAL_SET, 6);
+    local(&mut out, LOCAL_GET, 2);
+    const64(&mut out, head as i64);
+    out.byte(I64_NE);
+    empty_block(&mut out, IF);
+    local(&mut out, LOCAL_GET, 2);
+    access(&mut out, I64_LOAD, END_AT);
+    local(&mut out, LOCAL_GET, 5);
+    out.byte(I64_EQ);
+    empty_block(&mut out, IF);
+    local(&mut out, LOCAL_GET, 1);
+    local(&mut out, LOCAL_GET, 5);
+    local(&mut out, LOCAL_GET, 2);
+    out.byte(I64_SUB);
+    out.byte(I64_SUB);
+    local(&mut out, LOCAL_SET, 6);
+    out.byte(END);
+    out.byte(END);
+    // The page count rounds up without adding to the bytes, which may be near the largest u64.
+    local(&mut out, LOCAL_GET, 6);
+    const64(&mut out, 16);
+    out.byte(I64_SHR_U);
+    local(&mut out, LOCAL_GET, 6);
+    const64(&mut out, 0xffff);
+    out.byte(I64_AND);
+    const64(&mut out, 0);
+    out.byte(I64_NE);
+    out.byte(I64_EXTEND_I32_U);
+    out.byte(I64_ADD);
+    memory_op(&mut out, MEMORY_GROW);
+    const64(&mut out, -1);
+    out.byte(I64_EQ);
+    empty_block(&mut out, IF);
+    const64(&mut out, 0);
+    out.byte(RETURN);
+    out.byte(END);
+    local(&mut out, LOCAL_GET, 5);
+    memory_op(&mut out, MEMORY_SIZE);
+    const64(&mut out, 16);
+    out.byte(I64_SHL);
+    local(&mut out, LOCAL_GET, 5);
+    out.byte(I64_SUB);
+    call(&mut out, calls, unmap_pages_id());
+    out.byte(BR);
+    out.u32(0);
+    out.byte(END);
+    // Every pass ends in a return or a branch back.
+    out.byte(0x00);
+    out.byte(END);
+    out.into_bytes()
+}
+
+/// `_unmap_pages(start, size)`. Locals: 0 `start`, 1 `size`, 2 the end of the range, 3 `prev`, 4
+/// the first range past `start`, 5 the range that follows the new one.
+///
+/// A program gives back pages from a multiple of the page size, and either a multiple of it or up
+/// to the end of a mapping. A mapping took a multiple of `PAGE`, so the range ends at `start` +
+/// `size` rounded up to `PAGE`.
+fn unmap_pages_code(head: u64) -> Vec<u8> {
+    let mut out = Emit::new();
+    local(&mut out, LOCAL_GET, 1);
+    out.byte(I64_EQZ);
+    empty_block(&mut out, IF);
+    out.byte(RETURN);
+    out.byte(END);
+    local(&mut out, LOCAL_GET, 0);
+    local(&mut out, LOCAL_GET, 1);
+    round_up(&mut out);
+    out.byte(I64_ADD);
+    local(&mut out, LOCAL_SET, 2);
+
+    // Finds `prev`, the last range before `start`, or the head.
+    const64(&mut out, head as i64);
+    local(&mut out, LOCAL_SET, 3);
+    empty_block(&mut out, BLOCK);
+    empty_block(&mut out, LOOP);
+    local(&mut out, LOCAL_GET, 3);
+    access(&mut out, I64_LOAD, NEXT);
+    local(&mut out, LOCAL_TEE, 4);
+    out.byte(I64_EQZ);
+    out.byte(BR_IF);
+    out.u32(1);
+    local(&mut out, LOCAL_GET, 4);
+    local(&mut out, LOCAL_GET, 0);
+    out.byte(I64_GE_U);
+    out.byte(BR_IF);
+    out.u32(1);
+    local(&mut out, LOCAL_GET, 4);
+    local(&mut out, LOCAL_SET, 3);
+    out.byte(BR);
+    out.u32(0);
+    out.byte(END);
+    out.byte(END);
+
+    // A range that starts at the new one's end joins it.
+    local(&mut out, LOCAL_GET, 4);
+    local(&mut out, LOCAL_SET, 5);
+    local(&mut out, LOCAL_GET, 4);
+    local(&mut out, LOCAL_GET, 2);
+    out.byte(I64_EQ);
+    empty_block(&mut out, IF);
+    local(&mut out, LOCAL_GET, 4);
+    access(&mut out, I64_LOAD, END_AT);
+    local(&mut out, LOCAL_SET, 2);
+    local(&mut out, LOCAL_GET, 4);
+    access(&mut out, I64_LOAD, NEXT);
+    local(&mut out, LOCAL_SET, 5);
+    out.byte(END);
+
+    // So does a range that ends at its start.
+    local(&mut out, LOCAL_GET, 3);
+    const64(&mut out, head as i64);
+    out.byte(I64_NE);
+    empty_block(&mut out, IF);
+    local(&mut out, LOCAL_GET, 3);
+    access(&mut out, I64_LOAD, END_AT);
+    local(&mut out, LOCAL_GET, 0);
+    out.byte(I64_EQ);
+    empty_block(&mut out, IF);
+    local(&mut out, LOCAL_GET, 3);
+    local(&mut out, LOCAL_GET, 2);
+    access(&mut out, I64_STORE, END_AT);
+    local(&mut out, LOCAL_GET, 3);
+    local(&mut out, LOCAL_GET, 5);
+    access(&mut out, I64_STORE, NEXT);
+    out.byte(RETURN);
+    out.byte(END);
+    out.byte(END);
+
+    local(&mut out, LOCAL_GET, 0);
+    local(&mut out, LOCAL_GET, 5);
+    access(&mut out, I64_STORE, NEXT);
+    local(&mut out, LOCAL_GET, 0);
+    local(&mut out, LOCAL_GET, 2);
+    access(&mut out, I64_STORE, END_AT);
+    local(&mut out, LOCAL_GET, 3);
+    local(&mut out, LOCAL_GET, 0);
+    access(&mut out, I64_STORE, NEXT);
+    out.byte(END);
+    out.into_bytes()
 }
