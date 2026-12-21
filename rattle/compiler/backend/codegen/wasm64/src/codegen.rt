@@ -2907,6 +2907,12 @@ impl<'a> Codegen<'a> {
                 }
             }
             BinaryOp::Mul(Mode::Strict) => self.emit_strict_wide_mul(signed, al, ah, bl, bh, rl, rh)?,
+            BinaryOp::Div(mode) | BinaryOp::Rem(mode) => {
+                if mode == Mode::Saturating || mode == Mode::AnyNan {
+                    return Err(Refusal::lacks_value(&op));
+                }
+                self.emit_wide_div_rem(op, mode, signed, al, ah, bl, bh, rl, rh);
+            }
             other => return Err(Refusal::lacks_value(&other)),
         }
         self.store_halves(local, rl, rh);
@@ -3022,6 +3028,150 @@ impl<'a> Codegen<'a> {
         self.op(0xad);
         self.op(0x7c);
         self.local_set(high);
+    }
+
+    /// `(rl, rh) = (al, ah) / (bl, bh)`, or the remainder, which trap if the divisor is zero. A
+    /// strict signed one also traps at `MIN / -1`, where a
+    /// wrapping one gives `MIN` and a remainder of 0. A signed one divides the magnitudes; the
+    /// quotient is negated if exactly one operand is negative, and the remainder if the dividend is.
+    fn emit_wide_div_rem(
+        &mut self,
+        op: BinaryOp,
+        mode: Mode,
+        signed: bool,
+        al: u32,
+        ah: u32,
+        bl: u32,
+        bh: u32,
+        rl: u32,
+        rh: u32,
+    ) {
+        // `emit_widening_mul` takes the first four extra temporaries, and the caller the next two.
+        let (r0, r1, count, spare) = (self.extra(6), self.extra(7), self.extra(8), self.extra(9));
+        let (sign_a, sign_b) = (self.extra(10), self.extra(11));
+        self.local_get(bl);
+        self.local_get(bh);
+        self.op(0x84);
+        self.op(0x50);
+        self.trap_if();
+        if signed {
+            if mode == Mode::Strict {
+                self.local_get(al);
+                self.op(0x50);
+                self.local_get(ah);
+                self.i64_const(0x8000_0000_0000_0000);
+                self.op(0x51);
+                self.op(0x71);
+                self.local_get(bl);
+                self.local_get(bh);
+                self.op(0x83);
+                self.i64_const(u64::MAX);
+                self.op(0x51);
+                self.op(0x71);
+                self.trap_if();
+            }
+            for (low, high, sign) in [(al, ah, sign_a), (bl, bh, sign_b)] {
+                self.local_get(high);
+                self.i64_const(63);
+                self.op(0x87);
+                self.local_set(sign);
+                self.wide_negate_if(sign, low, high, spare);
+            }
+        }
+        self.emit_natural_div_rem(al, ah, bl, bh, r0, r1, count);
+        let divides = matches!(op, BinaryOp::Div(_));
+        let (low, high) = if divides { (al, ah) } else { (r0, r1) };
+        if signed {
+            if divides {
+                self.local_get(sign_a);
+                self.local_get(sign_b);
+                self.op(0x85);
+                self.local_set(sign_b);
+                self.wide_negate_if(sign_b, low, high, spare);
+            } else {
+                self.wide_negate_if(sign_a, low, high, spare);
+            }
+        }
+        self.local_get(low);
+        self.local_set(rl);
+        self.local_get(high);
+        self.local_set(rh);
+    }
+
+    /// Divides the unsigned `(al, ah)` by the nonzero `(bl, bh)`: the quotient replaces the
+    /// dividend, and the remainder goes in `(r0, r1)`. Without high halves it is one `i64`
+    /// division. Else it is long division a bit at a time: each step shifts the dividend's top
+    /// bit into the remainder and the quotient's next bit in at its bottom.
+    fn emit_natural_div_rem(
+        &mut self,
+        al: u32,
+        ah: u32,
+        bl: u32,
+        bh: u32,
+        r0: u32,
+        r1: u32,
+        count: u32,
+    ) {
+        self.i64_const(0);
+        self.local_set(r1);
+        self.local_get(ah);
+        self.local_get(bh);
+        self.op(0x84);
+        self.op(0x50);
+        self.op(0x04);
+        self.op(0x40);
+        self.local_get(al);
+        self.local_get(bl);
+        self.op(0x82);
+        self.local_set(r0);
+        self.local_get(al);
+        self.local_get(bl);
+        self.op(0x80);
+        self.local_set(al);
+        self.op(0x05);
+        self.i64_const(0);
+        self.local_set(r0);
+        // After `k` steps the remainder is below `2^k`, so its shift never loses a bit.
+        self.begin_offset_loop(count);
+        for (into, from) in [(r1, r0), (r0, ah), (ah, al)] {
+            self.local_get(into);
+            self.i64_const(1);
+            self.op(0x86);
+            self.local_get(from);
+            self.i64_const(63);
+            self.op(0x88);
+            self.op(0x84);
+            self.local_set(into);
+        }
+        self.local_get(al);
+        self.i64_const(1);
+        self.op(0x86);
+        self.local_set(al);
+        self.push_wide_less(false, r0, r1, bl, bh);
+        self.op(0x45);
+        self.op(0x04);
+        self.op(0x40);
+        // The remainder less the divisor, with the borrow out of the low half.
+        self.local_get(r1);
+        self.local_get(bh);
+        self.op(0x7d);
+        self.local_get(r0);
+        self.local_get(bl);
+        self.op(0x54);
+        self.op(0xad);
+        self.op(0x7d);
+        self.local_set(r1);
+        self.local_get(r0);
+        self.local_get(bl);
+        self.op(0x7d);
+        self.local_set(r0);
+        self.local_get(al);
+        self.i64_const(1);
+        self.op(0x84);
+        self.local_set(al);
+        self.op(0x0b);
+        self.end_offset_loop(count, 1, 128);
+        self.op(0x0b);
     }
 
     /// Sets `amount` to a shift's amount, which may be any integer type.
