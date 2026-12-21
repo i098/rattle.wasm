@@ -166,6 +166,16 @@ table), constants, the addresses of statics, thread locals and tables, compariso
 their parts, function pointers, calls through function pointers and through tables, bulk memory
 operations, atomics, repeated arrays, and operations on vectors.
 
+`src/codegen.rt` keeps the generator's state, the prologue, statement dispatch and the entry
+points. Each family of lowerings has a file under `src/codegen/`: `arith.rt` for scalar
+arithmetic, comparisons, casts and floats, `wide.rt` for 128-bit integers, `calls.rt` for calls,
+returns, routines, WASI imports and witness tables, and `memory.rt` for place addresses,
+aggregates, repeats, bulk operations and atomics.
+
+`src/codegen/locals.rt` gives each wasm local its value type: `I64Local`, `F32Local` or
+`F64Local`, or `AnyLocal` when a scalar picks the type. Code that needs an `i64` local cannot be
+given a float one, and no code makes a local's index by adding to another's.
+
 `src/codegen/vectors.rt` writes out a vector operation a lane at a time, as each vector type has a
 known number of lanes. It lowers the operations that source code makes: lane-wise operations
 (`EachLane` and `AllOnesIf`), `Select`, `Fold`, `ToBitmask`, `Shuffle`, `Swizzle` over the whole
@@ -238,6 +248,7 @@ calls before code generation, including calls inside functions with a `WithWitne
 ```sh
 bazel --output_base=<base> test --define checked=off \
   //compiler/backend/codegen/wasm64:wasm64_backend_tests_run \
+  //compiler/backend/codegen/wasm64:wasm64_modules_validate \
   //tests/runner/wasm:wasm_test
 ```
 
@@ -248,6 +259,10 @@ object's entry and trap routines, the call of `MapPages` to the runtime, host im
 and explicit refusals. Object tests cover
 round trips (also of an indirect call site), single-bit damage at every byte, truncation at every
 length and each decoder error.
+`wasm64_modules_validate` runs the unit tests with `WASM64_MODULES` set, so each module that they
+compile or link is kept, and has the pinned wasmtime compile each one. Compiling validates the
+whole module, such as the type of each value that a local gets, which the tests' byte checks do
+not see.
 Link tests cover cross-object call relocation in both object orders, longer LEB128 call indices,
 exports and memory64 sections, host import linking and each `LinkError` variant. Module tests cover
 the shared memory64 import encoding and the refusal of a shared import without a maximum. The

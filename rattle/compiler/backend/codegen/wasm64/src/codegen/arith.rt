@@ -1,0 +1,2446 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Scalar arithmetic: compares, unary and binary operations, strict and saturating
+//! forms, casts, and the float helpers they share.
+
+use super::*;
+
+impl<'a> Codegen<'a> {
+    pub(super) fn compare_opcode(op: BinaryOp, scalar: Scalar) -> Result<u8, Refusal> {
+        match scalar {
+            Scalar::Float(Format::Binary32) => match op {
+                BinaryOp::Eq => Ok(0x5b),
+                BinaryOp::Ne => Ok(0x5c),
+                BinaryOp::Lt => Ok(0x5d),
+                BinaryOp::Gt => Ok(0x5e),
+                BinaryOp::Le => Ok(0x5f),
+                BinaryOp::Ge => Ok(0x60),
+                _ => Err(Refusal::IllTyped),
+            },
+            Scalar::Float(Format::Binary64) => match op {
+                BinaryOp::Eq => Ok(0x61),
+                BinaryOp::Ne => Ok(0x62),
+                BinaryOp::Lt => Ok(0x63),
+                BinaryOp::Gt => Ok(0x64),
+                BinaryOp::Le => Ok(0x65),
+                BinaryOp::Ge => Ok(0x66),
+                _ => Err(Refusal::IllTyped),
+            },
+            _ => {
+                let signed = scalar.is_signed();
+                match op {
+                    BinaryOp::Eq => Ok(0x51),
+                    BinaryOp::Ne => Ok(0x52),
+                    BinaryOp::Lt => Ok(if signed { 0x53 } else { 0x54 }),
+                    BinaryOp::Gt => Ok(if signed { 0x55 } else { 0x56 }),
+                    BinaryOp::Le => Ok(if signed { 0x57 } else { 0x58 }),
+                    BinaryOp::Ge => Ok(if signed { 0x59 } else { 0x5a }),
+                    _ => Err(Refusal::IllTyped),
+                }
+            }
+        }
+    }
+
+    pub(super) fn emit_compare(&mut self, op: BinaryOp, scalar: Scalar) -> Result<(), Refusal> {
+        let opcode = Self::compare_opcode(op, scalar)?;
+        self.op(opcode);
+        // Comparisons push an i32; canonical booleans in this backend are i64 zero or one.
+        self.op(0xad);
+        Ok(())
+    }
+
+    pub(super) fn emit_unary(
+        &mut self,
+        op: UnaryOp,
+        ty: Ty,
+        value: Operand,
+        _dest: Option<Scalar>,
+    ) -> Result<(), Refusal> {
+        let scalar = self.scalar_kind_of_ty(ty)?;
+        match op {
+            UnaryOp::Neg => {
+                match scalar {
+                    Scalar::Float(Format::Binary32) => {
+                        self.emit_operand_scalar(value)?;
+                        self.op(0x8c);
+                    }
+                    Scalar::Float(Format::Binary64) => {
+                        self.emit_operand_scalar(value)?;
+                        self.op(0x9a);
+                    }
+                    Scalar::Bool => return Err(Refusal::IllTyped),
+                    _ => {
+                        self.emit_operand_scalar(value)?;
+                        self.local_set(self.tmp_i64);
+                        if scalar.is_signed() {
+                            let min = Self::min_bits(scalar, scalar.bits());
+                            self.local_get(self.tmp_i64);
+                            self.i64_const(min);
+                            self.op(0x51);
+                            self.trap_if();
+                        } else {
+                            self.local_get(self.tmp_i64);
+                            self.i64_const(0);
+                            self.op(0x52);
+                            self.trap_if();
+                        }
+                        self.i64_const(0);
+                        self.local_get(self.tmp_i64);
+                        self.op(0x7d);
+                        self.canonicalize(scalar);
+                    }
+                }
+                Ok(())
+            }
+            UnaryOp::Not => {
+                match scalar {
+                    Scalar::Bool => {
+                        self.emit_operand_scalar(value)?;
+                        self.op(0x50);
+                        self.op(0xad);
+                    }
+                    Scalar::Float(_) => return Err(Refusal::IllTyped),
+                    _ => {
+                        self.emit_operand_scalar(value)?;
+                        self.i64_const(0xffff_ffff_ffff_ffff);
+                        self.op(0x85);
+                        self.canonicalize(scalar);
+                    }
+                }
+                Ok(())
+            }
+            UnaryOp::Abs(mode) => {
+                match scalar {
+                    Scalar::Float(Format::Binary32) => {
+                        self.emit_operand_scalar(value)?;
+                        self.op(0x8b);
+                    }
+                    Scalar::Float(Format::Binary64) => {
+                        self.emit_operand_scalar(value)?;
+                        self.op(0x99);
+                    }
+                    Scalar::Bool => return Err(Refusal::IllTyped),
+                    _ => {
+                        if mode == Mode::AnyNan {
+                            return Err(Refusal::IllTyped);
+                        }
+                        self.emit_operand_scalar(value)?;
+                        self.local_set(self.tmp_i64);
+                        if scalar.is_signed() {
+                            let width = scalar.bits();
+                            let min = Self::min_bits(scalar, width);
+                            let max = Self::max_bits(scalar, width);
+                            if mode == Mode::Strict {
+                                self.local_get(self.tmp_i64);
+                                self.i64_const(min);
+                                self.op(0x51);
+                                self.trap_if();
+                            } else if mode == Mode::Saturating {
+                                self.i64_const(max);
+                                self.local_get(self.tmp_i64);
+                                self.local_get(self.tmp_i64);
+                                self.i64_const(min);
+                                self.op(0x51);
+                                self.op(0x1b);
+                                self.local_set(self.tmp_i64);
+                            }
+                            self.i64_const(0);
+                            self.local_get(self.tmp_i64);
+                            self.op(0x7d);
+                            self.local_get(self.tmp_i64);
+                            self.local_get(self.tmp_i64);
+                            self.i64_const(0);
+                            self.op(0x53);
+                            self.op(0x1b);
+                            self.canonicalize(scalar);
+                        } else {
+                            self.local_get(self.tmp_i64);
+                            self.canonicalize(scalar);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            UnaryOp::LeadingZeros
+            | UnaryOp::TrailingZeros
+            | UnaryOp::CountOnes => {
+                if scalar.is_float() {
+                    return Err(Refusal::IllTyped);
+                }
+                let width = scalar.bits();
+                self.emit_operand_scalar(value)?;
+                if width < 64 {
+                    self.i64_const(mask_bits(0xffff_ffff_ffff_ffff, width));
+                    self.op(0x83);
+                }
+                self.local_set(self.tmp_i64);
+                match op {
+                    UnaryOp::CountOnes => {
+                        self.local_get(self.tmp_i64);
+                        self.op(0x7b);
+                    }
+                    UnaryOp::LeadingZeros => {
+                        self.local_get(self.tmp_i64);
+                        self.op(0x79);
+                        if width < 64 {
+                            self.i64_const((64 - width) as u64);
+                            self.op(0x7d);
+                        }
+                    }
+                    UnaryOp::TrailingZeros => {
+                        if width == 64 {
+                            self.local_get(self.tmp_i64);
+                            self.op(0x7a);
+                        } else {
+                            self.i64_const(width as u64);
+                            self.local_get(self.tmp_i64);
+                            self.op(0x7a);
+                            self.local_get(self.tmp_i64);
+                            self.op(0x50);
+                            self.op(0x1b);
+                        }
+                    }
+                    other => return Err(Refusal::lacks_value(&other)),
+                }
+                Ok(())
+            }
+            // The value goes to the top of the word first, so that reversing all 64 bits leaves
+            // its reversal in the low bits and zeros above them.
+            UnaryOp::SwapBytes | UnaryOp::ReverseBits => {
+                if scalar.is_float() || scalar == Scalar::Bool {
+                    return Err(Refusal::IllTyped);
+                }
+                let width = scalar.bits();
+                self.emit_operand_scalar(value)?;
+                if width < 64 {
+                    self.i64_const((64 - width) as u64);
+                    self.op(0x86);
+                }
+                self.emit_reverse(self.tmp_i64, op == UnaryOp::ReverseBits);
+                self.canonicalize(scalar);
+                Ok(())
+            }
+            UnaryOp::IsNan => {
+                match scalar {
+                    Scalar::Float(Format::Binary32) => {
+                        self.emit_operand_scalar(value)?;
+                        self.emit_operand_scalar(value)?;
+                        self.op(0x5c);
+                        self.op(0xad);
+                    }
+                    Scalar::Float(Format::Binary64) => {
+                        self.emit_operand_scalar(value)?;
+                        self.emit_operand_scalar(value)?;
+                        self.op(0x62);
+                        self.op(0xad);
+                    }
+                    _ => return Err(Refusal::IllTyped),
+                }
+                Ok(())
+            }
+            UnaryOp::Sqrt(_mode) => {
+                match scalar {
+                    Scalar::Float(Format::Binary32) => {
+                        self.emit_operand_scalar(value)?;
+                        self.op(0x91);
+                    }
+                    Scalar::Float(Format::Binary64) => {
+                        self.emit_operand_scalar(value)?;
+                        self.op(0x9f);
+                    }
+                    _ => return Err(Refusal::IllTyped),
+                }
+                Ok(())
+            }
+            UnaryOp::ToWhole(_mode, rounding) => {
+                let single = match scalar {
+                    Scalar::Float(Format::Binary32) => true,
+                    Scalar::Float(Format::Binary64) => false,
+                    _ => return Err(Refusal::IllTyped),
+                };
+                self.emit_operand_scalar(value)?;
+                // ceil, floor, trunc and nearest, which rounds ties to even.
+                let base = if single { 0x8d } else { 0x9b };
+                match rounding {
+                    Rounding::TowardPositive => self.op(base),
+                    Rounding::TowardNegative => self.op(base + 1),
+                    Rounding::TowardZero => self.op(base + 2),
+                    Rounding::TiesEven => self.op(base + 3),
+                    Rounding::TiesAway => {
+                        // Every whole number near a float of either format is exact in an f64.
+                        if single {
+                            self.op(0xbb);
+                        }
+                        self.emit_round_ties_away();
+                        if single {
+                            self.op(0xb6);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            other => Err(Refusal::lacks_value(&other)),
+        }
+    }
+
+    /// Rounds the f64 on the stack to a whole number, with ties away from zero. It is
+    /// `trunc(x) + copysign(|x - trunc(x)| >= 0.5 ? 1 : 0, x)`: `x - trunc(x)` is exact, and
+    /// adding a zero of `x`'s sign keeps the sign of a result of zero.
+    pub(super) fn emit_round_ties_away(&mut self) {
+        let x = self.tmp_f64;
+        self.local_tee(x);
+        self.op(0x9d);
+        self.emit_scalar_constant(Scalar::Float(Format::Binary64), F64_ONE);
+        self.emit_scalar_constant(Scalar::Float(Format::Binary64), 0);
+        self.local_get(x);
+        self.local_get(x);
+        self.op(0x9d);
+        self.op(0xa1);
+        self.op(0x99);
+        self.emit_scalar_constant(Scalar::Float(Format::Binary64), F64_HALF);
+        self.op(0x66);
+        self.op(0x1b);
+        self.local_get(x);
+        self.op(0xa6);
+        self.op(0xa0);
+    }
+
+    /// Reverses the order of the bytes of the `i64` on the stack, and with `bits` also the order of
+    /// the bits in each byte. Wasm has no instruction for either, so each step swaps the halves of
+    /// every group of bits in parallel, from groups of 2 bits up to the two halves of the word.
+    pub(super) fn emit_reverse(&mut self, scratch: I64Local, bits: bool) {
+        if bits {
+            self.emit_swap_step(scratch, 1, 0x5555_5555_5555_5555);
+            self.emit_swap_step(scratch, 2, 0x3333_3333_3333_3333);
+            self.emit_swap_step(scratch, 4, 0x0f0f_0f0f_0f0f_0f0f);
+        }
+        self.emit_swap_step(scratch, 8, 0x00ff_00ff_00ff_00ff);
+        self.emit_swap_step(scratch, 16, 0x0000_ffff_0000_ffff);
+        self.i64_const(32);
+        self.op(0x89);
+    }
+
+    /// `x = ((x >> shift) & mask) | ((x & mask) << shift)` on the `i64` on the stack.
+    pub(super) fn emit_swap_step(&mut self, scratch: I64Local, shift: u64, mask: u64) {
+        self.local_tee(scratch);
+        self.i64_const(shift);
+        self.op(0x88);
+        self.i64_const(mask);
+        self.op(0x83);
+        self.local_get(scratch);
+        self.i64_const(mask);
+        self.op(0x83);
+        self.i64_const(shift);
+        self.op(0x86);
+        self.op(0x84);
+    }
+
+    // An out-of-bounds load faults as a memory trap, which the runner maps to status 133.
+    // `unreachable` is kept for panics so the runner can map it to status 132.
+    pub(super) fn trap_overflow(&mut self) {
+        self.op(0x42);
+        self.out.i64_bits(0xffff_ffff_ffff_ffff);
+        self.op(0x29);
+        self.op(0x00);
+        self.out.u64(0);
+        self.op(0x1a);
+    }
+
+    pub(super) fn trap_if(&mut self) {
+        self.op(0x04);
+        self.op(0x40);
+        self.trap_overflow();
+        self.op(0x0b);
+    }
+
+    pub(super) fn min_bits(scalar: Scalar, width: u32) -> u64 {
+        if width >= 64 {
+            0x8000_0000_0000_0000
+        } else {
+            sign_extend_bits(1u64 << (width - 1), width)
+        }
+    }
+
+    pub(super) fn max_bits(scalar: Scalar, width: u32) -> u64 {
+        if width >= 64 {
+            if scalar.is_signed() {
+                0x7fff_ffff_ffff_ffff
+            } else {
+                0xffff_ffff_ffff_ffff
+            }
+        } else if scalar.is_signed() {
+            (1u64 << (width - 1)) - 1
+        } else {
+            (1u64 << width) - 1
+        }
+    }
+
+    /// Traps unless `local` is within its scalar type's range. Only useful for widths below 64,
+    /// where an `i64` operation holds the exact mathematical result.
+    pub(super) fn trap_unless_in_range(&mut self, scalar: Scalar, local: I64Local) {
+        self.push_out_of_range(scalar, local);
+        self.trap_if();
+    }
+
+    /// Pushes whether `local` is outside its scalar type's range, as an `i32`.
+    pub(super) fn push_out_of_range(&mut self, scalar: Scalar, local: I64Local) {
+        let width = scalar.bits();
+        let max = Self::max_bits(scalar, width);
+        if scalar.is_signed() {
+            let min = Self::min_bits(scalar, width);
+            self.local_get(local);
+            self.i64_const(min);
+            self.op(0x53);
+            self.local_get(local);
+            self.i64_const(max);
+            self.op(0x55);
+            self.op(0x72);
+        } else {
+            self.local_get(local);
+            self.i64_const(max);
+            self.op(0x56);
+        }
+    }
+
+    pub(super) fn emit_strict_add_sub_mul(
+        &mut self,
+        op: BinaryOp,
+        scalar: Scalar,
+        left: Operand,
+        right: Operand,
+    ) -> Result<(), Refusal> {
+        let opcode = match op {
+            BinaryOp::Add(_) => 0x7c,
+            BinaryOp::Sub(_) => 0x7d,
+            BinaryOp::Mul(_) => 0x7e,
+            other => return Err(Refusal::lacks_value(&other)),
+        };
+        let a = self.tmp_i64;
+        let b = self.tmp(1);
+        let r = self.tmp(2);
+        self.emit_operand_scalar(left)?;
+        self.local_set(a);
+        self.emit_operand_scalar(right)?;
+        self.local_set(b);
+        self.local_get(a);
+        self.local_get(b);
+        self.op(opcode);
+        self.local_set(r);
+
+        let width = scalar.bits();
+        if width < 64 {
+            self.trap_unless_in_range(scalar, r);
+        } else if scalar.is_signed() {
+            let min = Self::min_bits(scalar, 64);
+            match op {
+                BinaryOp::Add(_) => {
+                    self.local_get(a);
+                    self.local_get(r);
+                    self.op(0x85);
+                    self.local_get(b);
+                    self.local_get(r);
+                    self.op(0x85);
+                    self.op(0x83);
+                    self.i64_const(0);
+                    self.op(0x53);
+                    self.trap_if();
+                }
+                BinaryOp::Sub(_) => {
+                    self.local_get(a);
+                    self.local_get(b);
+                    self.op(0x85);
+                    self.local_get(a);
+                    self.local_get(r);
+                    self.op(0x85);
+                    self.op(0x83);
+                    self.i64_const(0);
+                    self.op(0x53);
+                    self.trap_if();
+                }
+                BinaryOp::Mul(_) => {
+                    self.local_get(a);
+                    self.i64_const(min);
+                    self.op(0x51);
+                    self.local_get(b);
+                    self.i64_const(0xffff_ffff_ffff_ffff);
+                    self.op(0x51);
+                    self.op(0x71);
+                    self.local_get(b);
+                    self.i64_const(min);
+                    self.op(0x51);
+                    self.local_get(a);
+                    self.i64_const(0xffff_ffff_ffff_ffff);
+                    self.op(0x51);
+                    self.op(0x71);
+                    self.op(0x72);
+                    self.trap_if();
+                    self.local_get(b);
+                    self.i64_const(0);
+                    self.op(0x52);
+                    self.op(0x04);
+                    self.op(0x40);
+                    self.local_get(r);
+                    self.local_get(b);
+                    self.op(0x7f);
+                    self.local_get(a);
+                    self.op(0x52);
+                    self.trap_if();
+                    self.op(0x0b);
+                }
+                other => return Err(Refusal::lacks_value(&other)),
+            }
+        } else {
+            match op {
+                BinaryOp::Add(_) => {
+                    self.local_get(r);
+                    self.local_get(a);
+                    self.op(0x54);
+                    self.trap_if();
+                }
+                BinaryOp::Sub(_) => {
+                    self.local_get(a);
+                    self.local_get(b);
+                    self.op(0x54);
+                    self.trap_if();
+                }
+                BinaryOp::Mul(_) => {
+                    self.local_get(b);
+                    self.i64_const(0);
+                    self.op(0x52);
+                    self.op(0x04);
+                    self.op(0x40);
+                    self.local_get(r);
+                    self.local_get(b);
+                    self.op(0x80);
+                    self.local_get(a);
+                    self.op(0x52);
+                    self.trap_if();
+                    self.op(0x0b);
+                }
+                other => return Err(Refusal::lacks_value(&other)),
+            }
+        }
+        self.local_get(r);
+        self.canonicalize(scalar);
+        Ok(())
+    }
+
+    /// Starts `r = if condition { value } else { r }`; the caller pushes the `i32` condition, then
+    /// calls `end_choice`.
+    pub(super) fn begin_choice(&mut self, r: I64Local, value: u64) {
+        self.i64_const(value);
+        self.local_get(r);
+    }
+
+    pub(super) fn end_choice(&mut self, r: I64Local) {
+        self.op(0x1b);
+        self.local_set(r);
+    }
+
+    pub(super) fn emit_saturating_add_sub_mul(
+        &mut self,
+        op: BinaryOp,
+        scalar: Scalar,
+        left: Operand,
+        right: Operand,
+    ) -> Result<(), Refusal> {
+        let opcode = match op {
+            BinaryOp::Add(_) => 0x7c,
+            BinaryOp::Sub(_) => 0x7d,
+            BinaryOp::Mul(_) => 0x7e,
+            other => return Err(Refusal::lacks_value(&other)),
+        };
+        let a = self.tmp_i64;
+        let b = self.tmp(1);
+        let r = self.tmp(2);
+        self.emit_operand_scalar(left)?;
+        self.local_set(a);
+        self.emit_operand_scalar(right)?;
+        self.local_set(b);
+        self.local_get(a);
+        self.local_get(b);
+        self.op(opcode);
+        self.local_set(r);
+
+        let width = scalar.bits();
+        let max = Self::max_bits(scalar, width);
+        let signed = scalar.is_signed();
+        if !signed && matches!(op, BinaryOp::Sub(_)) {
+            self.begin_choice(r, 0);
+            self.local_get(a);
+            self.local_get(b);
+            self.op(0x54);
+            self.end_choice(r);
+        } else if width < 64 {
+            // Operands of at most 32 bits make the `i64` result exact, so a clamp is enough.
+            if signed {
+                let min = Self::min_bits(scalar, width);
+                self.begin_choice(r, min);
+                self.local_get(r);
+                self.i64_const(min);
+                self.op(0x53);
+                self.end_choice(r);
+                self.begin_choice(r, max);
+                self.local_get(r);
+                self.i64_const(max);
+                self.op(0x55);
+                self.end_choice(r);
+            } else {
+                self.begin_choice(r, max);
+                self.local_get(r);
+                self.i64_const(max);
+                self.op(0x56);
+                self.end_choice(r);
+            }
+        } else if !signed {
+            match op {
+                BinaryOp::Add(_) => {
+                    self.begin_choice(r, max);
+                    self.local_get(r);
+                    self.local_get(a);
+                    self.op(0x54);
+                    self.end_choice(r);
+                }
+                _ => {
+                    self.begin_choice(r, max);
+                    self.local_get(b);
+                    self.op(0x50);
+                    self.op(0x04);
+                    self.op(0x7f);
+                    self.i32_const(0);
+                    self.op(0x05);
+                    self.local_get(r);
+                    self.local_get(b);
+                    self.op(0x80);
+                    self.local_get(a);
+                    self.op(0x52);
+                    self.op(0x0b);
+                    self.end_choice(r);
+                }
+            }
+        } else {
+            let min = Self::min_bits(scalar, 64);
+            // The saturated value takes the sign of the true result: `a`'s sign for a sum or a
+            // difference, the sign of `a ^ b` for a product.
+            self.i64_const(max);
+            self.local_get(a);
+            if matches!(op, BinaryOp::Mul(_)) {
+                self.local_get(b);
+                self.op(0x85);
+            }
+            self.i64_const(63);
+            self.op(0x87);
+            self.op(0x85);
+            self.local_get(r);
+            match op {
+                BinaryOp::Add(_) => {
+                    self.local_get(a);
+                    self.local_get(r);
+                    self.op(0x85);
+                    self.local_get(b);
+                    self.local_get(r);
+                    self.op(0x85);
+                    self.op(0x83);
+                    self.i64_const(0);
+                    self.op(0x53);
+                }
+                BinaryOp::Sub(_) => {
+                    self.local_get(a);
+                    self.local_get(b);
+                    self.op(0x85);
+                    self.local_get(a);
+                    self.local_get(r);
+                    self.op(0x85);
+                    self.op(0x83);
+                    self.i64_const(0);
+                    self.op(0x53);
+                }
+                _ => {
+                    // `MIN * -1` overflows and would also trap the division check below.
+                    self.local_get(a);
+                    self.i64_const(min);
+                    self.op(0x51);
+                    self.local_get(b);
+                    self.i64_const(0xffff_ffff_ffff_ffff);
+                    self.op(0x51);
+                    self.op(0x71);
+                    self.local_get(b);
+                    self.i64_const(min);
+                    self.op(0x51);
+                    self.local_get(a);
+                    self.i64_const(0xffff_ffff_ffff_ffff);
+                    self.op(0x51);
+                    self.op(0x71);
+                    self.op(0x72);
+                    self.op(0x04);
+                    self.op(0x7f);
+                    self.i32_const(1);
+                    self.op(0x05);
+                    self.local_get(b);
+                    self.op(0x50);
+                    self.op(0x04);
+                    self.op(0x7f);
+                    self.i32_const(0);
+                    self.op(0x05);
+                    self.local_get(r);
+                    self.local_get(b);
+                    self.op(0x7f);
+                    self.local_get(a);
+                    self.op(0x52);
+                    self.op(0x0b);
+                    self.op(0x0b);
+                }
+            }
+            self.end_choice(r);
+        }
+        self.local_get(r);
+        self.canonicalize(scalar);
+        Ok(())
+    }
+
+    pub(super) fn emit_strict_div_rem(
+        &mut self,
+        op: BinaryOp,
+        scalar: Scalar,
+        left: Operand,
+        right: Operand,
+    ) -> Result<(), Refusal> {
+        let a = self.tmp_i64;
+        let b = self.tmp(1);
+        self.emit_operand_scalar(left)?;
+        self.local_set(a);
+        self.emit_operand_scalar(right)?;
+        self.local_set(b);
+        if scalar.is_signed() {
+            let min = Self::min_bits(scalar, scalar.bits());
+            self.local_get(a);
+            self.i64_const(min);
+            self.op(0x51);
+            self.local_get(b);
+            self.i64_const(0xffff_ffff_ffff_ffff);
+            self.op(0x51);
+            self.op(0x71);
+            self.trap_if();
+        }
+        let opcode = match op {
+            BinaryOp::Div(_) => {
+                if scalar.is_signed() {
+                    0x7f
+                } else {
+                    0x80
+                }
+            }
+            BinaryOp::Rem(_) => {
+                if scalar.is_signed() {
+                    0x81
+                } else {
+                    0x82
+                }
+            }
+            other => return Err(Refusal::lacks_value(&other)),
+        };
+        self.local_get(a);
+        self.local_get(b);
+        self.op(opcode);
+        self.canonicalize(scalar);
+        Ok(())
+    }
+
+    pub(super) fn emit_strict_shift(
+        &mut self,
+        op: BinaryOp,
+        scalar: Scalar,
+        left: Operand,
+        right: Operand,
+    ) -> Result<(), Refusal> {
+        let a = self.tmp_i64;
+        let b = self.tmp(1);
+        self.emit_operand_scalar(left)?;
+        self.local_set(a);
+        self.emit_operand_scalar(right)?;
+        self.local_set(b);
+        let width = scalar.bits();
+        self.local_get(b);
+        self.i64_const(width as u64);
+        self.op(0x5a);
+        self.trap_if();
+        self.local_get(a);
+        self.local_get(b);
+        match op {
+            BinaryOp::Shl(_) => self.op(0x86),
+            BinaryOp::Shr(_) => {
+                if scalar.is_signed() {
+                    self.op(0x87);
+                } else {
+                    self.op(0x88);
+                }
+            }
+            other => return Err(Refusal::lacks_value(&other)),
+        }
+        self.canonicalize(scalar);
+        Ok(())
+    }
+
+    pub(super) fn emit_binary(
+        &mut self,
+        op: BinaryOp,
+        ty: Ty,
+        left: Operand,
+        right: Operand,
+        _dest: Option<Scalar>,
+    ) -> Result<(), Refusal> {
+        if let Some(signed) = self.wide_signed(ty) {
+            return self.emit_wide_compare(op, signed, left, right);
+        }
+        let scalar = self.scalar_kind_of_ty(ty)?;
+        match op {
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => {
+                self.emit_operand_scalar(left)?;
+                self.emit_operand_scalar(right)?;
+                self.emit_compare(op, scalar)?;
+                return Ok(());
+            }
+            BinaryOp::Min(_) | BinaryOp::Max(_) => {
+                if scalar.is_float() {
+                    return Err(Refusal::lacks("float min or max"));
+                }
+                let compare = if matches!(op, BinaryOp::Min(_)) {
+                    BinaryOp::Lt
+                } else {
+                    BinaryOp::Gt
+                };
+                let opcode = Self::compare_opcode(compare, scalar)?;
+                self.emit_operand_scalar(left)?;
+                self.local_set(self.tmp_i64);
+                self.emit_operand_scalar(right)?;
+                self.local_set(self.tmp(1));
+                self.local_get(self.tmp_i64);
+                self.local_get(self.tmp(1));
+                self.local_get(self.tmp_i64);
+                self.local_get(self.tmp(1));
+                self.op(opcode);
+                self.op(0x1b);
+                self.canonicalize(scalar);
+                return Ok(());
+            }
+            BinaryOp::CopySign => {
+                match scalar {
+                    Scalar::Float(Format::Binary32) => {
+                        self.emit_operand_scalar(left)?;
+                        self.emit_operand_scalar(right)?;
+                        self.op(0x98);
+                    }
+                    Scalar::Float(Format::Binary64) => {
+                        self.emit_operand_scalar(left)?;
+                        self.emit_operand_scalar(right)?;
+                        self.op(0xa6);
+                    }
+                    _ => return Err(Refusal::IllTyped),
+                }
+                return Ok(());
+            }
+            BinaryOp::Add(mode) | BinaryOp::Sub(mode) | BinaryOp::Mul(mode) => {
+                if mode == Mode::Saturating {
+                    if scalar.is_float() || scalar == Scalar::Bool {
+                        return Err(Refusal::IllTyped);
+                    }
+                    return self.emit_saturating_add_sub_mul(op, scalar, left, right);
+                }
+                if !scalar.is_float() {
+                    if mode == Mode::AnyNan {
+                        return Err(Refusal::IllTyped);
+                    }
+                    if mode == Mode::Strict {
+                        return self.emit_strict_add_sub_mul(op, scalar, left, right);
+                    }
+                }
+                self.emit_operand_scalar(left)?;
+                self.emit_operand_scalar(right)?;
+                match scalar {
+                    Scalar::Float(Format::Binary32) => match op {
+                        BinaryOp::Add(_) => self.op(0x92),
+                        BinaryOp::Sub(_) => self.op(0x93),
+                        BinaryOp::Mul(_) => self.op(0x94),
+                        other => return Err(Refusal::lacks_value(&other)),
+                    },
+                    Scalar::Float(Format::Binary64) => match op {
+                        BinaryOp::Add(_) => self.op(0xa0),
+                        BinaryOp::Sub(_) => self.op(0xa1),
+                        BinaryOp::Mul(_) => self.op(0xa2),
+                        other => return Err(Refusal::lacks_value(&other)),
+                    },
+                    _ => {
+                        match op {
+                            BinaryOp::Add(_) => self.op(0x7c),
+                            BinaryOp::Sub(_) => self.op(0x7d),
+                            BinaryOp::Mul(_) => self.op(0x7e),
+                            other => return Err(Refusal::lacks_value(&other)),
+                        }
+                        self.canonicalize(scalar);
+                    }
+                }
+                return Ok(());
+            }
+            BinaryOp::Div(mode) | BinaryOp::Rem(mode) => {
+                if mode == Mode::Saturating {
+                    return Err(Refusal::lacks("saturating division"));
+                }
+                if !scalar.is_float() {
+                    if mode == Mode::AnyNan {
+                        return Err(Refusal::IllTyped);
+                    }
+                    if mode == Mode::Strict {
+                        return self.emit_strict_div_rem(op, scalar, left, right);
+                    }
+                }
+                if scalar.is_float() {
+                    if matches!(op, BinaryOp::Div(_)) {
+                        self.emit_operand_scalar(left)?;
+                        self.emit_operand_scalar(right)?;
+                        match scalar {
+                            Scalar::Float(Format::Binary32) => self.op(0x95),
+                            _ => self.op(0xa3),
+                        }
+                        return Ok(());
+                    }
+                    return Err(Refusal::IllTyped);
+                }
+                self.emit_operand_scalar(left)?;
+                self.emit_operand_scalar(right)?;
+                match op {
+                    BinaryOp::Div(_) => {
+                        if scalar.is_signed() {
+                            self.op(0x7f);
+                        } else {
+                            self.op(0x80);
+                        }
+                    }
+                    BinaryOp::Rem(_) => {
+                        if scalar.is_signed() {
+                            self.op(0x81);
+                        } else {
+                            self.op(0x82);
+                        }
+                    }
+                    other => return Err(Refusal::lacks_value(&other)),
+                }
+                self.canonicalize(scalar);
+                return Ok(());
+            }
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                if scalar.is_float() {
+                    return Err(Refusal::IllTyped);
+                }
+                self.emit_operand_scalar(left)?;
+                self.emit_operand_scalar(right)?;
+                match op {
+                    BinaryOp::BitAnd => self.op(0x83),
+                    BinaryOp::BitOr => self.op(0x84),
+                    _ => self.op(0x85),
+                }
+                self.canonicalize(scalar);
+                return Ok(());
+            }
+            BinaryOp::Shl(mode) | BinaryOp::Shr(mode) => {
+                if mode == Mode::Saturating || scalar.is_float() {
+                    return Err(Refusal::lacks("saturating or float shift"));
+                }
+                if mode == Mode::AnyNan {
+                    return Err(Refusal::IllTyped);
+                }
+                if mode == Mode::Strict {
+                    return self.emit_strict_shift(op, scalar, left, right);
+                }
+                let width = scalar.bits();
+                self.emit_operand_scalar(left)?;
+                self.emit_operand_scalar(right)?;
+                if width < 64 {
+                    self.i64_const((width - 1) as u64);
+                    self.op(0x83);
+                }
+                match op {
+                    BinaryOp::Shl(_) => self.op(0x86),
+                    BinaryOp::Shr(_) => {
+                        if scalar.is_signed() {
+                            self.op(0x87);
+                        } else {
+                            self.op(0x88);
+                        }
+                    }
+                    other => return Err(Refusal::lacks_value(&other)),
+                }
+                self.canonicalize(scalar);
+                return Ok(());
+            }
+            BinaryOp::RotateLeft | BinaryOp::RotateRight => {
+                if scalar.is_float() {
+                    return Err(Refusal::IllTyped);
+                }
+                let width = scalar.bits();
+                let opcode = if matches!(op, BinaryOp::RotateLeft) { 0x89 } else { 0x8a };
+                if width == 64 {
+                    self.emit_operand_scalar(left)?;
+                    self.emit_operand_scalar(right)?;
+                    self.op(opcode);
+                    self.canonicalize(scalar);
+                    return Ok(());
+                }
+                let pattern: u64 = match width {
+                    8 => 0x0101_0101_0101_0101,
+                    16 => 0x0001_0001_0001_0001,
+                    32 => 0x0000_0001_0000_0001,
+                    _ => return Err(Refusal::lacks("rotate of this width")),
+                };
+                self.emit_operand_scalar(left)?;
+                self.i64_const(mask_bits(0xffff_ffff_ffff_ffff, width));
+                self.op(0x83);
+                self.i64_const(pattern);
+                self.op(0x7e);
+                self.local_set(self.tmp_i64);
+                self.emit_operand_scalar(right)?;
+                self.i64_const((width - 1) as u64);
+                self.op(0x83);
+                self.local_set(self.tmp(1));
+                self.local_get(self.tmp_i64);
+                self.local_get(self.tmp(1));
+                self.op(opcode);
+                self.canonicalize(scalar);
+                return Ok(());
+            }
+            other => Err(Refusal::lacks_value(&other)),
+        }
+    }
+
+    pub(super) fn emit_cast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal> {
+        if self.wide_signed(from).is_some() {
+            let to_scalar = self.scalar_kind_of_ty(to)?;
+            if to_scalar.is_float() {
+                return Err(Refusal::lacks("cast from a 128-bit integer to a float"));
+            }
+            let (low, high) = (self.tmp_i64, self.tmp(1));
+            self.load_halves(value, low, high)?;
+            self.local_get(low);
+            self.canonicalize(to_scalar);
+            return Ok(());
+        }
+        let from_scalar = self.scalar_kind_of_ty(from)?;
+        let to_scalar = self.scalar_kind_of_ty(to)?;
+        self.emit_operand_scalar(value)?;
+        match (from_scalar, to_scalar) {
+            (Scalar::Float(Format::Binary32), Scalar::Float(Format::Binary64)) => {
+                self.op(0xbb);
+            }
+            (Scalar::Float(Format::Binary64), Scalar::Float(Format::Binary32)) => {
+                self.op(0xb6);
+            }
+            (Scalar::Float(_), Scalar::Float(_)) => {}
+            (Scalar::Float(Format::Binary32), _) => {
+                if to_scalar.is_signed() {
+                    self.op(0xae);
+                } else {
+                    self.op(0xaf);
+                }
+                self.canonicalize(to_scalar);
+            }
+            (Scalar::Float(Format::Binary64), _) => {
+                if to_scalar.is_signed() {
+                    self.op(0xb0);
+                } else {
+                    self.op(0xb1);
+                }
+                self.canonicalize(to_scalar);
+            }
+            (_, Scalar::Float(Format::Binary32)) => {
+                if from_scalar.is_signed() {
+                    self.op(0xb4);
+                } else {
+                    self.op(0xb5);
+                }
+            }
+            (_, Scalar::Float(Format::Binary64)) => {
+                if from_scalar.is_signed() {
+                    self.op(0xb9);
+                } else {
+                    self.op(0xba);
+                }
+            }
+            (_, _) => {
+                self.canonicalize(to_scalar);
+            }
+        }
+        Ok(())
+    }
+
+    /// Wasm's conversions round to nearest, ties to even, as the rounding cast does.
+    pub(super) fn emit_rounding_cast(
+        &mut self,
+        mode: Mode,
+        from: Ty,
+        to: Ty,
+        value: Operand,
+    ) -> Result<(), Refusal> {
+        let to_scalar = self.scalar_kind_of_ty(to)?;
+        if !to_scalar.is_float() || mode == Mode::Wrapping || mode == Mode::Saturating {
+            return Err(Refusal::IllTyped);
+        }
+        self.emit_cast(from, to, value)?;
+        // Only a `maybe_nan` source can give a NaN, which a strict cast to a plain float faults on.
+        let traps = match (mode, from, to) {
+            (Mode::Strict, Ty::MaybeNan(_), Ty::Float(_)) => true,
+            _ => false,
+        };
+        if traps {
+            let (tmp, ne) = match to_scalar {
+                Scalar::Float(Format::Binary32) => (AnyLocal::F32(self.tmp_f32), 0x5c),
+                _ => (AnyLocal::F64(self.tmp_f64), 0x62),
+            };
+            self.local_tee(tmp);
+            self.local_get(tmp);
+            self.op(ne);
+            self.trap_if();
+        }
+        Ok(())
+    }
+
+    /// A float to the integer nearest it in the target's range: the float is truncated, and a
+    /// NaN gives 0. Only MIR written by hand casts between integers this way.
+    pub(super) fn emit_saturating_cast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal> {
+        if self.wide_signed(to).is_some() {
+            return Err(Refusal::lacks("saturating cast to a 128-bit integer"));
+        }
+        let Scalar::Float(format) = self.scalar_kind_of_ty(from)? else {
+            return Err(Refusal::lacks("saturating cast between integers"));
+        };
+        let to_scalar = self.scalar_kind_of_ty(to)?;
+        if to_scalar.is_float() || to_scalar == Scalar::Bool {
+            return Err(Refusal::IllTyped);
+        }
+        let width = to_scalar.bits();
+        let unsigned_64 = !to_scalar.is_signed() && width == 64;
+        self.emit_operand_scalar(value)?;
+        // i64.trunc_sat_f32_s, f32_u, f64_s or f64_u, which also give 0 for a NaN.
+        let index = match format {
+            Format::Binary32 => 4,
+            Format::Binary64 => 6,
+        } + unsigned_64 as u32;
+        self.op(0xfc);
+        self.out.u32(index);
+        if width < 64 {
+            let min = if to_scalar.is_signed() { Self::min_bits(to_scalar, width) } else { 0 };
+            let tmp = self.tmp_i64;
+            self.clamp_toward(tmp, min, 0x53);
+            self.clamp_toward(tmp, Self::max_bits(to_scalar, width), 0x55);
+        }
+        self.canonicalize(to_scalar);
+        Ok(())
+    }
+
+    /// Replaces the `i64` on the stack with `bound` if `compare` of it and `bound` holds.
+    pub(super) fn clamp_toward(&mut self, tmp: I64Local, bound: u64, compare: u8) {
+        self.local_set(tmp);
+        self.i64_const(bound);
+        self.local_get(tmp);
+        self.local_get(tmp);
+        self.i64_const(bound);
+        self.op(compare);
+        self.op(0x1b);
+    }
+
+    pub(super) fn emit_bitcast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal> {
+        let to_scalar = self.scalar_kind_of_ty(to)?;
+        if let Operand::Copy(src_local) = value {
+            let src_info = self.local_info(src_local)?;
+            if let ValueKind::Fixed = src_info.kind {
+                self.local_address(src_local);
+                self.load_scalar_op(to_scalar, 1);
+                return Ok(());
+            }
+        }
+        let from_scalar = self.scalar_kind_of_ty(from)?;
+        self.emit_operand_scalar(value)?;
+        match (from_scalar, to_scalar) {
+            (Scalar::Float(_), Scalar::Float(_)) => Ok(()),
+            (Scalar::Float(Format::Binary32), _) => {
+                self.op(0xbc);
+                self.op(0xad);
+                self.canonicalize(to_scalar);
+                Ok(())
+            }
+            (Scalar::Float(Format::Binary64), _) => {
+                self.op(0xbd);
+                self.canonicalize(to_scalar);
+                Ok(())
+            }
+            (_, Scalar::Float(Format::Binary32)) => {
+                self.op(0xa7);
+                self.op(0xbe);
+                Ok(())
+            }
+            (_, Scalar::Float(Format::Binary64)) => {
+                self.op(0xbf);
+                Ok(())
+            }
+            (_, _) => {
+                self.canonicalize(to_scalar);
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn push_if_void(&mut self) {
+        self.op(0x04);
+        self.op(0x40);
+    }
+
+    pub(super) fn push_else(&mut self) {
+        self.op(0x05);
+    }
+
+    pub(super) fn push_end(&mut self) {
+        self.op(0x0b);
+    }
+
+    pub(super) fn i64_binary(&mut self, a: I64Local, b: I64Local, opcode: u8, out: I64Local) {
+        self.local_get(a);
+        self.local_get(b);
+        self.op(opcode);
+        self.local_set(out);
+    }
+
+    pub(super) fn i64_binary_const(&mut self, a: I64Local, constant: u64, opcode: u8, out: I64Local) {
+        self.local_get(a);
+        self.i64_const(constant);
+        self.op(opcode);
+        self.local_set(out);
+    }
+
+    pub(super) fn i64_compare(&mut self, a: I64Local, b: I64Local, opcode: u8, out: I64Local) {
+        self.local_get(a);
+        self.local_get(b);
+        self.op(opcode);
+        self.op(0xad);
+        self.local_set(out);
+    }
+
+    pub(super) fn i64_compare_const(&mut self, a: I64Local, constant: u64, opcode: u8, out: I64Local) {
+        self.local_get(a);
+        self.i64_const(constant);
+        self.op(opcode);
+        self.op(0xad);
+        self.local_set(out);
+    }
+
+    pub(super) fn if_flag(&mut self, flag: I64Local) {
+        self.local_get(flag);
+        self.op(0xa7);
+        self.push_if_void();
+    }
+
+    pub(super) fn push_float_from_bits(&mut self, bits: I64Local, single: bool) {
+        self.local_get(bits);
+        if single {
+            self.op(0xa7);
+            self.op(0xbe);
+        } else {
+            self.op(0xbf);
+        }
+    }
+
+    pub(super) fn push_bits_from_float(&mut self, single: bool) {
+        if single {
+            self.op(0xbc);
+            self.op(0xad);
+        } else {
+            self.op(0xbd);
+        }
+    }
+
+    pub(super) fn emit_special_float_flag(
+        &mut self,
+        bits: I64Local,
+        out: I64Local,
+        f: u32,
+        exp_mask: u64,
+        sign_mask: u64,
+    ) {
+        self.local_get(bits);
+        self.i64_const(f as u64);
+        self.op(0x88);
+        self.i64_const(exp_mask);
+        self.op(0x83);
+        self.i64_const(exp_mask);
+        self.op(0x51);
+        self.local_get(bits);
+        self.i64_const(!sign_mask);
+        self.op(0x83);
+        self.i64_const(0);
+        self.op(0x51);
+        self.op(0x72);
+        self.op(0xad);
+        self.local_set(out);
+    }
+
+    pub(super) fn emit_unpack_float(
+        &mut self,
+        bits: I64Local,
+        mantissa: I64Local,
+        exponent: I64Local,
+        tmp: I64Local,
+        f: u32,
+        bias: i64,
+        exp_mask: u64,
+        frac_mask: u64,
+        min_sub_exp: i64,
+    ) {
+        self.local_get(bits);
+        self.i64_const(f as u64);
+        self.op(0x88);
+        self.i64_const(exp_mask);
+        self.op(0x83);
+        self.local_set(tmp);
+        self.local_get(bits);
+        self.i64_const(frac_mask);
+        self.op(0x83);
+        self.local_set(mantissa);
+        self.i64_const(min_sub_exp as u64);
+        self.local_set(exponent);
+        self.local_get(tmp);
+        self.i64_const(0);
+        self.op(0x52);
+        self.push_if_void();
+        self.local_get(mantissa);
+        self.i64_const(1u64 << f);
+        self.op(0x84);
+        self.local_set(mantissa);
+        self.local_get(tmp);
+        self.i64_const((bias + f as i64) as u64);
+        self.op(0x7d);
+        self.local_set(exponent);
+        self.push_end();
+    }
+
+    /// Fused multiply-add, rounded once. Special operands and a zero addend reduce to wasm's own
+    /// rounded multiply and add; every other finite case is summed as exact integers and rounded
+    /// once, since wasm has no fused multiply-add instruction.
+    pub(super) fn emit_mul_add(
+        &mut self,
+        mode: Mode,
+        ty: Ty,
+        a_operand: Operand,
+        b_operand: Operand,
+        c_operand: Operand,
+    ) -> Result<(), Refusal> {
+        let scalar = self.scalar_kind_of_ty(ty)?;
+        let (single, f, ebits, bias) = match scalar {
+            Scalar::Float(Format::Binary32) => (true, 23u32, 8u32, 127i64),
+            Scalar::Float(Format::Binary64) => (false, 52u32, 11u32, 1023i64),
+            _ => return Err(Refusal::IllTyped),
+        };
+        if mode == Mode::Wrapping || mode == Mode::Saturating {
+            return Err(Refusal::IllTyped);
+        }
+        let p = f + 1;
+        let exp_mask = (1u64 << ebits) - 1;
+        let frac_mask = (1u64 << f) - 1;
+        let sign_shift = f + ebits;
+        let sign_mask = 1u64 << sign_shift;
+        let inf_bits = exp_mask << f;
+        let canon_nan = inf_bits | (1u64 << (f - 1));
+        let emin = 1 - bias;
+        let emax = bias;
+        let min_sub_exp = emin - f as i64;
+
+        let l: Vec<I64Local> = (0..60).map(|i| self.extra(i)).collect();
+        let (a, b, c, res) = (l[0], l[1], l[2], l[3]);
+        let (sign_p, sign_c) = (l[4], l[5]);
+        let (ma, mb) = (l[6], l[7]);
+        let (ea, eb) = (l[8], l[9]);
+        let (mc, ec) = (l[10], l[11]);
+        let (mp_lo, mp_hi) = (l[12], l[13]);
+        let (ep, lp, top_p) = (l[14], l[15], l[16]);
+        let (lc, top_c) = (l[17], l[18]);
+        let (t_top, anchor) = (l[19], l[20]);
+        let shift = l[21];
+        let (xp_lo, xp_hi, sp) = (l[22], l[23], l[24]);
+        let (xc_lo, xc_hi, sc) = (l[25], l[26], l[27]);
+        let (sign_res, mag_lo, mag_hi, sticky, has) = (l[28], l[29], l[30], l[31], l[32]);
+        let (t0, t1, t2, t3, t4, t5, t6, t7) = (l[33], l[34], l[35], l[36], l[37], l[38], l[39], l[40]);
+        let (t8, t9, t10, t11, t12, t13) = (l[41], l[42], l[43], l[44], l[45], l[46]);
+        let (fa, fb, fc) = (l[47], l[48], l[49]);
+        let (k_top, et, q, half, low, up) = (l[50], l[51], l[52], l[53], l[54], l[55]);
+        let (t14, t15, t16, t17) = (l[56], l[57], l[58], l[59]);
+
+        // Load the three operands as their bit patterns in i64.
+        self.emit_operand_scalar(a_operand)?;
+        self.push_bits_from_float(single);
+        self.local_set(a);
+        self.emit_operand_scalar(b_operand)?;
+        self.push_bits_from_float(single);
+        self.local_set(b);
+        self.emit_operand_scalar(c_operand)?;
+        self.push_bits_from_float(single);
+        self.local_set(c);
+
+        self.emit_special_float_flag(a, fa, f, exp_mask, sign_mask);
+        self.emit_special_float_flag(b, fb, f, exp_mask, sign_mask);
+        self.emit_special_float_flag(c, fc, f, exp_mask, sign_mask);
+        self.local_get(fa);
+        self.local_get(fb);
+        self.op(0x84);
+        self.local_get(fc);
+        self.op(0x84);
+        self.op(0xa7);
+        self.push_if_void();
+
+        // A zero or non-finite operand makes the product or sum exact in one rounding.
+        self.push_float_from_bits(a, single);
+        self.push_float_from_bits(b, single);
+        self.op(if single { 0x94 } else { 0xa2 });
+        self.push_float_from_bits(c, single);
+        self.op(if single { 0x92 } else { 0xa0 });
+        self.push_bits_from_float(single);
+        self.local_set(res);
+        self.push_else();
+
+        // Integer path: all three operands are finite and nonzero.
+        // Signs.
+        self.i64_binary(a, b, 0x85, t0);
+        self.i64_binary_const(t0, sign_shift as u64, 0x88, t0);
+        self.i64_binary_const(t0, 1, 0x83, sign_p);
+        self.i64_binary_const(c, sign_shift as u64, 0x88, t0);
+        self.i64_binary_const(t0, 1, 0x83, sign_c);
+
+        self.emit_unpack_float(a, ma, ea, t0, f, bias, exp_mask, frac_mask, min_sub_exp);
+        self.emit_unpack_float(b, mb, eb, t0, f, bias, exp_mask, frac_mask, min_sub_exp);
+        self.emit_unpack_float(c, mc, ec, t0, f, bias, exp_mask, frac_mask, min_sub_exp);
+
+        // Full 64x64 product of the two significands into (mp_lo, mp_hi).
+        self.i64_binary_const(ma, 0xffff_ffff, 0x83, t0);
+        self.i64_binary_const(ma, 32, 0x88, t1);
+        self.i64_binary_const(mb, 0xffff_ffff, 0x83, t2);
+        self.i64_binary_const(mb, 32, 0x88, t3);
+        self.i64_binary(t0, t2, 0x7e, t4);
+        self.i64_binary(t0, t3, 0x7e, t5);
+        self.i64_binary(t1, t2, 0x7e, t6);
+        self.i64_binary(t1, t3, 0x7e, t7);
+        // mid = (p00 >> 32) + (p01 & 0xffffffff) + (p10 & 0xffffffff)
+        self.i64_binary_const(t4, 32, 0x88, t8);
+        self.i64_binary_const(t5, 0xffff_ffff, 0x83, t9);
+        self.i64_binary_const(t6, 0xffff_ffff, 0x83, t10);
+        self.i64_binary(t8, t9, 0x7c, t8);
+        self.i64_binary(t8, t10, 0x7c, t8);
+        self.i64_binary_const(t4, 0xffff_ffff, 0x83, t9);
+        self.i64_binary_const(t8, 32, 0x86, t10);
+        self.i64_binary(t9, t10, 0x84, mp_lo);
+        self.i64_binary_const(t5, 32, 0x88, t9);
+        self.i64_binary_const(t6, 32, 0x88, t10);
+        self.i64_binary(t7, t9, 0x7c, t7);
+        self.i64_binary(t7, t10, 0x7c, t7);
+        self.i64_binary_const(t8, 32, 0x88, t9);
+        self.i64_binary(t7, t9, 0x7c, mp_hi);
+        self.i64_binary(ea, eb, 0x7c, ep);
+
+        // Bit lengths and top exponents of product and addend.
+        // lp = 128 - clz(mp_hi) if mp_hi != 0, else 64 - clz(mp_lo)
+        self.local_get(mp_hi);
+        self.i64_const(0);
+        self.op(0x52);
+        self.push_if_void();
+        self.i64_const(128);
+        self.local_get(mp_hi);
+        self.op(0x79);
+        self.op(0x7d);
+        self.local_set(lp);
+        self.push_else();
+        self.i64_const(64);
+        self.local_get(mp_lo);
+        self.op(0x79);
+        self.op(0x7d);
+        self.local_set(lp);
+        self.push_end();
+        self.local_get(ep);
+        self.local_get(lp);
+        self.op(0x7c);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.local_set(top_p);
+        self.i64_const(64);
+        self.local_get(mc);
+        self.op(0x79);
+        self.op(0x7d);
+        self.local_set(lc);
+        self.local_get(ec);
+        self.local_get(lc);
+        self.op(0x7c);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.local_set(top_c);
+        // T = max(top_p, top_c), signed.
+        self.local_get(top_c);
+        self.local_set(t_top);
+        self.local_get(top_p);
+        self.local_get(top_c);
+        self.op(0x55);
+        self.push_if_void();
+        self.local_get(top_p);
+        self.local_set(t_top);
+        self.push_end();
+        self.i64_binary_const(t_top, 126, 0x7d, anchor);
+
+        // Align the product to the 128-bit window [anchor, anchor + 127].
+        self.local_get(mp_lo);
+        self.local_set(xp_lo);
+        self.local_get(mp_hi);
+        self.local_set(xp_hi);
+        self.i64_const(0);
+        self.local_set(sp);
+        self.i64_binary(ep, anchor, 0x7d, shift);
+        self.local_get(shift);
+        self.i64_const(0);
+        self.op(0x59);
+        self.push_if_void();
+        // shift >= 0
+        self.local_get(shift);
+        self.i64_const(0);
+        self.op(0x51);
+        self.push_if_void();
+        self.local_get(mp_hi);
+        self.local_set(xp_hi);
+        self.push_else();
+        self.local_get(shift);
+        self.i64_const(64);
+        self.op(0x53);
+        self.push_if_void();
+        // 0 < shift < 64
+        self.local_get(mp_lo);
+        self.local_get(shift);
+        self.op(0x86);
+        self.local_set(xp_lo);
+        self.local_get(mp_hi);
+        self.local_get(shift);
+        self.op(0x86);
+        self.local_get(mp_lo);
+        self.i64_const(64);
+        self.local_get(shift);
+        self.op(0x7d);
+        self.op(0x88);
+        self.op(0x84);
+        self.local_set(xp_hi);
+        self.push_else();
+        // shift >= 64
+        self.i64_const(0);
+        self.local_set(xp_lo);
+        self.local_get(mp_lo);
+        self.local_get(shift);
+        self.i64_const(64);
+        self.op(0x7d);
+        self.op(0x86);
+        self.local_set(xp_hi);
+        self.push_end();
+        self.push_end();
+        self.push_else();
+        // shift < 0: r = -shift
+        self.i64_const(0);
+        self.local_get(shift);
+        self.op(0x7d);
+        self.local_set(t0);
+        self.local_get(t0);
+        self.i64_const(128);
+        self.op(0x59);
+        self.push_if_void();
+        self.i64_const(0);
+        self.local_set(xp_lo);
+        self.i64_const(0);
+        self.local_set(xp_hi);
+        self.i64_const(1);
+        self.local_set(sp);
+        self.push_else();
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x51);
+        self.push_if_void();
+        self.local_get(mp_hi);
+        self.local_set(xp_lo);
+        self.i64_const(0);
+        self.local_set(xp_hi);
+        self.i64_compare_const(mp_lo, 0, 0x52, sp);
+        self.push_else();
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x55);
+        self.push_if_void();
+        // 64 < r < 128: k = r - 64 in 1..63
+        self.i64_binary_const(t0, 64, 0x7d, t1);
+        self.local_get(mp_hi);
+        self.local_get(t1);
+        self.op(0x88);
+        self.local_set(xp_lo);
+        self.i64_const(0);
+        self.local_set(xp_hi);
+        self.local_get(mp_hi);
+        self.i64_const(64);
+        self.local_get(t1);
+        self.op(0x7d);
+        self.op(0x86);
+        self.local_get(mp_lo);
+        self.op(0x84);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.local_set(sp);
+        self.push_else();
+        // 1..63
+        self.local_get(mp_lo);
+        self.local_get(t0);
+        self.op(0x88);
+        self.local_get(mp_hi);
+        self.i64_const(64);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.op(0x86);
+        self.op(0x84);
+        self.local_set(xp_lo);
+        self.local_get(mp_hi);
+        self.local_get(t0);
+        self.op(0x88);
+        self.local_set(xp_hi);
+        self.local_get(mp_lo);
+        self.i64_const(64);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.op(0x86);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.local_set(sp);
+        self.push_end();
+        self.push_end();
+        self.push_end();
+        self.push_end();
+
+        // Align the addend.
+        self.i64_const(0);
+        self.local_set(xc_lo);
+        self.i64_const(0);
+        self.local_set(xc_hi);
+        self.i64_const(0);
+        self.local_set(sc);
+        self.i64_binary(ec, anchor, 0x7d, shift);
+        self.local_get(shift);
+        self.i64_const(0);
+        self.op(0x59);
+        self.push_if_void();
+        self.local_get(shift);
+        self.i64_const(0);
+        self.op(0x51);
+        self.push_if_void();
+        self.local_get(mc);
+        self.local_set(xc_lo);
+        self.push_else();
+        self.local_get(shift);
+        self.i64_const(64);
+        self.op(0x53);
+        self.push_if_void();
+        self.local_get(mc);
+        self.local_get(shift);
+        self.op(0x86);
+        self.local_set(xc_lo);
+        self.local_get(mc);
+        self.i64_const(64);
+        self.local_get(shift);
+        self.op(0x7d);
+        self.op(0x88);
+        self.local_set(xc_hi);
+        self.push_else();
+        // shift >= 64
+        self.i64_const(0);
+        self.local_set(xc_lo);
+        self.i64_const(0);
+        self.local_set(xc_hi);
+        self.local_get(shift);
+        self.i64_const(128);
+        self.op(0x53);
+        self.push_if_void();
+        self.local_get(mc);
+        self.local_get(shift);
+        self.i64_const(64);
+        self.op(0x7d);
+        self.op(0x86);
+        self.local_set(xc_hi);
+        self.push_else();
+        // The addend lies below the window, so only its nonzero residue survives.
+        self.i64_const(1);
+        self.local_set(sc);
+        self.push_end();
+        self.push_end();
+        self.push_end();
+        self.push_else();
+        self.i64_const(0);
+        self.local_get(shift);
+        self.op(0x7d);
+        self.local_set(t0);
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x59);
+        self.push_if_void();
+        self.i64_const(0);
+        self.local_set(xc_lo);
+        self.i64_const(0);
+        self.local_set(xc_hi);
+        self.i64_const(1);
+        self.local_set(sc);
+        self.push_else();
+        self.local_get(mc);
+        self.local_get(t0);
+        self.op(0x88);
+        self.local_set(xc_lo);
+        self.i64_const(0);
+        self.local_set(xc_hi);
+        self.local_get(mc);
+        self.i64_const(64);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.op(0x86);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.local_set(sc);
+        self.push_end();
+        self.push_end();
+
+        // Combine magnitudes.
+        self.i64_const(1);
+        self.local_set(has);
+        self.local_get(sign_p);
+        self.local_get(sign_c);
+        self.op(0x51);
+        self.push_if_void();
+        // Same sign: add.
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x7c);
+        self.local_set(t0);
+        self.local_get(t0);
+        self.local_set(mag_lo);
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x54);
+        self.op(0xad);
+        self.local_set(t1);
+        self.local_get(xp_hi);
+        self.local_get(xc_hi);
+        self.op(0x7c);
+        self.local_get(t1);
+        self.op(0x7c);
+        self.local_set(mag_hi);
+        self.local_get(sp);
+        self.local_get(sc);
+        self.op(0x84);
+        self.local_set(sticky);
+        self.local_get(sign_p);
+        self.local_set(sign_res);
+        self.push_else();
+        // Opposite signs: compare magnitudes.
+        self.local_get(xp_hi);
+        self.local_get(xc_hi);
+        self.op(0x51);
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x51);
+        self.op(0x71);
+        self.push_if_void();
+        // Exact cancellation gives +0.
+        self.i64_const(0);
+        self.local_set(res);
+        self.i64_const(0);
+        self.local_set(has);
+        self.push_else();
+        // greater_xp = xp_hi > xc_hi || (xp_hi == xc_hi && xp_lo > xc_lo)
+        self.local_get(xp_hi);
+        self.local_get(xc_hi);
+        self.op(0x56);
+        self.local_get(xp_hi);
+        self.local_get(xc_hi);
+        self.op(0x51);
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x56);
+        self.op(0x71);
+        self.op(0x72);
+        self.push_if_void();
+        // |product| > |c|
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x7d);
+        self.local_set(mag_lo);
+        self.local_get(xp_lo);
+        self.local_get(xc_lo);
+        self.op(0x54);
+        self.op(0xad);
+        self.local_set(t0);
+        self.local_get(xp_hi);
+        self.local_get(xc_hi);
+        self.op(0x7d);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.local_set(mag_hi);
+        self.local_get(sc);
+        self.local_set(sticky);
+        self.if_flag(sc);
+        self.local_get(mag_lo);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.local_set(t1);
+        self.local_get(mag_lo);
+        self.i64_const(0);
+        self.op(0x51);
+        self.op(0xad);
+        self.local_set(t2);
+        self.local_get(t1);
+        self.local_set(mag_lo);
+        self.local_get(mag_hi);
+        self.local_get(t2);
+        self.op(0x7d);
+        self.local_set(mag_hi);
+        self.push_end();
+        self.local_get(sign_p);
+        self.local_set(sign_res);
+        self.push_else();
+        // |c| > |product|
+        self.local_get(xc_lo);
+        self.local_get(xp_lo);
+        self.op(0x7d);
+        self.local_set(mag_lo);
+        self.local_get(xc_lo);
+        self.local_get(xp_lo);
+        self.op(0x54);
+        self.op(0xad);
+        self.local_set(t0);
+        self.local_get(xc_hi);
+        self.local_get(xp_hi);
+        self.op(0x7d);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.local_set(mag_hi);
+        self.local_get(sp);
+        self.local_set(sticky);
+        self.if_flag(sp);
+        self.local_get(mag_lo);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.local_set(t1);
+        self.local_get(mag_lo);
+        self.i64_const(0);
+        self.op(0x51);
+        self.op(0xad);
+        self.local_set(t2);
+        self.local_get(t1);
+        self.local_set(mag_lo);
+        self.local_get(mag_hi);
+        self.local_get(t2);
+        self.op(0x7d);
+        self.local_set(mag_hi);
+        self.push_end();
+        self.local_get(sign_c);
+        self.local_set(sign_res);
+        self.push_end();
+        self.push_end();
+        self.push_end();
+
+        // Round the exact sum in (mag_hi:mag_lo) * 2^anchor + sticky residue.
+        self.if_flag(has);
+        // top bit index k of the 128-bit magnitude.
+        self.local_get(mag_hi);
+        self.i64_const(0);
+        self.op(0x52);
+        self.push_if_void();
+        self.i64_const(63);
+        self.local_get(mag_hi);
+        self.op(0x79);
+        self.op(0x7d);
+        self.i64_const(64);
+        self.op(0x7c);
+        self.local_set(k_top);
+        self.push_else();
+        self.i64_const(63);
+        self.local_get(mag_lo);
+        self.op(0x79);
+        self.op(0x7d);
+        self.local_set(k_top);
+        self.push_end();
+        // Et = max(anchor + k, emin)
+        self.local_get(anchor);
+        self.local_get(k_top);
+        self.op(0x7c);
+        self.local_set(et);
+        self.local_get(et);
+        self.i64_const(emin as u64);
+        self.op(0x53);
+        self.push_if_void();
+        self.i64_const(emin as u64);
+        self.local_set(et);
+        self.push_end();
+        // shift = (p - 1) - (Et - anchor)
+        self.i64_const((p - 1) as u64);
+        self.local_get(et);
+        self.local_get(anchor);
+        self.op(0x7d);
+        self.op(0x7d);
+        self.local_set(shift);
+        self.local_get(shift);
+        self.i64_const(0);
+        self.op(0x59);
+        self.push_if_void();
+        // shift >= 0: exact left shift, no rounding needed.
+        self.local_get(mag_lo);
+        self.local_get(shift);
+        self.op(0x86);
+        self.local_set(q);
+        self.push_else();
+        // shift < 0: right shift r bits, tracking half bit and lower nonzero bits.
+        self.i64_const(0);
+        self.local_get(shift);
+        self.op(0x7d);
+        self.local_set(t0);
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x53);
+        self.push_if_void();
+        self.local_get(mag_lo);
+        self.local_get(t0);
+        self.op(0x88);
+        self.local_get(mag_hi);
+        self.i64_const(64);
+        self.local_get(t0);
+        self.op(0x7d);
+        self.op(0x86);
+        self.op(0x84);
+        self.local_set(q);
+        self.push_else();
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x51);
+        self.push_if_void();
+        self.local_get(mag_hi);
+        self.local_set(q);
+        self.push_else();
+        self.local_get(mag_hi);
+        self.local_get(t0);
+        self.i64_const(64);
+        self.op(0x7d);
+        self.op(0x88);
+        self.local_set(q);
+        self.push_end();
+        self.push_end();
+        // half = bit (r-1) of magnitude
+        self.local_get(t0);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.local_set(t1);
+        self.local_get(t1);
+        self.i64_const(64);
+        self.op(0x53);
+        self.push_if_void();
+        self.local_get(mag_lo);
+        self.local_get(t1);
+        self.op(0x88);
+        self.i64_const(1);
+        self.op(0x83);
+        self.local_set(half);
+        self.push_else();
+        self.local_get(mag_hi);
+        self.local_get(t1);
+        self.i64_const(64);
+        self.op(0x7d);
+        self.op(0x88);
+        self.i64_const(1);
+        self.op(0x83);
+        self.local_set(half);
+        self.push_end();
+        // low = any bit below (r-1) nonzero
+        self.i64_const(0);
+        self.local_set(low);
+        self.local_get(t1);
+        self.i64_const(0);
+        self.op(0x55);
+        self.push_if_void();
+        self.local_get(t1);
+        self.i64_const(64);
+        self.op(0x53);
+        self.push_if_void();
+        self.local_get(mag_lo);
+        self.i64_const(1);
+        self.local_get(t1);
+        self.op(0x86);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.op(0x83);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.local_set(low);
+        self.push_else();
+        self.local_get(mag_hi);
+        self.i64_const(1);
+        self.local_get(t1);
+        self.i64_const(64);
+        self.op(0x7d);
+        self.op(0x86);
+        self.i64_const(1);
+        self.op(0x7d);
+        self.op(0x83);
+        self.local_get(mag_lo);
+        self.op(0x84);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.local_set(low);
+        self.push_end();
+        self.push_end();
+        // up = half && (low || sticky || (q & 1))
+        self.local_get(half);
+        self.local_get(low);
+        self.local_get(sticky);
+        self.op(0x84);
+        self.local_get(q);
+        self.i64_const(1);
+        self.op(0x83);
+        self.op(0x84);
+        self.op(0x83);
+        self.op(0xa7);
+        self.push_if_void();
+        self.local_get(q);
+        self.i64_const(1);
+        self.op(0x7c);
+        self.local_set(q);
+        self.push_end();
+        self.push_end();
+
+        // Carry out of the rounded significand.
+        self.local_get(q);
+        self.i64_const(1u64 << p);
+        self.op(0x59);
+        self.push_if_void();
+        self.i64_binary_const(q, 1, 0x88, q);
+        self.local_get(et);
+        self.i64_const(1);
+        self.op(0x7c);
+        self.local_set(et);
+        self.push_end();
+
+        // Encode sign, exponent and fraction.
+        self.local_get(et);
+        self.i64_const(emax as u64);
+        self.op(0x55);
+        self.push_if_void();
+        self.local_get(sign_res);
+        self.i64_const(sign_shift as u64);
+        self.op(0x86);
+        self.i64_const(inf_bits);
+        self.op(0x84);
+        self.local_set(res);
+        self.push_else();
+        self.local_get(q);
+        self.i64_const(1u64 << (p - 1));
+        self.op(0x59);
+        self.push_if_void();
+        self.local_get(sign_res);
+        self.i64_const(sign_shift as u64);
+        self.op(0x86);
+        self.local_get(et);
+        self.i64_const(bias as u64);
+        self.op(0x7c);
+        self.i64_const(f as u64);
+        self.op(0x86);
+        self.op(0x84);
+        self.local_get(q);
+        self.i64_const(frac_mask);
+        self.op(0x83);
+        self.op(0x84);
+        self.local_set(res);
+        self.push_else();
+        self.local_get(sign_res);
+        self.i64_const(sign_shift as u64);
+        self.op(0x86);
+        self.local_get(q);
+        self.op(0x84);
+        self.local_set(res);
+        self.push_end();
+        self.push_end();
+
+        self.push_end(); // has
+        self.push_end(); // special/else
+
+        // A NaN result gets the canonical NaN bits (unless a strict plain float faults).
+        self.local_get(res);
+        self.i64_const(f as u64);
+        self.op(0x88);
+        self.i64_const(exp_mask);
+        self.op(0x83);
+        self.i64_const(exp_mask);
+        self.op(0x51);
+        self.local_get(res);
+        self.i64_const(frac_mask);
+        self.op(0x83);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0x71);
+        self.push_if_void();
+        if mode == Mode::Strict && ty == Ty::Float(if single { Format::Binary32 } else { Format::Binary64 }) {
+            self.trap_overflow();
+        } else {
+            self.i64_const(canon_nan);
+            self.local_set(res);
+        }
+        self.push_end();
+
+        self.push_float_from_bits(res, single);
+        Ok(())
+    }
+
+    pub(super) fn emit_scalar_rvalue(
+        &mut self,
+        rvalue: Rvalue<'_>,
+        dest: Option<Scalar>,
+    ) -> Result<(), Refusal> {
+        match rvalue {
+            Rvalue::Operand(operand) => self.emit_operand_scalar(operand),
+            Rvalue::Unary(op, ty, value) => self.emit_unary(op, ty, value, dest),
+            Rvalue::Binary(op, ty, left, right) => self.emit_binary(op, ty, left, right, dest),
+            Rvalue::Cast(from, to, value) => self.emit_cast(from, to, value),
+            Rvalue::TruncatingCast(from, to, value) => self.emit_cast(from, to, value),
+            Rvalue::BitCast(from, to, value) => self.emit_bitcast(from, to, value),
+            Rvalue::RoundingCast(mode, from, to, value) => self.emit_rounding_cast(mode, from, to, value),
+            Rvalue::SaturatingCast(from, to, value) => self.emit_saturating_cast(from, to, value),
+            Rvalue::MulAdd(mode, ty, a, b, c) => self.emit_mul_add(mode, ty, a, b, c),
+            // Any bits may stand for a NaN, so the bits that wasm gives are a valid choice.
+            Rvalue::ChooseBits(_format, value) => self.emit_operand_scalar(value),
+            Rvalue::Load(place) => {
+                let info = self.emit_place_address(place)?;
+                match info.kind {
+                    ValueKind::Scalar(scalar) => {
+                        let align = if info.unaligned { 0 } else { info.align };
+                        self.load_scalar_op(scalar, align);
+                        Ok(())
+                    }
+                    _ => Err(Refusal::lacks("scalar load of an aggregate")),
+                }
+            }
+            Rvalue::AddressOf(place) => {
+                let _info = self.emit_place_address(place)?;
+                Ok(())
+            }
+            Rvalue::VariantOf(Operand::Copy(local)) => {
+                let info = self.local_info(local)?;
+                self.local_address(local);
+                self.emit_variant_at_address(info.shape)
+            }
+            Rvalue::VariantAt(place) => {
+                let info = self.emit_place_address(place)?;
+                self.emit_variant_at_address(info.shape)
+            }
+            Rvalue::SizeOf(ty) => {
+                let (size, _align) = self.ty_size_align(ty)?;
+                self.i64_const(size);
+                Ok(())
+            }
+            Rvalue::AlignOf(ty) => {
+                let (_size, align) = self.ty_size_align(ty)?;
+                self.i64_const(align);
+                Ok(())
+            }
+            Rvalue::SizeFrom(arg) => {
+                let GenericArg::Known(index) = arg else {
+                    self.emit_table_arg(arg)?;
+                    self.load_table_word(0);
+                    return Ok(());
+                };
+                if index >= self.outer_term_count() {
+                    self.emit_table_arg(arg)?;
+                    self.load_table_word(0);
+                    return Ok(());
+                }
+                let (size, _align) = self.ty_size_align(Ty::Term(index))?;
+                self.i64_const(size);
+                Ok(())
+            }
+            Rvalue::AlignFrom(arg) => {
+                let GenericArg::Known(index) = arg else {
+                    self.emit_table_arg(arg)?;
+                    self.load_table_word(8);
+                    return Ok(());
+                };
+                if index >= self.outer_term_count() {
+                    self.emit_table_arg(arg)?;
+                    self.load_table_word(8);
+                    return Ok(());
+                }
+                let (_size, align) = self.ty_size_align(Ty::Term(index))?;
+                self.i64_const(align);
+                Ok(())
+            }
+            Rvalue::ConstValue(index) => {
+                let Some(term) = self.term_at(index) else {
+                    return Err(Refusal::IllTyped);
+                };
+                match term {
+                    Term::Const(value) => {
+                        self.i64_const(value);
+                        Ok(())
+                    }
+                    _ => Err(Refusal::IllTyped),
+                }
+            }
+            Rvalue::StaticPointer(id) => {
+                let Some(address) = find_place(self.places.statics, id) else {
+                    return Err(Refusal::lacks("a static whose data has no place"));
+                };
+                self.i64_const(address);
+                Ok(())
+            }
+            Rvalue::ThreadLocalPointer(id) => {
+                let Some(offset) = find_place(self.places.thread_locals, id) else {
+                    return Err(Refusal::lacks("a thread local that has no place"));
+                };
+                self.op(0x23);
+                self.out.u32(THREAD_LOCALS_GLOBAL);
+                if offset != 0 {
+                    self.i64_const(offset);
+                    self.op(0x7c);
+                }
+                Ok(())
+            }
+            Rvalue::TablePointer(term) => self.emit_term_table(term),
+            Rvalue::FunctionPointer(FunctionRef::Function(id, arguments)) => {
+                let Some(key) = pointers::key_of(&self.function.generics, id, arguments) else {
+                    return Err(Refusal::lacks("a pointer to a function at unknown arguments"));
+                };
+                let Some(slot) = pointers::find(self.places.pointers, &key) else {
+                    return Err(Refusal::lacks("a pointer to a generic function that has no copy"));
+                };
+                self.i64_const(slot);
+                Ok(())
+            }
+            Rvalue::FunctionPointer(FunctionRef::Method(witness, _, index, more)) => {
+                if more.len() != 0 {
+                    return Err(Refusal::lacks("a pointer to a generic method through a table"));
+                }
+                self.emit_method_slot(witness, index)
+            }
+            Rvalue::IsSame(left, right) => {
+                let outer = self.outer_term_count();
+                if let (GenericArg::Known(a), GenericArg::Known(b)) = (left, right) {
+                    if a < outer && b < outer {
+                        let same = a == b || self.term_key(a)? == self.term_key(b)?;
+                        self.i64_const(if same { 1 } else { 0 });
+                        return Ok(());
+                    }
+                }
+                self.emit_table_arg(left)?;
+                self.emit_table_arg(right)?;
+                self.emit_compare(BinaryOp::Eq, Scalar::Unsigned(IntTy::U64))
+            }
+            Rvalue::Extract(operand, variant, index) => {
+                let Operand::Copy(src_local) = operand else {
+                    return Err(Refusal::lacks("extract from a constant"));
+                };
+                let src_info = self.local_info(src_local)?;
+                let Some(shape) = src_info.shape else {
+                    return Err(Refusal::IllTyped);
+                };
+                let Some(offset) = self.shape_offset(shape, variant, index as u64) else {
+                    return Err(Refusal::IllTyped);
+                };
+                let Some(field_shape) = self.shape_field(shape, variant, index as u64) else {
+                    return Err(Refusal::IllTyped);
+                };
+                let field_layout = self.shape_layout(field_shape);
+                let field_kind = self.kind_of_shape(field_shape);
+                let ValueKind::Scalar(field_scalar) = field_kind else {
+                    return Err(Refusal::IllTyped);
+                };
+                self.local_address(src_local);
+                if offset != 0 {
+                    self.i64_const(offset);
+                    self.op(0x7c);
+                }
+                self.load_scalar_op(field_scalar, field_layout.align());
+                Ok(())
+            }
+            Rvalue::Intrinsic(intrinsic, operands) => {
+                match intrinsic {
+                    Intrinsic::Select(_ty) => {
+                        let mut iter = operands.clone();
+                        let Some(condition) = iter.next() else {
+                            return Err(Refusal::IllTyped);
+                        };
+                        let Some(on_true) = iter.next() else {
+                            return Err(Refusal::IllTyped);
+                        };
+                        let Some(on_false) = iter.next() else {
+                            return Err(Refusal::IllTyped);
+                        };
+                        if iter.next().is_some() {
+                            return Err(Refusal::IllTyped);
+                        }
+                        self.emit_operand_scalar(on_true)?;
+                        self.emit_operand_scalar(on_false)?;
+                        self.emit_operand_scalar(condition)?;
+                        self.i64_const(0);
+                        self.op(0x52);
+                        self.op(0x1b);
+                        Ok(())
+                    }
+                    Intrinsic::BlackBox(_ty) => {
+                        let mut iter = operands.clone();
+                        let Some(value) = iter.next() else {
+                            return Err(Refusal::IllTyped);
+                        };
+                        self.emit_operand_scalar(value)
+                    }
+                    Intrinsic::Transmute(from, to) => {
+                        let mut iter = operands.clone();
+                        let Some(value) = iter.next() else {
+                            return Err(Refusal::IllTyped);
+                        };
+                        self.emit_bitcast(from, to, value)
+                    }
+                    Intrinsic::SystemCall(call) => {
+                        self.emit_wasi_call(call.name(), operands, dest)
+                    }
+                    Intrinsic::MapPages => {
+                        let mut iter = operands.clone();
+                        let Some(size) = iter.next() else {
+                            return Err(Refusal::IllTyped);
+                        };
+                        if iter.next().is_some() {
+                            return Err(Refusal::IllTyped);
+                        }
+                        self.emit_operand_scalar(size)?;
+                        self.call_routine(runtime::map_pages_id());
+                        Ok(())
+                    }
+                    Intrinsic::Spawn => {
+                        let mut iter = operands.clone();
+                        let (Some(entry), Some(argument), Some(stack_size)) =
+                            (iter.next(), iter.next(), iter.next())
+                        else {
+                            return Err(Refusal::IllTyped);
+                        };
+                        if iter.next().is_some() {
+                            return Err(Refusal::IllTyped);
+                        }
+                        self.emit_operand_scalar(entry)?;
+                        self.emit_operand_scalar(argument)?;
+                        self.emit_operand_scalar(stack_size)?;
+                        self.call_routine(runtime::spawn_id());
+                        Ok(())
+                    }
+                    // The contract lets it give null for no reason, and the caller then maps anew.
+                    Intrinsic::RemapPages => {
+                        self.i64_const(0);
+                        Ok(())
+                    }
+                    // A pointer is its address, so provenance costs nothing here.
+                    Intrinsic::Addr
+                    | Intrinsic::ExposeProvenance
+                    | Intrinsic::WithExposedProvenance => self.emit_operands_scalar(operands, 1),
+                    Intrinsic::WithAddr => {
+                        let mut iter = operands.clone();
+                        if iter.next().is_none() {
+                            return Err(Refusal::IllTyped);
+                        }
+                        self.emit_operands_scalar(iter, 1)
+                    }
+                    // Both count bytes.
+                    Intrinsic::Offset => {
+                        self.emit_operands_scalar(operands, 2)?;
+                        self.op(0x7c);
+                        Ok(())
+                    }
+                    Intrinsic::Distance => {
+                        self.emit_operands_scalar(operands, 2)?;
+                        self.op(0x7d);
+                        Ok(())
+                    }
+                    Intrinsic::AtomicLoad(_, ty) => {
+                        let scalar = atomic_scalar(ty)?;
+                        self.emit_operands_scalar(operands, 1)?;
+                        self.atomic_op(Atomic::Load, scalar);
+                        self.canonicalize(scalar);
+                        Ok(())
+                    }
+                    Intrinsic::Swap(_, ty) => {
+                        let scalar = atomic_scalar(ty)?;
+                        self.emit_operands_scalar(operands, 2)?;
+                        self.atomic_op(Atomic::Rmw(RMW_XCHG), scalar);
+                        self.canonicalize(scalar);
+                        Ok(())
+                    }
+                    Intrinsic::CompareExchange(_, ty) => {
+                        let scalar = atomic_scalar(ty)?;
+                        if operands.len() != 3 {
+                            return Err(Refusal::IllTyped);
+                        }
+                        let mut iter = operands.clone();
+                        let (Some(pointer), Some(expected), Some(new)) =
+                            (iter.next(), iter.next(), iter.next())
+                        else {
+                            return Err(Refusal::IllTyped);
+                        };
+                        self.emit_operand_scalar(pointer)?;
+                        // A narrow compare-exchange compares with the zero-extended bytes in
+                        // memory, and a signed expected value is sign-extended.
+                        self.emit_operand_scalar(expected)?;
+                        let bytes = abi::scalar_size(scalar);
+                        if bytes < 8 {
+                            self.i64_const(mask_bits(u64::MAX, (bytes * 8) as u32));
+                            self.op(0x83);
+                        }
+                        self.emit_operand_scalar(new)?;
+                        self.atomic_op(Atomic::Rmw(RMW_CMPXCHG), scalar);
+                        self.canonicalize(scalar);
+                        Ok(())
+                    }
+                    Intrinsic::Fetch(op, _, ty) => {
+                        let scalar = atomic_scalar(ty)?;
+                        let group = match op {
+                            BinaryOp::Add(Mode::Wrapping) => RMW_ADD,
+                            BinaryOp::Sub(Mode::Wrapping) => RMW_SUB,
+                            BinaryOp::BitAnd => RMW_AND,
+                            BinaryOp::BitOr => RMW_OR,
+                            BinaryOp::BitXor => RMW_XOR,
+                            other => return Err(Refusal::lacks_value(&other)),
+                        };
+                        self.emit_operands_scalar(operands, 2)?;
+                        self.atomic_op(Atomic::Rmw(group), scalar);
+                        self.canonicalize(scalar);
+                        Ok(())
+                    }
+                    other => Err(Refusal::lacks_value(&other)),
+                }
+            }
+            other => Err(Refusal::lacks_value(&other)),
+        }
+    }
+
+    pub(super) fn emit_operands_scalar(
+        &mut self,
+        operands: mir::List<'_, Operand>,
+        count: usize,
+    ) -> Result<(), Refusal> {
+        if operands.len() != count {
+            return Err(Refusal::IllTyped);
+        }
+        for operand in operands {
+            self.emit_operand_scalar(operand)?;
+        }
+        Ok(())
+    }
+}

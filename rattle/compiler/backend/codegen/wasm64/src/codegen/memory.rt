@@ -1,0 +1,624 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Memory: place addresses, aggregate assignment, repeat, construct, variants, bulk and
+//! atomic operations, and slot copies.
+
+use super::*;
+
+impl<'a> Codegen<'a> {
+    pub(super) fn emit_place_address(&mut self, place: Place<'_>) -> Result<PlaceInfo, Refusal> {
+        let pointer = place.pointer;
+        let root_ty = place.ty;
+        let mut projections = place.projections.clone();
+        let mut info = self.place_info_of_ty(root_ty)?;
+        self.emit_operand_scalar(pointer)?;
+        while let Some(projection) = projections.next() {
+            match projection {
+                Projection::Field(variant, index) => {
+                    let Some(shape) = info.shape else {
+                        return Err(Refusal::IllTyped);
+                    };
+                    let Some(offset) = self.shape_offset(shape, variant, index as u64) else {
+                        return Err(Refusal::IllTyped);
+                    };
+                    let Some(field_shape) = self.shape_field(shape, variant, index as u64) else {
+                        return Err(Refusal::IllTyped);
+                    };
+                    let next_info = self.shape_place_info(field_shape, info.unaligned);
+                    if offset != 0 {
+                        self.i64_const(offset);
+                        self.op(0x7c);
+                    }
+                    info = next_info;
+                }
+                Projection::Element(index_operand) => {
+                    let Some(shape) = info.shape else {
+                        return Err(Refusal::IllTyped);
+                    };
+                    let _count = match self.shape_is_simd_or_array(shape) {
+                        Some(count) => count,
+                        None => return Err(Refusal::IllTyped),
+                    };
+                    let Some(element_shape) = self.shape_element(shape) else {
+                        return Err(Refusal::IllTyped);
+                    };
+                    let stride = self.shape_layout(element_shape).size();
+                    let next_info = self.shape_place_info(element_shape, info.unaligned);
+                    self.emit_operand_scalar(index_operand)?;
+                    self.i64_const(stride);
+                    self.op(0x7e);
+                    self.op(0x7c);
+                    info = next_info;
+                }
+                Projection::Further(count) => {
+                    let stride = info.size;
+                    self.emit_operand_scalar(count)?;
+                    self.i64_const(stride);
+                    self.op(0x7e);
+                    self.op(0x7c);
+                }
+                Projection::Unaligned => {
+                    info.unaligned = true;
+                }
+            }
+        }
+        Ok(info)
+    }
+
+    pub(super) fn assign_fixed(
+        &mut self,
+        local: Local,
+        dst_info: LocalInfo,
+        rvalue: Rvalue<'_>,
+    ) -> Result<(), Refusal> {
+        let size = dst_info.size;
+        match rvalue {
+            Rvalue::Operand(Operand::Copy(src)) => {
+                let src_info = self.local_info(src)?;
+                match src_info.kind {
+                    ValueKind::Fixed => {
+                        if size > 0 {
+                            self.local_address(local);
+                            self.local_address(src);
+                            self.i64_const(size);
+                            self.memory_copy();
+                        }
+                        Ok(())
+                    }
+                    _ => Err(Refusal::IllTyped),
+                }
+            }
+            Rvalue::Load(place) => {
+                if size == 0 {
+                    let _ = self.emit_place_address(place)?;
+                    self.op(0x1a);
+                    return Ok(());
+                }
+                self.local_address(local);
+                let _place_info = self.emit_place_address(place)?;
+                self.i64_const(size);
+                self.memory_copy();
+                Ok(())
+            }
+            Rvalue::Construct(ty, variant, fields) => {
+                if size == 0 {
+                    return Ok(());
+                }
+                self.assign_construct(local, ty, variant, fields)
+            }
+            Rvalue::Extract(operand, variant, index) => {
+                if size == 0 {
+                    return Ok(());
+                }
+                let Operand::Copy(src_local) = operand else {
+                    return Err(Refusal::lacks("constant aggregate operand"));
+                };
+                let src_info = self.local_info(src_local)?;
+                let Some(shape) = src_info.shape else {
+                    return Err(Refusal::IllTyped);
+                };
+                let Some(offset) = self.shape_offset(shape, variant, index as u64) else {
+                    return Err(Refusal::IllTyped);
+                };
+                let Some(field_shape) = self.shape_field(shape, variant, index as u64) else {
+                    return Err(Refusal::IllTyped);
+                };
+                let field_layout = self.shape_layout(field_shape);
+                let field_kind = self.kind_of_shape(field_shape);
+                match field_kind {
+                    ValueKind::Fixed => {}
+                    ValueKind::Unit => {
+                        return Ok(());
+                    }
+                    ValueKind::Scalar(_) => return Err(Refusal::IllTyped),
+                }
+                let copy_size = field_layout.size();
+                if copy_size == 0 {
+                    return Ok(());
+                }
+                self.local_address(local);
+                self.local_address(src_local);
+                if offset != 0 {
+                    self.i64_const(offset);
+                    self.op(0x7c);
+                }
+                self.i64_const(copy_size);
+                self.memory_copy();
+                Ok(())
+            }
+            Rvalue::Intrinsic(Intrinsic::Repeat(_ty), operands) => {
+                self.assign_repeat(local, dst_info, operands)
+            }
+            // `black_box` gives its operand back: no MIR pass runs after this generator to see
+            // through it.
+            Rvalue::Intrinsic(Intrinsic::Transmute(_, _), operands)
+            | Rvalue::Intrinsic(Intrinsic::BlackBox(_), operands) => {
+                let mut iter = operands.clone();
+                let Some(value) = iter.next() else {
+                    return Err(Refusal::IllTyped);
+                };
+                match value {
+                    Operand::Copy(src_local) => self.copy_slot(local, src_local),
+                    constant => {
+                        self.local_address(local);
+                        self.store_wide_constant(constant, dst_info.size)
+                    }
+                }
+            }
+            Rvalue::Intrinsic(Intrinsic::Wide(op, _ty), operands) => {
+                self.assign_wide(local, dst_info, op, operands)
+            }
+            Rvalue::Operand(constant) => {
+                if self.is_uninit(constant) {
+                    return Ok(());
+                }
+                if !self.is_wide_local(dst_info) {
+                    return Err(Refusal::lacks("constant aggregate operand"));
+                }
+                let (low, high) = (self.tmp_i64, self.tmp(1));
+                self.load_halves(constant, low, high)?;
+                self.store_halves(local, low, high);
+                Ok(())
+            }
+            Rvalue::Cast(from, to, value) | Rvalue::TruncatingCast(from, to, value) => {
+                self.assign_wide_cast(local, from, to, value)
+            }
+            Rvalue::Binary(op, ty, left, right) => self.assign_wide_binary(local, op, ty, left, right),
+            Rvalue::Unary(op, ty, value) => self.assign_wide_unary(local, op, ty, value),
+            other => Err(Refusal::lacks_value(&other)),
+        }
+    }
+
+    /// Fills every element of the array or vector `local` with the one operand: `memory.fill`
+    /// for bytes, else a loop over the byte offset in `tmp_i64 + 1`. A float element waits in
+    /// the float temporary of its format, as wasm types each local.
+    pub(super) fn assign_repeat(
+        &mut self,
+        local: Local,
+        dst_info: LocalInfo,
+        operands: mir::List<'_, Operand>,
+    ) -> Result<(), Refusal> {
+        let mut iter = operands.clone();
+        let Some(operand) = iter.next() else {
+            return Err(Refusal::IllTyped);
+        };
+        if iter.next().is_some() {
+            return Err(Refusal::IllTyped);
+        }
+        let Some(shape) = dst_info.shape else {
+            return Err(Refusal::IllTyped);
+        };
+        match self.shape_kind(shape) {
+            Kind::Array(_) | Kind::Simd(_) => {}
+            _ => return Err(Refusal::IllTyped),
+        }
+        let Some(element_shape) = self.shape_element(shape) else {
+            return Err(Refusal::IllTyped);
+        };
+        let element = self.shape_layout(element_shape);
+        let stride = element.size();
+        let total = dst_info.size;
+        if stride == 0 || total == 0 {
+            return Ok(());
+        }
+        let offset = self.tmp(1);
+        match self.kind_of_shape(element_shape) {
+            ValueKind::Unit => return Ok(()),
+            ValueKind::Scalar(scalar) => {
+                let value = self.scalar_tmp(scalar);
+                if stride == 1 {
+                    self.local_address(local);
+                    self.emit_operand_scalar(operand)?;
+                    self.op(0xa7);
+                    self.i64_const(total);
+                    self.memory_fill();
+                    return Ok(());
+                }
+                self.emit_operand_scalar(operand)?;
+                self.local_set(value);
+                self.begin_offset_loop(offset);
+                self.local_address(local);
+                self.local_get(offset);
+                self.op(0x7c);
+                self.local_get(value);
+                self.store_scalar_op(scalar, element.align());
+                self.end_offset_loop(offset, stride, total);
+            }
+            ValueKind::Fixed => {
+                if self.is_uninit(operand) {
+                    return Ok(());
+                }
+                // A constant element goes into the first element, which the loop then copies to
+                // each one, itself included.
+                let from = match operand {
+                    Operand::Copy(src) => src,
+                    constant => {
+                        self.local_address(local);
+                        self.store_wide_constant(constant, stride)?;
+                        local
+                    }
+                };
+                self.begin_offset_loop(offset);
+                self.local_address(local);
+                self.local_get(offset);
+                self.op(0x7c);
+                self.local_address(from);
+                self.i64_const(stride);
+                self.memory_copy();
+                self.end_offset_loop(offset, stride, total);
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts a loop whose body runs once for each `offset` in `0, stride, ..` below `total`.
+    /// The loop is not on `control`: no MIR branch leaves from inside it.
+    pub(super) fn begin_offset_loop(&mut self, offset: I64Local) {
+        self.i64_const(0);
+        self.local_set(offset);
+        self.op(0x03);
+        self.op(0x40);
+    }
+
+    pub(super) fn end_offset_loop(&mut self, offset: I64Local, stride: u64, total: u64) {
+        self.local_get(offset);
+        self.i64_const(stride);
+        self.op(0x7c);
+        self.local_tee(offset);
+        self.i64_const(total);
+        self.op(0x54);
+        self.op(0x0d);
+        self.out.u32(0);
+        self.op(0x0b);
+    }
+
+    pub(super) fn assign_construct(
+        &mut self,
+        dest: Local,
+        ty: Ty,
+        variant: u32,
+        fields: mir::List<'_, Operand>,
+    ) -> Result<(), Refusal> {
+        let Some(shape) = self.shape_of_ty(ty) else {
+            return Err(Refusal::lacks("type without a shape"));
+        };
+        let Some(variant_count) = self.shape_variant_count(shape) else {
+            return Err(Refusal::IllTyped);
+        };
+        if variant >= variant_count {
+            return Err(Refusal::IllTyped);
+        }
+        let Some(field_count) = self.shape_field_count(shape, variant) else {
+            return Err(Refusal::IllTyped);
+        };
+        let mut field_iter = fields.clone();
+        let mut index: u64 = 0;
+        while index < field_count {
+            let Some(operand) = field_iter.next() else {
+                return Err(Refusal::IllTyped);
+            };
+            let Some(offset) = self.shape_offset(shape, variant, index) else {
+                return Err(Refusal::IllTyped);
+            };
+            let Some(field_shape) = self.shape_field(shape, variant, index) else {
+                return Err(Refusal::IllTyped);
+            };
+            let field_layout = self.shape_layout(field_shape);
+            let field_kind = self.kind_of_shape(field_shape);
+            match field_kind {
+                ValueKind::Scalar(field_scalar) => {
+                    self.local_address(dest);
+                    if offset != 0 {
+                        self.i64_const(offset);
+                        self.op(0x7c);
+                    }
+                    self.emit_operand_scalar(operand)?;
+                    self.store_scalar_op(field_scalar, field_layout.align());
+                }
+                ValueKind::Fixed => {
+                    let field_size = field_layout.size();
+                    if field_size > 0 {
+                        let Operand::Copy(src_local) = operand else {
+                            self.local_address(dest);
+                            if offset != 0 {
+                                self.i64_const(offset);
+                                self.op(0x7c);
+                            }
+                            self.store_wide_constant(operand, field_size)?;
+                            index += 1;
+                            continue;
+                        };
+                        let src_info = self.local_info(src_local)?;
+                        match src_info.kind {
+                            ValueKind::Fixed => {}
+                            _ => return Err(Refusal::IllTyped),
+                        }
+                        self.local_address(dest);
+                        if offset != 0 {
+                            self.i64_const(offset);
+                            self.op(0x7c);
+                        }
+                        self.local_address(src_local);
+                        self.i64_const(field_size);
+                        self.memory_copy();
+                    }
+                }
+                ValueKind::Unit => {}
+            }
+            index += 1;
+        }
+        if field_iter.next().is_some() {
+            return Err(Refusal::IllTyped);
+        }
+        // The untagged variant's fields hold the tag's bytes, so only a tagged variant writes them.
+        if let Some(number) = self.shape_tag_at(shape, variant) {
+            let Some((tag_offset, tag_size)) = self.shape_tag(shape) else {
+                return Err(Refusal::IllTyped);
+            };
+            self.local_address(dest);
+            if tag_offset != 0 {
+                self.i64_const(tag_offset);
+                self.op(0x7c);
+            }
+            self.i64_const(mask_bits(number, (tag_size * 8) as u32));
+            self.store_tag_op(tag_size)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn store_tag_op(&mut self, size: u64) -> Result<(), Refusal> {
+        let opcode = match size {
+            1 => 0x3c,
+            2 => 0x3d,
+            4 => 0x3e,
+            8 => 0x37,
+            _ => return Err(Refusal::IllTyped),
+        };
+        self.op(opcode);
+        self.out.u32(0);
+        self.out.u64(0);
+        Ok(())
+    }
+
+    /// Replaces the address of an enum on the stack with the number of its variant.
+    pub(super) fn emit_variant_at_address(&mut self, shape: Option<ShapeId>) -> Result<(), Refusal> {
+        let Some(shape) = shape else {
+            return Err(Refusal::IllTyped);
+        };
+        let Some((tag_offset, tag_size)) = self.shape_tag(shape) else {
+            return Err(Refusal::IllTyped);
+        };
+        let otherwise = self.shape_untagged(shape).unwrap_or(0) as u64;
+        if tag_size == 0 {
+            self.op(0x1a);
+            self.i64_const(otherwise);
+            return Ok(());
+        }
+        let opcode = match tag_size {
+            1 => 0x31,
+            2 => 0x33,
+            4 => 0x35,
+            8 => 0x29,
+            _ => return Err(Refusal::IllTyped),
+        };
+        if tag_offset != 0 {
+            self.i64_const(tag_offset);
+            self.op(0x7c);
+        }
+        self.op(opcode);
+        self.out.u32(0);
+        self.out.u64(0);
+        let number = self.tmp_i64;
+        let found = self.tmp(1);
+        self.local_set(number);
+        self.i64_const(otherwise);
+        self.local_set(found);
+        let Some(variant_count) = self.shape_variant_count(shape) else {
+            return Err(Refusal::IllTyped);
+        };
+        for variant in 0..variant_count {
+            let Some(tagged) = self.shape_tag_at(shape, variant) else {
+                continue;
+            };
+            self.i64_const(variant as u64);
+            self.local_get(found);
+            self.local_get(number);
+            self.i64_const(mask_bits(tagged, (tag_size * 8) as u32));
+            self.op(0x51);
+            self.op(0x1b);
+            self.local_set(found);
+        }
+        self.local_get(found);
+        Ok(())
+    }
+
+    /// `CopyBytes`, `CopyNonoverlapping` and `FillBytes` are `memory.copy` and `memory.fill`.
+    /// `CompareBytes` compares byte by byte, and gives -1, 0 or 1 as an `i8`.
+    pub(super) fn emit_bulk(
+        &mut self,
+        local: Local,
+        op: BulkOp,
+        operands: mir::List<'_, Operand>,
+    ) -> Result<(), Refusal> {
+        if operands.len() != 3 {
+            return Err(Refusal::IllTyped);
+        }
+        match op {
+            BulkOp::CopyBytes | BulkOp::CopyNonoverlapping => {
+                self.emit_operands_scalar(operands, 3)?;
+                self.memory_copy();
+                Ok(())
+            }
+            BulkOp::FillBytes => {
+                let mut iter = operands.clone();
+                let (Some(to), Some(byte), Some(size)) = (iter.next(), iter.next(), iter.next())
+                else {
+                    return Err(Refusal::IllTyped);
+                };
+                self.emit_operand_scalar(to)?;
+                self.emit_operand_scalar(byte)?;
+                // `memory.fill` takes the byte as an `i32`.
+                self.op(0xa7);
+                self.emit_operand_scalar(size)?;
+                self.memory_fill();
+                Ok(())
+            }
+            BulkOp::CompareBytes => {
+                let (left, right, size, order) =
+                    (self.tmp_i64, self.tmp(1), self.tmp(2), self.tmp(3));
+                self.emit_operands_scalar(operands, 3)?;
+                self.local_set(size);
+                self.local_set(right);
+                self.local_set(left);
+                self.i64_const(0);
+                self.local_set(order);
+                // block $done, loop $next
+                self.op(0x02);
+                self.op(0x40);
+                self.op(0x03);
+                self.op(0x40);
+                self.local_get(size);
+                self.op(0x50);
+                self.op(0x0d);
+                self.out.u32(1);
+                self.local_get(left);
+                self.op(0x31);
+                self.out.u32(0);
+                self.out.u64(0);
+                self.local_get(right);
+                self.op(0x31);
+                self.out.u32(0);
+                self.out.u64(0);
+                self.op(0x52);
+                // if the bytes differ: order = left < right ? -1 : 1, then leave
+                self.op(0x04);
+                self.op(0x40);
+                self.i64_const(u64::MAX);
+                self.i64_const(1);
+                self.local_get(left);
+                self.op(0x31);
+                self.out.u32(0);
+                self.out.u64(0);
+                self.local_get(right);
+                self.op(0x31);
+                self.out.u32(0);
+                self.out.u64(0);
+                self.op(0x54);
+                self.op(0x1b);
+                self.local_set(order);
+                self.op(0x0c);
+                self.out.u32(2);
+                self.op(0x0b);
+                self.add_to_local(left, 1);
+                self.add_to_local(right, 1);
+                self.add_to_local(size, u64::MAX);
+                self.op(0x0c);
+                self.out.u32(0);
+                self.op(0x0b);
+                self.op(0x0b);
+                let info = self.local_info(local)?;
+                let ValueKind::Scalar(scalar) = info.kind else {
+                    return Err(Refusal::IllTyped);
+                };
+                self.local_address(local);
+                self.local_get(order);
+                self.store_scalar_op(scalar, info.align);
+                Ok(())
+            }
+        }
+    }
+
+    /// An atomic access of `scalar`'s width, through the i64 form of the instruction. Narrow
+    /// results are zero-extended, so a signed result still needs `canonicalize`.
+    pub(super) fn atomic_op(&mut self, atomic: Atomic, scalar: Scalar) {
+        let bytes = abi::scalar_size(scalar);
+        let opcode = match atomic {
+            Atomic::Load => match bytes {
+                1 => 0x14,
+                2 => 0x15,
+                4 => 0x16,
+                _ => 0x11,
+            },
+            Atomic::Store => match bytes {
+                1 => 0x1b,
+                2 => 0x1c,
+                4 => 0x1d,
+                _ => 0x18,
+            },
+            // From each group's full-width i32 form, the i64 forms come in the order 64, then
+            // 8, 16 and 32 bits after the two i32 narrow forms.
+            Atomic::Rmw(group) => match bytes {
+                1 => group + 4,
+                2 => group + 5,
+                4 => group + 6,
+                _ => group + 1,
+            },
+        };
+        self.op(0xfe);
+        self.out.u32(opcode);
+        // An atomic access has to give its natural alignment.
+        self.out.u32(Codegen::align_exp(bytes, bytes));
+        self.out.u64(0);
+    }
+
+    pub(super) fn add_to_local(&mut self, local: I64Local, bits: u64) {
+        self.local_get(local);
+        self.i64_const(bits);
+        self.op(0x7c);
+        self.local_set(local);
+    }
+
+    pub(super) fn operand_scalar_kind(&self, operand: Operand) -> Result<Scalar, Refusal> {
+        match operand {
+            Operand::Copy(local) => {
+                let info = self.local_info(local)?;
+                match info.kind {
+                    ValueKind::Scalar(scalar) => Ok(scalar),
+                    _ => Err(Refusal::IllTyped),
+                }
+            }
+            Operand::Constant(ty, _) => match abi::scalar_of(ty) {
+                Some(scalar) => Ok(scalar),
+                None => Err(Refusal::IllTyped),
+            },
+            Operand::WideConstant(_, _) => Err(Refusal::lacks("wide constant")),
+        }
+    }
+
+    /// Copies one local's bytes into another's, as every local has a frame slot.
+    pub(super) fn copy_slot(&mut self, local: Local, src_local: Local) -> Result<(), Refusal> {
+        let dst_info = self.local_info(local)?;
+        let src_info = self.local_info(src_local)?;
+        // The smaller size keeps the copy inside both frame slots if their sizes differ.
+        let size = if src_info.size < dst_info.size { src_info.size } else { dst_info.size };
+        if size == 0 {
+            return Ok(());
+        }
+        self.local_address(local);
+        self.local_address(src_local);
+        self.i64_const(size);
+        self.memory_copy();
+        Ok(())
+    }
+}

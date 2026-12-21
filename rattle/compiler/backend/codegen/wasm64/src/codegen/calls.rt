@@ -1,0 +1,935 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Calls and the tables they go through: direct and indirect calls, returns, routines and
+//! WASI imports, witnesses, term tables and method slots.
+
+use super::*;
+
+impl<'a> Codegen<'a> {
+    /// The key of the term at `index`, which is equal for two terms exactly when they are the
+    /// same.
+    pub(super) fn term_key(&self, index: u32) -> Result<Vec<u64>, Refusal> {
+        match tables::key_of(&self.function.generics, index) {
+            Some(key) => Ok(key),
+            None => Err(Refusal::lacks("a term that has no key, such as a witness's part")),
+        }
+    }
+
+    /// How many terms the function's own generics have, parameters included.
+    pub(super) fn outer_term_count(&self) -> u32 {
+        self.function.generics.parameter_count + self.function.generics.terms.len() as u32
+    }
+
+    /// How many terms are in scope, including any opened by enclosing `WithWitness` statements.
+    pub(super) fn current_term_count(&self) -> u32 {
+        match self.term_scopes.last() {
+            Some(scope) => scope.base + 1 + scope.terms.len() as u32,
+            None => self.outer_term_count(),
+        }
+    }
+
+    /// The arguments of a witness term opened by an enclosing `WithWitness` scope.
+    pub(super) fn scope_impl(&self, index: u32) -> Option<(ItemId, Vec<u32>)> {
+        for scope in self.term_scopes.iter().rev() {
+            let end = scope.base + 1 + scope.terms.len() as u32;
+            if index > scope.base && index < end {
+                match &scope.terms[(index - scope.base - 1) as usize] {
+                    OwnedTerm::Impl(id, args) => return Some((*id, args.clone())),
+                    _ => return None,
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether `id` is the built-in bundle witness with `arity` parts.
+    pub(super) fn is_bundle(id: ItemId, arity: usize) -> bool {
+        let mut expected = ItemId::root("{bundle}");
+        for _ in 0..arity {
+            expected = expected.child("_");
+        }
+        id == expected
+    }
+
+    /// Pushes the address of a new bundle table whose parts are the tables of `args`.
+    /// The table lives in pages from the runtime, since it depends on the outer witness's
+    /// table and outlives this call.
+    pub(super) fn emit_bundle_table(&mut self, args: &[u32]) -> Result<(), Refusal> {
+        let needed = tables::PARTS_AT + 8 * args.len() as u64;
+        let size = needed.checked_next_multiple_of(4096).ok_or(Refusal::TooLarge)?;
+        let address = self.extra(self.extra_i64);
+        self.i64_const(size);
+        self.call_routine(runtime::map_pages_id());
+        self.local_set(address);
+        let mut at: usize = 0;
+        while at < args.len() {
+            self.local_get(address);
+            self.i64_const(tables::PARTS_AT + 8 * at as u64);
+            // i64.add
+            self.op(0x7c);
+            let arg = args[at];
+            self.emit_term_table(arg)?;
+            self.store_scalar_op(Scalar::Unsigned(IntTy::U64), 8);
+            at += 1;
+        }
+        self.local_get(address);
+        Ok(())
+    }
+
+    /// What the term at `index` is when it comes from an enclosing `WithWitness` scope.
+    pub(super) fn scope_term(&self, index: u32) -> Option<ScopeTerm> {
+        for scope in self.term_scopes.iter().rev() {
+            let end = scope.base + 1 + scope.terms.len() as u32;
+            if index >= scope.base && index < end {
+                if index == scope.base {
+                    return Some(ScopeTerm::Witness(scope.witness));
+                }
+                let term = &scope.terms[(index - scope.base - 1) as usize];
+                return Some(match term {
+                    OwnedTerm::Part(witness, part) => ScopeTerm::Part(*witness, *part),
+                    _ => ScopeTerm::Other,
+                });
+            }
+        }
+        None
+    }
+
+    /// Pushes the table address of a term, including one opened by a `WithWitness` scope.
+    pub(super) fn emit_term_table(&mut self, index: u32) -> Result<(), Refusal> {
+        if index < self.outer_term_count() {
+            let Some(address) = self.table_address(index)? else {
+                return Err(Refusal::IllTyped);
+            };
+            self.i64_const(address);
+            return Ok(());
+        }
+        match self.scope_term(index) {
+            Some(ScopeTerm::Witness(local)) => {
+                self.local_get(local);
+                Ok(())
+            }
+            Some(ScopeTerm::Part(witness, part)) => {
+                self.emit_term_table(witness)?;
+                self.load_table_word(tables::PARTS_AT + 8 * part as u64);
+                Ok(())
+            }
+            Some(ScopeTerm::Other) => {
+                let Some((id, args)) = self.scope_impl(index) else {
+                    return Err(Refusal::lacks("a table for a term that a witness opened"));
+                };
+                if !Self::is_bundle(id, args.len()) {
+                    return Err(Refusal::lacks("a table for a term that a witness opened"));
+                }
+                self.emit_bundle_table(&args)
+            }
+            None => Err(Refusal::lacks("a table for a term that a witness opened")),
+        }
+    }
+
+    /// The address of the term's table, or `None` if no `TablePointer` in the program names it.
+    pub(super) fn table_address(&self, index: u32) -> Result<Option<u64>, Refusal> {
+        let key = self.term_key(index)?;
+        Ok(tables::find(self.places.tables, &key))
+    }
+
+    /// Pushes the address of the table that `arg` stands for. A known term that has no table gets
+    /// 0, which no table pointer is, as each table that a program has comes from a `TablePointer`
+    /// or is a part of one.
+    pub(super) fn emit_table_arg(&mut self, arg: GenericArg) -> Result<(), Refusal> {
+        match arg {
+            GenericArg::Known(index) => {
+                if index >= self.outer_term_count() {
+                    return self.emit_term_table(index);
+                }
+                let address = self.table_address(index)?.unwrap_or(0);
+                self.i64_const(address);
+                Ok(())
+            }
+            GenericArg::FromTable(table) => self.emit_operand_scalar(table),
+            GenericArg::TablePart(table, index) => {
+                self.emit_operand_scalar(table)?;
+                self.load_table_word(tables::PARTS_AT + 8 * index as u64);
+                Ok(())
+            }
+        }
+    }
+
+    /// Replaces the table address on the stack with its word at `offset`.
+    pub(super) fn load_table_word(&mut self, offset: u64) {
+        // i64.load, aligned to 8.
+        self.op(0x29);
+        self.out.u32(3);
+        self.out.u64(offset);
+    }
+
+    /// Pushes the slot of a witness's method, which lies below the witness's table.
+    pub(super) fn emit_method_slot(&mut self, witness: GenericArg, index: u32) -> Result<(), Refusal> {
+        if let GenericArg::Known(term) = witness {
+            if term < self.outer_term_count() && self.table_address(term)?.is_none() {
+                return Err(Refusal::lacks("a method of a known witness that has no table"));
+            }
+        }
+        self.emit_table_arg(witness)?;
+        self.i64_const(8 * (index as u64 + 1));
+        // i64.sub
+        self.op(0x7d);
+        self.load_table_word(0);
+        Ok(())
+    }
+
+    pub(super) fn term_at(&self, index: u32) -> Option<Term<'a>> {
+        let parameters = self.function.generics.parameter_count;
+        if index < parameters {
+            return None;
+        }
+        let wanted = (index - parameters) as usize;
+        let mut terms = self.function.generics.terms.clone();
+        let mut position: usize = 0;
+        while let Some(term) = terms.next() {
+            if position == wanted {
+                return Some(term);
+            }
+            position += 1;
+        }
+        None
+    }
+
+    /// A call to a routine of the runtime object, which the linker resolves.
+    pub(super) fn call_routine(&mut self, target: ItemId) {
+        self.op(0x10);
+        let offset = self.out.len() as u32;
+        self.out.u32(0);
+        let length = self.out.len() as u32 - offset;
+        self.calls.push(CallSite {
+            offset,
+            length,
+            target,
+        });
+    }
+
+    /// An intrinsic whose result is `()`, which may still change memory or the host.
+    pub(super) fn emit_unit_intrinsic(
+        &mut self,
+        intrinsic: Intrinsic<'_>,
+        operands: mir::List<'_, Operand>,
+    ) -> Result<(), Refusal> {
+        match intrinsic {
+            Intrinsic::Prefetch | Intrinsic::SpinLoop => Ok(()),
+            Intrinsic::UnmapPages => {
+                self.emit_operands_scalar(operands, 2)?;
+                self.call_routine(runtime::unmap_pages_id());
+                Ok(())
+            }
+            Intrinsic::AtomicStore(_, ty) => {
+                let scalar = atomic_scalar(ty)?;
+                self.emit_operands_scalar(operands, 2)?;
+                self.atomic_op(Atomic::Store, scalar);
+                Ok(())
+            }
+            Intrinsic::Fence => {
+                self.op(0xfe);
+                self.out.u32(0x03);
+                self.op(0x00);
+                Ok(())
+            }
+            Intrinsic::SystemCall(call) => {
+                self.emit_wasi_call(call.name(), operands, None)?;
+                self.op(0x1a);
+                Ok(())
+            }
+            // A program that starts no threads has no other thread to change the word or wake it,
+            // and its memory is unshared, where `memory.atomic.wait32` would trap. A wait with no
+            // timeout then returns at once, as a spurious wake-up the semantics allows; a timed
+            // wait sleeps out its time.
+            Intrinsic::Wait => match operands.len() {
+                2 if !self.places.threads => Ok(()),
+                3 if !self.places.threads => self.emit_lone_timed_wait(operands),
+                2 | 3 => self.emit_shared_wait(operands),
+                _ => Err(Refusal::IllTyped),
+            },
+            Intrinsic::Wake => {
+                let mut iter = operands.clone();
+                let Some(word) = iter.next() else {
+                    return Err(Refusal::IllTyped);
+                };
+                self.emit_operand_scalar(word)?;
+                match iter.next() {
+                    Some(count) => {
+                        self.emit_operand_scalar(count)?;
+                        self.op(0xa7);
+                    }
+                    None => self.i32_const(-1),
+                }
+                if iter.next().is_some() {
+                    return Err(Refusal::IllTyped);
+                }
+                // memory.atomic.notify, with a 4-byte alignment.
+                self.op(0xfe);
+                self.out.u32(0x00);
+                self.out.u32(2);
+                self.out.u64(0);
+                self.op(0x1a);
+                Ok(())
+            }
+            Intrinsic::BlackBox(_) => Ok(()),
+            other => Err(Refusal::lacks_value(&other)),
+        }
+    }
+
+    pub(super) fn emit_wasi_call(
+        &mut self,
+        name: &[u8],
+        operands: mir::List<'_, Operand>,
+        dest: Option<Scalar>,
+    ) -> Result<(), Refusal> {
+        if name == b"report" {
+            return self.emit_report(operands);
+        }
+        let Some(spec) = wasi::find_by_name(name) else {
+            return Err(Refusal::lacks("system call that WASI lacks"));
+        };
+        let mut iter = operands.clone();
+        for code in spec.params.as_bytes() {
+            let Some(argument) = iter.next() else {
+                return Err(Refusal::IllTyped);
+            };
+            self.emit_operand_scalar(argument)?;
+            // WASI preview 1 takes i32 pointers and counts even in a memory64 module.
+            if *code != b'l' {
+                self.op(0xa7);
+            }
+        }
+        if iter.next().is_some() {
+            return Err(Refusal::IllTyped);
+        }
+        self.op(0x10);
+        let offset = self.out.len() as u32;
+        self.out.u32(0);
+        let length = self.out.len() as u32 - offset;
+        self.calls.push(CallSite {
+            offset,
+            length,
+            target: spec.id,
+        });
+        if spec.returns_i32 {
+            if spec.name == crate::wasi::THREAD_SPAWN_NAME {
+                // thread-spawn returns a positive thread id or a negative errno.
+                self.op(0xac);
+            } else {
+                // Every other WASI call returns a nonnegative errno as i32.
+                self.op(0xad);
+            }
+            if let Some(scalar) = dest {
+                self.canonicalize(scalar);
+            }
+        } else {
+            // proc_exit does not return; the value keeps the wasm stack well typed.
+            self.i64_const(0);
+        }
+        Ok(())
+    }
+
+    /// `wait(word, expected[, nanoseconds])` in a program with threads, as wasm's
+    /// `memory.atomic.wait32`. A missing timeout passes -1, which waits until a wake.
+    pub(super) fn emit_shared_wait(&mut self, operands: mir::List<'_, Operand>) -> Result<(), Refusal> {
+        let mut iter = operands.clone();
+        let (Some(word), Some(expected)) = (iter.next(), iter.next()) else {
+            return Err(Refusal::IllTyped);
+        };
+        self.emit_operand_scalar(word)?;
+        self.emit_operand_scalar(expected)?;
+        self.op(0xa7);
+        match iter.next() {
+            Some(nanoseconds) => self.emit_operand_scalar(nanoseconds)?,
+            None => self.i64_const(0xffff_ffff_ffff_ffff),
+        }
+        if iter.next().is_some() {
+            return Err(Refusal::IllTyped);
+        }
+        // memory.atomic.wait32, with a 4-byte alignment.
+        self.op(0xfe);
+        self.out.u32(0x01);
+        self.out.u32(2);
+        self.out.u64(0);
+        self.op(0x1a);
+        Ok(())
+    }
+
+    /// `wait(word, expected, nanoseconds)` in a program of one thread: if the word still holds
+    /// `expected`, nothing can wake the thread, so it sleeps the whole time in WASI's
+    /// `poll_oneoff` on the monotonic clock. Returning at once would let a caller that waits out
+    /// a deadline spin until it passes.
+    pub(super) fn emit_lone_timed_wait(&mut self, operands: mir::List<'_, Operand>) -> Result<(), Refusal> {
+        let Some(poll_oneoff) = wasi::find_short_name(b"poll_oneoff") else {
+            return Err(Refusal::IllTyped);
+        };
+        let mut iter = operands.clone();
+        let (Some(word), Some(expected), Some(nanoseconds), None) =
+            (iter.next(), iter.next(), iter.next(), iter.next())
+        else {
+            return Err(Refusal::IllTyped);
+        };
+        let block = self.extra(10);
+        let byte = Scalar::Unsigned(IntTy::U8);
+        let half = Scalar::Unsigned(IntTy::U16);
+        let word_scalar = Scalar::Unsigned(IntTy::U32);
+        let long = Scalar::Unsigned(IntTy::U64);
+        self.emit_operand_scalar(word)?;
+        self.load_scalar_at(word_scalar, 4, 0);
+        self.emit_operand_scalar(expected)?;
+        self.op(0x51);
+        self.op(0x04);
+        self.op(0x40);
+        // The clock subscription (48 bytes at 0), its event (32 bytes at 48) and the event count
+        // (4 bytes at 80) take the 96 bytes under the frame, as `emit_report`'s iovec does. The
+        // host reads only the tag, clock id, timeout, precision and flags, so those are written.
+        self.local_get(self.frame_local);
+        self.i64_const(96);
+        self.op(0x7d);
+        self.local_tee(block);
+        self.i64_const(0);
+        self.store_scalar_at(byte, 1, 8);
+        // Clock 1 is the monotonic clock, and flags 0 make the timeout relative.
+        self.local_get(block);
+        self.i64_const(1);
+        self.store_scalar_at(word_scalar, 4, 16);
+        self.local_get(block);
+        self.emit_operand_scalar(nanoseconds)?;
+        self.store_scalar_at(long, 8, 24);
+        self.local_get(block);
+        self.i64_const(0);
+        self.store_scalar_at(long, 8, 32);
+        self.local_get(block);
+        self.i64_const(0);
+        self.store_scalar_at(half, 2, 40);
+        self.local_get(block);
+        self.op(0xa7);
+        self.local_get(block);
+        self.i64_const(48);
+        self.op(0x7c);
+        self.op(0xa7);
+        self.i32_const(1);
+        self.local_get(block);
+        self.i64_const(80);
+        self.op(0x7c);
+        self.op(0xa7);
+        self.op(0x10);
+        let offset = self.out.len() as u32;
+        self.out.u32(0);
+        let length = self.out.len() as u32 - offset;
+        self.calls.push(CallSite {
+            offset,
+            length,
+            target: poll_oneoff.id,
+        });
+        // An error only ends the wait early, which the semantics allows.
+        self.op(0x1a);
+        self.op(0x0b);
+        Ok(())
+    }
+
+    /// `report(text, size) -> isize` writes the text to standard error as `writev` of one buffer
+    /// would: it gives the count written, or the negated errno. It is WASI's `fd_write` of one
+    /// iovec.
+    pub(super) fn emit_report(&mut self, operands: mir::List<'_, Operand>) -> Result<(), Refusal> {
+        let Some(fd_write) = wasi::find_short_name(b"fd_write") else {
+            return Err(Refusal::IllTyped);
+        };
+        let mut iter = operands.clone();
+        let (Some(text), Some(size), None) = (iter.next(), iter.next(), iter.next()) else {
+            return Err(Refusal::IllTyped);
+        };
+        let iovec = self.extra(10);
+        let errno = self.extra(11);
+        let word = Scalar::Unsigned(IntTy::U32);
+        // The iovec and the count take the 16 bytes under the frame. No callee is active while
+        // the host writes, and the host keeps no stack in linear memory, so nothing else uses
+        // them. The frame is 16-aligned, so the iovec's two i32 words are aligned.
+        self.local_get(self.frame_local);
+        self.i64_const(16);
+        self.op(0x7d);
+        self.local_tee(iovec);
+        self.emit_operand_scalar(text)?;
+        self.store_scalar_at(word, 4, 0);
+        self.local_get(iovec);
+        self.emit_operand_scalar(size)?;
+        self.store_scalar_at(word, 4, 4);
+        self.i32_const(2);
+        self.local_get(iovec);
+        self.op(0xa7);
+        self.i32_const(1);
+        self.local_get(iovec);
+        self.i64_const(8);
+        self.op(0x7c);
+        self.op(0xa7);
+        self.op(0x10);
+        let offset = self.out.len() as u32;
+        self.out.u32(0);
+        let length = self.out.len() as u32 - offset;
+        self.calls.push(CallSite {
+            offset,
+            length,
+            target: fd_write.id,
+        });
+        self.op(0xad);
+        self.local_set(errno);
+        // The count written if the errno is 0, else the negated errno.
+        self.local_get(iovec);
+        self.load_scalar_at(word, 4, 8);
+        self.i64_const(0);
+        self.local_get(errno);
+        self.op(0x7d);
+        self.local_get(errno);
+        self.op(0x50);
+        self.op(0x1b);
+        Ok(())
+    }
+
+    /// Copies the value of a witness's constant into `dest`.
+    pub(super) fn emit_read_constant(
+        &mut self,
+        dest: Local,
+        witness: GenericArg,
+        index: u32,
+    ) -> Result<(), Refusal> {
+        let info = self.local_info(dest)?;
+        if info.kind == ValueKind::Unit || info.size == 0 {
+            return Ok(());
+        }
+        if index as u64 >= tables::MAX_CONSTANTS {
+            return Err(Refusal::lacks("a trait constant past the table's slots"));
+        }
+        if let GenericArg::Known(term) = witness {
+            if term < self.outer_term_count() && self.table_address(term)?.is_none() {
+                return Err(Refusal::lacks("a table for a witness whose constant is read"));
+            }
+        }
+        let slot = tables::CONSTANT_SLOTS_AT + 8 * index as u64;
+        self.emit_table_arg(witness)?;
+        self.load_table_word(slot);
+        let tmp = self.tmp_i64;
+        self.local_set(tmp);
+        self.local_get(tmp);
+        self.i64_const(0);
+        self.op(0x51);
+        self.op(0x04);
+        self.op(0x40);
+        self.op(0x00);
+        self.op(0x0b);
+        self.local_address(dest);
+        self.local_get(tmp);
+        self.i64_const(info.size);
+        self.memory_copy();
+        Ok(())
+    }
+
+    pub(super) fn emit_call(
+        &mut self,
+        dest: Local,
+        function_ref: FunctionRef<'_>,
+        arguments: mir::List<'_, Operand>,
+    ) -> Result<(), Refusal> {
+        let target: ItemId = match function_ref {
+            FunctionRef::Function(id, generic_args) => {
+                if generic_args.len() != 0 {
+                    if let Some(reader) = self.places.readers.iter().find(|it| it.id == id) {
+                        if arguments.len() != 0 {
+                            return Err(Refusal::IllTyped);
+                        }
+                        let Some(witness) = generic_argument(generic_args, reader.witness) else {
+                            return Err(Refusal::IllTyped);
+                        };
+                        return self.emit_read_constant(dest, witness, reader.index);
+                    }
+                    return Err(Refusal::lacks("call with generic arguments"));
+                }
+                id
+            }
+            FunctionRef::Indirect(pointer) => {
+                return self.emit_call_indirect(dest, Slot::Pointer(pointer), arguments);
+            }
+            FunctionRef::Method(witness, _, index, more) => {
+                if more.len() != 0 {
+                    return Err(Refusal::lacks("a call of a generic method through a table"));
+                }
+                return self.emit_call_indirect(dest, Slot::Method(witness, index), arguments);
+            }
+            other => return Err(Refusal::lacks_value(&other)),
+        };
+        let callee = self.find_function(target)?;
+        let param_count = self.signatures[callee as usize].mir_params.len();
+        let mut arg_iter = arguments.clone();
+        let mut i: usize = 0;
+        let mut taken: u64 = 0;
+        while i < param_count {
+            let Some(argument) = arg_iter.next() else {
+                return Err(Refusal::IllTyped);
+            };
+            let passing = self.signatures[callee as usize].mir_params[i];
+            taken += self.emit_argument(argument, passing)?;
+            i += 1;
+        }
+        if arg_iter.next().is_some() {
+            return Err(Refusal::IllTyped);
+        }
+        let hidden = self.signatures[callee as usize].hidden_result;
+        if hidden {
+            self.emit_result_address(dest)?;
+        }
+        self.op(0x10);
+        let offset = self.out.len() as u32;
+        self.out.u32(callee);
+        let length = self.out.len() as u32 - offset;
+        self.calls.push(CallSite {
+            offset,
+            length,
+            target,
+        });
+        self.free_stack(taken);
+        let result_passing = self.signatures[callee as usize].result_passing;
+        self.store_result(dest, result_passing)
+    }
+
+    /// A call through a slot of the function table: a function pointer's, or a method's in a
+    /// witness's table. Its wasm type comes from the types of the operands and of `dest`, as a
+    /// function's own type comes from the types of its parameters and result, so the two agree
+    /// when the MIR types do. If they do not, `call_indirect` traps.
+    pub(super) fn emit_call_indirect(
+        &mut self,
+        dest: Local,
+        slot: Slot,
+        arguments: mir::List<'_, Operand>,
+    ) -> Result<(), Refusal> {
+        let mut params: Vec<ValType> = Vec::new();
+        let mut each = arguments.clone();
+        let mut taken: u64 = 0;
+        while let Some(argument) = each.next() {
+            let passing = self.operand_passing(argument)?;
+            taken += self.emit_argument(argument, passing)?;
+            if let Some(ty) = passing.param_type() {
+                params.push(ty);
+            }
+        }
+        let info = self.local_info(dest)?;
+        let result_passing = passing_of_local(info);
+        let mut results: Vec<ValType> = Vec::new();
+        match result_passing.result_type() {
+            Some(ty) => results.push(ty),
+            None => {
+                if result_passing == Passing::Address {
+                    self.emit_result_address(dest)?;
+                    params.push(ValType::I64);
+                }
+            }
+        }
+        match slot {
+            Slot::Pointer(pointer) => self.emit_operand_scalar(pointer)?,
+            Slot::Method(witness, index) => self.emit_method_slot(witness, index)?,
+        }
+        // i32.wrap_i64: the table is indexed by an `i32`.
+        self.op(0xa7);
+        self.op(0x11);
+        let offset = self.out.len() as u32;
+        self.out.u32(0);
+        let length = self.out.len() as u32 - offset;
+        // Table 0, the function table.
+        self.out.u32(0);
+        self.indirect.push(IndirectSite {
+            offset,
+            length,
+            params,
+            results,
+        });
+        self.free_stack(taken);
+        self.store_result(dest, result_passing)
+    }
+
+    /// How an operand crosses a call, as `abi::signature` says for a parameter of its type.
+    pub(super) fn operand_passing(&self, operand: Operand) -> Result<Passing, Refusal> {
+        match operand {
+            Operand::Copy(local) => Ok(passing_of_local(self.local_info(local)?)),
+            Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => {
+                Ok(Passing::of(self.ty_info_active(ty)?))
+            }
+        }
+    }
+
+    /// Pushes an argument, and gives the bytes of stack it took, which `free_stack` gives back after
+    /// the call.
+    pub(super) fn emit_argument(&mut self, argument: Operand, passing: Passing) -> Result<u64, Refusal> {
+        match passing {
+            Passing::Nothing => Ok(0),
+            Passing::Word | Passing::Float(_) => {
+                self.emit_operand_scalar(argument)?;
+                Ok(0)
+            }
+            Passing::Address => match argument {
+                Operand::Copy(src_local) => {
+                    let src_info = self.local_info(src_local)?;
+                    match src_info.kind {
+                        ValueKind::Fixed => {}
+                        _ => return Err(Refusal::IllTyped),
+                    }
+                    self.local_address(src_local);
+                    Ok(0)
+                }
+                // A 128-bit constant goes under the stack pointer, so the callee's frame starts
+                // below it. The callee copies it into its frame before anything else can write there.
+                Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => {
+                    let size = self.ty_info_active(ty)?.size;
+                    self.op(0x23);
+                    self.out.u32(0);
+                    self.i64_const(16);
+                    self.op(0x7d);
+                    self.op(0x24);
+                    self.out.u32(0);
+                    self.op(0x23);
+                    self.out.u32(0);
+                    self.store_wide_constant(argument, size)?;
+                    self.op(0x23);
+                    self.out.u32(0);
+                    Ok(16)
+                }
+            },
+        }
+    }
+
+    /// Gives back the stack that a call's constant arguments took.
+    pub(super) fn free_stack(&mut self, bytes: u64) {
+        if bytes != 0 {
+            self.op(0x23);
+            self.out.u32(0);
+            self.i64_const(bytes);
+            self.op(0x7c);
+            self.op(0x24);
+            self.out.u32(0);
+        }
+    }
+
+    /// The address that a callee writes its result to, when its result is passed by address.
+    pub(super) fn emit_result_address(&mut self, dest: Local) -> Result<(), Refusal> {
+        let dest_info = self.local_info(dest)?;
+        match dest_info.kind {
+            ValueKind::Fixed => {}
+            _ => return Err(Refusal::IllTyped),
+        }
+        self.local_address(dest);
+        Ok(())
+    }
+
+    /// Stores a call's result, which is on the value stack, into `dest`.
+    pub(super) fn store_result(&mut self, dest: Local, passing: Passing) -> Result<(), Refusal> {
+        match passing {
+            Passing::Nothing | Passing::Address => {}
+            Passing::Word => {
+                let dest_info = self.local_info(dest)?;
+                let ValueKind::Scalar(dest_scalar) = dest_info.kind else {
+                    return Err(Refusal::IllTyped);
+                };
+                self.local_set(self.tmp_i64);
+                self.local_address(dest);
+                self.local_get(self.tmp_i64);
+                self.store_scalar_op(dest_scalar, dest_info.align);
+            }
+            Passing::Float(format) => {
+                let dest_info = self.local_info(dest)?;
+                let ValueKind::Scalar(dest_scalar) = dest_info.kind else {
+                    return Err(Refusal::IllTyped);
+                };
+                let temporary = self.scalar_tmp(Scalar::Float(format));
+                self.local_set(temporary);
+                self.local_address(dest);
+                self.local_get(temporary);
+                self.store_scalar_op(dest_scalar, dest_info.align);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_return(&mut self, value: Operand) -> Result<(), Refusal> {
+        let passing = self.signature.result_passing;
+        let result_info = self.signature.result_info;
+        self.local_get(self.sp_local);
+        self.op(0x24);
+        self.out.u32(0);
+        match passing {
+            Passing::Nothing => {
+                self.op(0x0f);
+                Ok(())
+            }
+            Passing::Word | Passing::Float(_) => {
+                self.emit_operand_scalar(value)?;
+                self.op(0x0f);
+                Ok(())
+            }
+            Passing::Address => {
+                let Some(hidden) = self.hidden_wasm else {
+                    return Err(Refusal::IllTyped);
+                };
+                let Operand::Copy(src_local) = value else {
+                    if result_info.size > 0 {
+                        self.local_get(hidden);
+                        self.store_wide_constant(value, result_info.size)?;
+                    }
+                    self.op(0x0f);
+                    return Ok(());
+                };
+                let src_info = self.local_info(src_local)?;
+                match src_info.kind {
+                    ValueKind::Fixed => {}
+                    _ => return Err(Refusal::IllTyped),
+                }
+                if result_info.size > 0 {
+                    self.local_get(hidden);
+                    self.local_address(src_local);
+                    self.i64_const(result_info.size);
+                    self.memory_copy();
+                }
+                self.op(0x0f);
+                Ok(())
+            }
+        }
+    }
+
+    /// Opens a witness for `body`: the witness's table address stays in a wasm local, and the
+    /// scope's terms follow the terms already in force.
+    pub(super) fn emit_with_witness(
+        &mut self,
+        table: Operand,
+        _trait_id: ItemId,
+        terms: mir::List<'_, Term<'_>>,
+        variables: mir::List<'_, Ty>,
+        body: Body<'_>,
+    ) -> Result<(), Refusal> {
+        let base = self.current_term_count();
+        let witness = self.extra(self.extra_i64);
+        self.emit_operand_scalar(table)?;
+        self.local_set(witness);
+        let mut owned: Vec<OwnedTerm> = Vec::new();
+        let mut rest = terms;
+        while let Some(term) = rest.next() {
+            owned.push(own_term(term));
+        }
+        self.term_scopes.push(TermScope {
+            base,
+            witness,
+            terms: owned,
+        });
+        let local_base = self.locals.len();
+        let saved_end = self.frame_end;
+        let wide_layout = match self.scope_layouts_with(Ty::Int(IntTy::U128)) {
+            Ok(layouts) => layouts,
+            Err(refusal) => {
+                self.term_scopes.pop();
+                return Err(refusal);
+            }
+        };
+        let small_layout = match self.scope_layouts_with(Ty::Unit) {
+            Ok(layouts) => layouts,
+            Err(refusal) => {
+                self.term_scopes.pop();
+                return Err(refusal);
+            }
+        };
+        let mut vars = variables;
+        while let Some(ty) = vars.next() {
+            let wide = match abi::ty_info(ty, &wide_layout) {
+                Ok(info) => info,
+                Err(refusal) => {
+                    self.locals.truncate(local_base);
+                    self.frame_end = saved_end;
+                    self.term_scopes.pop();
+                    return Err(refusal);
+                }
+            };
+            let small = match abi::ty_info(ty, &small_layout) {
+                Ok(info) => info,
+                Err(_) => {
+                    self.locals.truncate(local_base);
+                    self.frame_end = saved_end;
+                    self.term_scopes.pop();
+                    return Err(Refusal::lacks("a variable whose layout depends on a witness"));
+                }
+            };
+            if wide.kind != small.kind || wide.size != small.size || wide.align != small.align {
+                self.locals.truncate(local_base);
+                self.frame_end = saved_end;
+                self.term_scopes.pop();
+                return Err(Refusal::lacks("a variable whose layout depends on a witness"));
+            }
+            let align = if wide.align == 0 { 1 } else { wide.align };
+            if align > self.frame_align {
+                self.frame_align = align;
+            }
+            let offset = align_up(self.frame_end, align);
+            self.locals.push(LocalInfo {
+                kind: wide.kind,
+                offset,
+                size: wide.size,
+                align,
+                shape: wide.shape,
+            });
+            self.frame_end = offset + wide.size;
+            if self.frame_end > self.frame_high {
+                self.frame_high = self.frame_end;
+            }
+        }
+        self.scope_layouts.push(wide_layout);
+        let result = self.emit_body(body);
+        self.scope_layouts.pop();
+        self.locals.truncate(local_base);
+        self.frame_end = saved_end;
+        self.term_scopes.pop();
+        result
+    }
+
+    pub(super) fn scope_layouts_with(&self, placeholder: Ty) -> Result<Layouts<'a>, Refusal> {
+        let Some(items) = self.places.items else {
+            return Err(Refusal::lacks("a variable that a witness opens"));
+        };
+        let mut buf = TermBuf::new();
+        let mut outer = self.function.generics.terms.clone();
+        while let Some(term) = outer.next() {
+            buf.push(&term);
+        }
+        for scope in &self.term_scopes {
+            buf.push(&Term::Type(Ty::Unit));
+            for term in &scope.terms {
+                push_scope_term(&mut buf, term, placeholder);
+            }
+        }
+        let synthetic = mir::Generics {
+            parameter_count: self.function.generics.parameter_count,
+            terms: buf.as_list(),
+        };
+        let mut borrowed = items;
+        match Layouts::new(&synthetic, &mut borrowed) {
+            Ok(layouts) => Ok(layouts),
+            Err(_) => Err(Refusal::lacks("a variable whose layout a witness opens has no shape")),
+        }
+    }
+
+    /// Points `local` at frame space for a `ty`, past the storage of each enclosing
+    /// `WithStorage`, for the length of `body`. Siblings reuse the same space.
+    pub(super) fn emit_with_storage(&mut self, local: Local, ty: Ty, body: Body<'_>) -> Result<(), Refusal> {
+        let info = self.local_info(local)?;
+        let ValueKind::Scalar(scalar) = info.kind else {
+            return Err(Refusal::IllTyped);
+        };
+        let (size, align) = self.ty_size_align(ty)?;
+        let enclosing = self.storage_top;
+        let offset = align_up(enclosing, align);
+        self.local_address(local);
+        self.local_get(self.frame_local);
+        if offset != 0 {
+            self.i64_const(offset);
+            self.op(0x7c);
+        }
+        self.store_scalar_op(scalar, info.align);
+        self.storage_top = offset + size;
+        self.emit_body(body)?;
+        self.storage_top = enclosing;
+        Ok(())
+    }
+}

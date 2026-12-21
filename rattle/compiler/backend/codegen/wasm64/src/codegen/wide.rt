@@ -1,0 +1,1522 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Integers wider than 64 bits, kept as two 64-bit halves in a frame slot.
+
+use super::*;
+
+impl<'a> Codegen<'a> {
+    /// Whether a 128-bit integer of this type is signed, or `None` for any other type. A term
+    /// names one when its shape's kind is that integer.
+    pub(super) fn wide_signed(&self, ty: Ty) -> Option<bool> {
+        match ty {
+            Ty::Int(IntTy::U128) => Some(false),
+            Ty::Int(IntTy::I128) => Some(true),
+            Ty::Term(_) => match self.shape_of_ty(ty) {
+                Some(shape) => match self.shape_kind(shape) {
+                    Kind::Scalar(Ty::Int(IntTy::U128)) => Some(false),
+                    Kind::Scalar(Ty::Int(IntTy::I128)) => Some(true),
+                    _ => None,
+                },
+                None => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether an operand is a constant of a `MaybeUninit` type. Such a constant is uninitialized
+    /// bytes, so whatever bytes its place already holds are a value of it.
+    pub(super) fn is_uninit(&self, operand: Operand) -> bool {
+        let Operand::Constant(ty, bits) = operand else {
+            return false;
+        };
+        if bits != 0 {
+            return false;
+        }
+        match self.shape_of_ty(ty) {
+            Some(shape) => self.shape_kind(shape) == Kind::MaybeUninit,
+            None => false,
+        }
+    }
+
+    pub(super) fn is_wide_local(&self, info: LocalInfo) -> bool {
+        let Some(shape) = info.shape else {
+            return false;
+        };
+        matches!(
+            self.shape_kind(shape),
+            Kind::Scalar(Ty::Int(IntTy::U128)) | Kind::Scalar(Ty::Int(IntTy::I128))
+        )
+    }
+
+    /// Sets `low` and `high` to the halves of a 128-bit operand.
+    pub(super) fn load_halves(&mut self, operand: Operand, low: I64Local, high: I64Local) -> Result<(), Refusal> {
+        match operand {
+            Operand::Copy(src) => {
+                let info = self.local_info(src)?;
+                if !matches!(info.kind, ValueKind::Fixed) || info.size != 16 {
+                    return Err(Refusal::IllTyped);
+                }
+                for (into, offset) in [(low, 0u64), (high, 8u64)] {
+                    self.local_address(src);
+                    self.op(0x29);
+                    self.out.u32(3);
+                    self.out.u64(offset);
+                    self.local_set(into);
+                }
+            }
+            Operand::Constant(_, bits) => {
+                self.i64_const(bits);
+                self.local_set(low);
+                self.i64_const(0);
+                self.local_set(high);
+            }
+            Operand::WideConstant(_, bits) => {
+                self.i64_const(bits as u64);
+                self.local_set(low);
+                self.i64_const((bits >> 64) as u64);
+                self.local_set(high);
+            }
+        }
+        Ok(())
+    }
+
+    /// Stores a constant with no scalar form at the address on the stack: a 128-bit integer, or
+    /// uninitialized bytes, which need no store.
+    pub(super) fn store_wide_constant(&mut self, operand: Operand, size: u64) -> Result<(), Refusal> {
+        if self.is_uninit(operand) {
+            self.op(0x1a);
+            return Ok(());
+        }
+        if size != 16 {
+            return Err(Refusal::lacks("constant aggregate"));
+        }
+        let (address, low, high) = (self.tmp_i64, self.tmp(1), self.tmp(2));
+        self.local_set(address);
+        self.load_halves(operand, low, high)?;
+        for (from, offset) in [(low, 0u64), (high, 8u64)] {
+            self.local_get(address);
+            self.local_get(from);
+            self.op(0x37);
+            self.out.u32(0);
+            self.out.u64(offset);
+        }
+        Ok(())
+    }
+
+    pub(super) fn store_halves(&mut self, local: Local, low: I64Local, high: I64Local) {
+        for (from, offset) in [(low, 0u64), (high, 8u64)] {
+            self.local_address(local);
+            self.local_get(from);
+            self.op(0x37);
+            self.out.u32(3);
+            self.out.u64(offset);
+        }
+    }
+
+    /// Sets `low` and `high` to a scalar operand of type `ty`, widened by its sign.
+    pub(super) fn load_widened(&mut self, ty: Ty, value: Operand, low: I64Local, high: I64Local) -> Result<(), Refusal> {
+        if self.wide_signed(ty).is_some() {
+            return self.load_halves(value, low, high);
+        }
+        let scalar = self.scalar_kind_of_ty(ty)?;
+        if scalar.is_float() {
+            return Err(Refusal::lacks("cast from a float to a 128-bit integer"));
+        }
+        self.emit_operand_scalar(value)?;
+        self.local_tee(low);
+        if scalar.is_signed() {
+            self.i64_const(63);
+            self.op(0x87);
+        } else {
+            self.op(0x1a);
+            self.i64_const(0);
+        }
+        self.local_set(high);
+        Ok(())
+    }
+
+    /// An exact cast is given only a value that fits, so it keeps the bits as a truncating one
+    /// does.
+    pub(super) fn assign_wide_cast(
+        &mut self,
+        local: Local,
+        from: Ty,
+        to: Ty,
+        value: Operand,
+    ) -> Result<(), Refusal> {
+        if self.wide_signed(to).is_none() {
+            return Err(Refusal::lacks("cast to an aggregate"));
+        }
+        let (low, high) = (self.tmp_i64, self.tmp(1));
+        self.load_widened(from, value, low, high)?;
+        self.store_halves(local, low, high);
+        Ok(())
+    }
+
+    pub(super) fn assign_wide_unary(
+        &mut self,
+        local: Local,
+        op: UnaryOp,
+        ty: Ty,
+        value: Operand,
+    ) -> Result<(), Refusal> {
+        let Some(signed) = self.wide_signed(ty) else {
+            return Err(Refusal::IllTyped);
+        };
+        let (low, high) = (self.tmp_i64, self.tmp(1));
+        self.load_halves(value, low, high)?;
+        match op {
+            UnaryOp::Not => {
+                for half in [low, high] {
+                    self.local_get(half);
+                    self.i64_const(0xffff_ffff_ffff_ffff);
+                    self.op(0x85);
+                    self.local_set(half);
+                }
+            }
+            UnaryOp::Neg => {
+                if signed {
+                    self.local_get(high);
+                    self.i64_const(0x8000_0000_0000_0000);
+                    self.op(0x51);
+                    self.local_get(low);
+                    self.op(0x50);
+                    self.op(0x71);
+                    self.trap_if();
+                }
+                // -x = !x + 1: the high half takes a carry only when the low half is zero.
+                self.i64_const(0);
+                self.local_get(high);
+                self.op(0x7d);
+                self.local_get(low);
+                self.i64_const(0);
+                self.op(0x52);
+                self.op(0xad);
+                self.op(0x7d);
+                self.local_set(high);
+                self.i64_const(0);
+                self.local_get(low);
+                self.op(0x7d);
+                self.local_set(low);
+            }
+            UnaryOp::SwapBytes | UnaryOp::ReverseBits => {
+                let (scratch, swapped) = (self.tmp(2), self.tmp(3));
+                let bits = op == UnaryOp::ReverseBits;
+                self.local_get(high);
+                self.emit_reverse(scratch, bits);
+                self.local_set(swapped);
+                self.local_get(low);
+                self.emit_reverse(scratch, bits);
+                self.local_set(high);
+                self.local_get(swapped);
+                self.local_set(low);
+            }
+            UnaryOp::CountOnes => {
+                self.local_get(low);
+                self.op(0x7b);
+                self.local_get(high);
+                self.op(0x7b);
+                self.op(0x7c);
+                self.set_wide_count(low, high);
+            }
+            // A zero half counts 64, as `clz` and `ctz` give, and only then does the other half's
+            // count add to it.
+            UnaryOp::LeadingZeros | UnaryOp::TrailingZeros => {
+                let (first, second, opcode) = if op == UnaryOp::LeadingZeros {
+                    (high, low, 0x79)
+                } else {
+                    (low, high, 0x7a)
+                };
+                self.local_get(first);
+                self.op(opcode);
+                self.local_get(second);
+                self.op(opcode);
+                self.i64_const(0);
+                self.local_get(first);
+                self.op(0x50);
+                self.op(0x1b);
+                self.op(0x7c);
+                self.set_wide_count(low, high);
+            }
+            other => return Err(Refusal::lacks_value(&other)),
+        }
+        self.store_halves(local, low, high);
+        Ok(())
+    }
+
+    /// Sets `low` to the count on the stack and `high` to zero: a count of bits fits in the low half.
+    pub(super) fn set_wide_count(&mut self, low: I64Local, high: I64Local) {
+        self.local_set(low);
+        self.i64_const(0);
+        self.local_set(high);
+    }
+
+    /// Pushes whether the 128-bit `(al, ah)` is below `(bl, bh)`, as an `i32`.
+    pub(super) fn push_wide_less(&mut self, signed: bool, al: I64Local, ah: I64Local, bl: I64Local, bh: I64Local) {
+        self.local_get(ah);
+        self.local_get(bh);
+        self.op(if signed { 0x53 } else { 0x54 });
+        self.local_get(ah);
+        self.local_get(bh);
+        self.op(0x51);
+        self.local_get(al);
+        self.local_get(bl);
+        self.op(0x54);
+        self.op(0x71);
+        self.op(0x72);
+    }
+
+    /// A comparison of two 128-bit integers, which gives a canonical boolean.
+    pub(super) fn emit_wide_compare(
+        &mut self,
+        op: BinaryOp,
+        signed: bool,
+        left: Operand,
+        right: Operand,
+    ) -> Result<(), Refusal> {
+        let (al, ah, bl, bh) = (self.tmp_i64, self.tmp(1), self.tmp(2), self.tmp(3));
+        self.load_halves(left, al, ah)?;
+        self.load_halves(right, bl, bh)?;
+        match op {
+            BinaryOp::Eq | BinaryOp::Ne => {
+                let opcode = if op == BinaryOp::Eq { 0x51 } else { 0x52 };
+                self.local_get(al);
+                self.local_get(bl);
+                self.op(opcode);
+                self.local_get(ah);
+                self.local_get(bh);
+                self.op(opcode);
+                self.op(if op == BinaryOp::Eq { 0x71 } else { 0x72 });
+            }
+            BinaryOp::Lt => self.push_wide_less(signed, al, ah, bl, bh),
+            BinaryOp::Gt => self.push_wide_less(signed, bl, bh, al, ah),
+            BinaryOp::Le => {
+                self.push_wide_less(signed, bl, bh, al, ah);
+                self.op(0x45);
+            }
+            BinaryOp::Ge => {
+                self.push_wide_less(signed, al, ah, bl, bh);
+                self.op(0x45);
+            }
+            other => return Err(Refusal::lacks_value(&other)),
+        }
+        self.op(0xad);
+        Ok(())
+    }
+
+    pub(super) fn assign_wide_binary(
+        &mut self,
+        local: Local,
+        op: BinaryOp,
+        ty: Ty,
+        left: Operand,
+        right: Operand,
+    ) -> Result<(), Refusal> {
+        let Some(signed) = self.wide_signed(ty) else {
+            return Err(Refusal::IllTyped);
+        };
+        let (al, ah, bl, bh) = (self.tmp_i64, self.tmp(1), self.tmp(2), self.tmp(3));
+        // `emit_widening_mul` takes the first four extra temporaries.
+        let (rl, rh) = (self.extra(4), self.extra(5));
+        self.load_halves(left, al, ah)?;
+        match op {
+            BinaryOp::Shl(mode) | BinaryOp::Shr(mode) => {
+                self.load_shift_amount(right, mode, bl)?;
+                self.emit_wide_shift(op, mode, signed, al, ah, bl, rl, rh)?;
+                self.store_halves(local, rl, rh);
+                return Ok(());
+            }
+            _ => {}
+        }
+        self.load_halves(right, bl, bh)?;
+        match op {
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                let opcode = match op {
+                    BinaryOp::BitAnd => 0x83,
+                    BinaryOp::BitOr => 0x84,
+                    _ => 0x85,
+                };
+                for (a, b, r) in [(al, bl, rl), (ah, bh, rh)] {
+                    self.local_get(a);
+                    self.local_get(b);
+                    self.op(opcode);
+                    self.local_set(r);
+                }
+            }
+            BinaryOp::Add(mode) | BinaryOp::Sub(mode) => {
+                if mode == Mode::AnyNan {
+                    return Err(Refusal::lacks_value(&op));
+                }
+                let add = matches!(op, BinaryOp::Add(_));
+                let opcode = if add { 0x7c } else { 0x7d };
+                self.local_get(al);
+                self.local_get(bl);
+                self.op(opcode);
+                self.local_set(rl);
+                self.local_get(ah);
+                self.local_get(bh);
+                self.op(opcode);
+                // The carry out of the low halves, or the borrow.
+                if add {
+                    self.local_get(rl);
+                    self.local_get(al);
+                } else {
+                    self.local_get(al);
+                    self.local_get(bl);
+                }
+                self.op(0x54);
+                self.op(0xad);
+                self.op(opcode);
+                self.local_set(rh);
+                if mode == Mode::Strict || mode == Mode::Saturating {
+                    if signed {
+                        self.local_get(ah);
+                        self.local_get(if add { rh } else { bh });
+                        self.op(0x85);
+                        self.local_get(if add { bh } else { ah });
+                        self.local_get(rh);
+                        self.op(0x85);
+                        self.op(0x83);
+                        self.i64_const(0);
+                        self.op(0x53);
+                    } else if add {
+                        self.push_wide_less(false, rl, rh, al, ah);
+                    } else {
+                        self.push_wide_less(false, al, ah, bl, bh);
+                    }
+                    if mode == Mode::Strict {
+                        self.trap_if();
+                    } else {
+                        let overflow = self.extra(20);
+                        self.op(0xad);
+                        self.local_set(overflow);
+                        self.local_get(overflow);
+                        self.i64_const(0);
+                        self.op(0x52);
+                        self.op(0x04);
+                        self.op(0x40);
+                        if signed {
+                            self.local_get(ah);
+                            self.i64_const(0);
+                            self.op(0x53);
+                            self.op(0x04);
+                            self.op(0x40);
+                            self.set_wide_constant(signed, true, rl, rh);
+                            self.op(0x05);
+                            self.set_wide_constant(signed, false, rl, rh);
+                            self.op(0x0b);
+                        } else if add {
+                            self.set_wide_constant(false, false, rl, rh);
+                        } else {
+                            self.i64_const(0);
+                            self.local_set(rl);
+                            self.i64_const(0);
+                            self.local_set(rh);
+                        }
+                        self.op(0x0b);
+                    }
+                }
+            }
+            BinaryOp::Mul(Mode::Wrapping) => {
+                // The low halves' full product, plus each cross product's low half above it.
+                self.emit_widening_mul(false, None, None, al, bl, rl, rh)?;
+                for (a, b) in [(al, bh), (ah, bl)] {
+                    self.local_get(rh);
+                    self.local_get(a);
+                    self.local_get(b);
+                    self.op(0x7e);
+                    self.op(0x7c);
+                    self.local_set(rh);
+                }
+            }
+            BinaryOp::Mul(Mode::Strict) => self.emit_strict_wide_mul(signed, al, ah, bl, bh, rl, rh)?,
+            BinaryOp::Mul(Mode::Saturating) => {
+                let (sat_low, sat_high, overflow) =
+                    (self.extra(23), self.extra(24), self.extra(22));
+                self.emit_wide_mul_128(signed, al, ah, bl, bh, sat_low, sat_high, overflow)?;
+                self.local_get(overflow);
+                self.i64_const(0);
+                self.op(0x52);
+                self.op(0x04);
+                self.op(0x40);
+                if signed {
+                    self.local_get(ah);
+                    self.local_get(bh);
+                    self.op(0x85);
+                    self.i64_const(0);
+                    self.op(0x53);
+                    self.op(0x04);
+                    self.op(0x40);
+                    self.set_wide_constant(true, true, sat_low, sat_high);
+                    self.op(0x05);
+                    self.set_wide_constant(true, false, sat_low, sat_high);
+                    self.op(0x0b);
+                } else {
+                    self.set_wide_constant(false, false, sat_low, sat_high);
+                }
+                self.op(0x0b);
+                self.local_get(sat_low);
+                self.local_set(rl);
+                self.local_get(sat_high);
+                self.local_set(rh);
+            }
+            BinaryOp::Div(mode) | BinaryOp::Rem(mode) => {
+                if mode == Mode::Saturating || mode == Mode::AnyNan {
+                    return Err(Refusal::lacks_value(&op));
+                }
+                self.emit_wide_div_rem(op, mode, signed, al, ah, bl, bh, rl, rh);
+            }
+            other => return Err(Refusal::lacks_value(&other)),
+        }
+        self.store_halves(local, rl, rh);
+        Ok(())
+    }
+
+    /// `(rl, rh) = (al, ah) * (bl, bh)`, which traps if the product is out of range. A signed
+    /// product is the product of the magnitudes, negated if exactly one factor is negative.
+    pub(super) fn emit_strict_wide_mul(
+        &mut self,
+        signed: bool,
+        al: I64Local,
+        ah: I64Local,
+        bl: I64Local,
+        bh: I64Local,
+        rl: I64Local,
+        rh: I64Local,
+    ) -> Result<(), Refusal> {
+        // `emit_widening_mul` takes the first four extra temporaries, and the caller the next two.
+        let (cl, ch, overflow, negative) = (self.extra(6), self.extra(7), self.extra(8), self.extra(9));
+        if signed {
+            // All ones if exactly one factor is negative, else 0.
+            self.local_get(ah);
+            self.local_get(bh);
+            self.op(0x85);
+            self.i64_const(63);
+            self.op(0x87);
+            self.local_set(negative);
+            for (low, high) in [(al, ah), (bl, bh)] {
+                self.local_get(high);
+                self.i64_const(63);
+                self.op(0x87);
+                self.local_set(cl);
+                self.wide_negate_if(cl, low, high, ch);
+            }
+        }
+        // Both high halves nonzero overflow at once.
+        self.local_get(ah);
+        self.op(0x50);
+        self.local_get(bh);
+        self.op(0x50);
+        self.op(0x72);
+        self.op(0x45);
+        self.op(0xad);
+        self.local_set(overflow);
+        self.emit_widening_mul(false, None, None, al, bl, rl, rh)?;
+        // Each cross product lands 64 bits up: its high half overflows, and so does a carry out
+        // of the sum of its low half and `rh`.
+        for (a, b) in [(al, bh), (ah, bl)] {
+            self.emit_widening_mul(false, None, None, a, b, cl, ch)?;
+            self.local_get(overflow);
+            self.local_get(ch);
+            self.op(0x84);
+            self.local_get(rh);
+            self.local_get(cl);
+            self.op(0x7c);
+            self.local_tee(ch);
+            self.local_get(rh);
+            self.op(0x54);
+            self.op(0xad);
+            self.op(0x84);
+            self.local_set(overflow);
+            self.local_get(ch);
+            self.local_set(rh);
+        }
+        if signed {
+            // A magnitude with its top bit set is out of range, except 2^127 when negative.
+            self.local_get(overflow);
+            self.local_get(rh);
+            self.i64_const(63);
+            self.op(0x88);
+            self.local_get(rh);
+            self.i64_const(0x8000_0000_0000_0000);
+            self.op(0x51);
+            self.local_get(rl);
+            self.op(0x50);
+            self.op(0x71);
+            self.local_get(negative);
+            self.op(0xa7);
+            self.op(0x71);
+            self.op(0x45);
+            self.op(0xad);
+            self.op(0x83);
+            self.op(0x84);
+            self.local_set(overflow);
+        }
+        self.local_get(overflow);
+        self.i64_const(0);
+        self.op(0x52);
+        self.trap_if();
+        if signed {
+            self.wide_negate_if(negative, rl, rh, ch);
+        }
+        Ok(())
+    }
+
+    /// Negates the 128-bit `(low, high)` if `sign` is all ones, and keeps it if `sign` is 0:
+    /// it is `(x ^ sign) - sign`, whose low half carries into the high one exactly when it wraps.
+    pub(super) fn wide_negate_if(&mut self, sign: I64Local, low: I64Local, high: I64Local, spare: I64Local) {
+        self.local_get(low);
+        self.local_get(sign);
+        self.op(0x85);
+        self.local_tee(spare);
+        self.local_get(sign);
+        self.op(0x7d);
+        self.local_set(low);
+        self.local_get(high);
+        self.local_get(sign);
+        self.op(0x85);
+        self.local_get(low);
+        self.local_get(spare);
+        self.op(0x54);
+        self.op(0xad);
+        self.op(0x7c);
+        self.local_set(high);
+    }
+
+    /// `(rl, rh) = (al, ah) / (bl, bh)`, or the remainder, which trap if the divisor is zero. A
+    /// strict signed one also traps at `MIN / -1`, where a
+    /// wrapping one gives `MIN` and a remainder of 0. A signed one divides the magnitudes; the
+    /// quotient is negated if exactly one operand is negative, and the remainder if the dividend is.
+    pub(super) fn emit_wide_div_rem(
+        &mut self,
+        op: BinaryOp,
+        mode: Mode,
+        signed: bool,
+        al: I64Local,
+        ah: I64Local,
+        bl: I64Local,
+        bh: I64Local,
+        rl: I64Local,
+        rh: I64Local,
+    ) {
+        // `emit_widening_mul` takes the first four extra temporaries, and the caller the next two.
+        let (r0, r1, count, spare) = (self.extra(6), self.extra(7), self.extra(8), self.extra(9));
+        let (sign_a, sign_b) = (self.extra(10), self.extra(11));
+        self.local_get(bl);
+        self.local_get(bh);
+        self.op(0x84);
+        self.op(0x50);
+        self.trap_if();
+        if signed {
+            if mode == Mode::Strict {
+                self.local_get(al);
+                self.op(0x50);
+                self.local_get(ah);
+                self.i64_const(0x8000_0000_0000_0000);
+                self.op(0x51);
+                self.op(0x71);
+                self.local_get(bl);
+                self.local_get(bh);
+                self.op(0x83);
+                self.i64_const(u64::MAX);
+                self.op(0x51);
+                self.op(0x71);
+                self.trap_if();
+            }
+            for (low, high, sign) in [(al, ah, sign_a), (bl, bh, sign_b)] {
+                self.local_get(high);
+                self.i64_const(63);
+                self.op(0x87);
+                self.local_set(sign);
+                self.wide_negate_if(sign, low, high, spare);
+            }
+        }
+        self.emit_natural_div_rem(al, ah, bl, bh, r0, r1, count);
+        let divides = matches!(op, BinaryOp::Div(_));
+        let (low, high) = if divides { (al, ah) } else { (r0, r1) };
+        if signed {
+            if divides {
+                self.local_get(sign_a);
+                self.local_get(sign_b);
+                self.op(0x85);
+                self.local_set(sign_b);
+                self.wide_negate_if(sign_b, low, high, spare);
+            } else {
+                self.wide_negate_if(sign_a, low, high, spare);
+            }
+        }
+        self.local_get(low);
+        self.local_set(rl);
+        self.local_get(high);
+        self.local_set(rh);
+    }
+
+    /// Divides the unsigned `(al, ah)` by the nonzero `(bl, bh)`: the quotient replaces the
+    /// dividend, and the remainder goes in `(r0, r1)`. Without high halves it is one `i64`
+    /// division. Else it is long division a bit at a time: each step shifts the dividend's top
+    /// bit into the remainder and the quotient's next bit in at its bottom.
+    pub(super) fn emit_natural_div_rem(
+        &mut self,
+        al: I64Local,
+        ah: I64Local,
+        bl: I64Local,
+        bh: I64Local,
+        r0: I64Local,
+        r1: I64Local,
+        count: I64Local,
+    ) {
+        self.i64_const(0);
+        self.local_set(r1);
+        self.local_get(ah);
+        self.local_get(bh);
+        self.op(0x84);
+        self.op(0x50);
+        self.op(0x04);
+        self.op(0x40);
+        self.local_get(al);
+        self.local_get(bl);
+        self.op(0x82);
+        self.local_set(r0);
+        self.local_get(al);
+        self.local_get(bl);
+        self.op(0x80);
+        self.local_set(al);
+        self.op(0x05);
+        self.i64_const(0);
+        self.local_set(r0);
+        // After `k` steps the remainder is below `2^k`, so its shift never loses a bit.
+        self.begin_offset_loop(count);
+        for (into, from) in [(r1, r0), (r0, ah), (ah, al)] {
+            self.local_get(into);
+            self.i64_const(1);
+            self.op(0x86);
+            self.local_get(from);
+            self.i64_const(63);
+            self.op(0x88);
+            self.op(0x84);
+            self.local_set(into);
+        }
+        self.local_get(al);
+        self.i64_const(1);
+        self.op(0x86);
+        self.local_set(al);
+        self.push_wide_less(false, r0, r1, bl, bh);
+        self.op(0x45);
+        self.op(0x04);
+        self.op(0x40);
+        // The remainder less the divisor, with the borrow out of the low half.
+        self.local_get(r1);
+        self.local_get(bh);
+        self.op(0x7d);
+        self.local_get(r0);
+        self.local_get(bl);
+        self.op(0x54);
+        self.op(0xad);
+        self.op(0x7d);
+        self.local_set(r1);
+        self.local_get(r0);
+        self.local_get(bl);
+        self.op(0x7d);
+        self.local_set(r0);
+        self.local_get(al);
+        self.i64_const(1);
+        self.op(0x84);
+        self.local_set(al);
+        self.op(0x0b);
+        self.end_offset_loop(count, 1, 128);
+        self.op(0x0b);
+    }
+
+    /// Sets `amount` to a shift's amount, which may be any integer type.
+    pub(super) fn load_shift_amount(
+        &mut self,
+        operand: Operand,
+        mode: Mode,
+        amount: I64Local,
+    ) -> Result<(), Refusal> {
+        let wide = match operand {
+            Operand::Copy(local) => matches!(self.local_info(local)?.kind, ValueKind::Fixed),
+            Operand::Constant(ty, _) => self.wide_signed(ty).is_some(),
+            Operand::WideConstant(_, _) => true,
+        };
+        if wide {
+            let high = self.extra(2);
+            self.load_halves(operand, amount, high)?;
+            if mode != Mode::Strict {
+                return Ok(());
+            }
+            // A strict shift by 2^64 or more traps like one by a low half of 128 or more.
+            self.local_get(amount);
+            self.i64_const(0xffff_ffff_ffff_ffff);
+            self.local_get(high);
+            self.op(0x50);
+            self.op(0x1b);
+            self.local_set(amount);
+        } else {
+            self.emit_operand_scalar(operand)?;
+            self.local_set(amount);
+        }
+        Ok(())
+    }
+
+    /// A 128-bit shift of `(al, ah)` by `n` into `(rl, rh)`.
+    pub(super) fn emit_wide_shift(
+        &mut self,
+        op: BinaryOp,
+        mode: Mode,
+        signed: bool,
+        al: I64Local,
+        ah: I64Local,
+        n: I64Local,
+        rl: I64Local,
+        rh: I64Local,
+    ) -> Result<(), Refusal> {
+        match mode {
+            Mode::Strict => {
+                self.local_get(n);
+                self.i64_const(128);
+                self.op(0x5a);
+                self.trap_if();
+            }
+            Mode::Wrapping => {
+                self.local_get(n);
+                self.i64_const(127);
+                self.op(0x83);
+                self.local_set(n);
+            }
+            _ => return Err(Refusal::lacks("saturating 128-bit shift")),
+        }
+        let left = matches!(op, BinaryOp::Shl(_));
+        // Toward the high half: the moving half `from` and the half it fills `to`.
+        let (from, to, r_from, r_to) = if left { (al, ah, rl, rh) } else { (ah, al, rh, rl) };
+        let shift = if left {
+            0x86
+        } else if signed {
+            0x87
+        } else {
+            0x88
+        };
+        let back = if left { 0x88 } else { 0x86 };
+        // n < 64: r_to = to shifted, with the bits that `from` moves across.
+        self.local_get(n);
+        self.i64_const(64);
+        self.op(0x54);
+        self.op(0x04);
+        self.op(0x40);
+        self.local_get(to);
+        self.local_get(n);
+        self.op(if left { 0x86 } else { 0x88 });
+        // `from` moves 64 - n bits across; wasm takes a shift of 64 as 0, so n = 0 moves none.
+        self.local_get(from);
+        self.i64_const(64);
+        self.local_get(n);
+        self.op(0x7d);
+        self.op(back);
+        self.i64_const(0);
+        self.local_get(n);
+        self.op(0xa7);
+        self.op(0x1b);
+        self.op(0x84);
+        self.local_set(r_to);
+        self.local_get(from);
+        self.local_get(n);
+        self.op(shift);
+        self.local_set(r_from);
+        self.op(0x05);
+        // n >= 64: r_to = from shifted by n - 64, and r_from is zero or `from`'s sign.
+        self.local_get(from);
+        self.local_get(n);
+        self.i64_const(64);
+        self.op(0x7d);
+        self.op(shift);
+        self.local_set(r_to);
+        if !left && signed {
+            self.local_get(from);
+            self.i64_const(63);
+            self.op(0x87);
+        } else {
+            self.i64_const(0);
+        }
+        self.local_set(r_from);
+        self.op(0x0b);
+        Ok(())
+    }
+
+    /// The offset and scalar of field `index` of the struct `shape`.
+    pub(super) fn scalar_field(&self, shape: ShapeId, index: u64) -> Result<(u64, Scalar), Refusal> {
+        let (Some(offset), Some(field)) = (self.shape_offset(shape, 0, index), self.shape_field(shape, 0, index)) else {
+            return Err(Refusal::IllTyped);
+        };
+        match self.kind_of_shape(field) {
+            ValueKind::Scalar(scalar) => Ok((offset, scalar)),
+            ValueKind::Fixed => Err(Refusal::lacks("wide operation on 128-bit integers")),
+            ValueKind::Unit => Err(Refusal::IllTyped),
+        }
+    }
+
+    /// Stores the `i64` in `value` to the field at `offset` of `local`.
+    pub(super) fn store_field(&mut self, local: Local, offset: u64, scalar: Scalar, value: I64Local) {
+        self.local_address(local);
+        if offset != 0 {
+            self.i64_const(offset);
+            self.op(0x7c);
+        }
+        self.local_get(value);
+        self.store_scalar_op(scalar, 1);
+    }
+
+    /// Sets `(rl, rh)` to the 128-bit signed or unsigned minimum or maximum.
+    pub(super) fn set_wide_constant(&mut self, signed: bool, minimum: bool, rl: I64Local, rh: I64Local) {
+        let high = if !signed {
+            0xffff_ffff_ffff_ffff
+        } else if minimum {
+            0x8000_0000_0000_0000
+        } else {
+            0x7fff_ffff_ffff_ffff
+        };
+        let low = if minimum || !signed {
+            if minimum { 0 } else { 0xffff_ffff_ffff_ffff }
+        } else {
+            0xffff_ffff_ffff_ffff
+        };
+        self.i64_const(low);
+        self.local_set(rl);
+        self.i64_const(high);
+        self.local_set(rh);
+    }
+
+    /// The signedness of a shape that is a 128-bit integer, or `None` for any other shape.
+    pub(super) fn shape_wide_signed(&self, shape: ShapeId) -> Option<bool> {
+        match self.shape_kind(shape) {
+            Kind::Scalar(Ty::Int(IntTy::U128)) => Some(false),
+            Kind::Scalar(Ty::Int(IntTy::I128)) => Some(true),
+            _ => None,
+        }
+    }
+
+    /// The signedness of an operand that is a 128-bit integer, or `None` for any other operand.
+    pub(super) fn wide_operand_signed(&self, operand: Operand) -> Result<Option<bool>, Refusal> {
+        match operand {
+            Operand::Copy(src) => {
+                let info = self.local_info(src)?;
+                if info.kind != ValueKind::Fixed || info.size != 16 {
+                    return Ok(None);
+                }
+                Ok(info.shape.and_then(|shape| self.shape_wide_signed(shape)))
+            }
+            Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => Ok(self.wide_signed(ty)),
+        }
+    }
+
+    /// Stores the two halves of a 128-bit value into the field at `offset` of `local`.
+    pub(super) fn store_halves_field(&mut self, local: Local, offset: u64, low: I64Local, high: I64Local) {
+        for (from, extra) in [(low, 0u64), (high, 8u64)] {
+            self.local_address(local);
+            let at = offset + extra;
+            if at != 0 {
+                self.i64_const(at);
+                self.op(0x7c);
+            }
+            self.local_get(from);
+            self.op(0x37);
+            self.out.u32(3);
+            self.out.u64(0);
+        }
+    }
+
+    /// Multiplies two 128-bit integers into `(rl, rh)`, with `overflow` set to whether the full
+    /// product is out of range. Uses the first sixteen extra temporaries, so the caller's locals
+    /// must come after them.
+    pub(super) fn emit_wide_mul_128(
+        &mut self,
+        signed: bool,
+        al: I64Local,
+        ah: I64Local,
+        bl: I64Local,
+        bh: I64Local,
+        rl: I64Local,
+        rh: I64Local,
+        overflow: I64Local,
+    ) -> Result<(), Refusal> {
+        let (cross_low, cross_high, new_high) = (self.extra(4), self.extra(5), self.extra(6));
+        let (a_low, a_high, b_low, b_high) =
+            (self.extra(7), self.extra(8), self.extra(9), self.extra(10));
+        let (neg, spare, sign_a, sign_b, fits) =
+            (self.extra(11), self.extra(12), self.extra(13), self.extra(14), self.extra(15));
+        if signed {
+            for (high, sign) in [(ah, sign_a), (bh, sign_b)] {
+                self.local_get(high);
+                self.i64_const(63);
+                self.op(0x87);
+                self.local_set(sign);
+            }
+            self.local_get(sign_a);
+            self.local_get(sign_b);
+            self.op(0x85);
+            self.local_set(neg);
+        }
+        for (from, into) in [(al, a_low), (ah, a_high), (bl, b_low), (bh, b_high)] {
+            self.local_get(from);
+            self.local_set(into);
+        }
+        if signed {
+            self.wide_negate_if(sign_a, a_low, a_high, spare);
+            self.wide_negate_if(sign_b, b_low, b_high, spare);
+        }
+        self.i64_const(0);
+        self.local_set(overflow);
+        self.emit_widening_mul(false, None, None, a_low, b_low, rl, rh)?;
+        // The cross products are shifted 64 bits: their low halves add to the high word, and a
+        // carry or any high half overflows past 128 bits.
+        for (x, y) in [(a_low, b_high), (a_high, b_low)] {
+            self.emit_widening_mul(false, None, None, x, y, cross_low, cross_high)?;
+            self.local_get(rh);
+            self.local_get(cross_low);
+            self.op(0x7c);
+            self.local_set(new_high);
+            self.local_get(overflow);
+            self.local_get(new_high);
+            self.local_get(rh);
+            self.op(0x54);
+            self.op(0xad);
+            self.local_get(cross_high);
+            self.i64_const(0);
+            self.op(0x52);
+            self.op(0xad);
+            self.op(0x84);
+            self.op(0x84);
+            self.local_set(overflow);
+            self.local_get(new_high);
+            self.local_set(rh);
+        }
+        // The product of the high halves starts at bit 128.
+        self.local_get(overflow);
+        self.local_get(a_high);
+        self.i64_const(0);
+        self.op(0x52);
+        self.local_get(b_high);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0x71);
+        self.op(0xad);
+        self.op(0x84);
+        self.local_set(overflow);
+        if signed {
+            // A negative product's magnitude fits up to 2^127, and a positive one only below it.
+            self.local_get(rh);
+            self.op(0x50);
+            self.local_get(rl);
+            self.i64_const(0x8000_0000_0000_0000);
+            self.op(0x83);
+            self.op(0x50);
+            self.local_get(neg);
+            self.i64_const(0);
+            self.op(0x52);
+            self.local_get(rl);
+            self.i64_const(0x8000_0000_0000_0000);
+            self.op(0x51);
+            self.op(0x71);
+            self.op(0x72);
+            self.op(0x71);
+            self.op(0xad);
+            self.local_set(fits);
+            self.local_get(overflow);
+            self.i64_const(0);
+            self.op(0x52);
+            self.op(0xad);
+            self.local_get(fits);
+            self.op(0x50);
+            self.op(0xad);
+            self.op(0x84);
+            self.local_set(overflow);
+            self.wide_negate_if(neg, rl, rh, spare);
+        }
+        Ok(())
+    }
+
+    /// Integer arithmetic with two results for 128-bit operands: the wrapped value and whether it
+    /// overflowed. `WideningMul` is not lowered at this width.
+    pub(super) fn assign_wide_128(
+        &mut self,
+        local: Local,
+        dst_info: LocalInfo,
+        shape: ShapeId,
+        op: WideOp,
+        operands: mir::List<'_, Operand>,
+    ) -> Result<(), Refusal> {
+        let Some(first_shape) = self.shape_field(shape, 0, 0) else {
+            return Err(Refusal::IllTyped);
+        };
+        let Some(field_signed) = self.shape_wide_signed(first_shape) else {
+            return Err(Refusal::lacks("wide operation on 128-bit integers"));
+        };
+        let Some(first_offset) = self.shape_offset(shape, 0, 0) else {
+            return Err(Refusal::IllTyped);
+        };
+        let (second_offset, second) = self.scalar_field(shape, 1)?;
+        if second != Scalar::Bool {
+            return Err(Refusal::IllTyped);
+        }
+        let mut iter = operands.clone();
+        let (Some(left), Some(right)) = (iter.next(), iter.next()) else {
+            return Err(Refusal::IllTyped);
+        };
+        let third = iter.next();
+        let fourth = iter.next();
+        if iter.next().is_some() {
+            return Err(Refusal::IllTyped);
+        }
+        let Some(signed) = self.wide_operand_signed(left)? else {
+            return Err(Refusal::lacks("wide operation on 128-bit integers"));
+        };
+        if signed != field_signed || self.wide_operand_signed(right)? != Some(signed) {
+            return Err(Refusal::IllTyped);
+        }
+        match (op, third, fourth) {
+            (WideOp::OverflowingAdd | WideOp::OverflowingSub, _, None)
+            | (WideOp::OverflowingMul, None, None) => {}
+            _ => return Err(Refusal::lacks("wide operation on 128-bit integers")),
+        }
+        let (al, ah, bl, bh) = (self.tmp_i64, self.tmp(1), self.tmp(2), self.tmp(3));
+        self.load_halves(left, al, ah)?;
+        let (rl, rh, overflow) = (self.extra(23), self.extra(24), self.extra(25));
+        if op == WideOp::OverflowingMul {
+            self.load_halves(right, bl, bh)?;
+            self.emit_wide_mul_128(signed, al, ah, bl, bh, rl, rh, overflow)?;
+        } else {
+            self.load_halves(right, bl, bh)?;
+            let carry = self.extra(26);
+            if let Some(operand) = third {
+                self.emit_operand_scalar(operand)?;
+                self.local_set(carry);
+            } else {
+                self.i64_const(0);
+                self.local_set(carry);
+            }
+            let before = self.extra(27);
+            let low_carry = self.extra(28);
+            let add = op == WideOp::OverflowingAdd;
+            let opcode = if add { 0x7c } else { 0x7d };
+            // Low half with its carry or borrow out in `low_carry`.
+            self.local_get(al);
+            self.local_get(bl);
+            self.op(opcode);
+            self.local_set(rl);
+            if add {
+                self.local_get(rl);
+                self.local_get(al);
+            } else {
+                self.local_get(al);
+                self.local_get(bl);
+            }
+            self.op(0x54);
+            self.op(0xad);
+            self.local_set(low_carry);
+            self.local_get(rl);
+            self.local_set(before);
+            self.local_get(before);
+            self.local_get(carry);
+            self.op(opcode);
+            self.local_set(rl);
+            if add {
+                self.local_get(rl);
+                self.local_get(before);
+            } else {
+                self.local_get(before);
+                self.local_get(carry);
+            }
+            self.op(0x54);
+            self.op(0xad);
+            self.local_get(low_carry);
+            self.op(0x84);
+            self.local_set(low_carry);
+            // High half with the low half's carry or borrow.
+            self.local_get(ah);
+            self.local_get(bh);
+            self.op(opcode);
+            self.local_set(rh);
+            if add {
+                self.local_get(rh);
+                self.local_get(ah);
+            } else {
+                self.local_get(ah);
+                self.local_get(bh);
+            }
+            self.op(0x54);
+            self.op(0xad);
+            self.local_set(overflow);
+            self.local_get(rh);
+            self.local_set(before);
+            self.local_get(before);
+            self.local_get(low_carry);
+            self.op(opcode);
+            self.local_set(rh);
+            if add {
+                self.local_get(rh);
+                self.local_get(before);
+            } else {
+                self.local_get(before);
+                self.local_get(low_carry);
+            }
+            self.op(0x54);
+            self.op(0xad);
+            self.local_get(overflow);
+            self.op(0x84);
+            if signed {
+                if add {
+                    self.local_get(ah);
+                    self.local_get(rh);
+                    self.op(0x85);
+                    self.local_get(bh);
+                    self.local_get(rh);
+                    self.op(0x85);
+                } else {
+                    self.local_get(ah);
+                    self.local_get(bh);
+                    self.op(0x85);
+                    self.local_get(ah);
+                    self.local_get(rh);
+                    self.op(0x85);
+                }
+                self.op(0x83);
+                self.i64_const(63);
+                self.op(0x87);
+                self.i64_const(1);
+                self.op(0x83);
+            }
+            self.local_set(overflow);
+        }
+        self.store_halves_field(local, first_offset, rl, rh);
+        self.store_field(local, second_offset, second, overflow);
+        Ok(())
+    }
+
+    /// Integer arithmetic with two results, which go to the struct `local`: the wrapped value and
+    /// whether it overflowed, or the low half and the high half of a product.
+    pub(super) fn assign_wide(
+        &mut self,
+        local: Local,
+        dst_info: LocalInfo,
+        op: WideOp,
+        operands: mir::List<'_, Operand>,
+    ) -> Result<(), Refusal> {
+        let Some(shape) = dst_info.shape else {
+            return Err(Refusal::IllTyped);
+        };
+        let first_is_wide = match self.shape_field(shape, 0, 0) {
+            Some(field) => self.shape_wide_signed(field).is_some(),
+            None => false,
+        };
+        if first_is_wide {
+            return self.assign_wide_128(local, dst_info, shape, op, operands);
+        }
+        let (first_offset, first) = self.scalar_field(shape, 0)?;
+        let (second_offset, second) = self.scalar_field(shape, 1)?;
+        let mut iter = operands.clone();
+        let (Some(left), Some(right)) = (iter.next(), iter.next()) else {
+            return Err(Refusal::IllTyped);
+        };
+        let third = iter.next();
+        let fourth = iter.next();
+        if iter.next().is_some() {
+            return Err(Refusal::IllTyped);
+        }
+        let scalar = self.operand_scalar_kind(left)?;
+        if scalar.is_float() || scalar == Scalar::Bool {
+            return Err(Refusal::IllTyped);
+        }
+        match (op, third, fourth) {
+            (WideOp::OverflowingAdd | WideOp::OverflowingSub, _, None)
+            | (WideOp::OverflowingMul, None, None)
+            | (WideOp::WideningMul, None, None)
+            | (WideOp::WideningMul, Some(_), Some(_)) => {}
+            (WideOp::WideningCarrylessMul, None, None) => {
+                return Err(Refusal::lacks("widening carryless multiplication"));
+            }
+            _ => return Err(Refusal::IllTyped),
+        }
+        let a = self.tmp_i64;
+        let b = self.tmp(1);
+        let low = self.tmp(2);
+        let high = self.tmp(3);
+        self.emit_operand_scalar(left)?;
+        self.local_set(a);
+        self.emit_operand_scalar(right)?;
+        self.local_set(b);
+        let width = scalar.bits();
+        let signed = scalar.is_signed();
+        if width < 64 {
+            // Operands of at most 32 bits make the `i64` result exact.
+            self.local_get(a);
+            self.local_get(b);
+            self.op(match op {
+                WideOp::OverflowingAdd => 0x7c,
+                WideOp::OverflowingSub => 0x7d,
+                _ => 0x7e,
+            });
+            if let Some(extra) = third {
+                self.emit_operand_scalar(extra)?;
+                self.op(if op == WideOp::OverflowingSub { 0x7d } else { 0x7c });
+            }
+            if let Some(extra) = fourth {
+                self.emit_operand_scalar(extra)?;
+                self.op(0x7c);
+            }
+            self.local_tee(low);
+            if op == WideOp::WideningMul {
+                self.i64_const(width as u64);
+                self.op(if signed { 0x87 } else { 0x88 });
+            } else {
+                self.op(0x1a);
+                self.push_out_of_range(scalar, low);
+                self.op(0xad);
+            }
+            self.local_set(high);
+        } else {
+            match op {
+                WideOp::OverflowingAdd | WideOp::OverflowingSub => {
+                    self.emit_wide_add_sub(op, signed, third, a, b, low, high)?
+                }
+                WideOp::OverflowingMul => {
+                    self.local_get(a);
+                    self.local_get(b);
+                    self.op(0x7e);
+                    self.local_set(low);
+                    self.push_mul_overflows(signed, a, b, low);
+                    self.op(0xad);
+                    self.local_set(high);
+                }
+                _ => self.emit_widening_mul(signed, third, fourth, a, b, low, high)?,
+            }
+        }
+        self.store_field(local, first_offset, first, low);
+        self.store_field(local, second_offset, second, high);
+        Ok(())
+    }
+
+    /// A 64-bit sum or difference with an optional carry or borrow `c`. `high` gets whether it
+    /// overflowed.
+    pub(super) fn emit_wide_add_sub(
+        &mut self,
+        op: WideOp,
+        signed: bool,
+        carry: Option<Operand>,
+        a: I64Local,
+        b: I64Local,
+        low: I64Local,
+        high: I64Local,
+    ) -> Result<(), Refusal> {
+        let (opcode, first_overflows) = if op == WideOp::OverflowingAdd {
+            (0x7c, (low, a))
+        } else {
+            (0x7d, (a, b))
+        };
+        self.local_get(a);
+        self.local_get(b);
+        self.op(opcode);
+        self.local_set(low);
+        // Unsigned: the first step overflows as `low <u a` or `a <u b`, the step with the carry
+        // as `low <u carry` or `before <u carry`.
+        self.local_get(first_overflows.0);
+        self.local_get(first_overflows.1);
+        self.op(0x54);
+        self.op(0xad);
+        self.local_set(high);
+        if let Some(carry) = carry {
+            let c = self.extra(0);
+            let before = self.extra(1);
+            self.emit_operand_scalar(carry)?;
+            self.local_set(c);
+            self.local_get(low);
+            self.local_tee(before);
+            self.local_get(c);
+            self.op(opcode);
+            self.local_set(low);
+            self.local_get(high);
+            if op == WideOp::OverflowingAdd {
+                self.local_get(low);
+                self.local_get(before);
+            } else {
+                self.local_get(before);
+                self.local_get(c);
+            }
+            self.op(0x54);
+            self.op(0xad);
+            self.op(0x84);
+            self.local_set(high);
+        }
+        if signed {
+            // The sum overflows when `a` and `b` share a sign that the result lacks; the
+            // difference when they differ and the result's sign is not `a`'s. A carry of one
+            // cannot change either.
+            self.local_get(a);
+            if op == WideOp::OverflowingAdd {
+                self.local_get(low);
+            } else {
+                self.local_get(b);
+            }
+            self.op(0x85);
+            if op == WideOp::OverflowingAdd {
+                self.local_get(b);
+            } else {
+                self.local_get(a);
+            }
+            self.local_get(low);
+            self.op(0x85);
+            self.op(0x83);
+            self.i64_const(63);
+            self.op(0x88);
+            self.local_set(high);
+        }
+        Ok(())
+    }
+
+    /// Pushes whether the 64-bit product `r` of `a` and `b` overflowed, as an `i32`.
+    pub(super) fn push_mul_overflows(&mut self, signed: bool, a: I64Local, b: I64Local, r: I64Local) {
+        if signed {
+            let min = Self::min_bits(Scalar::Signed(IntTy::I64), 64);
+            // `MIN * -1` overflows, and would also trap the division below.
+            self.local_get(a);
+            self.i64_const(min);
+            self.op(0x51);
+            self.local_get(b);
+            self.i64_const(0xffff_ffff_ffff_ffff);
+            self.op(0x51);
+            self.op(0x71);
+            self.local_get(b);
+            self.i64_const(min);
+            self.op(0x51);
+            self.local_get(a);
+            self.i64_const(0xffff_ffff_ffff_ffff);
+            self.op(0x51);
+            self.op(0x71);
+            self.op(0x72);
+            self.op(0x04);
+            self.op(0x7f);
+            self.i32_const(1);
+            self.op(0x05);
+        }
+        self.local_get(b);
+        self.op(0x50);
+        self.op(0x04);
+        self.op(0x7f);
+        self.i32_const(0);
+        self.op(0x05);
+        self.local_get(r);
+        self.local_get(b);
+        self.op(if signed { 0x7f } else { 0x80 });
+        self.local_get(a);
+        self.op(0x52);
+        self.op(0x0b);
+        if signed {
+            self.op(0x0b);
+        }
+    }
+
+    /// The 128-bit `a * b + c + d` of 64-bit integers, from four 32-bit products.
+    pub(super) fn emit_widening_mul(
+        &mut self,
+        signed: bool,
+        third: Option<Operand>,
+        fourth: Option<Operand>,
+        a: I64Local,
+        b: I64Local,
+        low: I64Local,
+        high: I64Local,
+    ) -> Result<(), Refusal> {
+        let ll = self.extra(0);
+        let lh = self.extra(1);
+        let hl = self.extra(2);
+        let mid = self.extra(3);
+        let mask = 0xffff_ffffu64;
+        self.half_product(a, false, b, false, ll);
+        self.half_product(a, false, b, true, lh);
+        self.half_product(a, true, b, false, hl);
+        self.half_product(a, true, b, true, high);
+        // mid = (ll >> 32) + (lh & M) + (hl & M), at most three times M.
+        self.local_get(ll);
+        self.i64_const(32);
+        self.op(0x88);
+        self.local_get(lh);
+        self.i64_const(mask);
+        self.op(0x83);
+        self.op(0x7c);
+        self.local_get(hl);
+        self.i64_const(mask);
+        self.op(0x83);
+        self.op(0x7c);
+        self.local_set(mid);
+        self.local_get(ll);
+        self.i64_const(mask);
+        self.op(0x83);
+        self.local_get(mid);
+        self.i64_const(32);
+        self.op(0x86);
+        self.op(0x84);
+        self.local_set(low);
+        self.local_get(high);
+        for part in [lh, hl, mid] {
+            self.local_get(part);
+            self.i64_const(32);
+            self.op(0x88);
+            self.op(0x7c);
+        }
+        if signed {
+            // The unsigned product of the two's complement bits is `b << 64` too large when `a`
+            // is negative, and `a << 64` when `b` is.
+            for (sign, other) in [(a, b), (b, a)] {
+                self.local_get(sign);
+                self.i64_const(63);
+                self.op(0x87);
+                self.local_get(other);
+                self.op(0x83);
+                self.op(0x7d);
+            }
+        }
+        self.local_set(high);
+        for addend in [third, fourth] {
+            let Some(addend) = addend else {
+                continue;
+            };
+            let c = ll;
+            self.emit_operand_scalar(addend)?;
+            self.local_set(c);
+            self.local_get(low);
+            self.local_get(c);
+            self.op(0x7c);
+            self.local_tee(mid);
+            self.local_get(low);
+            self.op(0x54);
+            self.op(0xad);
+            self.local_get(high);
+            self.op(0x7c);
+            if signed {
+                self.local_get(c);
+                self.i64_const(63);
+                self.op(0x87);
+                self.op(0x7c);
+            }
+            self.local_set(high);
+            self.local_get(mid);
+            self.local_set(low);
+        }
+        Ok(())
+    }
+
+    /// `into = half(a) * half(b)`, where a half is the high 32 bits if `upper`, else the low 32.
+    pub(super) fn half_product(&mut self, a: I64Local, a_upper: bool, b: I64Local, b_upper: bool, into: I64Local) {
+        for (value, upper) in [(a, a_upper), (b, b_upper)] {
+            self.local_get(value);
+            if upper {
+                self.i64_const(32);
+                self.op(0x88);
+            } else {
+                self.i64_const(0xffff_ffff);
+                self.op(0x83);
+            }
+        }
+        self.op(0x7e);
+        self.local_set(into);
+    }
+}

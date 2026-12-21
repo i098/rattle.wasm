@@ -1,0 +1,77 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Wasm locals by their value type. A local's index comes with its type, so code that wants an
+//! `i64` local cannot be given an `f32` or `f64` one, and no code makes an index by adding to
+//! another local's.
+
+use crate::abi::ValType;
+
+/// The locals that every function declares after its parameters, in order: the frame pointer,
+/// four `i64` temporaries, the stack pointer at entry, an `f32` and an `f64` temporary. The
+/// extra `i64` temporaries follow them.
+pub(super) const FIXED_LOCALS: [ValType; 8] = [
+    ValType::I64,
+    ValType::I64,
+    ValType::I64,
+    ValType::I64,
+    ValType::I64,
+    ValType::I64,
+    ValType::F32,
+    ValType::F64,
+];
+pub(super) const FRAME: u32 = 0;
+pub(super) const TMP_I64: u32 = 1;
+pub(super) const TMP_I64_COUNT: u32 = 4;
+pub(super) const SP: u32 = 5;
+pub(super) const TMP_F32: u32 = 6;
+pub(super) const TMP_F64: u32 = 7;
+
+pub(super) trait WasmLocal {
+    fn index(&self) -> u32;
+}
+
+macro_rules! typed_local {
+    ($($name:ident),*) => {$(
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) struct $name(pub(super) u32);
+
+        impl WasmLocal for $name {
+            fn index(&self) -> u32 {
+                self.0
+            }
+        }
+    )*};
+}
+
+typed_local!(I64Local, F32Local, F64Local);
+
+/// A local whose type is known only when the code runs, from a scalar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AnyLocal {
+    I64(I64Local),
+    F32(F32Local),
+    F64(F64Local),
+}
+
+impl AnyLocal {
+    /// The local at `index`, of type `ty`. A function has no `i32` locals, as narrow integers
+    /// are kept extended in `i64`.
+    pub(super) fn of(ty: ValType, index: u32) -> AnyLocal {
+        match ty {
+            ValType::F32 => AnyLocal::F32(F32Local(index)),
+            ValType::F64 => AnyLocal::F64(F64Local(index)),
+            _ => AnyLocal::I64(I64Local(index)),
+        }
+    }
+}
+
+impl WasmLocal for AnyLocal {
+    fn index(&self) -> u32 {
+        match self {
+            AnyLocal::I64(local) => local.0,
+            AnyLocal::F32(local) => local.0,
+            AnyLocal::F64(local) => local.0,
+        }
+    }
+}
