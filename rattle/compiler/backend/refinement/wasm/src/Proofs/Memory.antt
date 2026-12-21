@@ -1,0 +1,82 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Properties of the linear memory: writes read back, and a store changes only its own byte.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleWasm.Memory use
+    Memory, bytes_in, grow, load_byte, load_le, store_byte, store_le
+from native.Bool use eqb
+from native.Nat use pow-add
+from std.Bool use false
+from std.Path use refl, ◌≡◌
+
+pub byte_at : (mem : Memory) (address value : ℕ) → (store_byte mem address value).read address ≡ value % 256
+byte_at mem address value = grind_qf
+
+pub byte_elsewhere :
+    (mem : Memory) (address other value : ℕ)
+    → eqb other address ≡ false
+    → (store_byte mem address value).read other ≡ mem.read other
+byte_elsewhere mem address other value different = grind_qf
+
+pub pages_unchanged : (mem : Memory) (address value : ℕ) → (store_byte mem address value).pages ≡ mem.pages
+pages_unchanged mem address value = refl
+
+pub store_byte_load_byte :
+    (mem : Memory) (address value : ℕ)
+    → load_byte (store_byte mem address value) address ≡ value % 256
+store_byte_load_byte mem address value =
+    let small : value % 256 % 256 ≡ value % 256 = grind_qf in
+    grind_qf
+
+-- A store of `size` bytes at `start` leaves bytes below `start` alone.
+pub store_le_keeps_below :
+    (size value : ℕ) (mem : Memory) (start : ℕ) (i : ℕ)
+    → i < start
+    → (store_le size value mem start).read i ≡ mem.read i
+store_le_keeps_below zero value mem start i below = refl
+store_le_keeps_below (suc size) value mem start i below =
+    let apart : eqb i start ≡ false = grind_qf in
+    let inner : (store_byte mem start (value % 256)).read i ≡ mem.read i =
+      byte_elsewhere mem start i (value % 256) apart in
+    let rest =
+      store_le_keeps_below size (value / 256) (store_byte mem start (value % 256))
+        (start + 1) i (grind_qf) in
+    let combined :
+        (store_le size (value / 256) (store_byte mem start (value % 256)) (start + 1)).read i
+        ≡ (store_byte mem start (value % 256)).read i = rest in
+    grind_qf
+
+-- Splitting a number at `m`: quotient and remainder.
+pub mod_mul_split : (n m k : ℕ) → zero < m → n % (m * k) ≡ n % m + m * (n / m % k)
+mod_mul_split n m k positive = grind
+
+pub store_le_read_back :
+    (size value : ℕ) (mem : Memory) (address : ℕ)
+    → load_le size (store_le size value mem address) address ≡ value % 2 ^ (8 * size)
+store_le_read_back zero value mem address = grind_qf
+store_le_read_back (suc size) value mem address =
+    let mem' = store_le size (value / 256) (store_byte mem address (value % 256)) (address + 1) in
+    let inner = store_le_read_back size (value / 256) (store_byte mem address (value % 256))
+        (address + 1) in
+    let kept = store_le_keeps_below size (value / 256)
+        (store_byte mem address (value % 256)) (address + 1) address (grind_qf) in
+    let written = byte_at mem address (value % 256) in
+    let first : load_byte mem' address ≡ value % 256 = grind_qf in
+    let split = mod_mul_split value 256 (2 ^ (8 * size)) (grind_qf) in
+    let power = pow-add 2 (8 * size) 8 in
+    grind only (first, inner, split, power)
+
+-- A grow keeps bytes inside the old pages and zero-fills the new pages.
+pub grow_keeps_bytes :
+    (mem : Memory) (delta address : ℕ)
+    → address < bytes_in mem
+    → (grow mem delta).read address ≡ mem.read address
+grow_keeps_bytes mem delta address below = grind_qf
+
+pub grow_reads_zero :
+    (mem : Memory) (delta address : ℕ)
+    → bytes_in mem ≤ address
+    → (grow mem delta).read address ≡ 0
+grow_reads_zero mem delta address beyond = grind_qf

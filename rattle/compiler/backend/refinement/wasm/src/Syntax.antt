@@ -1,0 +1,97 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The WebAssembly syntax that the wasm64-wasi backend emits: instructions, function and module
+-- shapes, WASI host calls, traps, outcomes and external events.
+
+from Prim.Native.Nat use ℕ
+from RattleWasm.Memory use Memory
+from RattleWasm.Values use Val, ValType
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+
+-- Binary integer operations, shared by i32 and i64 instructions.
+pub data BinOp : Type 0 where
+  b_add b_sub b_mul b_div_u b_rem_u b_and b_or b_xor b_shl b_shr_u b_eq b_ne b_lt_u b_le_u b_gt_u b_ge_u : BinOp
+
+pub data HostCall : Type 0 where
+  proc_exit args_sizes_get args_get environ_sizes_get environ_get fd_write clock_time_get random_get poll_oneoff thread_spawn : HostCall
+
+mutual
+  pub data Instr : Type 0 where
+    nop : Instr
+    const : Val → Instr
+    drop : Instr
+    select : Instr
+    local_get : ℕ → Instr
+    local_set : ℕ → Instr
+    local_tee : ℕ → Instr
+    global_get : ℕ → Instr
+    global_set : ℕ → Instr
+    i32_binop : BinOp → Instr
+    i64_binop : BinOp → Instr
+    i32_eqz : Instr
+    i64_eqz : Instr
+    i32_wrap_i64 : Instr
+    i64_extend_i32_u : Instr
+    i64_extend_i32_s : Instr
+    i64_clz : Instr
+    i64_ctz : Instr
+    i64_popcnt : Instr
+    -- The offset is added to the popped address. Width is in bytes.
+    load_i32 : (width : ℕ) → (signed : Bool) → (offset : ℕ) → Instr
+    load_i64 : (width : ℕ) → (signed : Bool) → (offset : ℕ) → Instr
+    store_i32 : (width offset : ℕ) → Instr
+    store_i64 : (width offset : ℕ) → Instr
+    memory_size : Instr
+    memory_grow : Instr
+    memory_fill : Instr
+    memory_copy : Instr
+    host : HostCall → Instr
+    call : ℕ → Instr
+    return : Instr
+    br : ℕ → Instr
+    br_if : ℕ → Instr
+    block : Code → Instr
+    loop : Code → Instr
+    if_else : Code → Code → Instr
+    unreachable : Instr
+
+  pub data Code : Type 0 where
+    cnil : Code
+    ccons : Instr → Code → Code
+
+abbrev pub code_of : List Instr → Code
+code_of [] = cnil
+code_of (first ∷ rest) = ccons first (code_of rest)
+
+pub record Func : Type 0 where
+  pub params : List ValType
+  pub results : List ValType
+  pub locals : List ValType
+  pub body : Code
+
+pub record Module : Type 0 where
+  pub funcs : List Func
+  pub globals : List Val
+  pub memory : Memory
+  pub start : ℕ
+
+pub data Trap : Type 0 where
+  trap_unreachable : Trap
+  trap_div_zero : Trap
+  trap_out_of_bounds : Trap
+  trap_stack_underflow : Trap
+  trap_type : Trap
+  trap_call_stack : Trap
+
+pub data Outcome : Type 0 where
+  returned : Outcome
+  exited : ℕ → Outcome
+  trapped : Trap → Outcome
+
+-- What a running module has shown outside: bytes written to a descriptor, and the exit status
+-- of a host `proc_exit`.
+pub data Event : Type 0 where
+  wrote : (fd : ℕ) → (bytes : List ℕ) → Event
+  proc_exit_event : (code : ℕ) → Event

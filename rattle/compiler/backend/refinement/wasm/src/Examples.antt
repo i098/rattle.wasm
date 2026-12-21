@@ -1,0 +1,683 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Executable tests of the WebAssembly machine model: concrete modules step to their expected
+-- outcomes and visible events.
+
+from RattleWasm.Machine use run_for, starting, trace_of
+from RattleWasm.Memory use Memory, empty, write_bytes, zeroed
+from RattleWasm.Syntax use
+    Module, args_sizes_get, b_add, b_div_u, b_sub, block, br, br_if, call, clock_time_get, code_of,
+    const, drop, exited, fd_write, host, i32_binop, i32_wrap_i64, i64_binop, if_else, load_i32,
+    load_i64, local_get, local_set, local_tee, loop, memory_copy, memory_fill, proc_exit,
+    proc_exit_event, returned, store_i64, thread_spawn, trapped,
+    trap_div_zero, trap_out_of_bounds, trap_stack_underflow, trap_type, wrote
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleWasm.Values use t_i32, t_i64, vi32, vi64
+from std.Bool use false, true
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- ## Arithmetic: 40 + 2, return it as the exit status
+
+abbrev pub arithmetic_module : Module
+arithmetic_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi64 40),
+        const (vi64 2),
+        i64_binop b_add,
+        i32_wrap_i64,
+        host proc_exit,
+      ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub arithmetic_runs :
+    (run_for 5 arithmetic_module (starting arithmetic_module)).outcome ≡ some (exited 42)
+arithmetic_runs = refl
+
+pub arithmetic_trace :
+    trace_of (run_for 5 arithmetic_module (starting arithmetic_module)) ≡ [ proc_exit_event 42 ]
+arithmetic_trace = refl
+
+-- ## Division by zero traps
+
+abbrev pub division_module : Module
+division_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi64 5),
+        const (vi64 0),
+        i64_binop b_div_u,
+      ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub division_traps :
+    (run_for 3 division_module (starting division_module)).outcome
+      ≡ some (trapped trap_div_zero)
+division_traps = refl
+
+-- ## Memory: store and load two bytes
+
+abbrev pub memory_module : Module
+memory_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi64 16),
+        const (vi64 4660),
+        store_i64 2 0,
+        const (vi64 16),
+        load_i64 2 false 0,
+        i32_wrap_i64,
+        host proc_exit,
+      ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub memory_loads_back :
+    (run_for 7 memory_module (starting memory_module)).outcome ≡ some (exited 4660)
+memory_loads_back = refl
+
+-- ## A block with a branch out of it
+
+abbrev pub block_module : Module
+block_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [ t_i64 ];
+      body = code_of [
+        const (vi64 7),
+        local_set 0,
+        block (code_of [ br 0 ]),
+        local_get 0,
+        i32_wrap_i64,
+        host proc_exit,
+      ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub block_branches :
+    (run_for 7 block_module (starting block_module)).outcome ≡ some (exited 7)
+block_branches = refl
+
+-- ## A call with an argument and a result
+
+abbrev pub call_module : Module
+call_module = record {
+  funcs = [
+    record {
+      params = [ t_i64 ];
+      results = [ t_i64 ];
+      locals = [];
+      body = code_of [
+        local_get 0,
+        const (vi64 1),
+        i64_binop b_add,
+      ];
+    },
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi64 41),
+        call 0,
+        i32_wrap_i64,
+        host proc_exit,
+      ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 1;
+}
+
+pub call_returns :
+    (run_for 8 call_module (starting call_module)).outcome ≡ some (exited 42)
+call_returns = refl
+
+-- ## WASI fd_write follows the preview 1 ABI: fd, iovs, iovs_len, nwritten
+
+abbrev pub print_module : Module
+print_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi32 1),
+        const (vi32 0),
+        const (vi32 1),
+        const (vi32 8),
+        host fd_write,
+        const (vi32 0),
+        host proc_exit,
+      ];
+    },
+  ];
+  globals = [];
+  memory = write_bytes (write_bytes empty 0 [ 16, 0, 0, 0, 3, 0, 0, 0 ]) 16 [ 104, 105, 33 ];
+  start = 0;
+}
+
+pub print_shows_bytes :
+    trace_of (run_for 7 print_module (starting print_module))
+      ≡ [ wrote 1 [ 104, 105, 33 ], proc_exit_event 0 ]
+print_shows_bytes = refl
+
+pub print_exits_zero :
+    (run_for 7 print_module (starting print_module)).outcome ≡ some (exited 0)
+print_exits_zero = refl
+
+-- fd_write leaves only the errno on the stack and writes the byte count to nwritten.
+abbrev pub print_count_module : Module
+print_count_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [ t_i32 ];
+      body = code_of [
+        const (vi32 1),
+        const (vi32 0),
+        const (vi32 1),
+        const (vi32 8),
+        host fd_write,
+        local_set 0,
+        const (vi64 8),
+        load_i32 4 false 0,
+        local_get 0,
+        i32_binop b_add,
+        host proc_exit,
+      ];
+    },
+  ];
+  globals = [];
+  memory = write_bytes (write_bytes empty 0 [ 16, 0, 0, 0, 3, 0, 0, 0 ]) 16 [ 104, 105, 33 ];
+  start = 0;
+}
+
+pub print_stack_effect :
+    (run_for 5 print_count_module (starting print_count_module)).stack ≡ [ vi32 0 ]
+print_stack_effect = refl
+
+pub print_writes_count_and_returns_errno :
+    (run_for 11 print_count_module (starting print_count_module)).outcome ≡ some (exited 3)
+print_writes_count_and_returns_errno = refl
+
+-- fd_write concatenates bytes across all iovecs in the array.
+abbrev pub two_iovec_module : Module
+two_iovec_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [ t_i32 ];
+      body = code_of [
+        const (vi32 2),
+        const (vi32 0),
+        const (vi32 2),
+        const (vi32 16),
+        host fd_write,
+        local_set 0,
+        const (vi64 16),
+        load_i32 4 false 0,
+        local_get 0,
+        i32_binop b_add,
+        host proc_exit,
+      ];
+    },
+  ];
+  globals = [];
+  memory =
+      write_bytes
+        (write_bytes
+          (write_bytes empty 0 [ 32, 0, 0, 0, 2, 0, 0, 0, 34, 0, 0, 0, 2, 0, 0, 0 ])
+          32 [ 65, 66 ])
+        34 [ 67, 68 ];
+  start = 0;
+}
+
+pub two_iovec_events :
+    trace_of (run_for 11 two_iovec_module (starting two_iovec_module))
+      ≡ [ wrote 2 [ 65, 66, 67, 68 ], proc_exit_event 4 ]
+two_iovec_events = refl
+
+pub two_iovec_writes_count_and_returns_errno :
+    (run_for 11 two_iovec_module (starting two_iovec_module)).outcome ≡ some (exited 4)
+two_iovec_writes_count_and_returns_errno = refl
+
+-- Placeholder WASI calls pop their declared parameters before pushing errno.
+abbrev pub args_sizes_module : Module
+args_sizes_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi32 4),
+        const (vi32 8),
+        host args_sizes_get,
+      ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub args_sizes_pops_arguments :
+    (run_for 3 args_sizes_module (starting args_sizes_module)).stack ≡ [ vi32 52 ]
+args_sizes_pops_arguments = refl
+
+abbrev pub clock_time_module : Module
+clock_time_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi32 0),
+        const (vi64 1),
+        const (vi32 8),
+        host clock_time_get,
+      ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub clock_time_pops_typed_arguments :
+    (run_for 4 clock_time_module (starting clock_time_module)).stack ≡ [ vi32 52 ]
+clock_time_pops_typed_arguments = refl
+
+abbrev pub thread_spawn_module : Module
+thread_spawn_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi32 1),
+        host thread_spawn,
+      ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub thread_spawn_pops_argument_and_returns_negative_errno :
+    (run_for 2 thread_spawn_module (starting thread_spawn_module)).stack
+      ≡ [ vi32 4294967244 ]
+thread_spawn_pops_argument_and_returns_negative_errno = refl
+
+abbrev pub args_wrong_type_module : Module
+args_wrong_type_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi32 4),
+        const (vi64 8),
+        host args_sizes_get,
+      ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub args_sizes_rejects_wrong_type :
+    (run_for 3 args_wrong_type_module (starting args_wrong_type_module)).outcome
+      ≡ some (trapped trap_type)
+args_sizes_rejects_wrong_type = refl
+
+abbrev pub args_underflow_module : Module
+args_underflow_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi32 4),
+        host args_sizes_get,
+      ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub args_sizes_traps_on_underflow :
+    (run_for 2 args_underflow_module (starting args_underflow_module)).outcome
+      ≡ some (trapped trap_stack_underflow)
+args_sizes_traps_on_underflow = refl
+
+abbrev pub fd_write_oob_module : Module
+fd_write_oob_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi32 1),
+        const (vi32 65536),
+        const (vi32 1),
+        const (vi32 16),
+        host fd_write,
+      ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub fd_write_traps_on_oob_iovecs :
+    (run_for 5 fd_write_oob_module (starting fd_write_oob_module)).outcome
+      ≡ some (trapped trap_out_of_bounds)
+fd_write_traps_on_oob_iovecs = refl
+
+-- ## Memory64 addresses are i64 even for i32 loads
+
+abbrev pub i32_load_module : Module
+i32_load_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi64 0),
+        load_i32 1 false 0,
+        host proc_exit,
+      ];
+    },
+  ];
+  globals = [];
+  memory = write_bytes empty 0 [ 7 ];
+  start = 0;
+}
+
+pub i32_load_reads_bytes :
+    (run_for 3 i32_load_module (starting i32_load_module)).outcome ≡ some (exited 7)
+i32_load_reads_bytes = refl
+
+-- ## A signed narrow load sign-extends its top bit
+
+abbrev pub signed_load_module : Module
+signed_load_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi64 0),
+        load_i32 1 true 0,
+        host proc_exit,
+      ];
+    },
+  ];
+  globals = [];
+  memory = write_bytes empty 0 [ 128 ];
+  start = 0;
+}
+
+pub signed_load_sign_extends :
+    (run_for 3 signed_load_module (starting signed_load_module)).outcome
+      ≡ some (exited 4294967168)
+signed_load_sign_extends = refl
+
+-- ## memory.fill and memory.copy take i64 addresses above 4 GiB
+
+abbrev pub high_address : ℕ
+high_address = 8589934592
+
+abbrev pub high_memory : Memory
+high_memory = zeroed 131073
+
+abbrev pub fill_module : Module
+fill_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi64 high_address),
+        const (vi32 65),
+        const (vi64 2),
+        memory_fill,
+        const (vi64 high_address),
+        load_i32 2 false 0,
+        host proc_exit,
+      ];
+    },
+  ];
+  globals = [];
+  memory = high_memory;
+  start = 0;
+}
+
+pub fill_writes_high_bytes :
+    (run_for 7 fill_module (starting fill_module)).outcome ≡ some (exited 16705)
+fill_writes_high_bytes = refl
+
+abbrev pub copy_module : Module
+copy_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi64 (high_address + 8)),
+        const (vi64 high_address),
+        const (vi64 2),
+        memory_copy,
+        const (vi64 (high_address + 8)),
+        load_i32 2 false 0,
+        host proc_exit,
+      ];
+    },
+  ];
+  globals = [];
+  memory = write_bytes high_memory high_address [ 7, 9 ];
+  start = 0;
+}
+
+pub copy_moves_high_bytes :
+    (run_for 7 copy_module (starting copy_module)).outcome ≡ some (exited 2311)
+copy_moves_high_bytes = refl
+
+-- ## A call result goes on top of the caller's stack
+
+abbrev pub call_order_module : Module
+call_order_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [ t_i64 ];
+      locals = [];
+      body = code_of [ const (vi64 42) ];
+    },
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi64 99),
+        call 0,
+        i64_binop b_sub,
+        i32_wrap_i64,
+        host proc_exit,
+      ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 1;
+}
+
+pub call_keeps_result_on_top :
+    (run_for 7 call_order_module (starting call_order_module)).outcome ≡ some (exited 57)
+call_keeps_result_on_top = refl
+
+-- ## A block leaves the stack as it found it
+
+abbrev pub leak_module : Module
+leak_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        block (code_of [ const (vi32 5) ]),
+        host proc_exit,
+      ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub block_discards_its_stack :
+    (run_for 4 leak_module (starting leak_module)).outcome
+      ≡ some (trapped trap_stack_underflow)
+block_discards_its_stack = refl
+
+-- ## if/else chooses the then branch when the condition is non-zero
+
+abbrev pub if_module : Module
+if_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [ t_i32 ];
+      body = code_of [
+        const (vi32 1),
+        if_else
+          (code_of [ const (vi32 7), local_set 0 ])
+          (code_of [ const (vi32 9), local_set 0 ]),
+        local_get 0,
+        host proc_exit,
+      ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub if_takes_then :
+    (run_for 7 if_module (starting if_module)).outcome ≡ some (exited 7)
+if_takes_then = refl
+
+-- ## A loop repeats through br_if until its counter reaches zero
+
+abbrev pub loop_module : Module
+loop_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [ t_i32 ];
+      body = code_of [
+        const (vi32 3),
+        local_set 0,
+        loop (code_of [
+          local_get 0,
+          const (vi32 1),
+          i32_binop b_sub,
+          local_tee 0,
+          br_if 0,
+        ]),
+        local_get 0,
+        host proc_exit,
+      ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub loop_counts_down :
+    (run_for 21 loop_module (starting loop_module)).outcome ≡ some (exited 0)
+loop_counts_down = refl
+
+-- ## A normal return leaves no synthetic proc_exit event
+
+abbrev pub fallthrough_module : Module
+fallthrough_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [ const (vi32 1), drop ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub fallthrough_returns :
+    (run_for 3 fallthrough_module (starting fallthrough_module)).outcome ≡ some returned
+fallthrough_returns = refl
+
+pub fallthrough_trace :
+    trace_of (run_for 3 fallthrough_module (starting fallthrough_module)) ≡ []
+fallthrough_trace = refl

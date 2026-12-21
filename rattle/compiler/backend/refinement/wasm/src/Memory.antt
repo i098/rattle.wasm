@@ -1,0 +1,86 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- WebAssembly linear memory for wasm64 (memory64): a byte at each 64-bit address, in pages of
+-- 64 KiB, read and written little-endian.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌
+
+abbrev pub page_bytes : ℕ
+page_bytes = 65536
+
+-- The wasm64 limit: 2^48 pages of 64 KiB, which is 2^64 bytes.
+abbrev pub max_pages : ℕ
+max_pages = 2 ^ 48
+
+pub record Memory : Type 0 where
+  pub pages : ℕ
+  pub read : ℕ → ℕ
+
+-- A fresh linear memory with the given number of zeroed pages.
+abbrev pub zeroed : (pages : ℕ) → Memory
+zeroed pages = record { pages = pages; read = λ _. 0 }
+
+abbrev pub empty : Memory
+empty = zeroed 1
+
+abbrev pub bytes_in : Memory → ℕ
+bytes_in mem = mem.pages * page_bytes
+
+abbrev pub in_bounds : (mem : Memory) (address size : ℕ) → Bool
+in_bounds mem address size = leb (address + size) (bytes_in mem)
+
+abbrev pub load_byte : Memory → ℕ → ℕ
+load_byte mem address = mem.read address % 256
+
+abbrev pub store_byte : Memory → (address value : ℕ) → Memory
+store_byte mem address value = record mem {
+  read = λ i. cond (eqb i address) (value % 256) (mem.read i);
+}
+
+-- Reads `size` bytes little-endian from `address`.
+abbrev pub load_le : (size : ℕ) → Memory → ℕ → ℕ
+load_le zero _ _ = 0
+load_le (suc size) mem address =
+    load_byte mem address + 256 * load_le size mem (address + 1)
+
+-- Writes the low `size * 8` bits of `value`, little-endian, to `address`.
+abbrev pub store_le : (size value : ℕ) → Memory → ℕ → Memory
+store_le zero _ mem _ = mem
+store_le (suc size) value mem address =
+    store_le size (value / 256) (store_byte mem address (value % 256)) (address + 1)
+
+-- Fills `length` bytes from `address` with the low byte of `value`.
+abbrev pub fill : Memory → (address value length : ℕ) → Memory
+fill mem _ _ zero = mem
+fill mem address value (suc length) =
+    fill (store_byte mem address value) (address + 1) value length
+
+-- Reads `length` bytes from `address` into a list.
+abbrev pub read_bytes : (length : ℕ) → Memory → ℕ → List ℕ
+read_bytes zero _ _ = []
+read_bytes (suc length) mem address =
+    load_byte mem address ∷ read_bytes length mem (address + 1)
+
+-- Writes a list of low bytes to consecutive addresses.
+abbrev pub write_bytes : Memory → (address : ℕ) → List ℕ → Memory
+write_bytes mem _ [] = mem
+write_bytes mem address (first ∷ rest) =
+    write_bytes (store_byte mem address first) (address + 1) rest
+
+-- Copies through a temporary snapshot, so overlapping ranges behave as the specification says.
+abbrev pub copy : Memory → (dest source length : ℕ) → Memory
+copy mem dest source length =
+    write_bytes mem dest (read_bytes length mem source)
+
+abbrev pub may_grow : Memory → ℕ → Bool
+may_grow mem delta = leb (mem.pages + delta) max_pages
+
+abbrev pub grow : Memory → ℕ → Memory
+grow mem delta = record mem {
+  pages = mem.pages + delta;
+  read = λ i. cond (ltb i (bytes_in mem)) (mem.read i) 0;
+}
