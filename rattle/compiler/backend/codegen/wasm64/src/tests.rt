@@ -4,8 +4,8 @@
 use crate::abi::{self, Passing, Scalar, TyInfo, ValType, ValueKind};
 use crate::codegen::{compile_function, CallSite, CompiledFunction};
 use crate::encode::Emit;
-use crate::link::{link, link_with_host, LinkError};
-use crate::module::{compile_module, Entry, Export, HostImport, Options};
+use crate::link::{self, LinkError};
+use crate::module::{self, Entry, Export, HostImport, Options};
 use crate::object::{
     compile_object, decode_object, encode_object, FunctionObject, Import, Object, ObjectError,
     MAGIC,
@@ -22,6 +22,58 @@ use mir::{
     IntTy, Intrinsic, List, Mode, Operand, Place, Projection, Repr, Rvalue, Statement, SystemCall,
     Term, TermBuf, Ty, TypeDefinition,
 };
+
+/// Keeps a module that a test made in the folder that `$WASM64_MODULES` names, if it is set, so
+/// that `validate_modules.sh` can give each one to a validator. Each test runs in a process of
+/// its own, so the process id and a count name the file.
+#[unconfined]
+fn kept(bytes: Vec<u8>) -> Vec<u8> {
+    let Ok(folder) = std::env::var("WASM64_MODULES") else {
+        return bytes;
+    };
+    let mut index: u32 = 0;
+    loop {
+        let path = format!("{folder}/{}-{index}.wasm", std::process::id());
+        if std::fs::metadata(&path).is_err() {
+            std::fs::write(&path, bytes.as_slice()).unwrap();
+            return bytes;
+        }
+        index += 1;
+    }
+}
+
+#[unconfined]
+fn compile_module(
+    entries: &[Entry<'_>],
+    exports: &[Export<'_>],
+    options: Options,
+) -> Result<Vec<u8>, Refusal> {
+    match module::compile_module(entries, exports, options) {
+        Ok(bytes) => Ok(kept(bytes)),
+        Err(refusal) => Err(refusal),
+    }
+}
+
+#[unconfined]
+fn link(objects: &[Object], exports: &[Export<'_>], options: Options) -> Result<Vec<u8>, LinkError> {
+    match link::link(objects, exports, options) {
+        Ok(bytes) => Ok(kept(bytes)),
+        Err(error) => Err(error),
+    }
+}
+
+#[unconfined]
+fn link_with_host(
+    objects: &[Object],
+    host: &[HostImport<'_>],
+    exports: &[Export<'_>],
+    options: Options,
+) -> Result<Vec<u8>, LinkError> {
+    match link::link_with_host(objects, host, exports, options) {
+        Ok(bytes) => Ok(kept(bytes)),
+        Err(error) => Err(error),
+    }
+}
 
 fn lay_out<'a>(generics: &Generics<'_>, mut items: &'a ItemMap) -> Option<Layouts<'a>> {
     Layouts::new(generics, &mut items).ok()
@@ -1951,4 +2003,33 @@ fn map_pages_calls_the_runtime() {
     assert_eq!(object.imports[0].id, runtime::map_pages_id());
     assert_val_types(object.imports[0].params.as_slice(), &[ValType::I64]);
     assert_val_types(object.imports[0].results.as_slice(), &[ValType::I64]);
+}
+
+/// An array of one repeated float fills each element from the float temporary of its format.
+/// Before 2a320226d the element waited in an `i64` local, which wasmtime refused with "type
+/// mismatch: expected i64, found f64". The bytes look alike either way, so it is
+/// `wasm64_modules_validate`, which compiles this module in wasmtime, that tells them apart.
+#[test]
+fn a_repeated_float_fills_an_array() {
+    let items = ItemMap::new(CompilationConfig::default());
+    for format in [Format::Binary64, Format::Binary32] {
+        let float = Ty::Float(format);
+        let mut terms = TermBuf::new();
+        terms.push(&Term::FixedArray(float, 3));
+        let params = [float];
+        let vars = [Ty::Term(0)];
+        let element = [Operand::Copy(0)];
+        let mut body = BodyBuf::new();
+        body.push(&Statement::Assign(
+            1,
+            Rvalue::Intrinsic(Intrinsic::Repeat(Ty::Term(0)), List::new(&element)),
+        ));
+        body.push(&Statement::Return(Operand::Copy(0)));
+        let function = make_function(&terms, &params, float, &vars, &body);
+        let layouts = lay_out(&function.generics, &items).unwrap();
+        let id = ItemId::root("fill");
+        let entries = [Entry { id, function: &function, layouts: &layouts }];
+        let exports = [Export { name: "fill", id }];
+        assert!(compile_module(&entries, &exports, Options::default()).is_ok());
+    }
 }
