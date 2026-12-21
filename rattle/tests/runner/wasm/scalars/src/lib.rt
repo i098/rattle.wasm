@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A program uses scalar operations that the library and the optimizer make: strict 128-bit
-//! multiplication, 128-bit constants passed to a function, rounding a float to a whole number,
-//! which also chooses a NaN's bits, and saturating casts from floats to integers.
+//! multiplication and division, 128-bit constants passed to a function, rounding a float to a whole
+//! number, which also chooses a NaN's bits, and saturating casts from floats to integers.
 //!
 //! `main` gives the number of the first check that fails, or 42.
 
@@ -118,6 +118,61 @@ fn casts() -> u8 {
     0
 }
 
+fn division() -> u8 {
+    // Without high halves, one 64-bit division does it.
+    if black_box(100u128) / black_box(7u128) != 14 || black_box(100u128) % black_box(7u128) != 2 {
+        return 30;
+    }
+    // (5 * 2^64 + 3) = 7 * 13176245766935394011 + 6.
+    let n = black_box((5u128 << 64) + 3);
+    if n / black_box(7u128) != 13176245766935394011 || n % black_box(7u128) != 6 {
+        return 31;
+    }
+    let n = black_box((1u128 << 127) + (1u128 << 100) + 12345);
+    let d = black_box((1u128 << 64) + 1);
+    if n / d != 0x8000_000f_ffff_ffff || n % d != 0x7fff_fff0_0000_303a {
+        return 32;
+    }
+    // 2^65 - (2^64 + 1) borrows from the high half.
+    if black_box(2u128 << 64) / d != 1 || black_box(2u128 << 64) % d != 0xffff_ffff_ffff_ffff {
+        return 32;
+    }
+    // A divisor with its top bit set.
+    let d = black_box((1u128 << 127) + 5);
+    if black_box(0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffffu128) / d != 1
+        || black_box(0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffffu128) % d
+            != 0x7fff_ffff_ffff_ffff_ffff_ffff_ffff_fffa
+    {
+        return 33;
+    }
+    // A quotient rounds toward zero, and a remainder has the dividend's sign.
+    let (a, b) = (black_box(-100i128), black_box(7i128));
+    if a / b != -14 || a % b != -2 || -a / -b != -14 || -a % -b != 2 {
+        return 34;
+    }
+    if a / -b != 14 || a % -b != -2 {
+        return 34;
+    }
+    let n = black_box(-(5i128 << 64) - 3);
+    if n / black_box(7i128) != -13176245766935394011 || n % black_box(7i128) != -6 {
+        return 35;
+    }
+    // The least i128's magnitude, 2^127, does not fit a positive i128.
+    let least = black_box(-(1i128 << 126) - (1i128 << 126));
+    if least / black_box(3i128) != -56713727820156410577229101238628035242
+        || least % black_box(3i128) != -2
+        || least / black_box(1i128) != least
+    {
+        return 36;
+    }
+    let n = black_box((1i128 << 126) + (1i128 << 100) + 12345);
+    let d = black_box(-(1i128 << 64) - 1);
+    if n / d != -4611686087146864639 || n % d != 13835057986562699322 {
+        return 37;
+    }
+    0
+}
+
 pub fn main() -> u8 {
     let failed = wide();
     if failed != 0 {
@@ -128,6 +183,10 @@ pub fn main() -> u8 {
         return failed;
     }
     let failed = casts();
+    if failed != 0 {
+        return failed;
+    }
+    let failed = division();
     if failed != 0 {
         return failed;
     }
