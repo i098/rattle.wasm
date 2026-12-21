@@ -4,8 +4,8 @@
 //! Whole programs: `main` and every function that it may call, as one WASI command module.
 //!
 //! The memory holds the main thread's stack first, then the data of statics, then the tables that
-//! `TablePointer` points to, then the main thread's thread locals, then the heap that `map_pages`
-//! grows.
+//! `TablePointer` points to and their parts, then the main thread's thread locals, then the heap
+//! that `map_pages` grows.
 
 use crate::abi::Signature;
 use crate::codegen::Places;
@@ -18,6 +18,8 @@ use crate::runtime;
 use crate::tables;
 use crate::wasi;
 use base::ItemId;
+use layout::ItemMap;
+use mir::Function;
 
 /// The main thread's stack, in bytes. It is the default size of a thread's stack on Linux.
 pub const STACK_SIZE: u64 = 8 * 1024 * 1024;
@@ -43,13 +45,15 @@ pub enum ProgramError {
 /// Compiles `entries` and links them with the runtime, as a WASI command whose `_start` calls
 /// `main`. `declarations` are the functions that have no MIR: a call to one of them does not link.
 /// `copies` gives the copy of a generic function at known arguments, by the key that
-/// `pointers::key_of` gives, for the functions that point to one.
+/// `pointers::key_of` gives, for the functions and the tables that point to one. `items` has the
+/// declarations that the tables' terms name.
 pub fn compile_program(
     entries: &[Entry<'_>],
     declarations: &[(ItemId, Signature)],
     data: &[Datum],
     thread_locals: &[Room],
     copies: &[(Vec<u64>, ItemId)],
+    items: &ItemMap,
     main: ItemId,
 ) -> Result<Vec<u8>, ProgramError> {
     // A function that points to a datum that is not placed is refused when it is compiled.
@@ -57,15 +61,35 @@ pub fn compile_program(
     let Some(placed) = data::place(&placeable, STACK_SIZE) else {
         return Err(ProgramError::TooLarge);
     };
-    let (mut keys, mut pointed) = (Vec::new(), Vec::new());
+    let mut functions: Vec<&Function<'_>> = Vec::new();
+    let mut pointed = Vec::new();
     for entry in entries {
-        tables::collect(entry.function, &mut keys);
+        functions.push(entry.function);
         pointers::collect(entry.function, &mut pointed);
     }
-    let slots = pointers::place(pointed, copies);
-    let Some((table_places, tables_end)) = tables::place(keys, placed.end) else {
+    let Some(tables) = tables::complete(&functions, items) else {
         return Err(ProgramError::TooLarge);
     };
+    for table in &tables {
+        for method in &table.methods {
+            if let Some(key) = method {
+                if has_code(key, entries, declarations, copies) && !pointed.contains(key) {
+                    pointed.push(key.clone());
+                }
+            }
+        }
+    }
+    let slots = pointers::place(pointed, copies);
+    let Some(table_places) = tables::place(&tables, placed.end) else {
+        return Err(ProgramError::TooLarge);
+    };
+    let tables_end = table_places.end;
+    // The tables follow the data in the same segment, so that `_start` copies both.
+    let mut bytes = placed.bytes.clone();
+    if !tables.is_empty() {
+        bytes.resize((table_places.start - STACK_SIZE) as usize, 0);
+        bytes.extend_from_slice(&tables::write(&tables, &table_places, &slots.keys));
+    }
     let Some(locals) = place_thread_locals(thread_locals, tables_end) else {
         return Err(ProgramError::TooLarge);
     };
@@ -73,7 +97,7 @@ pub fn compile_program(
     let places = Places {
         statics: &placed.addresses,
         thread_locals: &locals.offsets,
-        tables: &table_places,
+        tables: &table_places.addresses,
         pointers: &slots.keys,
     };
     let program = match object::compile_named(entries, declarations, places) {
@@ -81,12 +105,12 @@ pub fn compile_program(
         Err(refused) => return Err(ProgramError::Refused(refused)),
     };
 
-    let segment = if placed.bytes.is_empty() {
+    let segment = if bytes.is_empty() {
         None
     } else {
         Some(Segment {
             address: STACK_SIZE,
-            bytes: &placed.bytes,
+            bytes: &bytes,
         })
     };
     let objects = [program, runtime::object_with_data(main, segment)];
@@ -110,6 +134,25 @@ pub fn compile_program(
         Ok(module) => Ok(module),
         Err(error) => Err(ProgramError::Link(error)),
     }
+}
+
+/// Whether the function that a method's key names is in the program, so that a slot can hold it.
+/// A method that is generic past its witness's arguments has no copy, so its slot stays 0.
+fn has_code(
+    key: &[u64],
+    entries: &[Entry<'_>],
+    declarations: &[(ItemId, Signature)],
+    copies: &[(Vec<u64>, ItemId)],
+) -> bool {
+    let id = if key[1] == 0 {
+        ItemId::from_bits(key[0])
+    } else {
+        match copies.iter().find(|it| it.0.as_slice() == key) {
+            Some(copy) => copy.1,
+            None => return false,
+        }
+    };
+    entries.iter().any(|it| it.id == id) || declarations.iter().any(|it| it.0 == id)
 }
 
 #[derive(Drop)]

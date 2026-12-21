@@ -70,6 +70,15 @@ pub struct IndirectSite {
     pub results: Vec<ValType>,
 }
 
+/// Where a `call_indirect` finds its slot of the function table.
+#[derive(Clone, Copy)]
+enum Slot {
+    /// A function pointer.
+    Pointer(Operand),
+    /// A witness's method, by its index in the witness's trait.
+    Method(GenericArg, u32),
+}
+
 #[derive(Drop)]
 pub struct CompiledFunction {
     /// The wasm locals this function declares, after its parameters and before its locals vector's
@@ -1658,17 +1667,46 @@ impl<'a> Codegen<'a> {
         Ok(tables::find(self.places.tables, &key))
     }
 
-    /// Whether `table` points to the table of the term at `known`. A term that has no table
-    /// cannot be the one `table` points to, as each table that a program has comes from a
-    /// `TablePointer`.
-    fn emit_is_table(&mut self, known: u32, table: Operand) -> Result<(), Refusal> {
-        let Some(address) = self.table_address(known)? else {
-            self.i64_const(0);
-            return Ok(());
-        };
-        self.emit_operand_scalar(table)?;
-        self.i64_const(address);
-        self.emit_compare(BinaryOp::Eq, Scalar::Unsigned(IntTy::U64))
+    /// Pushes the address of the table that `arg` stands for. A known term that has no table gets
+    /// 0, which no table pointer is, as each table that a program has comes from a `TablePointer`
+    /// or is a part of one.
+    fn emit_table_arg(&mut self, arg: GenericArg) -> Result<(), Refusal> {
+        match arg {
+            GenericArg::Known(index) => {
+                let address = self.table_address(index)?.unwrap_or(0);
+                self.i64_const(address);
+                Ok(())
+            }
+            GenericArg::FromTable(table) => self.emit_operand_scalar(table),
+            GenericArg::TablePart(table, index) => {
+                self.emit_operand_scalar(table)?;
+                self.load_table_word(tables::HEAD_SIZE + 8 * index as u64);
+                Ok(())
+            }
+        }
+    }
+
+    /// Replaces the table address on the stack with its word at `offset`.
+    fn load_table_word(&mut self, offset: u64) {
+        // i64.load, aligned to 8.
+        self.op(0x29);
+        self.out.u32(3);
+        self.out.u64(offset);
+    }
+
+    /// Pushes the slot of a witness's method, which lies below the witness's table.
+    fn emit_method_slot(&mut self, witness: GenericArg, index: u32) -> Result<(), Refusal> {
+        if let GenericArg::Known(term) = witness {
+            if self.table_address(term)?.is_none() {
+                return Err(Refusal::lacks("a method of a known witness that has no table"));
+            }
+        }
+        self.emit_table_arg(witness)?;
+        self.i64_const(8 * (index as u64 + 1));
+        // i64.sub
+        self.op(0x7d);
+        self.load_table_word(0);
+        Ok(())
     }
 
     fn term_at(&self, index: u32) -> Option<Term<'a>> {
@@ -1737,7 +1775,9 @@ impl<'a> Codegen<'a> {
             }
             Rvalue::SizeFrom(arg) => {
                 let GenericArg::Known(index) = arg else {
-                    return Err(Refusal::lacks("size of an unknown generic argument"));
+                    self.emit_table_arg(arg)?;
+                    self.load_table_word(0);
+                    return Ok(());
                 };
                 let (size, _align) = self.ty_size_align(Ty::Term(index))?;
                 self.i64_const(size);
@@ -1745,7 +1785,9 @@ impl<'a> Codegen<'a> {
             }
             Rvalue::AlignFrom(arg) => {
                 let GenericArg::Known(index) = arg else {
-                    return Err(Refusal::lacks("align of an unknown generic argument"));
+                    self.emit_table_arg(arg)?;
+                    self.load_table_word(8);
+                    return Ok(());
                 };
                 let (_size, align) = self.ty_size_align(Ty::Term(index))?;
                 self.i64_const(align);
@@ -1799,26 +1841,21 @@ impl<'a> Codegen<'a> {
                 self.i64_const(slot);
                 Ok(())
             }
-            Rvalue::IsSame(left, right) => {
-                match (left, right) {
-                    (GenericArg::Known(a), GenericArg::Known(b)) => {
-                        let same = a == b || self.term_key(a)? == self.term_key(b)?;
-                        self.i64_const(if same { 1 } else { 0 });
-                        Ok(())
-                    }
-                    (GenericArg::FromTable(a), GenericArg::FromTable(b)) => {
-                        self.emit_operand_scalar(a)?;
-                        self.emit_operand_scalar(b)?;
-                        self.emit_compare(BinaryOp::Eq, Scalar::Unsigned(IntTy::U64))
-                    }
-                    (GenericArg::Known(known), GenericArg::FromTable(table)) => {
-                        self.emit_is_table(known, table)
-                    }
-                    (GenericArg::FromTable(table), GenericArg::Known(known)) => {
-                        self.emit_is_table(known, table)
-                    }
-                    _ => Err(Refusal::lacks("comparison of a table's part")),
+            Rvalue::FunctionPointer(FunctionRef::Method(witness, _, index, more)) => {
+                if more.len() != 0 {
+                    return Err(Refusal::lacks("a pointer to a generic method through a table"));
                 }
+                self.emit_method_slot(witness, index)
+            }
+            Rvalue::IsSame(left, right) => {
+                if let (GenericArg::Known(a), GenericArg::Known(b)) = (left, right) {
+                    let same = a == b || self.term_key(a)? == self.term_key(b)?;
+                    self.i64_const(if same { 1 } else { 0 });
+                    return Ok(());
+                }
+                self.emit_table_arg(left)?;
+                self.emit_table_arg(right)?;
+                self.emit_compare(BinaryOp::Eq, Scalar::Unsigned(IntTy::U64))
             }
             Rvalue::Extract(operand, variant, index) => {
                 let Operand::Copy(src_local) = operand else {
@@ -3777,7 +3814,13 @@ impl<'a> Codegen<'a> {
                 id
             }
             FunctionRef::Indirect(pointer) => {
-                return self.emit_call_indirect(dest, pointer, arguments);
+                return self.emit_call_indirect(dest, Slot::Pointer(pointer), arguments);
+            }
+            FunctionRef::Method(witness, _, index, more) => {
+                if more.len() != 0 {
+                    return Err(Refusal::lacks("a call of a generic method through a table"));
+                }
+                return self.emit_call_indirect(dest, Slot::Method(witness, index), arguments);
             }
             other => return Err(Refusal::lacks_value(&other)),
         };
@@ -3813,14 +3856,14 @@ impl<'a> Codegen<'a> {
         self.store_result(dest, result_passing)
     }
 
-    /// A call through a function pointer, which is a slot of the function table. Its wasm type
-    /// comes from the types of the operands and of `dest`, as a function's own type comes from the
-    /// types of its parameters and result, so the two agree when the MIR types do. If they do not,
-    /// `call_indirect` traps.
+    /// A call through a slot of the function table: a function pointer's, or a method's in a
+    /// witness's table. Its wasm type comes from the types of the operands and of `dest`, as a
+    /// function's own type comes from the types of its parameters and result, so the two agree
+    /// when the MIR types do. If they do not, `call_indirect` traps.
     fn emit_call_indirect(
         &mut self,
         dest: Local,
-        pointer: Operand,
+        slot: Slot,
         arguments: mir::List<'_, Operand>,
     ) -> Result<(), Refusal> {
         let mut params: Vec<ValType> = Vec::new();
@@ -3844,7 +3887,10 @@ impl<'a> Codegen<'a> {
                 }
             }
         }
-        self.emit_operand_scalar(pointer)?;
+        match slot {
+            Slot::Pointer(pointer) => self.emit_operand_scalar(pointer)?,
+            Slot::Method(witness, index) => self.emit_method_slot(witness, index)?,
+        }
         // i32.wrap_i64: the table is indexed by an `i32`.
         self.op(0xa7);
         self.op(0x11);

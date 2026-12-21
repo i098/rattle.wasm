@@ -6,18 +6,22 @@
 //! with. The copies' calls have no generic arguments, so the wasm64 generator can compile them.
 //!
 //! A policy that buys exposed callees also gets a copy of each generic function that a function
-//! pointer names at known arguments. Nothing calls such a copy by its id, so the copy is kept by
-//! the key of what it stands for, and pruning keeps each copy that a kept function points to.
+//! pointer or a table's method names at known arguments. Nothing calls such a copy by its id, so
+//! the copy is kept by the key of what it stands for, and pruning keeps each copy that a kept
+//! function or one of its tables points to.
 
 use crate::Failure;
 use backend::{Program, hint_of};
 use base::ItemId;
 use codegen::{Named, Unit};
+use limits::CompilationConfig;
+use mir::Function;
+use mir_library::Declarations;
 use pool::Pool;
 use pruning::SameId;
 use specializer::{Hint, Library, Policy, Session};
 use std::collections::HashSet;
-use wasm64_backend::pointers;
+use wasm64_backend::{pointers, tables};
 
 /// The functions that `main` reaches after the specializer.
 #[derive(Drop)]
@@ -94,7 +98,7 @@ pub(crate) fn program(
             Ok(kept) => kept,
             Err(SameId(id)) => return Err(Failure::SameId(id)),
         };
-        let more = pointed_copies(&kept, &copies, &roots);
+        let more = pointed_copies(&kept, &copies, &roots, program.limits)?;
         if more.is_empty() {
             return Ok(Specialized { units: kept, copies });
         }
@@ -102,17 +106,41 @@ pub(crate) fn program(
     }
 }
 
-/// The copies that a function in `units` points to, apart from `roots`. Each turn of the loop
-/// above adds at least one root, so the loop ends.
+/// The copies that a function in `units` or one of its tables points to, apart from `roots`. Each
+/// turn of the loop above adds at least one root, so the loop ends.
 fn pointed_copies(
     units: &[Unit],
     copies: &[(Vec<u64>, ItemId)],
     roots: &[ItemId],
-) -> Vec<ItemId> {
+    limits: CompilationConfig,
+) -> Result<Vec<ItemId>, Failure> {
     let mut keys = Vec::new();
+    let mut declarations = Declarations::new(limits);
+    let mut functions: Vec<Function<'_>> = Vec::new();
     for unit in units {
         for named in unit.functions() {
-            pointers::collect(&named.item().get(), &mut keys);
+            let function = named.item().get();
+            pointers::collect(&function, &mut keys);
+            if function.generics.parameter_count == 0 {
+                functions.push(function);
+            }
+        }
+        for named in unit.declarations() {
+            declarations.insert(named.clone());
+        }
+    }
+    let mut borrowed: Vec<&Function<'_>> = Vec::new();
+    for function in &functions {
+        borrowed.push(function);
+    }
+    let Some(tables) = tables::complete(&borrowed, declarations.items()) else {
+        return Err(Failure::NoRoom);
+    };
+    for table in &tables {
+        for method in &table.methods {
+            if let Some(key) = method {
+                keys.push(key.clone());
+            }
         }
     }
     let mut more = Vec::new();
@@ -123,7 +151,7 @@ fn pointed_copies(
             }
         }
     }
-    more
+    Ok(more)
 }
 
 fn hints_in(program: Program<'_>) -> Vec<(ItemId, Hint)> {
