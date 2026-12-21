@@ -261,6 +261,10 @@ pub fn linux_errno(wasi: u16) -> u16 {
 }
 
 const RIGHTS_ALL: i64 = 0x3fff_ffff;
+/// The rights that reading needs: `fd_read` and `fd_readdir`.
+const RIGHTS_READ: i64 = 0x4002;
+/// The rights that writing needs: `fd_datasync`, `fd_write`, `fd_allocate` and `fd_filestat_set_size`.
+const RIGHTS_WRITE: i64 = 0x40_0141;
 
 /// Exits the program with `status`.
 #[partial]
@@ -555,15 +559,24 @@ pub fn openat(dirfd: u32, path: &[u8], flags: u32, mode: u32) -> isize {
     if (flags & 0x800) != 0 {
         fdflags |= 4; // O_NONBLOCK -> NONBLOCK
     }
+    // wasmtime opens for writing when the rights hold `fd_write`, and no directory opens for writing, so the
+    // rights follow the access mode in the low two bits, as wasi-libc's do.
+    let mut rights = RIGHTS_ALL & !(RIGHTS_READ | RIGHTS_WRITE);
+    if (flags & 3) != 1 {
+        rights |= RIGHTS_READ; // O_RDONLY or O_RDWR
+    }
+    if (flags & 3) != 0 {
+        rights |= RIGHTS_WRITE; // O_WRONLY or O_RDWR
+    }
     let mut dir = dirfd;
     if dirfd == 0xffff_ff9c {
         dir = 3; // AT_FDCWD: use the first preopened directory
     }
     let dirflags: u32 = if (flags & 0x20000) != 0 { 0 } else { 1 }; // O_NOFOLLOW
-    path_open_with_flags(dir, dirflags, path, oflags, fdflags)
+    path_open_with_flags(dir, dirflags, path, oflags, fdflags, rights)
 }
 
-/// Opens a path with an explicit WASI lookup flags field.
+/// Opens a path with an explicit WASI lookup flags field and rights.
 #[partial]
 #[unconfined]
 fn path_open_with_flags(
@@ -572,6 +585,7 @@ fn path_open_with_flags(
     path: &[u8],
     oflags: u32,
     fdflags: u32,
+    rights: i64,
 ) -> isize {
     let mut opened: u32 = 0;
     let code = unsafe {
@@ -581,7 +595,7 @@ fn path_open_with_flags(
             ptr32(path.as_ptr()),
             path.len() as u32,
             oflags,
-            RIGHTS_ALL,
+            rights,
             RIGHTS_ALL,
             fdflags,
             ptr32_mut(&raw mut opened),
