@@ -24,30 +24,36 @@ pointer size 8 and alignment 8.
 ## Module
 
 `src/module.rt` builds the module sections in order: type (1), import (2, only when there are host
-imports), function (3), memory (5, memory64 limits flags `0x04`/`0x05`), global (6, mutable `i64`
-stack pointer initialized to the stack top, and a second mutable `i64` that holds the address of
-the thread's first thread local when the program has thread locals), export (7), data count (12,
-only with data), code (10) and data (11, one passive segment). Imported host functions come
+imports), function (3), table (4, one `funcref` table, only when the program has function
+pointers), memory (5, memory64 limits flags `0x04`/`0x05`), global (6, mutable `i64` stack pointer
+initialized to the stack top, and a second mutable `i64` that holds the address of the thread's
+first thread local when the program has thread locals), export (7), element (9, one active segment
+that fills the table from slot 1), data count (12, only with data), code (10) and data (11, one
+passive segment). Imported host functions come
 first in the function index space, then defined functions. Function types are deduplicated. Locals
 are run-length encoded. Host imports are the only place an `i32` value type appears; the module
 itself uses `i64` for pointers and 64-bit values.
 
 ## Object and linker
 
-`src/object.rt` writes a compilation unit as a `RWO64OB` v1 object: the wasm64 signatures of the
-functions it defines and the functions it imports, each definition's locals and body bytes, and
-every direct call site. A call site records the byte offset and length of the placeholder function
-index and the callee's `ItemId`. Objects end with a 64-bit FNV-1a checksum; `decode_object`
-refuses short, truncated, trailing, wrong-magic, wrong-checksum, malformed LEB128 and unknown
-value-type inputs with explicit `ObjectError` variants. `compile_named` is `compile_object`, but its
-refusal also names the function that it is about.
+`src/object.rt` writes a compilation unit as a `RWO64OB` v2 object: the wasm64 signatures of the
+functions it defines and the functions it imports, each definition's locals and body bytes, every
+direct call site and every indirect call site. A call site records the byte offset and length of
+the placeholder function index and the callee's `ItemId`. An indirect call site records the offset
+and length of the placeholder type index and the wasm64 type of the call. Objects end with a 64-bit
+FNV-1a checksum; `decode_object` refuses short, truncated, trailing, wrong-magic, wrong-checksum,
+malformed LEB128 and unknown value-type inputs with explicit `ObjectError` variants.
+`compile_named` is `compile_object`, but its refusal also names the function that it is about.
 
 `src/link.rt` joins objects into one memory64 module. It assigns imported host functions the first
 function indices and each definition the next, rejects duplicate definitions, undefined imports,
 duplicate host imports (`Duplicate`) and imports whose parameters or results differ from the
 definition or host import (`Stale`), resolves exports and call sites, and re-encodes every call
-index as LEB128 (so an index can grow when linking adds functions). `link_with_host` takes the
-module's `HostImport`s and emits the import section; `link` is the same with no host imports.
+index as LEB128 (so an index can grow when linking adds functions). The type of each indirect call
+site comes first in the type section, and its index replaces the site's placeholder.
+`link_with_data` also takes the function in each slot of the function table. `link_with_host`
+takes the module's `HostImport`s and emits the import section; `link` is the same with no host
+imports.
 Malformed call sites and duplicate or memory-colliding export names are refused with `LinkError`.
 The resulting module is assembled by `module::assemble_module_with_imports` with the memory64 flags
 and stack global unchanged.
@@ -60,8 +66,8 @@ instantiates the module again for each thread and shares that imported memory ac
 `src/program.rt` compiles a whole program into one object and links it with the runtime. The
 memory holds the main thread's 8 MiB stack first, then the data of statics, then the tables, then
 the main thread's thread locals, then the heap that `map_pages` grows. A static whose pointers
-reach a function or a witness table has no wasm64 form yet, and a function that takes its address
-is refused. `compiler/backend/build/wasm` builds a crate's program at baseline, dev or O3 with it.
+reach a function or a witness table has no wasm64 form yet. `compiler/backend/build/wasm` builds a
+crate's program at baseline, dev or O3 with it.
 Each level runs the specializer first, as the generator has no code for a call with generic
 arguments; baseline inlines nothing. The driver does not call it yet.
 
@@ -69,6 +75,13 @@ arguments; baseline inlines nothing. The driver does not call it yet.
 pointers are equal exactly when their terms are the same. Its key writes a term out in full, so
 two functions that name the same term find the same table. `IsSame` compares two tables by
 address, and two known terms by key. A table has no words yet.
+
+`src/pointers.rt` gives each function that a function pointer names one slot in the function
+table, from slot 1. A function pointer is its slot number as an `i64`, so a pointer is never 0, as
+the niche of `Option<fn()>` needs. A call through a pointer is a `call_indirect` of that slot. A
+pointer to a generic function at known arguments names the copy that the specializer wrote for
+those arguments. The program finds the copy by a key, which holds the function's id and each
+argument's term key.
 
 ## Runtime and test runner
 
@@ -103,8 +116,9 @@ module), conditionals, blocks, loops, exits, switches, storage blocks (`WithStor
 traps (`Abort`/`Unreachable`), scalar unary and binary operations, casts, rounding casts and
 bitcasts, `select`, `black_box`, `transmute` (also to and from aggregates), size/alignment
 queries, constants, the addresses of statics, thread locals and tables, comparisons of tables,
-bulk memory operations, atomics, repeated arrays, and the vector operations that keep each lane's
-bytes in place (`FromArray`, `ToArray` and `Reinterpret`).
+function pointers, calls through function pointers, bulk memory operations, atomics, repeated
+arrays, and the vector operations that keep each lane's bytes in place (`FromArray`, `ToArray` and
+`Reinterpret`).
 
 Strict integer arithmetic emits overflow checks and traps on overflow through an out-of-bounds
 memory load, matching the interpreter's fault behavior and the runner's status 133. A user abort
@@ -119,7 +133,8 @@ lowered on the halves.
 A futex wait returns at once, as a spurious wake-up, which the semantics allows: a program has one
 thread until `Spawn` is lowered. A futex wake is `memory.atomic.notify`.
 
-Lane-wise vector operations, function pointers, witnesses, calls with generic arguments,
+Lane-wise vector operations, pointers to functions at unknown arguments, witnesses, calls with
+generic arguments,
 coroutine labels, casts between 128-bit integers and floats, and widening carryless
 multiplication are refused with `Refusal::Unsupported`, which names the MIR construct, rather than
 miscompiled.
@@ -136,7 +151,8 @@ The unit tests check LEB128 encoding, ABI scalar and aggregate layouts, function
 passing classes, the exact lowering of the `add` function, memory64 module sections and exports,
 internal calls, switch lowerings, strict overflow checks, panic and overflow trap bytes, the runtime
 object's entry and trap routines, host import signatures and explicit refusals. Object tests cover
-round trips, single-bit damage at every byte, truncation at every length and each decoder error.
+round trips (also of an indirect call site), single-bit damage at every byte, truncation at every
+length and each decoder error.
 Link tests cover cross-object call relocation in both object orders, longer LEB128 call indices,
 exports and memory64 sections, host import linking and each `LinkError` variant. Module tests cover
 the shared memory64 import encoding and the refusal of a shared import without a maximum. The
