@@ -69,7 +69,7 @@ the main thread's thread locals, then the heap that `map_pages` grows. A static 
 reach a function or a witness table has no wasm64 form yet. `compiler/backend/build/wasm` builds a
 crate's program at baseline, dev or O3 with it.
 Each level runs the specializer first, as the generator has no code for a call with generic
-arguments; baseline inlines nothing. The driver does not call it yet.
+arguments; baseline inlines nothing. `compiler/cli/wasm` is the link step that calls it.
 
 `src/tables.rt` gives each term that a `TablePointer` names one table, and one to each part of
 those, so two table pointers are equal exactly when their terms are the same. Its key writes a
@@ -178,8 +178,11 @@ is an `fd_write` of one iovec to standard error. It gives the count written, or 
 as Linux's `writev` does. The iovec and the count take the 16 bytes under the frame, which nothing
 else uses while the host writes. Another system call is refused.
 
-A futex wait returns at once, as a spurious wake-up, which the semantics allows: a program has one
-thread until `Spawn` is lowered. A futex wake is `memory.atomic.notify`.
+A program has one thread until `Spawn` is lowered, so nothing can change the word of a futex wait
+or wake it. A futex wait with no timeout returns at once, as a spurious wake-up, which the semantics
+allows. A timed wait whose word still holds the expected value sleeps out its time: it is a
+`poll_oneoff` of one relative timeout on the monotonic clock. The subscription, the event and the
+count take the 96 bytes under the frame. A futex wake is `memory.atomic.notify`.
 
 Vector operations that only MIR written by hand makes (`LaneIndices`, `GetLane`, `SetLane`,
 `ShuffleBy`, `Swizzle` within blocks, `ToBools`, masked loads and stores, gathers, scatters and the
