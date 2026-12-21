@@ -5,10 +5,15 @@ load("//bazel:rules.bzl", "CrateInfo")
 
 def _wasm_bodies_impl(ctx):
     crate = ctx.attr.crate[CrateInfo]
+    if ctx.attr.below:
+        return [DefaultInfo(files = crate.bodies)]
     own = [file for file in crate.bodies.to_list() if file.owner == ctx.attr.crate.label]
     return [DefaultInfo(files = depset(own))]
 
 wasm_bodies = rule(
     implementation = _wasm_bodies_impl,
-    attrs = {"crate": attr.label(mandatory = True, providers = [CrateInfo])},
+    attrs = {
+        "crate": attr.label(mandatory = True, providers = [CrateInfo]),
+        "below": attr.bool(doc = "Also give the bodies files of the crates below it."),
+    },
 )
