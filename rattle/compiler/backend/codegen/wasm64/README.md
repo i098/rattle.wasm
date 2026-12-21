@@ -63,6 +63,13 @@ and stack global unchanged.
 memory section is omitted so the imported memory is the module's only one. wasmtime's wasi-threads
 instantiates the module again for each thread and shares that imported memory across instances.
 
+`src/target.rt` is the wasm64-wasi target profile, the one place that keeps the target's facts: the
+wasm page size, the 4096-byte page of the free list, the 2 MiB alignment of large mappings, the
+8 MiB main stack, the most pages of a shared memory, and whether a program starts threads. A
+program starts threads only when it contains a `Spawn`; then its memory is shared, the runtime
+locks its free list and a futex wait blocks. Memory only grows, so the runtime reuses the pages
+that a program gives back. The program, the runtime and the generator of each function read it.
+
 `src/program.rt` compiles a whole program into one object and links it with the runtime. The
 memory holds the main thread's 8 MiB stack first, then the data of statics, then the tables, then
 the main thread's thread locals, then one 8-byte word that holds the first range of free pages,
@@ -124,8 +131,8 @@ to the list, and joins them to the free ranges next to them. `_map_pages` takes 
 that is large enough, from its start, and fills the pages with zeros. It grows the memory only
 when no range is large enough, and adds the new pages to the list first, so that they join a free
 range at the end of the heap. A size of 0, or one that rounds up past `u64::MAX`, gives a null
-pointer, as does a memory that cannot grow. The routines take no lock, as a program has one thread
-until `Spawn` is lowered. `_start`
+pointer, as does a memory that cannot grow. The routines take a lock only in a program that starts
+threads, as `src/target.rt` decides. `_start`
 copies the data segment into memory with `memory.init` when there is one, calls `main` and passes
 its returned status to `proc_exit`. `_panic` traps with `unreachable`; `_overflow`
 and the strict arithmetic checks emit an out-of-bounds `i64.load` from address `-1`, which faults
@@ -211,8 +218,8 @@ is an `fd_write` of one iovec to standard error. It gives the count written, or 
 as Linux's `writev` does. The iovec and the count take the 16 bytes under the frame, which nothing
 else uses while the host writes. Another system call is refused.
 
-A program has one thread until `Spawn` is lowered, so nothing can change the word of a futex wait
-or wake it. A futex wait with no timeout returns at once, as a spurious wake-up, which the semantics
+A program that starts no threads, as `src/target.rt` decides, has nothing that can change the word
+of a futex wait or wake it. There, a futex wait with no timeout returns at once, as a spurious wake-up, which the semantics
 allows. A timed wait whose word still holds the expected value sleeps out its time: it is a
 `poll_oneoff` of one relative timeout on the monotonic clock. The subscription, the event and the
 count take the 96 bytes under the frame. A futex wake is `memory.atomic.notify`.

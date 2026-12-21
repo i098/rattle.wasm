@@ -11,24 +11,16 @@ use crate::abi::Signature;
 use crate::codegen::{Places, ReaderSpec};
 use crate::data::{self, Datum};
 use crate::link::{self, LinkError};
-use crate::module::{Entry, Export, Options, Placement, Segment, WASM_PAGE};
+use crate::module::{Entry, Export, Options, Placement, Segment};
 use crate::object::{self, Refused};
 use crate::pointers;
 use crate::runtime;
 use crate::tables;
+use crate::target::{self, STACK_SIZE, THREADED_MAX_PAGES, WASM_PAGE};
 use crate::wasi;
 use base::ItemId;
 use layout::ItemMap;
-use mir::{Body, Function, Intrinsic, Rvalue, Statement};
-
-/// The main thread's stack, in bytes. It is the default size of a thread's stack on Linux.
-pub const STACK_SIZE: u64 = 8 * 1024 * 1024;
-
-/// The most pages that a shared memory declares. A shared memory's maximum is fixed when the
-/// module is built, and wasmtime does not enforce `-W max-memory-size` on shared memories, so this
-/// bounds a program with threads. It holds the largest stack that the thread tests ask for with
-/// room for their other mappings.
-const THREADED_MAX_PAGES: u64 = 131072;
+use mir::Function;
 
 /// The room that a thread local takes. A thread local starts as zeros.
 #[derive(Clone, Copy, Debug)]
@@ -121,12 +113,7 @@ pub fn compile_program(
     let Some(heap) = free_pages.checked_add(16) else {
         return Err(ProgramError::TooLarge);
     };
-    let mut threads = false;
-    for entry in entries {
-        if spawns(entry.function.body.clone()) {
-            threads = true;
-        }
-    }
+    let threads = target::starts_threads(entries);
 
     let places = Places {
         statics: &placed.addresses,
@@ -197,34 +184,6 @@ pub fn compile_program(
         Ok(module) => Ok(module),
         Err(error) => Err(ProgramError::Link(error)),
     }
-}
-
-/// Whether `body` contains a `Spawn`, which makes the program use shared memory and wasi-threads.
-fn spawns(mut body: Body<'_>) -> bool {
-    for statement in body {
-        let nested = match statement {
-            Statement::Assign(_, Rvalue::Intrinsic(Intrinsic::Spawn, _)) => return true,
-            Statement::WithStorage(_, _, inner) | Statement::Block(inner) | Statement::Loop(inner) => {
-                spawns(inner)
-            }
-            Statement::WithWitness(_, _, _, _, inner) => spawns(inner),
-            Statement::Cond(_, on_true, on_false) => spawns(on_true) || spawns(on_false),
-            Statement::Switch(_, arms, otherwise) => {
-                let mut found = spawns(otherwise);
-                for arm in arms {
-                    if spawns(arm.body.clone()) {
-                        found = true;
-                    }
-                }
-                found
-            }
-            _ => false,
-        };
-        if nested {
-            return true;
-        }
-    }
-    false
 }
 
 /// Whether the function that a method's key names is in the program, so that a slot can hold it.

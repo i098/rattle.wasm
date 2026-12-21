@@ -6,21 +6,11 @@
 load("//bazel:limits.bzl", "LIMIT_ATTRIBUTES", "limit_words")
 load("//bazel:proofs.bzl", "ProofInfo")
 load("//bazel:rules.bzl", "CrateInfo", "rattle_binary", "rattle_join")
+load("//bazel:target.bzl", "NATIVE_ONLY", "on_wasm64")
 
 # The statuses that a shell reports for a program that dies of SIGILL and of SIGTRAP.
 PANICKED = 132
 OVERFLOWED = 133
-
-# A wasm64 program runs under wasmtime, which neither the interpreter nor a signal reaches.
-_NATIVE_ONLY = select({
-    Label("//bazel:wasm64_wasi"): [Label("@platforms//:incompatible")],
-    "//conditions:default": [],
-})
-
-_IS_WASM = select({
-    Label("//bazel:wasm64_wasi"): True,
-    "//conditions:default": False,
-})
 
 def _script(ctx, text, files, more = []):
     script = ctx.actions.declare_file(ctx.label.name + ".sh")
@@ -148,7 +138,7 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
     With `native_only`, the program is built only for x86-64 Linux, as it calls what WASI lacks.
     """
     if native_only:
-        kwargs["target_compatible_with"] = _NATIVE_ONLY
+        kwargs["target_compatible_with"] = NATIVE_ONLY
     rattle_binary(name = name, **({"fallback": False} | kwargs))
     kwargs.pop("fuel", None)
     programs = [name]
@@ -170,13 +160,13 @@ def program_test(name, status = 0, input = None, output = None, interpret = True
             arguments = arguments,
             variables = variables,
             signal = signal,
-            wasm = _IS_WASM,
+            wasm = on_wasm64(True, False),
             size = "small",
-            target_compatible_with = _NATIVE_ONLY if signal else [],
+            target_compatible_with = NATIVE_ONLY if signal else [],
             tags = ["manual", "needs_loopback", "runs_program"] if loopback else ["manual", "needs_processor", "runs_program"] if kwargs.get("processor") else kwargs.get("tags", []) + ["runs_program"],
         )
     if interpret and not input:
-        interpreter_test(name = name + "_interpreter_test", program = name, status = status, output = output, target_compatible_with = _NATIVE_ONLY)
+        interpreter_test(name = name + "_interpreter_test", program = name, status = status, output = output, target_compatible_with = NATIVE_ONLY)
 
 def joined_test(name, status = 0, **kwargs):
     """Joins a library to an image that has a foreign `main`. NAME_test runs that, as for a program."""
