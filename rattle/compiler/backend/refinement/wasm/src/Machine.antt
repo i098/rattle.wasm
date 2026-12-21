@@ -1,0 +1,758 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The WebAssembly (wasm64) small-step machine: frames, operand stack, locals, globals, linear
+-- memory, host calls and observations. It is a deterministic function from a state to its next
+-- state; a halted state steps to itself.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from RattleWasm.Memory use
+    Memory, copy, fill, grow, in_bounds, load_le, may_grow, read_bytes, store_le
+from RattleWasm.Syntax use
+    BinOp, Code, Event, HostCall, Instr, Module, Outcome, Trap,
+    args_get, args_sizes_get, b_add, b_and, b_div_u, b_eq, b_ge_u, b_gt_u, b_le_u, b_lt_u, b_mul,
+    b_ne, b_or, b_rem_u, b_shl, b_shr_u, b_sub, b_xor, block, br, br_if, call, ccons, clock_time_get,
+    cnil, const, drop, environ_get, environ_sizes_get, exited, fd_write, global_get, global_set,
+    host, i32_binop, i32_eqz as ins_i32_eqz, i32_wrap_i64, i64_binop, i64_clz as ins_i64_clz, i64_ctz as ins_i64_ctz, i64_eqz as ins_i64_eqz, i64_extend_i32_s,
+    i64_extend_i32_u, i64_popcnt as ins_i64_popcnt, if_else, load_i32, load_i64, local_get, local_set, local_tee, loop,
+    memory_copy, memory_fill, memory_grow, memory_size, nop, poll_oneoff, proc_exit,
+    proc_exit_event, random_get, return, returned, select, store_i32, store_i64, thread_spawn,
+    trap_call_stack, trap_div_zero, trap_out_of_bounds, trap_stack_underflow, trap_type,
+    trap_unreachable, trapped, unreachable, wrote
+from RattleWasm.Values use
+    Val, ValType, as_i32, as_i64, i32_add, i32_and, i32_div_u, i32_eq, i32_eqz, i32_ge_u, i32_gt_u,
+    i32_le_u, i32_lt_u, i32_mul, i32_ne, i32_or, i32_rem_u, i32_shl, i32_shr_u, i32_sub, i32_xor,
+    i64_add, i64_and, i64_clz, i64_ctz, i64_div_u, i64_eq, i64_eqz, i64_ge_u, i64_gt_u, i64_le_u,
+    i64_lt_u, i64_mul, i64_ne, i64_or, i64_popcnt, i64_rem_u, i64_shl, i64_shr_u, i64_sub, i64_xor,
+    two32, two64, vi32, vi64, wrap32, wrap64, zero_of
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, set, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, reverse, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Lists of values
+
+abbrev pub zeroes : List ValType → List Val
+zeroes types = map zero_of types
+
+abbrev pub pop_one : List Val → Option (Val × List Val)
+pop_one [] = none
+pop_one (first ∷ rest) = some (first, rest)
+
+-- Pops `count` arguments, collecting them in their original left-to-right order.
+abbrev pub pop_args : ℕ → List Val → List Val → Option (List Val × List Val)
+pop_args zero stack collected = some (collected, stack)
+pop_args (suc count) [] collected = none
+pop_args (suc count) (first ∷ rest) collected =
+    pop_args count rest (first ∷ collected)
+
+abbrev pub valid_width : ℕ → Bool
+valid_width width =
+    eqb width 1 || eqb width 2 || eqb width 4 || eqb width 8
+
+abbrev pub sign_extend32 : (width raw : ℕ) → ℕ
+sign_extend32 width raw =
+    cond (leb (2 ^ (8 * width - 1)) raw)
+      (wrap32 (raw + two32 - 2 ^ (8 * width)))
+      (wrap32 raw)
+
+abbrev pub sign_extend64 : (width raw : ℕ) → ℕ
+sign_extend64 width raw =
+    cond (leb (2 ^ (8 * width - 1)) raw)
+      (wrap64 (raw + two64 - 2 ^ (8 * width)))
+      (wrap64 raw)
+
+-- ## Operations on the operand stack
+
+abbrev pub eval_i32 : BinOp → (a b : ℕ) → Option Val
+eval_i32 b_add a b = some (vi32 (i32_add a b))
+eval_i32 b_sub a b = some (vi32 (i32_sub a b))
+eval_i32 b_mul a b = some (vi32 (i32_mul a b))
+eval_i32 b_div_u a b = cond (eqb b 0) none (some (vi32 (i32_div_u a b)))
+eval_i32 b_rem_u a b = cond (eqb b 0) none (some (vi32 (i32_rem_u a b)))
+eval_i32 b_and a b = some (vi32 (i32_and a b))
+eval_i32 b_or a b = some (vi32 (i32_or a b))
+eval_i32 b_xor a b = some (vi32 (i32_xor a b))
+eval_i32 b_shl a b = some (vi32 (i32_shl a b))
+eval_i32 b_shr_u a b = some (vi32 (i32_shr_u a b))
+eval_i32 b_eq a b = some (vi32 (i32_eq a b))
+eval_i32 b_ne a b = some (vi32 (i32_ne a b))
+eval_i32 b_lt_u a b = some (vi32 (i32_lt_u a b))
+eval_i32 b_le_u a b = some (vi32 (i32_le_u a b))
+eval_i32 b_gt_u a b = some (vi32 (i32_gt_u a b))
+eval_i32 b_ge_u a b = some (vi32 (i32_ge_u a b))
+
+-- Comparisons on i64 produce an i32, as wasm specifies.
+abbrev pub eval_i64 : BinOp → (a b : ℕ) → Option Val
+eval_i64 b_add a b = some (vi64 (i64_add a b))
+eval_i64 b_sub a b = some (vi64 (i64_sub a b))
+eval_i64 b_mul a b = some (vi64 (i64_mul a b))
+eval_i64 b_div_u a b = cond (eqb b 0) none (some (vi64 (i64_div_u a b)))
+eval_i64 b_rem_u a b = cond (eqb b 0) none (some (vi64 (i64_rem_u a b)))
+eval_i64 b_and a b = some (vi64 (i64_and a b))
+eval_i64 b_or a b = some (vi64 (i64_or a b))
+eval_i64 b_xor a b = some (vi64 (i64_xor a b))
+eval_i64 b_shl a b = some (vi64 (i64_shl a b))
+eval_i64 b_shr_u a b = some (vi64 (i64_shr_u a b))
+eval_i64 b_eq a b = some (vi32 (i64_eq a b))
+eval_i64 b_ne a b = some (vi32 (i64_ne a b))
+eval_i64 b_lt_u a b = some (vi32 (i64_lt_u a b))
+eval_i64 b_le_u a b = some (vi32 (i64_le_u a b))
+eval_i64 b_gt_u a b = some (vi32 (i64_gt_u a b))
+eval_i64 b_ge_u a b = some (vi32 (i64_ge_u a b))
+
+-- ## Control frames and states
+
+pub data Frame : Type 0 where
+  frame_block : (entry : List Val) → (after : Code) → Frame
+  frame_loop : (entry : List Val) → (body : Code) → (after : Code) → Frame
+  frame_function :
+      (result_count : ℕ) → (caller_locals : List Val) → (caller_stack : List Val)
+      → (caller_code : Code) → Frame
+
+pub record State : Type 0 where
+  pub locals : List Val
+  pub stack : List Val
+  pub code : Code
+  pub frames : List Frame
+  pub mem : Memory
+  pub globals : List Val
+  pub events : List Event
+  pub outcome : Option Outcome
+
+abbrev pub trap_state : State → Trap → State
+trap_state s trap = record s { outcome = some (trapped trap) }
+
+abbrev pub halt_returned : State → State
+halt_returned s =
+    record s {
+      code = cnil;
+      frames = [];
+      events = proc_exit_event 0 ∷ s.events;
+      outcome = some returned;
+    }
+
+-- The state a module starts in: the start function's locals are zeroed and its body is ready.
+abbrev pub starting : Module → State
+starting m =
+    elim (get_elem? m.funcs m.start) [
+      | some f ↦ record {
+          locals = zeroes f.locals;
+          stack = [];
+          code = f.body;
+          frames = [];
+          mem = m.memory;
+          globals = m.globals;
+          events = [];
+          outcome = none;
+        }
+      | none ↦ record {
+          locals = [];
+          stack = [];
+          code = cnil;
+          frames = [];
+          mem = m.memory;
+          globals = m.globals;
+          events = [];
+          outcome = some (trapped trap_call_stack);
+        }
+    ]
+
+-- ## Leaving blocks, loops, functions and branches
+
+abbrev pub finish_frames : State → List Frame → State
+finish_frames s [] = halt_returned s
+finish_frames s (frame_block entry after ∷ rest) =
+    record s { stack = entry; code = after; frames = rest }
+finish_frames s (frame_loop entry body after ∷ rest) =
+    record s { stack = entry; code = after; frames = rest }
+finish_frames s (frame_function count caller_locals caller_stack caller_code ∷ rest) =
+    let results = take count s.stack in
+    record s {
+      locals = caller_locals;
+      stack = results ++ caller_stack;
+      code = caller_code;
+      frames = rest;
+    }
+
+-- Called when the current code sequence has finished.
+abbrev pub finish : State → State
+finish s = finish_frames s s.frames
+
+abbrev pub do_return : State → List Frame → State
+do_return s [] = halt_returned s
+do_return s (frame_block _ _ ∷ rest) = do_return s rest
+do_return s (frame_loop _ _ _ ∷ rest) = do_return s rest
+do_return s (frame_function count caller_locals caller_stack caller_code ∷ rest) =
+    let results = take count s.stack in
+    record s {
+      locals = caller_locals;
+      stack = results ++ caller_stack;
+      code = caller_code;
+      frames = rest;
+    }
+
+abbrev pub do_branch : State → ℕ → List Frame → State
+do_branch s zero (frame_block entry after ∷ rest) =
+    record s { stack = entry; code = after; frames = rest }
+do_branch s zero (frame_loop entry body after ∷ rest) =
+    record s { stack = entry; code = body; frames = frame_loop entry body after ∷ rest }
+do_branch s zero (frame_function count caller_locals caller_stack caller_code ∷ rest) =
+    do_return s (frame_function count caller_locals caller_stack caller_code ∷ rest)
+do_branch s (suc depth) (frame_block _ _ ∷ rest) = do_branch s depth rest
+do_branch s (suc depth) (frame_loop _ _ _ ∷ rest) = do_branch s depth rest
+do_branch s (suc depth) (frame_function _ _ _ _ ∷ rest) = trap_state s trap_call_stack
+do_branch s depth [] = trap_state s trap_call_stack
+
+-- ## Instructions
+
+abbrev pub step_binop_i32 : State → BinOp → State
+step_binop_i32 s op =
+    elim (pop_one s.stack) [
+      | some second ↦
+          elim (pop_one second.1) [
+            | some first ↦
+                elim (as_i32 first.0) [
+                  | some a ↦
+                      elim (as_i32 second.0) [
+                        | some b ↦
+                            elim (eval_i32 op a b) [
+                              | some result ↦ record s { stack = result ∷ first.1 }
+                              | none ↦ trap_state s trap_div_zero
+                            ]
+                        | none ↦ trap_state s trap_type
+                      ]
+                  | none ↦ trap_state s trap_type
+                ]
+            | none ↦ trap_state s trap_stack_underflow
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_binop_i64 : State → BinOp → State
+step_binop_i64 s op =
+    elim (pop_one s.stack) [
+      | some second ↦
+          elim (pop_one second.1) [
+            | some first ↦
+                elim (as_i64 first.0) [
+                  | some a ↦
+                      elim (as_i64 second.0) [
+                        | some b ↦
+                            elim (eval_i64 op a b) [
+                              | some result ↦ record s { stack = result ∷ first.1 }
+                              | none ↦ trap_state s trap_div_zero
+                            ]
+                        | none ↦ trap_state s trap_type
+                      ]
+                  | none ↦ trap_state s trap_type
+                ]
+            | none ↦ trap_state s trap_stack_underflow
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_unary_i32 : State → (ℕ → ℕ) → State
+step_unary_i32 s f =
+    elim (pop_one s.stack) [
+      | some popped ↦
+          elim (as_i32 popped.0) [
+            | some n ↦ record s { stack = vi32 (f n) ∷ popped.1 }
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_unary_i64_to_i64 : State → (ℕ → ℕ) → State
+step_unary_i64_to_i64 s f =
+    elim (pop_one s.stack) [
+      | some popped ↦
+          elim (as_i64 popped.0) [
+            | some n ↦ record s { stack = vi64 (f n) ∷ popped.1 }
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_unary_i64_to_i32 : State → (ℕ → ℕ) → State
+step_unary_i64_to_i32 s f =
+    elim (pop_one s.stack) [
+      | some popped ↦
+          elim (as_i64 popped.0) [
+            | some n ↦ record s { stack = vi32 (f n) ∷ popped.1 }
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_load_i64 : State → (width : ℕ) → (signed : Bool) → (offset : ℕ) → State
+step_load_i64 s width signed offset =
+    elim (pop_one s.stack) [
+      | some popped ↦
+          elim (as_i64 popped.0) [
+            | some address ↦
+                let effective : ℕ = address + offset in
+                let raw : ℕ = load_le width s.mem effective in
+                let value : ℕ =
+                  cond signed (sign_extend64 width raw) (wrap64 raw) in
+                cond (valid_width width && in_bounds s.mem effective width)
+                  (record s { stack = vi64 value ∷ popped.1 })
+                  (trap_state s trap_out_of_bounds)
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_load_i32 : State → (width : ℕ) → (signed : Bool) → (offset : ℕ) → State
+step_load_i32 s width signed offset =
+    elim (pop_one s.stack) [
+      | some popped ↦
+          elim (as_i64 popped.0) [
+            | some address ↦
+                let effective : ℕ = address + offset in
+                let raw : ℕ = load_le width s.mem effective in
+                let value : ℕ =
+                  cond signed (sign_extend32 width raw) (wrap32 raw) in
+                cond (valid_width width && in_bounds s.mem effective width)
+                  (record s { stack = vi32 value ∷ popped.1 })
+                  (trap_state s trap_out_of_bounds)
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_store_i64 : State → (width : ℕ) → (offset : ℕ) → State
+step_store_i64 s width offset =
+    elim (pop_one s.stack) [
+      | some stored ↦
+          elim (pop_one stored.1) [
+            | some located ↦
+                elim (as_i64 located.0) [
+                  | some address ↦
+                      elim (as_i64 stored.0) [
+                        | some value ↦
+                            let effective : ℕ = address + offset in
+                            cond (valid_width width && in_bounds s.mem effective width)
+                              (record s {
+                                stack = located.1;
+                                mem = store_le width value s.mem effective;
+                              })
+                              (trap_state s trap_out_of_bounds)
+                        | none ↦ trap_state s trap_type
+                      ]
+                  | none ↦ trap_state s trap_type
+                ]
+            | none ↦ trap_state s trap_stack_underflow
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_store_i32 : State → (width : ℕ) → (offset : ℕ) → State
+step_store_i32 s width offset =
+    elim (pop_one s.stack) [
+      | some stored ↦
+          elim (pop_one stored.1) [
+            | some located ↦
+                elim (as_i64 located.0) [
+                  | some address ↦
+                      elim (as_i32 stored.0) [
+                        | some value ↦
+                            let effective : ℕ = address + offset in
+                            cond (valid_width width && in_bounds s.mem effective width)
+                              (record s {
+                                stack = located.1;
+                                mem = store_le width value s.mem effective;
+                              })
+                              (trap_state s trap_out_of_bounds)
+                        | none ↦ trap_state s trap_type
+                      ]
+                  | none ↦ trap_state s trap_type
+                ]
+            | none ↦ trap_state s trap_stack_underflow
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_select : State → State
+step_select s =
+    elim (pop_one s.stack) [
+      | some condition ↦
+          elim (as_i32 condition.0) [
+            | some flag ↦
+                elim (pop_one condition.1) [
+                  | some second ↦
+                      elim (pop_one second.1) [
+                        | some first ↦
+                            let chosen : Val =
+                              cond (eqb flag 0) second.0 first.0 in
+                            record s { stack = chosen ∷ first.1 }
+                        | none ↦ trap_state s trap_stack_underflow
+                      ]
+                  | none ↦ trap_state s trap_stack_underflow
+                ]
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_local_get : State → ℕ → State
+step_local_get s index =
+    elim (get_elem? s.locals index) [
+      | some value ↦ record s { stack = value ∷ s.stack }
+      | none ↦ trap_state s trap_type
+    ]
+
+abbrev pub step_local_set : State → ℕ → State
+step_local_set s index =
+    elim (pop_one s.stack) [
+      | some popped ↦
+          cond (ltb index (length s.locals))
+            (record s { locals = set s.locals index popped.0; stack = popped.1 })
+            (trap_state s trap_type)
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_local_tee_stack : State → ℕ → List Val → State
+step_local_tee_stack s index [] = trap_state s trap_stack_underflow
+step_local_tee_stack s index (value ∷ rest) =
+    cond (ltb index (length s.locals))
+      (record s { locals = set s.locals index value })
+      (trap_state s trap_type)
+
+abbrev pub step_local_tee : State → ℕ → State
+step_local_tee s index =
+    step_local_tee_stack s index s.stack
+
+abbrev pub step_global_get : State → ℕ → State
+step_global_get s index =
+    elim (get_elem? s.globals index) [
+      | some value ↦ record s { stack = value ∷ s.stack }
+      | none ↦ trap_state s trap_type
+    ]
+
+abbrev pub step_global_set : State → ℕ → State
+step_global_set s index =
+    elim (pop_one s.stack) [
+      | some popped ↦
+          cond (ltb index (length s.globals))
+            (record s { globals = set s.globals index popped.0; stack = popped.1 })
+            (trap_state s trap_type)
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_memory_grow : State → State
+step_memory_grow s =
+    elim (pop_one s.stack) [
+      | some popped ↦
+          elim (as_i64 popped.0) [
+            | some delta ↦
+                cond (may_grow s.mem delta)
+                  (record s {
+                    mem = grow s.mem delta;
+                    stack = vi64 s.mem.pages ∷ popped.1;
+                  })
+                  (record s { stack = vi64 (two64 - 1) ∷ popped.1 })
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_memory_fill : State → State
+step_memory_fill s =
+    elim (pop_one s.stack) [
+      | some length ↦
+          elim (pop_one length.1) [
+            | some byte ↦
+                elim (pop_one byte.1) [
+                  | some dest ↦
+                      elim (as_i64 dest.0) [
+                        | some address ↦
+                            elim (as_i32 byte.0) [
+                              | some value ↦
+                                  elim (as_i64 length.0) [
+                                    | some count ↦
+                                        cond (in_bounds s.mem address count)
+                                          (record s {
+                                            stack = dest.1;
+                                            mem = fill s.mem address value count;
+                                          })
+                                          (trap_state s trap_out_of_bounds)
+                                    | none ↦ trap_state s trap_type
+                                  ]
+                              | none ↦ trap_state s trap_type
+                            ]
+                        | none ↦ trap_state s trap_type
+                      ]
+                  | none ↦ trap_state s trap_stack_underflow
+                ]
+            | none ↦ trap_state s trap_stack_underflow
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_memory_copy : State → State
+step_memory_copy s =
+    elim (pop_one s.stack) [
+      | some length ↦
+          elim (pop_one length.1) [
+            | some source ↦
+                elim (pop_one source.1) [
+                  | some dest ↦
+                      elim (as_i64 dest.0) [
+                        | some dest_address ↦
+                            elim (as_i64 source.0) [
+                              | some source_address ↦
+                                  elim (as_i64 length.0) [
+                                    | some count ↦
+                                        cond
+                                          (in_bounds s.mem dest_address count
+                                            && in_bounds s.mem source_address count)
+                                          (record s {
+                                            stack = dest.1;
+                                            mem = copy s.mem dest_address source_address count;
+                                          })
+                                          (trap_state s trap_out_of_bounds)
+                                    | none ↦ trap_state s trap_type
+                                  ]
+                              | none ↦ trap_state s trap_type
+                            ]
+                        | none ↦ trap_state s trap_type
+                      ]
+                  | none ↦ trap_state s trap_stack_underflow
+                ]
+            | none ↦ trap_state s trap_stack_underflow
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub host_error : ℕ
+host_error = 52
+
+abbrev pub push_host_error : State → State
+push_host_error s = record s { stack = vi32 host_error ∷ s.stack }
+
+abbrev pub step_host : State → HostCall → State
+step_host s proc_exit =
+    elim (pop_one s.stack) [
+      | some popped ↦
+          elim (as_i32 popped.0) [
+            | some code ↦ record s {
+                stack = popped.1;
+                events = proc_exit_event code ∷ s.events;
+                outcome = some (exited code);
+              }
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+step_host s fd_write =
+    elim (pop_one s.stack) [
+      | some length ↦
+          elim (pop_one length.1) [
+            | some pointer ↦
+                elim (pop_one pointer.1) [
+                  | some fd ↦
+                      elim (as_i32 fd.0) [
+                        | some descriptor ↦
+                            elim (as_i32 pointer.0) [
+                              | some address ↦
+                                  elim (as_i32 length.0) [
+                                    | some count ↦
+                                        cond (in_bounds s.mem address count)
+                                          (record s {
+                                            stack = vi32 count ∷ fd.1;
+                                            events =
+                                              wrote descriptor (read_bytes count s.mem address)
+                                                ∷ s.events;
+                                          })
+                                          (trap_state s trap_out_of_bounds)
+                                    | none ↦ trap_state s trap_type
+                                  ]
+                              | none ↦ trap_state s trap_type
+                            ]
+                        | none ↦ trap_state s trap_type
+                      ]
+                  | none ↦ trap_state s trap_stack_underflow
+                ]
+            | none ↦ trap_state s trap_stack_underflow
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+-- Other WASI calls are represented as refusing with ENOSYS until their host model is proved.
+step_host s args_sizes_get = push_host_error s
+step_host s args_get = push_host_error s
+step_host s environ_sizes_get = push_host_error s
+step_host s environ_get = push_host_error s
+step_host s clock_time_get = push_host_error s
+step_host s random_get = push_host_error s
+step_host s poll_oneoff = push_host_error s
+step_host s thread_spawn = push_host_error s
+
+abbrev pub step_call : Module → State → ℕ → State
+step_call m s index =
+    elim (get_elem? m.funcs index) [
+      | some f ↦
+          elim (pop_args (length f.params) s.stack []) [
+            | some args ↦
+                let frame : Frame =
+                  frame_function (length f.results) s.locals args.1 s.code in
+                record s {
+                  locals = args.0 ++ zeroes f.locals;
+                  stack = [];
+                  code = f.body;
+                  frames = frame ∷ s.frames;
+                }
+            | none ↦ trap_state s trap_stack_underflow
+          ]
+      | none ↦ trap_state s trap_call_stack
+    ]
+
+abbrev pub step_block : State → Code → State
+step_block s body =
+    record s {
+      code = body;
+      frames = frame_block s.stack s.code ∷ s.frames;
+    }
+
+abbrev pub step_loop : State → Code → State
+step_loop s body =
+    record s {
+      code = body;
+      frames = frame_loop s.stack body s.code ∷ s.frames;
+    }
+
+abbrev pub step_if : State → Code → Code → State
+step_if s then_code else_code =
+    elim (pop_one s.stack) [
+      | some condition ↦
+          elim (as_i32 condition.0) [
+            | some flag ↦
+                let chosen : Code = cond (eqb flag 0) else_code then_code in
+                let state = record s { stack = condition.1 } in
+                record state {
+                  code = chosen;
+                  frames = frame_block condition.1 state.code ∷ state.frames;
+                }
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_br_if : State → ℕ → State
+step_br_if s depth =
+    elim (pop_one s.stack) [
+      | some condition ↦
+          elim (as_i32 condition.0) [
+            | some flag ↦
+                let after = record s { stack = condition.1 } in
+                cond (eqb flag 0) after (do_branch after depth after.frames)
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub exec_ins : Module → State → Instr → State
+exec_ins m s nop = s
+exec_ins m s (const value) = record s { stack = value ∷ s.stack }
+exec_ins m s drop =
+    elim (pop_one s.stack) [
+      | some popped ↦ record s { stack = popped.1 }
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+exec_ins m s select = step_select s
+exec_ins m s (local_get index) = step_local_get s index
+exec_ins m s (local_set index) = step_local_set s index
+exec_ins m s (local_tee index) = step_local_tee s index
+exec_ins m s (global_get index) = step_global_get s index
+exec_ins m s (global_set index) = step_global_set s index
+exec_ins m s (i32_binop op) = step_binop_i32 s op
+exec_ins m s (i64_binop op) = step_binop_i64 s op
+exec_ins m s ins_i32_eqz = step_unary_i32 s i32_eqz
+exec_ins m s ins_i64_eqz = step_unary_i64_to_i32 s i64_eqz
+exec_ins m s i32_wrap_i64 =
+    elim (pop_one s.stack) [
+      | some popped ↦
+          elim (as_i64 popped.0) [
+            | some n ↦ record s { stack = vi32 (wrap32 n) ∷ popped.1 }
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+exec_ins m s i64_extend_i32_u =
+    elim (pop_one s.stack) [
+      | some popped ↦
+          elim (as_i32 popped.0) [
+            | some n ↦ record s { stack = vi64 n ∷ popped.1 }
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+exec_ins m s i64_extend_i32_s =
+    elim (pop_one s.stack) [
+      | some popped ↦
+          elim (as_i32 popped.0) [
+            | some n ↦ record s { stack = vi64 (sign_extend64 4 n) ∷ popped.1 }
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+exec_ins m s ins_i64_clz = step_unary_i64_to_i64 s i64_clz
+exec_ins m s ins_i64_ctz = step_unary_i64_to_i64 s i64_ctz
+exec_ins m s ins_i64_popcnt = step_unary_i64_to_i64 s i64_popcnt
+exec_ins m s (load_i32 width signed offset) = step_load_i32 s width signed offset
+exec_ins m s (load_i64 width signed offset) = step_load_i64 s width signed offset
+exec_ins m s (store_i32 width offset) = step_store_i32 s width offset
+exec_ins m s (store_i64 width offset) = step_store_i64 s width offset
+exec_ins m s memory_size = record s { stack = vi64 s.mem.pages ∷ s.stack }
+exec_ins m s memory_grow = step_memory_grow s
+exec_ins m s memory_fill = step_memory_fill s
+exec_ins m s memory_copy = step_memory_copy s
+exec_ins m s (host operation) = step_host s operation
+exec_ins m s (call index) = step_call m s index
+exec_ins m s return = do_return s s.frames
+exec_ins m s (br depth) = do_branch s depth s.frames
+exec_ins m s (br_if depth) = step_br_if s depth
+exec_ins m s (block body) = step_block s body
+exec_ins m s (loop body) = step_loop s body
+exec_ins m s (if_else then_code else_code) = step_if s then_code else_code
+exec_ins m s unreachable = trap_state s trap_unreachable
+
+-- ## The step function
+
+abbrev pub step_code : Module → State → Code → State
+step_code m s cnil = finish s
+step_code m s (ccons ins rest) = exec_ins m (record s { code = rest }) ins
+
+abbrev pub step_running : Module → State → State
+step_running m s = step_code m s s.code
+
+-- A halted state steps to itself.
+abbrev pub step : Module → State → State
+step m s =
+    elim s.outcome [
+      | some _ ↦ s
+      | none ↦ step_running m s
+    ]
+
+abbrev pub run_for : (steps : ℕ) → Module → State → State
+run_for zero m s = s
+run_for (suc steps) m s = run_for steps m (step m s)
+
+-- A run of a module, observed at each time.
+pub record Run (m : Module) : Type 0 where
+  pub state : (time : ℕ) → State
+  pub starts : state 0 ≡ starting m
+  pub steps : (time : ℕ) → state (suc time) ≡ step m (state time)
+
+-- The externally visible events in chronological order.
+abbrev pub trace_of : State → List Event
+trace_of s = reverse s.events
+
+abbrev pub is_halted : State → Bool
+is_halted s =
+    elim s.outcome [
+      | some _ ↦ true
+      | none ↦ false
+    ]

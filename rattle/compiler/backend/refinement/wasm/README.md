@@ -1,0 +1,60 @@
+# WebAssembly machine model and refinement statement
+
+This library models the wasm64 (memory64) machine that the wasm64-wasi backend emits, and states
+what the backend must satisfy against an MIR program, in the same style as `refinement/behavior`
+and the x86-64 and Linux layers.
+
+## What is in the library
+
+- `Values`: i32, i64, f32 and f64 bit patterns; wrapped integer arithmetic, comparisons, shifts
+  and the i64 bit-count operations.
+- `Memory`: linear memory64 as pages of 64 KiB, little-endian loads and stores, fill, copy and
+  grow. The address type of every memory instruction is i64.
+- `Syntax`: the structured instructions, functions, modules, traps, outcomes, WASI host calls
+  and the external events `wrote` (fd_write) and `proc_exit_event`.
+- `Machine`: deterministic small-step execution with locals, operand stack, call/block/loop/if
+  frames, globals, events and an outcome. `run_for` evaluates a concrete module for a given
+  number of steps, and `Run` is the time-indexed sequence of states.
+- `Refinement`: `IsCompiledFrom source m` states that `source` was compiled for `wasm64`, that
+  its `main` has the expected signature, and that `m` is executable for it. `RunsAs` requires
+  every snapshot of a wasm run to be matched by some MIR run (`is_explained`), and every run to
+  be allowed by one fair MIR run (`is_allowed`), using `RattleBehavior.Behavior`'s status,
+  trace and fairness vocabulary. Traps map to `panicked`, `overflowed` or `crashed`; normal
+  returns and `proc_exit` map to `exited`. Observed events must be a subset of the MIR system
+  calls the run shows.
+- `Proofs/Values`, `Proofs/Memory`, `Proofs/Machine`: proved properties of the model (wrapped
+  values stay in range, stores read back, unrelated bytes stay put, a state has one
+  next state, halted and trapped states stay put, and the start state carries the start
+  function's code, empty stack and zeroed locals).
+- `Examples`: executable tests that concrete modules step to expected outcomes, events and
+  traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
+  loops with br_if, calls, fd_write, memory64 addresses above 4 GiB, signed extension, stack
+  order across calls and stack restoration at block exit.
+
+## What is not proved yet
+
+This library provides the checked model and the stated refinement obligation. It does not prove
+that the wasm64-wasi backend satisfies `IsCompiledFrom`:
+
+- There is no proof of `RunsAs` or `IsCompiledFrom` for the code generator in
+  `compiler/backend/codegen/wasm64`. That generator has no AnTT refinement specification yet.
+- The model covers a subset of Wasm that the backend can emit. Data segments and memory.init,
+  tables and call_indirect, threads, floating-point and SIMD instructions, signed integer
+  operations and some control instructions such as br_table are not modeled. Block, loop and
+  if frames have no result arity: values leave them through locals or memory, not the stack.
+- `step_host` models only `proc_exit` and `fd_write`. Other WASI calls return ENOSYS (52) as a
+  placeholder for host behavior that needs a nondeterministic or environmental model.
+- `IsCompiledFrom` checks `target ≡ wasm64` but does not yet tie `program.system_calls` to a
+  WASI system call table as Linux does with `linux_calls`; no AnTT WASI call table exists yet.
+- `theorem_test` targets for wasm do not exist yet, because no Rattle proof crate mounts this
+  library and proves its specification.
+
+Once the backend has specs and proofs, a Rattle proof crate can mount `RattleWasm` and connect
+the refinement result to `RattleBehavior.Allows` and `RattleBehavior.MayReach`.
+
+## Checking
+
+```
+antt check src        # in this directory
+bazel test //compiler/backend/refinement/wasm:wasm_test
+```

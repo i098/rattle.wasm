@@ -1,0 +1,126 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the wasm64-wasi backend must establish: every observation of a running wasm module is
+-- explained by a fair run of the MIR program it was compiled from.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌≤◌
+from RattleBehavior.Behavior use
+    HangingCalls, Shows, Source, StartsIn, Status, crashed, exited, overflowed, panicked, running
+from RattleDenotation.Operations use Invocation, call
+from RattleDenotation.Platform use Event as PlatformEvent, requested
+from RattleLanguage.Syntax use Function, FunctionId, Ty, u8
+from RattleLanguage.Target use wasm64
+from RattleMachine.Fairness use IsFair, Run, in_calls
+from RattleWasm.Machine use State, Run as WasmRun, trace_of
+from RattleWasm.Syntax use
+    Event, Func, Module, Outcome, exited as wasm_exited, proc_exit_event, returned as wasm_returned,
+    trap_call_stack, trap_div_zero, trap_out_of_bounds, trap_stack_underflow, trap_type,
+    trap_unreachable, trapped as wasm_trapped, wrote
+from native.List use get_elem?, length
+from std.List use List, [], Subset, map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The callee that the main invocation calls is the main function that was compiled.
+abbrev pub main_id : Invocation → Option FunctionId
+main_id (call callee arguments result) = some callee.id
+
+-- ## How wasm observations read as Rattle observations
+
+-- The MIR status that a wasm outcome stands for. Traps map to the abort or overflow they report.
+abbrev pub outcome_status_of : Outcome → Status
+outcome_status_of wasm_returned = exited 0
+outcome_status_of (wasm_exited code) = exited (code % 256)
+outcome_status_of (wasm_trapped trap_unreachable) = panicked
+outcome_status_of (wasm_trapped trap_div_zero) = panicked
+outcome_status_of (wasm_trapped trap_stack_underflow) = panicked
+outcome_status_of (wasm_trapped trap_out_of_bounds) = overflowed
+outcome_status_of (wasm_trapped trap_call_stack) = overflowed
+outcome_status_of (wasm_trapped trap_type) = crashed
+
+abbrev pub outcome_status : Option Outcome → Status
+outcome_status none = running
+outcome_status (some outcome) = outcome_status_of outcome
+
+-- The system call a wasm event stands for, as the platform describes it.
+abbrev pub RequestOf : Event → PlatformEvent
+RequestOf (wrote fd bytes) =
+    requested 0 (record { name = "fd_write"; arguments = [ fd, length bytes ]; sent = [ bytes ] })
+RequestOf (proc_exit_event code) =
+    requested 0 (record { name = "proc_exit"; arguments = [ code ]; sent = [] })
+
+abbrev pub WasmSnapshot : Type 0
+WasmSnapshot = record {
+  outcome : Option Outcome;
+  trace : List Event;
+}
+
+abbrev pub snapshot_of_state : State → WasmSnapshot
+snapshot_of_state s = record { outcome = s.outcome; trace = trace_of s }
+
+-- ## Abstract behavior of a wasm run
+
+abbrev pub WasmBehavior : Type 0
+WasmBehavior = (time : ℕ) → WasmSnapshot
+
+-- A MIR state explains a wasm snapshot when it shows the same status and every observed wasm
+-- event is one of its system calls.
+abbrev pub MirExplains :
+    (source : Source) → Run source.program → (time : ℕ) → WasmSnapshot → Type 0
+MirExplains source run time seen =
+    (shown_status : Status) × (shown_trace : List PlatformEvent) ×
+    Shows (run.state time) shown_status shown_trace ×
+    (shown_status ≡ outcome_status seen.outcome) ×
+    Subset (map RequestOf seen.trace) shown_trace
+
+-- Some run of MIR looks like this at some time.
+abbrev pub MayShow : Source → WasmSnapshot → Type 0
+MayShow source seen =
+    ∥ ((run : Run source.program) × (time : ℕ) × StartsIn source (run.state 0) ×
+        MirExplains source run time seen) ∥₁
+
+pub record Explanation (source : Source) (may_hang : HangingCalls)
+    (behavior : WasmBehavior) : Type 0 where
+  pub run : Run source.program
+  pub starts : StartsIn source (run.state 0)
+  pub is_fair : IsFair (in_calls may_hang) run
+  pub clock : (time : ℕ) → ℕ
+  pub never_goes_back : (time : ℕ) → clock time ≤ clock (suc time)
+  pub never_stops : (target : ℕ) → (time : ℕ) × target ≤ clock time
+  pub explains : (time : ℕ) → MirExplains source run (clock time) (behavior time)
+
+abbrev pub AllowsWasm : Source → HangingCalls → WasmBehavior → Type 0
+AllowsWasm source may_hang behavior =
+    ∥ Explanation source may_hang behavior ∥₁
+
+abbrev pub behavior_of : {m : Module} → WasmRun m → WasmBehavior
+behavior_of {m} run time = snapshot_of_state (run.state time)
+
+-- ## The refinement statement
+
+pub record RunsAs (source : Source) (m : Module) (may_hang : HangingCalls) : Type 0 where
+  -- Every observation, even one that traps, is explained by some MIR run.
+  pub is_explained : (run : WasmRun m) (time : ℕ) →
+      MayShow source (snapshot_of_state (run.state time))
+  -- On any run, all of its observations are allowed by a fair MIR run.
+  pub is_allowed : (run : WasmRun m) →
+      AllowsWasm source may_hang (behavior_of run)
+
+pub record IsExecutableOf (source : Source) (m : Module) : Type 0 where
+  pub has_start_function :
+      (f : Func) → get_elem? m.funcs m.start ≡ some f →
+      (f.params ≡ []) × (f.results ≡ [])
+  pub runs : (may_hang : HangingCalls) → RunsAs source m may_hang
+
+pub record IsCompiledFrom (source : Source) (m : Module) : Type 0 where
+  -- MIR was compiled for wasm64.
+  pub is_for_wasm64 : source.program.declarations.target ≡ wasm64
+  -- `main` takes no arguments and returns the status byte.
+  pub has_signature :
+      (id : FunctionId) (f : Function)
+      → main_id source.main ≡ some id
+      → source.program.functions id ≡ some f
+      → (f.generics.parameter_count ≡ 0) × (f.parameters ≡ []) × (f.result ≡ Ty.int u8)
+  -- The module is a wasm64-wasi executable of that program.
+  pub is_executable : IsExecutableOf source m
