@@ -17,6 +17,7 @@ use crate::abi::{self, Passing, Scalar, Signature, TyInfo, ValType, ValueKind};
 use crate::encode::Emit;
 use crate::module::WASM_PAGE;
 use crate::refusal::Refusal;
+use crate::tables;
 use crate::wasi;
 use base::ItemId;
 use layout::{Kind, Layouts, ShapeId};
@@ -99,13 +100,15 @@ fn sign_extend_bits(masked: u64, width: u32) -> u64 {
 /// instance has its own globals, so each thread can have its own thread locals.
 pub(crate) const THREAD_LOCALS_GLOBAL: u32 = 1;
 
-/// Where the statics and thread locals are, for the functions that point to them.
+/// Where the statics, thread locals and tables are, for the functions that point to them.
 #[derive(Clone, Copy)]
 pub struct Places<'a> {
     /// The address of each static.
     pub statics: &'a [(ItemId, u64)],
     /// Each thread local's offset from the thread's first thread local.
     pub thread_locals: &'a [(ItemId, u64)],
+    /// The address of each table, by the key of its term.
+    pub tables: &'a [(Vec<u64>, u64)],
 }
 
 impl<'a> Places<'a> {
@@ -113,6 +116,7 @@ impl<'a> Places<'a> {
         Places {
             statics: &[],
             thread_locals: &[],
+            tables: &[],
         }
     }
 }
@@ -1605,6 +1609,34 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    /// The key of the term at `index`, which is equal for two terms exactly when they are the
+    /// same.
+    fn term_key(&self, index: u32) -> Result<Vec<u64>, Refusal> {
+        match tables::key_of(&self.function.generics, index) {
+            Some(key) => Ok(key),
+            None => Err(Refusal::lacks("a term that has no key, such as a witness's part")),
+        }
+    }
+
+    /// The address of the term's table, or `None` if no `TablePointer` in the program names it.
+    fn table_address(&self, index: u32) -> Result<Option<u64>, Refusal> {
+        let key = self.term_key(index)?;
+        Ok(tables::find(self.places.tables, &key))
+    }
+
+    /// Whether `table` points to the table of the term at `known`. A term that has no table
+    /// cannot be the one `table` points to, as each table that a program has comes from a
+    /// `TablePointer`.
+    fn emit_is_table(&mut self, known: u32, table: Operand) -> Result<(), Refusal> {
+        let Some(address) = self.table_address(known)? else {
+            self.i64_const(0);
+            return Ok(());
+        };
+        self.emit_operand_scalar(table)?;
+        self.i64_const(address);
+        self.emit_compare(BinaryOp::Eq, Scalar::Unsigned(IntTy::U64))
+    }
+
     fn term_at(&self, index: u32) -> Option<Term<'a>> {
         let parameters = self.function.generics.parameter_count;
         if index < parameters {
@@ -1716,17 +1748,32 @@ impl<'a> Codegen<'a> {
                 }
                 Ok(())
             }
+            Rvalue::TablePointer(term) => {
+                let Some(address) = self.table_address(term)? else {
+                    return Err(Refusal::IllTyped);
+                };
+                self.i64_const(address);
+                Ok(())
+            }
             Rvalue::IsSame(left, right) => {
                 match (left, right) {
                     (GenericArg::Known(a), GenericArg::Known(b)) => {
-                        if a == b {
-                            self.i64_const(1);
-                        } else {
-                            self.i64_const(0);
-                        }
+                        let same = a == b || self.term_key(a)? == self.term_key(b)?;
+                        self.i64_const(if same { 1 } else { 0 });
                         Ok(())
                     }
-                    _ => Err(Refusal::lacks("comparison of unknown generic arguments")),
+                    (GenericArg::FromTable(a), GenericArg::FromTable(b)) => {
+                        self.emit_operand_scalar(a)?;
+                        self.emit_operand_scalar(b)?;
+                        self.emit_compare(BinaryOp::Eq, Scalar::Unsigned(IntTy::U64))
+                    }
+                    (GenericArg::Known(known), GenericArg::FromTable(table)) => {
+                        self.emit_is_table(known, table)
+                    }
+                    (GenericArg::FromTable(table), GenericArg::Known(known)) => {
+                        self.emit_is_table(known, table)
+                    }
+                    _ => Err(Refusal::lacks("comparison of a table's part")),
                 }
             }
             Rvalue::Extract(operand, variant, index) => {
