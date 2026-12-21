@@ -74,6 +74,7 @@ The reference translates these wrongly:
 - In `let [_, rest @ ..] = &array`, `rest` is a slice and not an array.
 - In stage 0 every `Send` or `Sync` bound holds, which can change the method that a call picks.
 - A derive doesn't bound a field's associated type, such as `T::Item`.
+- `#[cfg(..)]` is read only on an item, and always for x86-64 Linux without tests.
 - In the dialect, a `dyn Fn` lacks `Unconditional`, and a struct that has `I: Iterator` also needs `I::Item: Drop`.
 - Three calls in `../tests/language/macros/rules` take another rule: two of `takes_block!`, and `is_dollar_crate!`.
 - In the dialect, comparisons and hashing are still the traits with laws, and not the loose ones. So stage 0 refuses code that needs the loose ones.
