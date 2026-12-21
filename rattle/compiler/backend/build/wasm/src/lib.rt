@@ -5,8 +5,8 @@
 //! level means here what it means for x86-64; the wasm64 generator then compiles the result.
 //!
 //! MIR is already structured, with blocks, loops and exits, so no stackifier is needed. The wasm64
-//! generator has no code for a call with generic arguments, so dev and O3 builds run the
-//! specializer, which writes a copy of each generic function for the types that it is called with.
+//! generator has no code for a call with generic arguments, so every level runs the specializer,
+//! which writes a copy of each generic function for the types that it is called with.
 
 #![targets("x86_64-linux")]
 
@@ -23,7 +23,7 @@ use wasm64_backend::{LinkError, Refusal};
 /// How much a build does before the wasm64 generator, as for x86-64.
 #[derive(Clone, Copy, Debug)]
 pub enum Level {
-    /// Only pruning. A call with generic arguments is refused.
+    /// Pruning, then the specializer, which inlines nothing at this level.
     Baseline,
     /// The specializer, with this fuel for inlining.
     Dev(u32),
@@ -85,7 +85,10 @@ impl Failure {
 /// The linked module, whose `_start` runs `program.main`.
 pub fn module(program: Program<'_>, level: Level, pool: &Pool) -> Result<Vec<u8>, Failure> {
     let units = match level {
-        Level::Baseline => mir(program, Config::baseline(), pool)?,
+        Level::Baseline => {
+            let pruned = mir(program, Config::baseline(), pool)?;
+            specialize::program(&pruned, program, copies_only(), pool)?
+        }
         Level::Dev(fuel) => {
             // The specializer reads every function that it is given, so pruning first keeps it
             // to what `main` reaches.
@@ -98,6 +101,21 @@ pub fn module(program: Program<'_>, level: Level, pool: &Pool) -> Result<Vec<u8>
         }
     };
     compile::module(&units, program.main, program.limits)
+}
+
+/// A policy that buys every copy that a call needs and inlines nothing, as x86-64's baseline
+/// inlines nothing.
+fn copies_only() -> Policy {
+    Policy {
+        candidate_size: 0,
+        marked_candidate_size: 0,
+        plain_candidate_size: 0,
+        tiny_size: 0,
+        loop_size: 0,
+        favored_size: 0,
+        outside_size: 0,
+        ..Policy::new(u32::MAX)
+    }
 }
 
 fn mir(program: Program<'_>, config: Config, pool: &Pool) -> Result<Vec<codegen::Unit>, Failure> {
