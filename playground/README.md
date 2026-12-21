@@ -71,8 +71,8 @@ Commit the compiled `.wasm` files with their sources, so the page needs no build
 Today the driver does not select the wasm64 backend yet. Run these commands from the repository root. Compile a source with `rattle bodies`, then link it with the existing wasm64 runner harness `//tests/runner/wasm:wasm_fixtures` (built with Bazel from this tree). Create the output folder first; the harness writes several fixture modules into it.
 
 ```sh
-RATTLE=build/rattle
-WASM_FIXTURES=bazel-bin/tests/runner/wasm/wasm_fixtures
+RATTLE=rattle/build/rattle
+WASM_FIXTURES=rattle/bazel-bin/tests/runner/wasm/wasm_fixtures
 for name in hello fib gcd squares overflow; do
   "$RATTLE" bodies --crate-name "$name" --output "/tmp/$name.rtb" "playground/programs/$name.rt"
   mkdir -p "/tmp/out-$name"
@@ -85,7 +85,7 @@ After RAW-19 merges and the driver accepts `--target wasm64-wasi`, build each mo
 
 ```sh
 for name in hello fib gcd squares overflow; do
-  build/rattle build --target wasm64-wasi --crate-name "$name" --output "playground/modules/$name.wasm" "playground/programs/$name.rt"
+  rattle/build/rattle build --target wasm64-wasi --crate-name "$name" --output "playground/modules/$name.wasm" "playground/programs/$name.rt"
 done
 ```
 
