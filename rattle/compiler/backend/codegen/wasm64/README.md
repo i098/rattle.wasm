@@ -129,12 +129,12 @@ and `wasi_thread_start` with signature `(i32, i32) -> ()`.
 further offsets, unaligned), scalar and fixed locals, struct and enum construction and extraction,
 enum tags, direct calls (including aggregate arguments, hidden results and calls within the
 module), conditionals, blocks, loops, exits, switches, storage blocks (`WithStorage`), returns,
-traps (`Abort`/`Unreachable`), scalar unary and binary operations, casts, rounding casts and
-bitcasts, `select`, `black_box`, `transmute` (also to and from aggregates), size/alignment
-queries (also from a table), constants, the addresses of statics, thread locals and tables,
-comparisons of tables and their parts, function pointers, calls through function pointers and
-through tables, bulk memory operations, atomics, repeated
-arrays, and operations on vectors.
+traps (`Abort`/`Unreachable`), scalar unary and binary operations, casts, rounding casts,
+saturating casts from floats, rounding to a whole number, chosen NaN bits and bitcasts, `select`,
+`black_box`, `transmute` (also to and from aggregates), size/alignment queries (also from a
+table), constants, the addresses of statics, thread locals and tables, comparisons of tables and
+their parts, function pointers, calls through function pointers and through tables, bulk memory
+operations, atomics, repeated arrays, and operations on vectors.
 
 `src/codegen/vectors.rt` writes out a vector operation a lane at a time, as each vector type has a
 known number of lanes. It lowers the operations that source code makes: lane-wise operations
@@ -143,15 +143,29 @@ table, and the operations that keep each lane's bytes in place (`FromArray`, `To
 `Reinterpret`). A shuffle or a swizzle fills room at the end of the frame first, then copies it into
 its destination, as the destination may also be an operand.
 
+An argument of a fixed size is passed by its address, and the callee copies it into its frame
+first. A 128-bit constant argument has no address, so the caller stores it under the stack
+pointer, which it moves down 16 bytes until the call returns.
+
 Strict integer arithmetic emits overflow checks and traps on overflow through an out-of-bounds
 memory load, matching the interpreter's fault behavior and the runner's status 133. A user abort
 emits `unreachable` and traps with status 132. Wrapping arithmetic wraps, and saturating
 arithmetic clamps to the type's range. The two-result operations (overflowing add, subtract and
 multiply, and widening multiply) give the value with its overflow flag or high half.
 
+Rounding a float to a whole number uses wasm's `ceil`, `floor`, `trunc` and `nearest`, which rounds
+ties to even. To round ties away from zero, the code adds 1, with the sign of `x`, to `trunc(x)` if
+the part that `trunc` drops is at least one half. An `f32` does this in `f64`, where each step is
+exact. A saturating cast from a float uses wasm's `i64.trunc_sat`, which gives 0 for a NaN, and then
+clamps to the range of a narrower type. `ChooseBits` gives its operand, as any bits may stand for
+a NaN.
+
 A 128-bit integer lives in linear memory as two `i64` halves. Bitwise operations, add, subtract,
-wrapping multiply, shifts, comparisons, negation and casts to and from narrower integers are
-lowered on the halves.
+wrapping and strict multiply, shifts, comparisons, negation and casts to and from narrower integers
+are lowered on the halves. A strict multiply multiplies the magnitudes. It traps if both high halves
+are not zero, if the high half of a cross product is not zero, or if adding a cross product carries
+out of the high half. A signed multiply also traps if the top bit of the product is set, unless the
+product is -2^127.
 
 A system call such as `wasi::fd_write` calls the WASI host import of that name. `src/wasi.rt` lists
 these imports. The `report` system call, with which a panic prints its message,
@@ -166,9 +180,9 @@ Vector operations that only MIR written by hand makes (`LaneIndices`, `GetLane`,
 `ShuffleBy`, `Swizzle` within blocks, `ToBools`, masked loads and stores, gathers, scatters and the
 SHA-256 steps), vectors of 128-bit lanes, pointers to functions at unknown arguments, witnesses, calls with
 generic arguments, generic methods through a table,
-coroutine labels, casts between 128-bit integers and floats, and widening carryless
-multiplication are refused with `Refusal::Unsupported`, which names the MIR construct, rather than
-miscompiled.
+coroutine labels, casts between 128-bit integers and floats, saturating casts between integers,
+fused multiply-add (`MulAdd`) and widening carryless multiplication are refused with
+`Refusal::Unsupported`, which names the MIR construct, rather than miscompiled.
 
 ## Tests
 
