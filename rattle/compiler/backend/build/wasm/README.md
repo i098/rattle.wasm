@@ -1,6 +1,7 @@
 # Building for wasm64-wasi
 
 `wasm_build::module` builds a program for wasm64-wasi at a `Level`, and gives the linked module. No theorem covers it.
+`//compiler/cli/wasm:rattle_wasm` calls it, as the link step of a `rattle_binary` built with `--//bazel:target=wasm64-wasi`.
 
 | Level | MIR stages | Then |
 |---|---|---|
@@ -21,7 +22,6 @@
 - A program that starts a thread needs the wasi-threads exports, which `module` doesn't add.
 - A function without MIR, such as an `asm fn`, has no wasm64 code.
 - The wasm64 generator refuses what its README lists, such as masked loads of vectors.
-- The driver doesn't call `module` yet.
 
 ## Tests
 
