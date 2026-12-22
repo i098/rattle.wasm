@@ -17,7 +17,7 @@ from RattleLanguage.Syntax use IntTy, Local
 from RattleLanguage.Value use Value, fits, int, to_bits, width
 from RattleMemory.Memory use Block, has_address, Memory as MirMemory
 from RattleWasm.Execution use
-    Executes, exec_i64_binop, exec_i64_extend_i32_u, exec_load_i64, exec_local_get, exec_local_set, exec_store_i64, executes_append,
+    Executes, exec_i64_binop, get_elem?-set_other, get_elem?-set_same, exec_i64_extend_i32_u, exec_load_i64, exec_local_get, exec_local_set, exec_store_i64, executes_append,
     executes_cons, executes_to, loaded_i64
 from RattleWasm.Machine use State, eval_i64, overflows
 from RattleWasm.Proofs.Memory use
@@ -29,8 +29,8 @@ from RattleWasm.Memory use in_bounds, Memory, load_byte, load_le, store_byte, st
 from native.Nat use add-zero, div-div-eq-div-mul, pow-add, suc-add, zero-add
 from RattleWasm.Values use Val, i64_add, i64_lt_u, i64_sub, two64, vi32, vi64
 from native.Bool use eqb, eqb-eq-true_iff
-from native.List use get_elem?, get_elem?-eq-get_or, get_or-set_same, length, length-set, set
-from std.Bool use Bool, cond, false, not, false≢true, true, ◌&&◌
+from native.List use get_elem?, length, length-set, set
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use none, none-ne-some, some, some-injective
@@ -126,19 +126,9 @@ halves_store low high mem address small =
 
 -- ## Wasm locals
 
-pub get_elem?-set-same : {A : Type 0} (l : List A) (i : ℕ) (a : A) → i < length l
-    → get_elem? (set l i a) i ≡ some a
-get_elem?-set-same {A} l i a inside =
-    rw (get_elem?-eq-get_or (set l i a) a (rw (length-set l i a) inside),
-        get_or-set_same l i a a inside) refl
-
-pub get_elem?-set-other : {A : Type 0} (l : List A) (i j : ℕ) (a : A) → eqb i j ≡ false
-    → get_elem? (set l i a) j ≡ get_elem? l j
-get_elem?-set-other [] i j a apart = refl
-get_elem?-set-other (x ∷ xs) zero zero a apart = absurd (false≢true (sym apart))
-get_elem?-set-other (x ∷ xs) zero (suc j) a apart = refl
-get_elem?-set-other (x ∷ xs) (suc i) zero a apart = refl
-get_elem?-set-other (x ∷ xs) (suc i) (suc j) a apart = get_elem?-set-other xs i j a (grind_qf (apart))
+pub get_elem?-set-same : (l : List Val) (i : ℕ) (v : Val) → i < length l
+    → get_elem? (set l i v) i ≡ some v
+get_elem?-set-same l i v inside = get_elem?-set_same l i v (grind_qf (inside))
 
 -- ## The relation for 128-bit locals
 
@@ -242,7 +232,7 @@ load_wide_local {frame_local = frame_local} m s local home value low high w at h
     halves.1 ∙ ap (λ n. n / two64) held.1 in
   let s1 = record s { locals = set s.locals low (vi64 (wide_word value % two64)) } in
   let found1 : get_elem? s1.locals frame_local ≡ some (vi64 frame) =
-    get_elem?-set-other s.locals low frame_local _ low_apart ∙ w.matched.frame_is in
+    get_elem?-set_other s.locals low frame_local _ low_apart ∙ w.matched.frame_is in
   let first = executes_append
     (executes_to
       (ap (λ n. record s { stack = vi64 n ∷ s.stack; code = cnil; outcome = none }) low_value)
@@ -358,7 +348,7 @@ run_add_sub m s true al ah bl bh rl rh av ahv bv bhv ga gah gb gbh rl_in rh_in d
   let t = record s { locals = l1 } in
   let keep : (i v : ℕ) → eqb rl i ≡ false → get_elem? s.locals i ≡ some (vi64 v)
       → get_elem? l1 i ≡ some (vi64 v) =
-    λ i v apart found. get_elem?-set-other s.locals rl i _ apart ∙ found in
+    λ i v apart found. get_elem?-set_other s.locals rl i _ apart ∙ found in
   let own : get_elem? l1 rl ≡ some (vi64 lo) = get_elem?-set-same s.locals rl _ rl_in in
   let carry = i64_lt_u lo av in
   executes_cons (exec_local_get m s al _ ga)
@@ -391,7 +381,7 @@ run_add_sub m s false al ah bl bh rl rh av ahv bv bhv ga gah gb gbh rl_in rh_in 
   let t = record s { locals = l1 } in
   let keep : (i v : ℕ) → eqb rl i ≡ false → get_elem? s.locals i ≡ some (vi64 v)
       → get_elem? l1 i ≡ some (vi64 v) =
-    λ i v apart found. get_elem?-set-other s.locals rl i _ apart ∙ found in
+    λ i v apart found. get_elem?-set_other s.locals rl i _ apart ∙ found in
   let borrow = i64_lt_u av bv in
   executes_cons (exec_local_get m s al _ ga)
     (executes_cons (exec_local_get m (record s { stack = vi64 av ∷ s.stack }) bl _ gb)
@@ -627,7 +617,7 @@ run_bitwise m s op g al ah bl bh rl rh av ahv bv bhv evals fine ga gah gb gbh rl
   let t = record s { locals = set s.locals rl (vi64 (g av bv)) } in
   let keep : (i v : ℕ) → eqb rl i ≡ false → get_elem? s.locals i ≡ some (vi64 v)
       → get_elem? t.locals i ≡ some (vi64 v) =
-    λ i v apart found. get_elem?-set-other s.locals rl i _ apart ∙ found in
+    λ i v apart found. get_elem?-set_other s.locals rl i _ apart ∙ found in
   executes_cons (exec_local_get m s al _ ga)
     (executes_cons (exec_local_get m (record s { stack = vi64 av ∷ s.stack }) bl _ gb)
     (executes_cons (exec_i64_binop m (record s { stack = vi64 bv ∷ vi64 av ∷ s.stack }) op av bv
@@ -731,7 +721,7 @@ wide_add_sub_assign {frame_local = fl} {locals = locals} m s add ty a b target l
   where
     skip : {l : List Val} (i j : ℕ) (v u : Val) → eqb i j ≡ false → get_elem? l j ≡ some u
         → get_elem? (set l i v) j ≡ some u
-    skip {l} i j v u d found = get_elem?-set-other l i j v d ∙ found
+    skip {l} i j v u d found = get_elem?-set_other l i j v d ∙ found
     set1 : {l : List Val} (i : ℕ) (v : Val) → i < length l → get_elem? (set l i v) i ≡ some v
     set1 {l} i v inside = get_elem?-set-same l i v inside
     low_bound : (add : Bool) (p q : ℕ) → add_sub_low add p q < two64
