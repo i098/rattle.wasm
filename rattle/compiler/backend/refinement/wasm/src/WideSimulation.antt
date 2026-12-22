@@ -1,0 +1,317 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Simulation for 128-bit integers: a 128-bit local lives in 16 bytes at its offset past the frame
+-- pointer, as two little-endian i64 halves, low first. The backend's `load_halves` and
+-- `store_halves` move the halves through wasm locals, and its add, subtract and bitwise lowerings
+-- compute each half with i64 operations.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Expressions use Locals, update
+from RattleIntegers.Integer use modulo, ℤ, ◌+ℤ◌, ◌-ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-add, modulo-sub
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Proofs.Value use to_bits-from_bits, to_bits-lt
+from native.Bits use two-pow-pos
+from RattleLanguage.Syntax use IntTy, Local
+from RattleLanguage.Value use Value, fits, int, to_bits, width
+from RattleMemory.Memory use Block, has_address, Memory as MirMemory
+from RattleWasm.Execution use
+    Executes, exec_load_i64, exec_local_get, exec_local_set, exec_store_i64, executes_append,
+    executes_cons, executes_to, loaded_i64
+from RattleWasm.Machine use State
+from RattleWasm.Proofs.Memory use store_le_pages
+from RattleWasm.Simulation use address_code, push_address
+from RattleWasm.Syntax use Instr, Module, cnil, load_i64, local_get, local_set, store_i64
+from RattleWasm.Matching use Home, Homes, Matches, in_home
+from RattleWasm.Memory use in_bounds, Memory, load_byte, load_le, store_byte, store_le
+from native.Nat use add-zero, div-div-eq-div-mul, pow-add, suc-add, zero-add
+from RattleWasm.Values use i64_add, i64_lt_u, i64_sub, two64, vi64
+from native.Bool use eqb
+from native.List use get_elem?, get_elem?-eq-get_or, get_or-set_same, length, length-set, set
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Two loads and two stores make one 16-byte access
+
+pub load_le_split : (m n : ℕ) (mem : Memory) (address : ℕ)
+    → load_le (m + n) mem address ≡ load_le m mem address + 2 ^ (8 * m) * load_le n mem (address + m)
+load_le_split zero n mem address = rw (zero-add n, add-zero address) (omega)
+load_le_split (suc m) n mem address =
+    let inner = load_le_split m n mem (address + 1) in
+    let shift : address + 1 + m ≡ address + suc m = omega in
+    let power = pow-add 2 8 (8 * m) in
+    let scale : 2 ^ (8 * suc m) ≡ 256 * 2 ^ (8 * m) = grind_qf (power) in
+    rw (suc-add m n, ← shift, scale) (grind only (inner))
+
+pub store_le_split : (m n value : ℕ) (mem : Memory) (address : ℕ)
+    → store_le (m + n) value mem address
+      ≡ store_le n (value / 2 ^ (8 * m)) (store_le m value mem address) (address + m)
+store_le_split zero n value mem address = rw (zero-add n) (grind_qf)
+store_le_split (suc m) n value mem address =
+    let inner = store_le_split m n (value / 256) (store_byte mem address (value % 256)) (address + 1) in
+    let shift : address + 1 + m ≡ address + suc m = omega in
+    let power = pow-add 2 8 (8 * m) in
+    let scale : value / 256 / 2 ^ (8 * m) ≡ value / 2 ^ (8 * suc m) =
+      div-div-eq-div-mul value 256 (2 ^ (8 * m)) ∙ grind_qf (power) in
+    rw (suc-add m n, ← shift, ← scale) inner
+
+-- ## The halves' arithmetic
+
+-- `x` with low half `l` and high half `h`, each below 2 ^ 64.
+abbrev pub joined : (low high : ℕ) → ℕ
+joined low high = low + two64 * high
+
+-- `add_halves`: the low halves' sum, then the high halves' sum plus the carry, which is whether
+-- the low sum wrapped below `al`.
+pub add_halves : (al ah bl bh : ℕ) → al < two64 → ah < two64 → bl < two64 → bh < two64
+    → let rl = i64_add al bl in
+      joined rl (i64_add (i64_add ah bh) (i64_lt_u rl al))
+      ≡ (joined al ah + joined bl bh) % (two64 * two64)
+add_halves al ah bl bh a1 a2 b1 b2 = grind (a1, a2, b1, b2)
+
+-- The borrow is whether `al` is below `bl`.
+pub sub_halves : (al ah bl bh : ℕ) → al < two64 → ah < two64 → bl < two64 → bh < two64
+    → joined (i64_sub al bl) (i64_sub (i64_sub ah bh) (i64_lt_u al bl))
+      ≡ (joined al ah + (two64 * two64 - joined bl bh)) % (two64 * two64)
+sub_halves al ah bl bh a1 a2 b1 b2 = grind (a1, a2, b1, b2)
+
+-- ## Bounds and halves of a 16-byte number
+
+pub load_le_lt : (size : ℕ) (mem : Memory) (address : ℕ) → load_le size mem address < 2 ^ (8 * size)
+load_le_lt zero mem address = omega
+load_le_lt (suc size) mem address =
+    let inner = load_le_lt size mem (address + 1) in
+    let byte : load_byte mem address < 256 = grind_qf in
+    let scale : 2 ^ (8 * suc size) ≡ 256 * 2 ^ (8 * size) = grind_qf (pow-add 2 8 (8 * size)) in
+    rw scale (grind only (inner, byte))
+
+-- A store keeps only the low `size` bytes of its value.
+pub store_le_mod : (size value : ℕ) (mem : Memory) (address : ℕ)
+    → store_le size (value % 2 ^ (8 * size)) mem address ≡ store_le size value mem address
+store_le_mod zero value mem address = refl
+store_le_mod (suc size) value mem address =
+    let scale : 2 ^ (8 * suc size) ≡ 256 * 2 ^ (8 * size) = grind_qf (pow-add 2 8 (8 * size)) in
+    let low : value % 2 ^ (8 * suc size) % 256 ≡ value % 256 = rw scale (grind) in
+    let high : value % 2 ^ (8 * suc size) / 256 ≡ value / 256 % 2 ^ (8 * size) = rw scale (grind) in
+    rw (low, high) (store_le_mod size (value / 256) (store_byte mem address (value % 256)) (address + 1))
+
+-- The low and high i64 loads of a 16-byte number read its two halves.
+pub halves_of_load : (mem : Memory) (address : ℕ)
+    → (load_le 8 mem address ≡ load_le 16 mem address % two64)
+      × (load_le 8 mem (address + 8) ≡ load_le 16 mem address / two64)
+halves_of_load mem address =
+    let split = load_le_split 8 8 mem address in
+    let low = load_le_lt 8 mem address in
+    let high = load_le_lt 8 mem (address + 8) in
+    (grind only (split, low, high), grind only (split, low, high))
+
+-- Storing the low half at `address` and then the high half 8 bytes on stores the whole number.
+pub halves_store : (low high : ℕ) (mem : Memory) (address : ℕ) → low < two64
+    → store_le 8 high (store_le 8 low mem address) (address + 8)
+      ≡ store_le 16 (joined low high) mem address
+halves_store low high mem address small =
+    let split = store_le_split 8 8 (joined low high) mem address in
+    let first : store_le 8 (joined low high) mem address ≡ store_le 8 low mem address =
+      sym (store_le_mod 8 (joined low high) mem address)
+      ∙ ap (λ v. store_le 8 v mem address) (grind_qf (small))
+      ∙ store_le_mod 8 low mem address in
+    let upper : joined low high / 2 ^ (8 * 8) ≡ high = grind_qf (small) in
+    sym (split ∙ ap (λ v. store_le 8 v (store_le 8 (joined low high) mem address) (address + 8)) upper
+      ∙ ap (λ m. store_le 8 high m (address + 8)) first)
+
+-- ## Wasm locals
+
+pub get_elem?-set-same : {A : Type 0} (l : List A) (i : ℕ) (a : A) → i < length l
+    → get_elem? (set l i a) i ≡ some a
+get_elem?-set-same {A} l i a inside =
+    rw (get_elem?-eq-get_or (set l i a) a (rw (length-set l i a) inside),
+        get_or-set_same l i a a inside) refl
+
+pub get_elem?-set-other : {A : Type 0} (l : List A) (i j : ℕ) (a : A) → eqb i j ≡ false
+    → get_elem? (set l i a) j ≡ get_elem? l j
+get_elem?-set-other [] i j a apart = refl
+get_elem?-set-other (x ∷ xs) zero zero a apart = absurd (false≢true (sym apart))
+get_elem?-set-other (x ∷ xs) zero (suc j) a apart = refl
+get_elem?-set-other (x ∷ xs) (suc i) zero a apart = refl
+get_elem?-set-other (x ∷ xs) (suc i) (suc j) a apart = get_elem?-set-other xs i j a (grind_qf (apart))
+
+-- ## The relation for 128-bit locals
+
+-- The number a 128-bit integer lives in: its two's complement in 128 bits.
+abbrev pub wide_word : Value → ℕ
+wide_word (int _ n) = modulo n (two64 * two64)
+wide_word _ = 0
+
+-- Whether a value can live in a 16-byte home: a 128-bit integer in its range.
+abbrev pub wide_suits : Value → Bool
+wide_suits (int ty n) = eqb (width ty) 128 && fits ty n
+wide_suits _ = false
+
+-- `homes` places the scalar locals, as `Matches` reads them, and `wide` places the 128-bit locals,
+-- each in 16 bytes at its offset past the frame pointer. Only `offset` of a wide home counts.
+pub record WideMatches (homes wide : Homes) (frame_local : ℕ) (locals : Locals) (memory : MirMemory)
+    (s : State) : Type 0 where
+  pub matched : Matches homes frame_local locals memory s
+  -- A local has a home of one kind at most.
+  pub one_kind : (local : Local) (home : Home) → wide local ≡ some home → homes local ≡ none
+  pub lives : (local : Local) (home : Home) → wide local ≡ some home
+      → (in_bounds s.mem (matched.frame + home.offset) 16 ≡ true)
+        × (matched.frame + home.offset + 16 ≤ two64)
+  pub holds : (local : Local) (home : Home) (value : Value) → wide local ≡ some home
+      → locals local ≡ some value
+      → (wide_suits value ≡ true)
+        × (load_le 16 s.mem (matched.frame + home.offset) ≡ wide_word value)
+  pub apart_scalar : (a b : Local) (first second : Home) → wide a ≡ some first → homes b ≡ some second
+      → (first.offset + 16 ≤ second.offset) ⊎ (second.offset + second.width ≤ first.offset)
+  pub apart_wide : (a b : Local) (first second : Home) → wide a ≡ some first → wide b ≡ some second
+      → eqb a b ≡ false
+      → (first.offset + 16 ≤ second.offset) ⊎ (second.offset + 16 ≤ first.offset)
+  pub private : (id : ℕ) (block : Block) (address : ℕ) (local : Local) (home : Home)
+      → get_elem? memory id ≡ some block → wide local ≡ some home
+      → has_address block address ≡ true
+      → in_home matched.frame (record home { width = 16 }) address ≡ false
+
+-- ## `load_halves` and `store_halves`
+
+-- The code `load_halves` emits for a copied local: each half's address, an i64 load at offset 0
+-- or 8, and a `local.set` into the half's wasm local.
+abbrev pub load_halves_code : (frame_local offset low high : ℕ) → List Instr
+load_halves_code frame_local offset low high =
+    ((address_code frame_local offset ++ [ load_i64 8 false 0 ]) ++ [ local_set low ])
+      ++ ((address_code frame_local offset ++ [ load_i64 8 false 8 ]) ++ [ local_set high ])
+
+-- The code `store_halves` emits: each half's address, the half, and an i64 store at offset 0 or 8.
+abbrev pub store_halves_code : (frame_local offset low high : ℕ) → List Instr
+store_halves_code frame_local offset low high =
+    ((address_code frame_local offset ++ [ local_get low ]) ++ [ store_i64 8 0 ])
+      ++ ((address_code frame_local offset ++ [ local_get high ]) ++ [ store_i64 8 8 ])
+
+-- One i64 load of a home's half: the address, then the load at `extra`.
+load_half : (m : Module) (s : State) (frame_local frame offset extra : ℕ)
+    → get_elem? s.locals frame_local ≡ some (vi64 frame)
+    → frame + offset < two64
+    → in_bounds s.mem (frame + offset + extra) 8 ≡ true
+    → Executes m (address_code frame_local offset ++ [ load_i64 8 false extra ]) s
+        (record s { stack = vi64 (load_le 8 s.mem (frame + offset + extra)) ∷ s.stack })
+load_half m s frame_local frame offset extra found small fits =
+  let pushed = push_address m s frame_local frame offset found small in
+  let loaded = exec_load_i64 m (record s { stack = vi64 (frame + offset) ∷ s.stack }) 8 false extra
+    (frame + offset) s.stack refl (grind_qf (fits)) in
+  let below = load_le_lt 8 s.mem (frame + offset + extra) in
+  let same : loaded_i64 8 false (load_le 8 s.mem (frame + offset + extra))
+      ≡ load_le 8 s.mem (frame + offset + extra) = grind_qf (below) in
+  executes_append pushed
+    (executes_to (ap (λ n. record s { stack = vi64 n ∷ s.stack; code = cnil; outcome = none }) same)
+      loaded)
+
+-- `load_halves` of a 128-bit local sets its two wasm locals to the value's low and high halves.
+pub load_wide_local : {homes wide : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (local : Local) (home : Home) (value : Value) (low high : ℕ)
+    → (w : WideMatches homes wide frame_local locals memory s)
+    → wide local ≡ some home
+    → locals local ≡ some value
+    → low < length s.locals → high < length s.locals
+    → eqb low frame_local ≡ false → eqb high frame_local ≡ false
+    → Executes m (load_halves_code frame_local home.offset low high) s
+        (record s {
+          locals = set (set s.locals low (vi64 (wide_word value % two64))) high
+            (vi64 (wide_word value / two64));
+        })
+load_wide_local {frame_local = frame_local} m s local home value low high w at has low_in high_in
+    low_apart high_apart =
+  let frame : ℕ = w.matched.frame in
+  let lives = w.lives local home at in
+  let held = w.holds local home value at has in
+  let start : ℕ = frame + home.offset in
+  let halves = halves_of_load s.mem start in
+  let small : start < two64 = grind_qf (lives.1) in
+  let low_fits : in_bounds s.mem (start + 0) 8 ≡ true = grind_qf (lives.0) in
+  let high_fits : in_bounds s.mem (start + 8) 8 ≡ true = grind_qf (lives.0) in
+  let low_value : load_le 8 s.mem (start + 0) ≡ wide_word value % two64 =
+    rw (add-zero start) (halves.0 ∙ ap (λ n. n % two64) held.1) in
+  let high_value : load_le 8 s.mem (start + 8) ≡ wide_word value / two64 =
+    halves.1 ∙ ap (λ n. n / two64) held.1 in
+  let s1 = record s { locals = set s.locals low (vi64 (wide_word value % two64)) } in
+  let found1 : get_elem? s1.locals frame_local ≡ some (vi64 frame) =
+    get_elem?-set-other s.locals low frame_local _ low_apart ∙ w.matched.frame_is in
+  let first = executes_append
+    (executes_to
+      (ap (λ n. record s { stack = vi64 n ∷ s.stack; code = cnil; outcome = none }) low_value)
+      (load_half m s frame_local frame home.offset 0 w.matched.frame_is small low_fits))
+    (exec_local_set m _ low (vi64 (wide_word value % two64)) s.stack refl (grind_qf (low_in))) in
+  let second = executes_append
+    (executes_to
+      (ap (λ n. record s1 { stack = vi64 n ∷ s1.stack; code = cnil; outcome = none })
+        high_value)
+      (load_half m s1 frame_local frame home.offset 8 found1 small high_fits))
+    (exec_local_set m _ high (vi64 (wide_word value / two64)) s1.stack refl
+      (grind_qf (high_in, length-set s.locals low (vi64 (wide_word value % two64))))) in
+  executes_append first second
+
+-- One i64 store of a half: the address, the half from its wasm local, then the store at `extra`.
+store_half : (m : Module) (s : State) (frame_local frame offset extra half value : ℕ)
+    → get_elem? s.locals frame_local ≡ some (vi64 frame)
+    → get_elem? s.locals half ≡ some (vi64 value)
+    → frame + offset < two64
+    → in_bounds s.mem (frame + offset + extra) 8 ≡ true
+    → Executes m ((address_code frame_local offset ++ [ local_get half ]) ++ [ store_i64 8 extra ]) s
+        (record s { mem = store_le 8 value s.mem (frame + offset + extra) })
+store_half m s frame_local frame offset extra half value found has small fits =
+  let pushed = push_address m s frame_local frame offset found small in
+  let after_push = record s { stack = vi64 (frame + offset) ∷ s.stack } in
+  executes_append (executes_append pushed (exec_local_get m after_push half (vi64 value) has))
+    (exec_store_i64 m (record after_push { stack = vi64 value ∷ after_push.stack }) 8 extra
+      (frame + offset) value s.stack refl (grind_qf (fits)))
+
+-- `store_halves` writes the 16 bytes of the number whose halves are in its two wasm locals.
+pub store_wide_local : (m : Module) (s : State) (frame_local frame offset low high lv hv : ℕ)
+    → get_elem? s.locals frame_local ≡ some (vi64 frame)
+    → get_elem? s.locals low ≡ some (vi64 lv)
+    → get_elem? s.locals high ≡ some (vi64 hv)
+    → lv < two64
+    → frame + offset + 16 ≤ two64
+    → in_bounds s.mem (frame + offset) 16 ≡ true
+    → Executes m (store_halves_code frame_local offset low high) s
+        (record s { mem = store_le 16 (joined lv hv) s.mem (frame + offset) })
+store_wide_local m s frame_local frame offset low high lv hv found low_is high_is small top fits =
+  let start : ℕ = frame + offset in
+  let s1 = record s { mem = store_le 8 lv s.mem (start + 0) } in
+  let first = store_half m s frame_local frame offset 0 low lv found low_is (grind_qf (top))
+    (grind_qf (fits)) in
+  let fits_high : in_bounds s1.mem (start + 8) 8 ≡ true =
+    rw (store_le_pages 8 lv s.mem (start + 0)) (grind_qf (fits)) in
+  let second = store_half m s1 frame_local frame offset 8 high hv found high_is (grind_qf (top))
+    fits_high in
+  let whole : store_le 8 hv (store_le 8 lv s.mem (start + 0)) (start + 8)
+      ≡ store_le 16 (joined lv hv) s.mem start =
+    rw (add-zero start) (halves_store lv hv s.mem start small) in
+  executes_to (ap (λ mm. record s { mem = mm; code = cnil; outcome = none }) whole)
+    (executes_append first second)
+
+-- ## What MIR computes on 128-bit integers
+
+word_is_bits : (ty : IntTy) (n : ℤ) → width ty ≡ 128 → modulo n (two64 * two64) ≡ to_bits ty n
+word_is_bits ty n wide = rw wide refl
+
+to_bits-wrap : (ty : IntTy) (a : ℤ) → to_bits ty (wrap ty a) ≡ to_bits ty a
+to_bits-wrap ty a = to_bits-from_bits ty (to_bits ty a) (to_bits-lt ty a)
+
+-- MIR's wrapping add on a 128-bit type gives the number that `add_halves` builds.
+pub wide_wrapping_add : (ty : IntTy) (a b : ℤ) → width ty ≡ 128
+    → wide_word (int ty (wrap ty (a +ℤ b)))
+      ≡ (wide_word (int ty a) + wide_word (int ty b)) % (two64 * two64)
+wide_wrapping_add ty a b wide =
+    rw (word_is_bits ty (wrap ty (a +ℤ b)) wide, to_bits-wrap ty (a +ℤ b),
+        modulo-add (2 ^ width ty) (two-pow-pos (width ty)) a b, wide) refl
+
+-- MIR's wrapping subtract on a 128-bit type gives the number that `sub_halves` builds.
+pub wide_wrapping_sub : (ty : IntTy) (a b : ℤ) → width ty ≡ 128
+    → wide_word (int ty (wrap ty (a -ℤ b)))
+      ≡ (wide_word (int ty a) + (two64 * two64 - wide_word (int ty b))) % (two64 * two64)
+wide_wrapping_sub ty a b wide =
+    rw (word_is_bits ty (wrap ty (a -ℤ b)) wide, to_bits-wrap ty (a -ℤ b),
+        modulo-sub (2 ^ width ty) (two-pow-pos (width ty)) a b, wide) refl
