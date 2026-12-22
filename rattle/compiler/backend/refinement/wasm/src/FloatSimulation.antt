@@ -1,0 +1,311 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Simulation for floats: a float local lives in its home as its format's bit pattern, and the code
+-- that the backend's lowerings emit for float operands, arithmetic and comparisons steps a
+-- matching state to a matching state, as the MIR operation steps the MIR state.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Expressions use Locals, update
+from RattleIeee.Arithmetic use add, div, mul, sub, ties_even, toward_negative, toward_positive, toward_zero
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Compare use eq, le, lt, ne
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Operators use binary_value, unary_value
+from RattleLanguage.Syntax use BinaryOp, Local, UnaryOp, sqrt, strict, to_whole
+from RattleLanguage.Syntax use add as op_add, div as op_div, eq as op_eq, ge as op_ge, gt as op_gt, le as op_le, lt as op_lt, mul as op_mul, ne as op_ne, sub as op_sub
+from RattleLanguage.Value use Value, bool, float
+from RattleMemory.Memory use Memory as MirMemory
+from RattleWasm.Encoding use float_bytes
+from RattleWasm.Execution use
+    Executes, exec_f_binop, exec_f_compare, exec_f_unop, exec_i64_extend_i32_u, exec_load_f, exec_store_f,
+    executes_append, executes_cons, executes_to
+from RattleWasm.Floats use f_binop_bits, f_compare_bits, f_unop_bits
+from RattleWasm.Machine use State, vfloat
+from RattleWasm.Matching use Home, Homes, Matches, matches_keep, matches_store, stored, suits, word_of
+from RattleWasm.Memory use in_bounds, load_le, store_le
+from RattleWasm.Simulation use address_code, push_address
+from RattleWasm.Syntax use
+    FBinOp, FRel, FUnOp, Instr, f_unop, fu_ceil, fu_floor, fu_nearest, fu_sqrt, fu_trunc, Module, cnil, f_binop, f_compare, fb_add, fb_div, fb_mul, fb_sub, fr_eq,
+    fr_ge, fr_gt, fr_le, fr_lt, fr_ne, i64_extend_i32_u, load_f, store_f
+from RattleWasm.Values use two64, vi64
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Option use none-ne-some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## A float in its home
+
+-- A float's home has its format's width, and its bytes hold the whole pattern.
+pub float_home : (home : Home) (f : Format) (bits : ℕ) → suits home (float f bits) ≡ true
+    → (home.width ≡ float_bytes f) × (stored home (float f bits) ≡ bits)
+float_home home binary32 bits fits = (grind_qf (fits), grind_qf (fits))
+float_home home binary64 bits fits = (grind_qf (fits), grind_qf (fits))
+
+-- Copying a float local pushes its pattern as a value of its format, and keeps the match.
+pub load_float_local : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (local : Local) (home : Home) (f : Format) (bits : ℕ)
+    → (matched : Matches homes frame_local locals memory s)
+    → homes local ≡ some home
+    → locals local ≡ some (float f bits)
+    → Executes m (address_code frame_local home.offset ++ [ load_f f 0 ]) s
+        (record s { stack = vfloat f bits ∷ s.stack })
+load_float_local {frame_local = frame_local} m s local home f bits matched at has =
+  let lives = matched.lives local home at in
+  let held = matched.holds local home (float f bits) at has in
+  let shape = float_home home f bits held.0 in
+  let address : ℕ = matched.frame + home.offset in
+  let pushed = push_address m s frame_local matched.frame home.offset matched.frame_is
+    (grind_qf (lives.0, lives.2)) in
+  let no_offset : address + 0 ≡ address = omega in
+  let fits : in_bounds s.mem (address + 0) (float_bytes f) ≡ true =
+    rw (no_offset, ← shape.0) lives.1 in
+  let loaded = exec_load_f m (record s { stack = vi64 address ∷ s.stack }) f 0 address s.stack refl fits in
+  let value_is : load_le (float_bytes f) s.mem (address + 0) ≡ bits =
+    rw (no_offset, ← shape.0) (held.1 ∙ shape.1) in
+  executes_append pushed
+    (executes_to (ap (λ n. record s { stack = vfloat f n ∷ s.stack; code = cnil; outcome = none }) value_is)
+      loaded)
+
+-- Storing a float's pattern at its local's home address writes the home and pops both.
+pub store_float_local : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (target : Local) (home : Home) (f : Format) (bits : ℕ)
+    → (matched : Matches homes frame_local locals memory s)
+    → homes target ≡ some home
+    → home.width ≡ float_bytes f
+    → Executes m [ store_f f 0 ]
+        (record s { stack = vfloat f bits ∷ vi64 (matched.frame + home.offset) ∷ s.stack })
+        (record s { mem = store_le home.width bits s.mem (matched.frame + home.offset) })
+store_float_local m s target home f bits matched at wide =
+  let lives = matched.lives target home at in
+  let address : ℕ = matched.frame + home.offset in
+  let no_offset : address + 0 ≡ address = omega in
+  let fits : in_bounds s.mem (address + 0) (float_bytes f) ≡ true = rw (no_offset, ← wide) lives.1 in
+  executes_to
+    (ap (λ a. record s { mem = store_le (float_bytes f) bits s.mem a; code = cnil; outcome = none })
+      no_offset
+     ∙ ap (λ w. record s { mem = store_le w bits s.mem address; code = cnil; outcome = none })
+      (sym wide))
+    (exec_store_f m
+      (record s { stack = vfloat f bits ∷ vi64 address ∷ s.stack })
+      f 0 address bits s.stack refl fits)
+
+-- A float assignment `target = rvalue`: the backend pushes the target's home address, runs the
+-- rvalue's code, and stores the pattern. When the rvalue's code pushes the MIR value's pattern and
+-- changes nothing else, the whole runs to a state that matches the MIR state after it.
+pub assign_float : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (target : Local) (home : Home) (f : Format) (bits : ℕ)
+    (rvalue : List Instr)
+    → (matched : Matches homes frame_local locals memory s)
+    → homes target ≡ some home
+    → suits home (float f bits) ≡ true
+    → Executes m rvalue
+        (record s { stack = vi64 (matched.frame + home.offset) ∷ s.stack })
+        (record s { stack = vfloat f bits ∷ vi64 (matched.frame + home.offset) ∷ s.stack })
+    → (t : State)
+      × Executes m (address_code frame_local home.offset ++ (rvalue ++ [ store_f f 0 ])) s t
+      × Matches homes frame_local (update locals target (float f bits)) memory t
+assign_float {frame_local = frame_local} m s target home f bits rvalue matched at suited computes =
+  let lives = matched.lives target home at in
+  let shape = float_home home f bits suited in
+  let pushed = push_address m s frame_local matched.frame home.offset matched.frame_is
+    (grind_qf (lives.0, lives.2)) in
+  ( record s { mem = store_le home.width (word_of (float f bits)) s.mem (matched.frame + home.offset) }
+  , executes_append pushed
+      (executes_append computes (store_float_local m s target home f bits matched at shape.0))
+  , matches_store target home (float f bits) matched at suited )
+
+-- ## Arithmetic and comparisons on two float locals
+
+-- Loading two float locals and running one float operation pushes its pattern and keeps the match.
+pub float_binary_locals : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (f : Format) (op : FBinOp) (left right : Local)
+    (left_home right_home : Home) (a b : ℕ)
+    → (matched : Matches homes frame_local locals memory s)
+    → homes left ≡ some left_home → locals left ≡ some (float f a)
+    → homes right ≡ some right_home → locals right ≡ some (float f b)
+    → Executes m
+        ((address_code frame_local left_home.offset ++ [ load_f f 0 ])
+          ++ ((address_code frame_local right_home.offset ++ [ load_f f 0 ]) ++ [ f_binop f op ]))
+        s (record s { stack = vfloat f (f_binop_bits f op a b) ∷ s.stack })
+float_binary_locals {frame_local = frame_local} m s f op left right left_home right_home a b
+    matched la lh ra rh =
+  let pushed_state = record s { stack = vfloat f a ∷ s.stack } in
+  let still : Matches _ frame_local _ _ pushed_state = matches_keep matched refl refl refl in
+  executes_append (load_float_local m s left left_home f a matched la lh)
+    (executes_append (load_float_local m pushed_state right right_home f b still ra rh)
+      (exec_f_binop m _ f op a b s.stack refl))
+
+-- Loading two float locals and comparing them pushes the i64 of the boolean, as `emit_compare`
+-- lowers it.
+pub float_compare_locals : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (f : Format) (rel : FRel) (left right : Local)
+    (left_home right_home : Home) (a b : ℕ)
+    → (matched : Matches homes frame_local locals memory s)
+    → homes left ≡ some left_home → locals left ≡ some (float f a)
+    → homes right ≡ some right_home → locals right ≡ some (float f b)
+    → Executes m
+        ((address_code frame_local left_home.offset ++ [ load_f f 0 ])
+          ++ ((address_code frame_local right_home.offset ++ [ load_f f 0 ])
+            ++ [ f_compare f rel, i64_extend_i32_u ]))
+        s (record s { stack = vi64 (word_of (bool (f_compare_bits f rel a b))) ∷ s.stack })
+float_compare_locals {frame_local = frame_local} m s f rel left right left_home right_home a b
+    matched la lh ra rh =
+  let pushed_state = record s { stack = vfloat f a ∷ s.stack } in
+  let still : Matches _ frame_local _ _ pushed_state = matches_keep matched refl refl refl in
+  let flag : ℕ = cond (f_compare_bits f rel a b) 1 0 in
+  executes_append (load_float_local m s left left_home f a matched la lh)
+    (executes_append (load_float_local m pushed_state right right_home f b still ra rh)
+      (executes_cons (exec_f_compare m _ f rel a b s.stack refl)
+        (exec_i64_extend_i32_u m _ flag s.stack refl)))
+
+-- ## What MIR computes
+
+-- The wasm operation that the backend emits for a MIR float operation, as `emit_binary` picks it.
+abbrev pub float_op : BinaryOp → Option FBinOp
+float_op (op_add _) = some fb_add
+float_op (op_sub _) = some fb_sub
+float_op (op_mul _) = some fb_mul
+float_op (op_div _) = some fb_div
+float_op _ = none
+
+abbrev pub float_rel : BinaryOp → Option FRel
+float_rel op_eq = some fr_eq
+float_rel op_ne = some fr_ne
+float_rel op_lt = some fr_lt
+float_rel op_gt = some fr_gt
+float_rel op_le = some fr_le
+float_rel op_ge = some fr_ge
+float_rel _ = none
+
+-- The MIR operation that the backend lowers to each wasm float operation, in the strict mode a
+-- `float` operand takes.
+abbrev pub mir_float_op : FBinOp → Option BinaryOp
+mir_float_op fb_add = some (op_add strict)
+mir_float_op fb_sub = some (op_sub strict)
+mir_float_op fb_mul = some (op_mul strict)
+mir_float_op fb_div = some (op_div strict)
+mir_float_op _ = none
+
+-- MIR's strict add, subtract, multiply and divide of two floats of one format, when they give a
+-- value, give the pattern that wasm's operation gives. A strict operation whose result is a NaN
+-- faults in MIR, so the NaN wasm would pick never has to match.
+pub strict_float_value : (f : Format) (op : FBinOp) (mir : BinaryOp) (a b : ℕ) (v : Value)
+    → mir_float_op op ≡ some mir
+    → binary_value mir (float f a) (float f b) ≡ some v
+    → v ≡ float f (f_binop_bits f op a b)
+strict_float_value binary32 fb_add mir a b v named gives = grind_qf (named, gives)
+strict_float_value binary64 fb_add mir a b v named gives = grind_qf (named, gives)
+strict_float_value binary32 fb_sub mir a b v named gives = grind_qf (named, gives)
+strict_float_value binary64 fb_sub mir a b v named gives = grind_qf (named, gives)
+strict_float_value binary32 fb_mul mir a b v named gives = grind_qf (named, gives)
+strict_float_value binary64 fb_mul mir a b v named gives = grind_qf (named, gives)
+strict_float_value binary32 fb_div mir a b v named gives = grind_qf (named, gives)
+strict_float_value binary64 fb_div mir a b v named gives = grind_qf (named, gives)
+strict_float_value f _ mir a b v named gives = absurd (none-ne-some _ named)
+
+-- MIR's comparisons of two floats of one format give the boolean that wasm's comparison gives.
+pub compare_float_value : (f : Format) (op : BinaryOp) (rel : FRel) (a b : ℕ)
+    → float_rel op ≡ some rel
+    → binary_value op (float f a) (float f b) ≡ some (bool (f_compare_bits f rel a b))
+compare_float_value binary32 op_eq rel a b named = rw (sym (some-injective _ _ named)) (grind_qf)
+compare_float_value binary32 op_ne rel a b named = rw (sym (some-injective _ _ named)) (grind_qf)
+compare_float_value binary32 op_lt rel a b named = rw (sym (some-injective _ _ named)) (grind_qf)
+compare_float_value binary32 op_gt rel a b named = rw (sym (some-injective _ _ named)) (grind_qf)
+compare_float_value binary32 op_le rel a b named = rw (sym (some-injective _ _ named)) (grind_qf)
+compare_float_value binary32 op_ge rel a b named = rw (sym (some-injective _ _ named)) (grind_qf)
+compare_float_value binary64 op_eq rel a b named = rw (sym (some-injective _ _ named)) (grind_qf)
+compare_float_value binary64 op_ne rel a b named = rw (sym (some-injective _ _ named)) (grind_qf)
+compare_float_value binary64 op_lt rel a b named = rw (sym (some-injective _ _ named)) (grind_qf)
+compare_float_value binary64 op_gt rel a b named = rw (sym (some-injective _ _ named)) (grind_qf)
+compare_float_value binary64 op_le rel a b named = rw (sym (some-injective _ _ named)) (grind_qf)
+compare_float_value binary64 op_ge rel a b named = rw (sym (some-injective _ _ named)) (grind_qf)
+compare_float_value f _ rel a b named = absurd (none-ne-some _ named)
+
+-- ## Unary operations on a float local
+
+-- Loading a float local and running one float unary operation pushes its pattern and keeps the
+-- match.
+pub float_unary_local : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (f : Format) (op : FUnOp) (source : Local) (home : Home) (a : ℕ)
+    → (matched : Matches homes frame_local locals memory s)
+    → homes source ≡ some home → locals source ≡ some (float f a)
+    → Executes m ((address_code frame_local home.offset ++ [ load_f f 0 ]) ++ [ f_unop f op ])
+        s (record s { stack = vfloat f (f_unop_bits f op a) ∷ s.stack })
+float_unary_local m s f op source home a matched at has =
+  executes_append (load_float_local m s source home f a matched at has)
+    (exec_f_unop m _ f op a s.stack refl)
+
+-- The MIR operation that the backend lowers to each wasm float unary operation, in the strict mode
+-- a `float` operand takes: `sqrt`, and `to_whole` toward +∞, toward -∞, toward zero and to the
+-- nearest with ties to even (`ceil`, `floor`, `trunc` and `nearest`).
+abbrev pub mir_float_unary : FUnOp → Option UnaryOp
+mir_float_unary fu_sqrt = some (sqrt strict)
+mir_float_unary fu_ceil = some (to_whole strict toward_positive)
+mir_float_unary fu_floor = some (to_whole strict toward_negative)
+mir_float_unary fu_trunc = some (to_whole strict toward_zero)
+mir_float_unary fu_nearest = some (to_whole strict ties_even)
+mir_float_unary _ = none
+
+-- MIR's strict `sqrt` and `to_whole` of a float, when they give a value, give the pattern that
+-- wasm's operation gives.
+pub strict_unary_value : (f : Format) (op : FUnOp) (mir : UnaryOp) (a : ℕ) (v : Value)
+    → mir_float_unary op ≡ some mir
+    → unary_value mir (float f a) ≡ some v
+    → v ≡ float f (f_unop_bits f op a)
+strict_unary_value binary32 fu_sqrt mir a v named gives = grind_qf (named, gives)
+strict_unary_value binary32 fu_ceil mir a v named gives = grind_qf (named, gives)
+strict_unary_value binary32 fu_floor mir a v named gives = grind_qf (named, gives)
+strict_unary_value binary32 fu_trunc mir a v named gives = grind_qf (named, gives)
+strict_unary_value binary32 fu_nearest mir a v named gives = grind_qf (named, gives)
+strict_unary_value binary64 fu_sqrt mir a v named gives = grind_qf (named, gives)
+strict_unary_value binary64 fu_ceil mir a v named gives = grind_qf (named, gives)
+strict_unary_value binary64 fu_floor mir a v named gives = grind_qf (named, gives)
+strict_unary_value binary64 fu_trunc mir a v named gives = grind_qf (named, gives)
+strict_unary_value binary64 fu_nearest mir a v named gives = grind_qf (named, gives)
+strict_unary_value f _ mir a v named gives = absurd (none-ne-some _ named)
+
+-- ## Whole statements
+
+-- The statement `target = left op right` on two float locals of one format, as the backend lowers
+-- it with `emit_binary`: when MIR's strict operation gives a value, the code runs to a state that
+-- matches the MIR state where `target` holds it.
+pub float_binary_assign : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (f : Format) (op : FBinOp) (mir : BinaryOp)
+    (target left right : Local) (home left_home right_home : Home) (a b : ℕ) (result : Value)
+    → (matched : Matches homes frame_local locals memory s)
+    → mir_float_op op ≡ some mir
+    → homes target ≡ some home
+    → homes left ≡ some left_home → locals left ≡ some (float f a)
+    → homes right ≡ some right_home → locals right ≡ some (float f b)
+    → binary_value mir (float f a) (float f b) ≡ some result
+    → suits home result ≡ true
+    → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ (((address_code frame_local left_home.offset ++ [ load_f f 0 ])
+                ++ ((address_code frame_local right_home.offset ++ [ load_f f 0 ]) ++ [ f_binop f op ]))
+              ++ [ store_f f 0 ]))
+          s t
+      × Matches homes frame_local (update locals target result) memory t
+float_binary_assign {frame_local = frame_local} {locals = locals} {memory = memory} m s f op mir target left right home left_home
+    right_home a b result matched named at la lh ra rh gives suited =
+  let is_result : result ≡ float f (f_binop_bits f op a b) =
+    strict_float_value f op mir a b result named gives in
+  let pushed = record s { stack = vi64 (matched.frame + home.offset) ∷ s.stack } in
+  let still : Matches _ frame_local _ _ pushed = matches_keep matched refl refl refl in
+  let computes = float_binary_locals m pushed f op left right left_home right_home a b still
+    la lh ra rh in
+  subst (λ v. suits home v ≡ true → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ (((address_code frame_local left_home.offset ++ [ load_f f 0 ])
+                ++ ((address_code frame_local right_home.offset ++ [ load_f f 0 ]) ++ [ f_binop f op ]))
+              ++ [ store_f f 0 ]))
+          s t
+      × Matches _ frame_local (update locals target v) memory t)
+    (sym is_result)
+    (λ fits. assign_float m s target home f (f_binop_bits f op a b) _ matched at fits computes)
+    suited

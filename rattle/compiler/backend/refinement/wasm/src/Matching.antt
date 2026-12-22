@@ -13,7 +13,8 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleDenotation.Expressions use Locals, update
 from RattleLanguage.Syntax use IntTy, Local
-from RattleLanguage.Value use Byte, Value, bool, byte, fits, int, is_signed, ptr, uninit, width
+from RattleLanguage.Value use Byte, Value, bool, byte, fits, float, int, is_signed, ptr, uninit, width
+from RattleWasm.Encoding use float_bytes
 from RattleIntegers.Integer use modulo
 from RattleMemory.Memory use Block, has_address, Memory as MirMemory
 from RattleWasm.Machine use State, valid_width
@@ -39,22 +40,27 @@ pub record Home : Type 0 where
 abbrev pub Homes : Type 0
 Homes = Local → Option Home
 
--- The i64 that a scalar value lives in: an integer's two's complement in 64 bits, a boolean's 0
--- or 1, a pointer's address.
+-- The number that a scalar value lives in: an integer's two's complement in 64 bits, a boolean's
+-- 0 or 1, a pointer's address, a float's bit pattern.
 abbrev pub word_of : Value → ℕ
 word_of (bool b) = cond b 1 0
 word_of (int _ n) = modulo n two64
 word_of (ptr p) = p.address
+word_of (float _ bits) = bits
 word_of _ = 0
 
 -- Whether a value can live in a home: a boolean in one byte, an integer of at most 64 bits in
--- its own width and by its own sign, a pointer in eight bytes.
+-- its own width and by its own sign, a pointer in eight bytes, a float's pattern in its format's
+-- width. A `maybe_nan` has no home here: its NaN stands for any pattern, which no one number in
+-- memory matches.
 abbrev pub suits : Home → Value → Bool
 suits home (bool _) = eqb home.width 1 && not home.signed
 suits home (int ty n) =
     valid_width home.width && eqb (8 * home.width) (width ty) && beq home.signed (is_signed ty)
     && fits ty n
 suits home (ptr p) = eqb home.width 8 && not home.signed && ltb p.address two64
+suits home (float format bits) =
+    eqb home.width (float_bytes format) && not home.signed && ltb bits (2 ^ (8 * home.width))
 suits _ _ = false
 
 -- The bytes of a home hold this number, as `load_le` reads them.
