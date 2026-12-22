@@ -5,12 +5,12 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleWasm.Memory use
-    Memory, bytes_in, grow, load_byte, load_le, store_byte, store_le
+    Memory, bytes_in, copy, grow, load_byte, load_le, read_bytes, store_byte, store_le, write_bytes
 from native.Bool use eqb, ltb
 from native.Nat use pow-add
 from std.Bool use Bool, false, not, true, ◌&&◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Path use refl, ◌≡◌
+from std.Path use refl, ◌∙◌, ◌≡◌
 
 pub byte_at : (mem : Memory) (address value : ℕ) → (store_byte mem address value).read address ≡ value % 256
 byte_at mem address value = grind_qf
@@ -140,3 +140,61 @@ store_le_outside size value mem start address outside = by_side (ltb address sta
     by_side true is_below = store_le_keeps_below size value mem start address (grind_qf (is_below))
     by_side false not_below =
         store_le_keeps_above size value mem start address (grind_qf (not_below, outside))
+
+-- ## Copy
+
+-- A write of bytes read from a snapshot leaves bytes outside `[dest, dest + count)` alone.
+pub write_read_outside :
+    (count : ℕ) (mem snapshot : Memory) (dest source address : ℕ)
+    → (not (ltb address dest) && ltb address (dest + count)) ≡ false
+    → (write_bytes mem dest (read_bytes count snapshot source)).read address ≡ mem.read address
+write_read_outside zero mem snapshot dest source address outside = refl
+write_read_outside (suc count) mem snapshot dest source address outside =
+    let rest = write_read_outside count (store_byte mem dest (load_byte snapshot source)) snapshot
+        (dest + 1) (source + 1) address (grind_qf (outside)) in
+    let apart : eqb address dest ≡ false = grind_qf (outside) in
+    rest ∙ byte_elsewhere mem dest address (load_byte snapshot source) apart
+
+-- Byte `i` of the written range is byte `i` of the snapshot's range.
+pub write_read_at :
+    (count : ℕ) (mem snapshot : Memory) (dest source i : ℕ)
+    → i < count
+    → load_byte (write_bytes mem dest (read_bytes count snapshot source)) (dest + i)
+        ≡ load_byte snapshot (source + i)
+write_read_at zero mem snapshot dest source i below = absurd (omega (below))
+write_read_at (suc count) mem snapshot dest source zero below =
+    let kept = write_read_outside count (store_byte mem dest (load_byte snapshot source)) snapshot
+        (dest + 1) (source + 1) dest (grind_qf) in
+    let at_zero : (k : ℕ) → k + 0 ≡ k = λ k. omega in
+    let twice : load_byte snapshot source % 256 ≡ load_byte snapshot source =
+      native.Nat.mod-mod (snapshot.read source) 256 in
+    rw (at_zero dest, at_zero source, kept) (store_byte_load_byte mem dest (load_byte snapshot source) ∙ twice)
+write_read_at (suc count) mem snapshot dest source (suc i) below =
+    let shift : (k : ℕ) → k + 1 + i ≡ k + suc i = λ k. omega in
+    rw (shift dest, shift source) at
+      (write_read_at count (store_byte mem dest (load_byte snapshot source)) snapshot (dest + 1)
+        (source + 1) i (omega (below)))
+
+pub write_read_pages :
+    (count : ℕ) (mem snapshot : Memory) (dest source : ℕ)
+    → (write_bytes mem dest (read_bytes count snapshot source)).pages ≡ mem.pages
+write_read_pages zero mem snapshot dest source = refl
+write_read_pages (suc count) mem snapshot dest source =
+    write_read_pages count (store_byte mem dest (load_byte snapshot source)) snapshot (dest + 1) (source + 1)
+
+-- `memory.copy` reads the source before it writes, so byte `i` of the destination after it is
+-- byte `i` of the source before it, even where the two ranges overlap.
+pub copy_reads :
+    (mem : Memory) (dest source count i : ℕ) → i < count
+    → load_byte (copy mem dest source count) (dest + i) ≡ load_byte mem (source + i)
+copy_reads mem dest source count i below = write_read_at count mem mem dest source i below
+
+pub copy_outside :
+    (mem : Memory) (dest source count address : ℕ)
+    → (not (ltb address dest) && ltb address (dest + count)) ≡ false
+    → (copy mem dest source count).read address ≡ mem.read address
+copy_outside mem dest source count address outside =
+    write_read_outside count mem mem dest source address outside
+
+pub copy_pages : (mem : Memory) (dest source count : ℕ) → (copy mem dest source count).pages ≡ mem.pages
+copy_pages mem dest source count = write_read_pages count mem mem dest source
