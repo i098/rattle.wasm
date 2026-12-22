@@ -64,7 +64,8 @@ and the x86-64 and Linux layers.
   scalar MIR local has a home in linear memory at a fixed offset from the frame pointer, which a
   wasm local holds and global 0 (the stack pointer) equals. The home's low bytes hold the i64
   that the value lives in. MIR blocks keep their addresses and bytes, and no block reaches into
-  a home. A store into a home matches the MIR state with that local updated.
+  a home. A store into a home matches the MIR state with that local updated. A strict float
+  value's IEEE bits have a home of its format's width.
 - `Simulation`: the code that the backend's lowerings emit steps a matching state to a matching
   state: a frame address, a scalar local's load and store, a scalar assignment around any
   rvalue code that pushes the MIR value, wrapping add, subtract and multiply and `==` on two
@@ -78,6 +79,14 @@ and the x86-64 and Linux layers.
   `MIN / -1` checks, wrapping `/` and `%`, strict `+`, `-` and `*` with their range, carry, sign
   and product checks at every width up to 64 bits, and saturating `+` and `-` at every width up to
   64 bits and `*` below 64 bits.
+- `FloatSimulation`: strict float lowerings on `binary32` and `binary64` locals: a float local's
+  load and store, add, subtract, multiply, divide, the six comparisons, square root and the four
+  roundings to a whole number, and the whole statement `target = left op right`.
+- `WideSimulation`: `WideMatches`, the homes of 128-bit integer locals, each in 16 bytes at its
+  offset as two little-endian i64 halves, low half first. It proves `load_halves` and
+  `store_halves`, the code `assign_wide_binary` emits for wrapping add and subtract (with the
+  carry or borrow) and for `&`, `|` and `^`, that these give MIR's 128-bit results, and the whole
+  statement `target = left + right` or `left - right` with wrapping on 128-bit locals.
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
@@ -90,11 +99,21 @@ This library provides the checked model and the stated refinement obligation. It
 that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 
 - `Simulation` and `Lowerings` prove only the lowerings above. Saturating `*` on 64-bit
-  integers, which needs an `if` with a result, floats, wide integers, places through pointers,
-  calls and returns, and terminators have no simulation lemma yet. `Lowerings` states its own
+  integers, which needs an `if` with a result, places through pointers, calls and returns, and
+  terminators have no simulation lemma yet. `Lowerings` states its own
   instruction lists, which follow `codegen/arith.rt`; no proof yet ties them to that file.
 - Wrapping `i64::MIN / -1` traps in the code the backend emits, while MIR defines it, so the
   lemma for wrapping division holds only where the quotient fits an i64.
+- Floats: a value that may be a NaN (`any_nan`, `maybe_nan`) has no home, so its lowerings have
+  no lemma. `min`, `max`, `copysign`, negation, absolute value, rounding with ties away from
+  zero, and the casts between floats and integers or between the two float formats have no
+  lemma yet.
+- 128-bit integers: strict and saturating add and subtract (the overflow test), multiply,
+  division, shifts, comparisons, casts and the constant loads have no lemma yet. The whole
+  bitwise statement is not stated; its parts (`run_bitwise`, `bitwise_halves`, `wide_bitwise`)
+  are. Like `Lowerings`, `FloatSimulation` and `WideSimulation` state their own instruction
+  lists, which follow `codegen/wide.rt` and the float lowerings; no proof yet ties them to those
+  files.
 - There is no proof of `RunsAs` or `IsCompiledFrom` for the code generator in
   `compiler/backend/codegen/wasm64`. The generator states the bytes its byte writer, its
   small instruction helpers and its module section writers emit, but not yet what each MIR
