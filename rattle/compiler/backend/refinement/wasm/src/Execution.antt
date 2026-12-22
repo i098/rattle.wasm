@@ -7,16 +7,16 @@
 -- runs chain with `executes_append`.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
-from RattleWasm.Machine use State, eval_i64, overflows, run_for, sign_extend64, step, valid_width
+from RattleWasm.Machine use Frame, State, frame_block, eval_i32, eval_i64, overflows, run_for, sign_extend64, step, valid_width
 from RattleWasm.Memory use copy, fill, in_bounds, load_le, store_le
 from RattleWasm.Syntax use
     BinOp, Code, Instr, Module, ccons, cnil, code_of, const, drop, global_get, global_set,
-    i32_wrap_i64, i64_binop, i64_extend_i32_u, load_i64, local_get, local_set, local_tee,
+    i32_binop, i32_wrap_i64, i64_binop, i64_eqz, i64_extend_i32_u, i64_extend_s, if_else, load_i64, local_get, local_set, local_tee,
     memory_copy, memory_fill, select, store_i64
-from RattleWasm.Values use Val, vi32, vi64, wrap32, wrap64
+from RattleWasm.Values use Val, i64_eqz as i64_eqz_value, sign_extend_low, vi32, vi64, wrap32, wrap64
 from native.Bool use eqb, ltb
-from native.List use get_elem?, length, set
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from native.List use get_elem?, length, length-set, set
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
@@ -55,7 +55,7 @@ pub record Executes (m : Module) (instrs : List Instr) (s t : State) : Type 0 wh
 pub executes_nil : (m : Module) (s : State) → Executes m [] s s
 executes_nil m s = record { steps = 0; lands = λ rest. refl }
 
-pub executes_append : {m : Module} {xs ys : List Instr} {s t u : State}
+unfoldable pub executes_append : {m : Module} {xs ys : List Instr} {s t u : State}
     → Executes m xs s t → Executes m ys t u → Executes m (xs ++ ys) s u
 executes_append {m} {xs} {ys} {s} {t} {u} first second = record {
   steps = first.steps + second.steps;
@@ -66,7 +66,7 @@ executes_append {m} {xs} {ys} {s} {t} {u} first second = record {
     ∙ second.lands rest;
 }
 
-pub executes_cons : {m : Module} {x : Instr} {ys : List Instr} {s t u : State}
+unfoldable pub executes_cons : {m : Module} {x : Instr} {ys : List Instr} {s t u : State}
     → Executes m [ x ] s t → Executes m ys t u → Executes m (x ∷ ys) s u
 executes_cons {x = x} {ys = ys} first second = executes_append {xs = [ x ]} {ys = ys} first second
 
@@ -98,7 +98,7 @@ pub exec_drop : (m : Module) (s : State) (v : Val) (below : List Val)
     → Executes m [ drop ] s (record s { stack = below })
 exec_drop m s v below top = record { steps = 1; lands = λ rest. rw top refl }
 
-pub exec_local_get : (m : Module) (s : State) (index : ℕ) (v : Val)
+unfoldable pub exec_local_get : (m : Module) (s : State) (index : ℕ) (v : Val)
     → get_elem? s.locals index ≡ some v
     → Executes m [ local_get index ] s (record s { stack = v ∷ s.stack })
 exec_local_get m s index v found = record { steps = 1; lands = λ rest. rw found refl }
@@ -130,7 +130,7 @@ exec_global_set m s index v below top inside =
     record { steps = 1; lands = λ rest. rw (top, inside) refl }
 
 -- `x` is pushed first, `y` second, as wasm's binary operators take them.
-pub exec_i64_binop : (m : Module) (s : State) (op : BinOp) (x y : ℕ) (result : Val) (below : List Val)
+unfoldable pub exec_i64_binop : (m : Module) (s : State) (op : BinOp) (x y : ℕ) (result : Val) (below : List Val)
     → s.stack ≡ vi64 y ∷ vi64 x ∷ below
     → eval_i64 op x y ≡ some result
     → overflows 64 op x y ≡ false
@@ -190,3 +190,74 @@ pub exec_memory_fill : (m : Module) (s : State) (dest value count : ℕ) (below 
     → Executes m [ memory_fill ] s (record s { stack = below; mem = fill s.mem dest value count })
 exec_memory_fill m s dest value count below top fits =
     record { steps = 1; lands = λ rest. rw (top, fits) refl }
+
+-- `x` is pushed first, `y` second.
+pub exec_i32_binop : (m : Module) (s : State) (op : BinOp) (x y : ℕ) (result : Val) (below : List Val)
+    → s.stack ≡ vi32 y ∷ vi32 x ∷ below
+    → eval_i32 op x y ≡ some result
+    → overflows 32 op x y ≡ false
+    → Executes m [ i32_binop op ] s (record s { stack = result ∷ below })
+exec_i32_binop m s op x y result below top value fine =
+    record { steps = 1; lands = λ rest. rw (top, value, fine) refl }
+
+pub exec_i64_eqz : (m : Module) (s : State) (n : ℕ) (below : List Val)
+    → s.stack ≡ vi64 n ∷ below
+    → Executes m [ i64_eqz ] s (record s { stack = vi32 (i64_eqz_value n) ∷ below })
+exec_i64_eqz m s n below top = record { steps = 1; lands = λ rest. rw top refl }
+
+pub exec_i64_extend_s : (m : Module) (s : State) (bits n : ℕ) (below : List Val)
+    → s.stack ≡ vi64 n ∷ below
+    → Executes m [ i64_extend_s bits ] s (record s { stack = vi64 (sign_extend_low bits n) ∷ below })
+exec_i64_extend_s m s bits n below top = record { steps = 1; lands = λ rest. rw top refl }
+
+-- An `if` whose condition is 0 and which has no `else` code pops the condition and goes on: it
+-- enters a block of no code, which ends at once.
+unfoldable pub exec_if_skip : (m : Module) (s : State) (taken : Code) (below : List Val)
+    → s.stack ≡ vi32 0 ∷ below
+    → Executes m [ if_else taken cnil ] s (record s { stack = below })
+exec_if_skip m s taken below top = record { steps = 2; lands = λ rest. rw top refl }
+
+-- ## Locals after a `local.set`
+
+pub get_elem?-set_same : (l : List Val) (i : ℕ) (v : Val) → ltb i (length l) ≡ true
+    → get_elem? (set l i v) i ≡ some v
+get_elem?-set_same [] i v inside = absurd (false≢true (grind_qf (inside)))
+get_elem?-set_same (x ∷ xs) zero v inside = refl
+get_elem?-set_same (x ∷ xs) (suc i) v inside = get_elem?-set_same xs i v (grind_qf (inside))
+
+pub get_elem?-set_other : (l : List Val) (i j : ℕ) (v : Val) → eqb i j ≡ false
+    → get_elem? (set l i v) j ≡ get_elem? l j
+get_elem?-set_other [] i j v apart = refl
+get_elem?-set_other (x ∷ xs) zero zero v apart = absurd (false≢true (sym apart))
+get_elem?-set_other (x ∷ xs) zero (suc j) v apart = refl
+get_elem?-set_other (x ∷ xs) (suc i) zero v apart = refl
+get_elem?-set_other (x ∷ xs) (suc i) (suc j) v apart = get_elem?-set_other xs i j v (grind_qf (apart))
+
+pub vi64_cond : (b : Bool) (x y : ℕ) → cond b (vi64 x) (vi64 y) ≡ vi64 (cond b x y)
+vi64_cond true x y = refl
+vi64_cond false x y = refl
+
+pub length_set_inside : (l : List Val) (i : ℕ) (v : Val) → ltb i (length l) ≡ true
+    → ltb i (length (set l i v)) ≡ true
+length_set_inside l i v inside = rw (length-set l i v) inside
+
+-- An `if` with no results whose flag is not 0 runs its body in a block. The block's end puts back
+-- the stack the `if` found below its flag. The body runs under a frame that holds the code after
+-- the `if`, so `run` must hold under every frame list, with one count of steps.
+pub exec_if_run : (m : Module) (s t : State) (body : List Instr) (flag : ℕ) (below : List Val)
+    → s.stack ≡ vi32 flag ∷ below → eqb flag 0 ≡ false
+    → (run : (fs : List Frame) → Executes m body (record s { stack = below; frames = fs }) (record t { frames = fs }))
+    → ((fs : List Frame) → (run fs).steps ≡ (run s.frames).steps)
+    → Executes m [ if_else (code_of body) cnil ] s (record t { stack = below; frames = s.frames })
+exec_if_run m s t body flag below top nonzero run counts =
+  let n : ℕ = (run s.frames).steps in
+  record {
+  steps = suc (n + 1);
+  lands = λ rest.
+    let fs : List Frame = frame_block below rest ∷ s.frames in
+    let start : State = with_code (record s { stack = below; frames = fs }) (prepend body cnil) in
+    let entered : step m (with_code s (prepend [ if_else (code_of body) cnil ] rest)) ≡ start =
+      rw (top, nonzero, prepend_nil body) refl in
+    ap (run_for (n + 1) m) entered ∙ run_for_add n 1 m start
+      ∙ ap (run_for 1 m) (ap (λ k. run_for k m start) (sym (counts fs)) ∙ (run fs).lands cnil);
+}
