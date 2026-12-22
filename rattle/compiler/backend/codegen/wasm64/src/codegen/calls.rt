@@ -7,6 +7,11 @@
 use super::*;
 
 impl<'a> Codegen<'a> {
+    ghost { from RattleLemmas.Results use OnOk };
+    ghost { from RattleWasm.Syntax use b_add, const, global_get, global_set, i64_binop, load_i64 };
+    ghost { from RattleWasm.Values use vi64 };
+    ghost { from std.Bool use false };
+    ghost { from RattleWasm.Encoding use uleb };
     /// The key of the term at `index`, which is equal for two terms exactly when they are the
     /// same.
     pub(super) fn term_key(&self, index: u32) -> Result<Vec<u64>, Refusal> {
@@ -57,7 +62,9 @@ impl<'a> Codegen<'a> {
     /// Pushes the address of a new bundle table whose parts are the tables of `args`.
     /// The table lives in pages from the runtime, since it depends on the outer witness's
     /// table and outlives this call.
-    pub(super) fn emit_bundle_table(&mut self, args: &[u32]) -> Result<(), Refusal> {
+    pub(super) fn emit_bundle_table(&mut self, args: &[u32]) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let needed = (args.len() as u64)
             .checked_mul(8)
             .and_then(|parts| parts.checked_add(tables::PARTS_AT))
@@ -101,7 +108,9 @@ impl<'a> Codegen<'a> {
     }
 
     /// Pushes the table address of a term, including one opened by a `WithWitness` scope.
-    pub(super) fn emit_term_table(&mut self, index: u32) -> Result<(), Refusal> {
+    pub(super) fn emit_term_table(&mut self, index: u32) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         if index < self.outer_term_count()? {
             let Some(address) = self.table_address(index)? else {
                 return Err(Refusal::IllTyped);
@@ -141,7 +150,9 @@ impl<'a> Codegen<'a> {
     /// Pushes the address of the table that `arg` stands for. A known term that has no table gets
     /// 0, which no table pointer is, as each table that a program has comes from a `TablePointer`
     /// or is a part of one.
-    pub(super) fn emit_table_arg(&mut self, arg: GenericArg) -> Result<(), Refusal> {
+    pub(super) fn emit_table_arg(&mut self, arg: GenericArg) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         match arg {
             GenericArg::Known(index) => {
                 if index >= self.outer_term_count()? {
@@ -161,15 +172,21 @@ impl<'a> Codegen<'a> {
     }
 
     /// Replaces the table address on the stack with its word at `offset`.
-    pub(super) fn load_table_word(&mut self, offset: u64) {
+    pub(super) fn load_table_word(&mut self, offset: u64)
+        ensures out { specs.Adds self.old.out self.new.out (load_i64 8 false offset) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         // i64.load, aligned to 8.
         self.op(0x29);
-        self.out.u32(3);
-        self.out.u64(offset);
+        self.uleb32(3);
+        self.uleb64(offset);
     }
 
     /// Pushes the slot of a witness's method, which lies below the witness's table.
-    pub(super) fn emit_method_slot(&mut self, witness: GenericArg, index: u32) -> Result<(), Refusal> {
+    pub(super) fn emit_method_slot(&mut self, witness: GenericArg, index: u32) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         if let GenericArg::Known(term) = witness {
             if term < self.outer_term_count()? && self.table_address(term)?.is_none() {
                 return Err(Refusal::lacks("a method of a known witness that has no table"));
@@ -201,7 +218,10 @@ impl<'a> Codegen<'a> {
     }
 
     /// A call to a routine of the runtime object, which the linker resolves.
-    pub(super) fn call_routine(&mut self, target: ItemId) -> Result<(), Refusal> {
+    pub(super) fn call_routine(&mut self, target: ItemId) -> Result<(), Refusal>
+        ensures out { OnOk result (specs.Appends self.old.out self.new.out (0x10 ∷ uleb 0)) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+    {
         self.op(0x10);
         let (offset, length) = self.site_index(0)?;
         self.calls.push(CallSite {
@@ -214,9 +234,13 @@ impl<'a> Codegen<'a> {
 
     /// Writes `index` as the index of a call or call_indirect and gives the offset and length
     /// the linker rewrites. A body too long for a `u32` offset is refused.
-    pub(super) fn site_index(&mut self, index: u32) -> Result<(u32, u32), Refusal> {
+    pub(super) fn site_index(&mut self, index: u32) -> Result<(u32, u32), Refusal>
+        ensures out { specs.Appends self.old.out self.new.out (uleb index) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         let start = self.out.len();
-        self.out.u32(index);
+        self.uleb32(index);
         let offset = to_index(start)?;
         let length = to_index(self.out.len().saturating_sub(start))?;
         Ok((offset, length))
@@ -227,7 +251,9 @@ impl<'a> Codegen<'a> {
         &mut self,
         intrinsic: Intrinsic<'_>,
         operands: mir::List<'_, Operand>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         match intrinsic {
             Intrinsic::Prefetch | Intrinsic::SpinLoop => Ok(()),
             Intrinsic::UnmapPages => {
@@ -243,7 +269,7 @@ impl<'a> Codegen<'a> {
             }
             Intrinsic::Fence => {
                 self.op(0xfe);
-                self.out.u32(0x03);
+                self.uleb32(0x03);
                 self.op(0x00);
                 Ok(())
             }
@@ -280,9 +306,9 @@ impl<'a> Codegen<'a> {
                 }
                 // memory.atomic.notify, with a 4-byte alignment.
                 self.op(0xfe);
-                self.out.u32(0x00);
-                self.out.u32(2);
-                self.out.u64(0);
+                self.uleb32(0x00);
+                self.uleb32(2);
+                self.uleb64(0);
                 self.op(0x1a);
                 Ok(())
             }
@@ -296,7 +322,9 @@ impl<'a> Codegen<'a> {
         name: &[u8],
         operands: mir::List<'_, Operand>,
         dest: Option<Scalar>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         if name == b"report" {
             return self.emit_report(operands);
         }
@@ -344,7 +372,9 @@ impl<'a> Codegen<'a> {
 
     /// `wait(word, expected[, nanoseconds])` in a program with threads, as wasm's
     /// `memory.atomic.wait32`. A missing timeout passes -1, which waits until a wake.
-    pub(super) fn emit_shared_wait(&mut self, operands: mir::List<'_, Operand>) -> Result<(), Refusal> {
+    pub(super) fn emit_shared_wait(&mut self, operands: mir::List<'_, Operand>) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let mut iter = operands.clone();
         let (Some(word), Some(expected)) = (iter.next(), iter.next()) else {
             return Err(Refusal::IllTyped);
@@ -361,9 +391,9 @@ impl<'a> Codegen<'a> {
         }
         // memory.atomic.wait32, with a 4-byte alignment.
         self.op(0xfe);
-        self.out.u32(0x01);
-        self.out.u32(2);
-        self.out.u64(0);
+        self.uleb32(0x01);
+        self.uleb32(2);
+        self.uleb64(0);
         self.op(0x1a);
         Ok(())
     }
@@ -372,7 +402,9 @@ impl<'a> Codegen<'a> {
     /// `expected`, nothing can wake the thread, so it sleeps the whole time in WASI's
     /// `poll_oneoff` on the monotonic clock. Returning at once would let a caller that waits out
     /// a deadline spin until it passes.
-    pub(super) fn emit_lone_timed_wait(&mut self, operands: mir::List<'_, Operand>) -> Result<(), Refusal> {
+    pub(super) fn emit_lone_timed_wait(&mut self, operands: mir::List<'_, Operand>) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let Some(poll_oneoff) = wasi::find_short_name(b"poll_oneoff") else {
             return Err(Refusal::IllTyped);
         };
@@ -442,7 +474,9 @@ impl<'a> Codegen<'a> {
     /// `report(text, size) -> isize` writes the text to standard error as `writev` of one buffer
     /// would: it gives the count written, or the negated errno. It is WASI's `fd_write` of one
     /// iovec.
-    pub(super) fn emit_report(&mut self, operands: mir::List<'_, Operand>) -> Result<(), Refusal> {
+    pub(super) fn emit_report(&mut self, operands: mir::List<'_, Operand>) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let Some(fd_write) = wasi::find_short_name(b"fd_write") else {
             return Err(Refusal::IllTyped);
         };
@@ -500,7 +534,9 @@ impl<'a> Codegen<'a> {
         dest: Local,
         witness: GenericArg,
         index: u32,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let info = self.local_info(dest)?;
         if info.kind == ValueKind::Unit || info.size == 0 {
             return Ok(());
@@ -537,7 +573,9 @@ impl<'a> Codegen<'a> {
         dest: Local,
         function_ref: FunctionRef<'_>,
         arguments: mir::List<'_, Operand>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let target: ItemId = match function_ref {
             FunctionRef::Function(id, generic_args) => {
                 if generic_args.len() != 0 {
@@ -606,7 +644,9 @@ impl<'a> Codegen<'a> {
         dest: Local,
         slot: Slot,
         arguments: mir::List<'_, Operand>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let mut params: Vec<ValType> = Vec::new();
         let mut each = arguments.clone();
         let mut taken: u64 = 0;
@@ -639,7 +679,7 @@ impl<'a> Codegen<'a> {
         self.op(0x11);
         let (offset, length) = self.site_index(0)?;
         // Table 0, the function table.
-        self.out.u32(0);
+        self.uleb32(0);
         self.indirect.push(IndirectSite {
             offset,
             length,
@@ -662,7 +702,9 @@ impl<'a> Codegen<'a> {
 
     /// Pushes an argument, and gives the bytes of stack it took, which `free_stack` gives back after
     /// the call.
-    pub(super) fn emit_argument(&mut self, argument: Operand, passing: Passing) -> Result<u64, Refusal> {
+    pub(super) fn emit_argument(&mut self, argument: Operand, passing: Passing) -> Result<u64, Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         match passing {
             Passing::Nothing => Ok(0),
             Passing::Word | Passing::Float(_) => {
@@ -684,16 +726,16 @@ impl<'a> Codegen<'a> {
                 Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => {
                     let size = self.ty_info_active(ty)?.size;
                     self.op(0x23);
-                    self.out.u32(0);
+                    self.uleb32(0);
                     self.i64_const(16);
                     self.op(0x7d);
                     self.op(0x24);
-                    self.out.u32(0);
+                    self.uleb32(0);
                     self.op(0x23);
-                    self.out.u32(0);
+                    self.uleb32(0);
                     self.store_wide_constant(argument, size)?;
                     self.op(0x23);
-                    self.out.u32(0);
+                    self.uleb32(0);
                     Ok(16)
                 }
             },
@@ -701,19 +743,29 @@ impl<'a> Codegen<'a> {
     }
 
     /// Gives back the stack that a call's constant arguments took.
-    pub(super) fn free_stack(&mut self, bytes: u64) {
+    pub(super) fn free_stack(&mut self, bytes: u64)
+        ensures out {
+            specs.AddsAll self.old.out self.new.out
+              (cond (eqb bytes 0) []
+                [ global_get 0, const (vi64 bytes), i64_binop b_add, global_set 0 ])
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         if bytes != 0 {
             self.op(0x23);
-            self.out.u32(0);
+            self.uleb32(0);
             self.i64_const(bytes);
             self.op(0x7c);
             self.op(0x24);
-            self.out.u32(0);
+            self.uleb32(0);
         }
     }
 
     /// The address that a callee writes its result to, when its result is passed by address.
-    pub(super) fn emit_result_address(&mut self, dest: Local) -> Result<(), Refusal> {
+    pub(super) fn emit_result_address(&mut self, dest: Local) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let dest_info = self.local_info(dest)?;
         match dest_info.kind {
             ValueKind::Fixed => {}
@@ -724,7 +776,9 @@ impl<'a> Codegen<'a> {
     }
 
     /// Stores a call's result, which is on the value stack, into `dest`.
-    pub(super) fn store_result(&mut self, dest: Local, passing: Passing) -> Result<(), Refusal> {
+    pub(super) fn store_result(&mut self, dest: Local, passing: Passing) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         match passing {
             Passing::Nothing | Passing::Address => {}
             Passing::Word => {
@@ -752,12 +806,14 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
-    pub(super) fn emit_return(&mut self, value: Operand) -> Result<(), Refusal> {
+    pub(super) fn emit_return(&mut self, value: Operand) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let passing = self.signature.result_passing;
         let result_info = self.signature.result_info;
         self.local_get(self.sp_local);
         self.op(0x24);
-        self.out.u32(0);
+        self.uleb32(0);
         match passing {
             Passing::Nothing => {
                 self.op(0x0f);
@@ -806,7 +862,8 @@ impl<'a> Codegen<'a> {
         terms: mir::List<'_, Term<'_>>,
         variables: mir::List<'_, Ty>,
         body: Body<'_>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+    {
         let base = self.current_term_count()?;
         let witness = self.extra(self.extra_i64);
         self.emit_operand_scalar(table)?;
@@ -917,7 +974,8 @@ impl<'a> Codegen<'a> {
 
     /// Points `local` at frame space for a `ty`, past the storage of each enclosing
     /// `WithStorage`, for the length of `body`. Siblings reuse the same space.
-    pub(super) fn emit_with_storage(&mut self, local: Local, ty: Ty, body: Body<'_>) -> Result<(), Refusal> {
+    pub(super) fn emit_with_storage(&mut self, local: Local, ty: Ty, body: Body<'_>) -> Result<(), Refusal>
+    {
         let info = self.local_info(local)?;
         let ValueKind::Scalar(scalar) = info.kind else {
             return Err(Refusal::IllTyped);

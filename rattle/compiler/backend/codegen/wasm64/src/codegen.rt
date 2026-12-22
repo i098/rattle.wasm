@@ -14,6 +14,8 @@
 //! stack, and only their low bytes are stored back to memory.
 
 ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from native.List use get_elem? };
 ghost { from Rattle.layout.specs.Internal.Functions use IsCurrent };
 
 use crate::abi::{self, MAX_LOCAL, Passing, Scalar, Signature, TyInfo, ValType, ValueKind};
@@ -385,6 +387,7 @@ impl<'a> Codegen<'a> {
     ghost { from Rattle.core.specs.Numbers.Int use unsigned };
     ghost { from RattleWasm.Syntax use const, local_get, local_set, local_tee, memory_copy, memory_fill };
     ghost { from RattleWasm.Values use vi32, vi64 };
+    ghost { from RattleWasm.Encoding use uleb };
 
     fn new(
         function: &'a Function<'a>,
@@ -505,7 +508,9 @@ impl<'a> Codegen<'a> {
 
     /// The `i64` temporary after the fixed ones with this index, which `declared_locals` then
     /// declares.
-    fn extra(&mut self, index: u32) -> I64Local {
+    fn extra(&mut self, index: u32) -> I64Local
+        ensures out { self.new.out ≡ self.old.out }
+    {
         if index >= self.extra_i64 {
             self.extra_i64 = index.saturating_add(1);
         }
@@ -529,13 +534,32 @@ impl<'a> Codegen<'a> {
 
     fn op(&mut self, byte: u8)
         ensures out { specs.Appends self.old.out self.new.out [ byte ] }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.out.byte(byte);
     }
 
+    /// An immediate in LEB128, for the lowerings' memory arguments and indexes.
+    fn uleb32(&mut self, value: u32)
+        ensures out { specs.Appends self.old.out self.new.out (uleb value) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.out.u32(value);
+    }
+
+    fn uleb64(&mut self, value: u64)
+        ensures out { specs.Appends self.old.out self.new.out (uleb value) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.out.u64(value);
+    }
+
     fn i64_const(&mut self, bits: u64)
         ensures out { specs.Adds self.old.out self.new.out (const (vi64 bits)) }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.op(0x42);
@@ -546,6 +570,7 @@ impl<'a> Codegen<'a> {
         ensures out {
             specs.Adds self.old.out self.new.out (const (vi32 (unsigned 32 value)))
         }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.op(0x41);
@@ -556,6 +581,7 @@ impl<'a> Codegen<'a> {
         ensures out {
             specs.Adds self.old.out self.new.out (local_get (L-WasmLocal.number local))
         }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.op(0x20);
@@ -566,6 +592,7 @@ impl<'a> Codegen<'a> {
         ensures out {
             specs.Adds self.old.out self.new.out (local_set (L-WasmLocal.number local))
         }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.op(0x21);
@@ -576,6 +603,7 @@ impl<'a> Codegen<'a> {
         ensures out {
             specs.Adds self.old.out self.new.out (local_tee (L-WasmLocal.number local))
         }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.op(0x22);
@@ -584,6 +612,7 @@ impl<'a> Codegen<'a> {
 
     fn memory_copy(&mut self)
         ensures out { specs.Adds self.old.out self.new.out memory_copy }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.op(0xfc);
@@ -594,6 +623,7 @@ impl<'a> Codegen<'a> {
 
     fn memory_fill(&mut self)
         ensures out { specs.Adds self.old.out self.new.out memory_fill }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.op(0xfc);
@@ -602,8 +632,17 @@ impl<'a> Codegen<'a> {
     }
 
     /// Pushes the address of `local`. Callers check `local` with `local_info` first; an unknown
-    /// local, which none passes, gives the frame address.
-    fn local_address(&mut self, local: Local) {
+    /// local, which none passes, gives the frame address. The contract names the frame offset
+    /// but not which local's home it is.
+    fn local_address(&mut self, local: Local)
+        ensures out {
+            (offset : ℕ)
+              × specs.AddsAll self.old.out self.new.out
+                  (specs.frame_address self.old.frame_local.field-0 offset)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         let offset = match self.locals.get(local as usize) {
             Some(info) => info.offset,
             None => 0,
@@ -615,7 +654,9 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn local_info(&self, local: Local) -> Result<LocalInfo, Refusal> {
+    fn local_info(&self, local: Local) -> Result<LocalInfo, Refusal>
+        ensures { IfOk result λ it. get_elem? self.now.locals local ≡ Some it }
+    {
         if (local as usize) >= self.locals.len() {
             return Err(Refusal::IllTyped);
         }
@@ -667,7 +708,9 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
-    fn align_exp(align: u64, width: u64) -> u32 {
+    fn align_exp(align: u64, width: u64) -> u32
+        ensures { 0 < width → 2 ^ result ≤ width }
+    {
         let mut bytes = width;
         if align < bytes {
             bytes = align;
@@ -678,12 +721,20 @@ impl<'a> Codegen<'a> {
         bytes.ilog2()
     }
 
-    fn load_scalar_op(&mut self, scalar: Scalar, align: u64) {
+    fn load_scalar_op(&mut self, scalar: Scalar, align: u64)
+        ensures out { specs.AddsSome self.old.out self.new.out (specs.scalar_load scalar 0) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.load_scalar_at(scalar, align, 0);
     }
 
     /// Loads the scalar at `offset` past the address on the stack.
-    fn load_scalar_at(&mut self, scalar: Scalar, align: u64, offset: u64) {
+    fn load_scalar_at(&mut self, scalar: Scalar, align: u64, offset: u64)
+        ensures out { specs.AddsSome self.old.out self.new.out (specs.scalar_load scalar offset) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         let opcode = match scalar {
             Scalar::Bool => 0x31,
             Scalar::Signed(IntTy::I8) | Scalar::Signed(IntTy::U8) => 0x30,
@@ -702,12 +753,20 @@ impl<'a> Codegen<'a> {
         self.out.u64(offset);
     }
 
-    fn store_scalar_op(&mut self, scalar: Scalar, align: u64) {
+    fn store_scalar_op(&mut self, scalar: Scalar, align: u64)
+        ensures out { specs.AddsSome self.old.out self.new.out (specs.scalar_store scalar 0) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.store_scalar_at(scalar, align, 0);
     }
 
     /// Stores the scalar on the stack at `offset` past the address below it.
-    fn store_scalar_at(&mut self, scalar: Scalar, align: u64, offset: u64) {
+    fn store_scalar_at(&mut self, scalar: Scalar, align: u64, offset: u64)
+        ensures out { specs.AddsSome self.old.out self.new.out (specs.scalar_store scalar offset) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         let opcode = match scalar {
             Scalar::Bool => 0x3c,
             Scalar::Signed(IntTy::I8) | Scalar::Signed(IntTy::U8) => 0x3c,
@@ -726,7 +785,11 @@ impl<'a> Codegen<'a> {
         self.out.u64(offset);
     }
 
-    fn emit_scalar_constant(&mut self, scalar: Scalar, bits: u64) {
+    fn emit_scalar_constant(&mut self, scalar: Scalar, bits: u64)
+        ensures out { specs.PushesConstant scalar self.old.out self.new.out }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         match scalar {
             Scalar::Bool => {
                 self.i64_const(bits & 1);
@@ -761,7 +824,13 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn emit_operand_scalar(&mut self, operand: Operand) -> Result<(), Refusal> {
+    fn emit_operand_scalar(&mut self, operand: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.PushesOperand self.old.frame_local.field-0 self.old.out self.new.out)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         match operand {
             Operand::Copy(local) => {
                 let info = self.local_info(local)?;
@@ -797,7 +866,9 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn canonicalize(&mut self, scalar: Scalar) {
+    fn canonicalize(&mut self, scalar: Scalar)
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         match scalar {
             Scalar::Bool => {
                 self.i64_const(1);
