@@ -12,13 +12,13 @@ from RattleLanguage.Value use fits, int, is_signed, max_value, min_value, width
 from RattleLanguage.Operators use clamp, wrap
 from RattleWasm.Machine use eval_i64
 from RattleWasm.Matching use word_of
-from RattleWasm.Values use i64_add, i64_mul, i64_sub, div_s_overflows, i32_and, i64_eq, i64_and, sign_extend_low, below_s, div_s_in, i64_div_u, i64_rem_u, rem_s_in, two64
+from RattleWasm.Values use i64_xor, i64_add, i64_mul, i64_sub, div_s_overflows, i32_and, i64_eq, i64_and, sign_extend_low, below_s, div_s_in, i64_div_u, i64_rem_u, rem_s_in, two64
 from native.Bool use eqb, leb, ltb
 from native.Nat use lt_irrefl, mul-le-mul
 from RattleLanguage.Proofs.Value use from_bits-to_bits
-from native.Bits use bit_and-two-pow-sub-one, two-pow-pos
-from std.Bool use Bool, cond, false, false≢true, not, true
-from std.Path use refl, sym, ◌≡◌
+from native.Bits use bit_and-two-pow-sub-one, test_bit, test_bit-bit_and, test_bit-bit_xor, test_bit-mod-two-pow, test_bit_def, two-pow-pos
+from std.Bool use Bool, beq, cond, false, false≢true, not, true, ◌&&◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
 
 -- Signed integers of at most 64 bits order as their i64s read as signed.
 pub below_s_word : (ty : IntTy) (x y : ℤ) → is_signed ty ≡ true → leb (width ty) 64 ≡ true
@@ -680,3 +680,78 @@ pub no_borrow_word : (x y : ℤ) → fits u64 x ≡ true → fits u64 y ≡ true
 no_borrow_word (pos a) (pos b) fx fy f = grind_qf (fx, fy, f)
 no_borrow_word (pos a) (negsuc b) fx fy f = grind_qf (fy)
 no_borrow_word (negsuc a) y fx fy f = grind_qf (fx)
+
+-- ## 64-bit signed overflow checks
+
+-- Below 2^64, an i64 is negative when its digit 63 is set.
+sign_bit : (v : ℕ) → v < two64 → below_s 64 v 0 ≡ test_bit v 63
+sign_bit v small = rw (test_bit_def v 63) (grind_qf (small))
+
+-- The sign of the i64 of an integer that fits an `i64` is whether it is below 0.
+sign_word : (z : ℤ) → fits i64 z ≡ true → test_bit (modulo z two64) 63 ≡ ltb_ℤ z (pos 0)
+sign_word (pos a) f = rw (test_bit_def _ 63) (grind_qf (f))
+sign_word (negsuc a) f = rw (test_bit_def _ 63) (grind_qf (f))
+
+-- Two operands of one sign have a sum of that sign, when the sum fits.
+sum_signs : (x y : ℤ) → fits i64 x ≡ true → fits i64 y ≡ true → fits i64 (x +ℤ y) ≡ true
+    → (not (beq (ltb_ℤ x (pos 0)) (ltb_ℤ (x +ℤ y) (pos 0)))
+        && not (beq (ltb_ℤ y (pos 0)) (ltb_ℤ (x +ℤ y) (pos 0)))) ≡ false
+sum_signs (pos a) (pos b) fx fy f = grind_qf (fx, fy, f)
+sum_signs (pos a) (negsuc b) fx fy f = grind_qf (fx, fy, f)
+sum_signs (negsuc a) (pos b) fx fy f = grind_qf (fx, fy, f)
+sum_signs (negsuc a) (negsuc b) fx fy f = grind_qf (fx, fy, f)
+
+-- The check `(a ^ r) & (b ^ r) < 0` of a sum, and `(a ^ b) & (a ^ r) < 0` of a difference, is false
+-- when the exact result fits an `i64`.
+pub sum_sign_word : (x y : ℤ) → fits i64 x ≡ true → fits i64 y ≡ true → fits i64 (x +ℤ y) ≡ true
+    → below_s 64 (i64_and (i64_xor (modulo x two64) (modulo (x +ℤ y) two64))
+        (i64_xor (modulo y two64) (modulo (x +ℤ y) two64))) 0 ≡ false
+sum_sign_word x y fx fy f =
+    let r : ℕ = modulo (x +ℤ y) two64 in
+    let p : ℕ = Prim.Native.Nat.bit_xor (modulo x two64) r % two64 in
+    let q : ℕ = Prim.Native.Nat.bit_xor (modulo y two64) r % two64 in
+    let n : ℕ = Prim.Native.Nat.bit_and p q in
+    let small : n % two64 < two64 = grind_qf in
+    let digit : test_bit (n % two64) 63
+        ≡ (not (beq (ltb_ℤ x (pos 0)) (ltb_ℤ (x +ℤ y) (pos 0)))
+            && not (beq (ltb_ℤ y (pos 0)) (ltb_ℤ (x +ℤ y) (pos 0)))) =
+      test_bit-mod-two-pow 64 n 63 ∙ test_bit-bit_and p q 63
+        ∙ rw (test_bit-mod-two-pow 64 _ 63, test_bit-mod-two-pow 64 (Prim.Native.Nat.bit_xor (modulo y two64) r) 63,
+              test_bit-bit_xor (modulo x two64) r 63, test_bit-bit_xor (modulo y two64) r 63,
+              sign_word x fx, sign_word y fy, sign_word (x +ℤ y) f) refl in
+    sign_bit (n % two64) small ∙ digit ∙ sum_signs x y fx fy f
+
+
+-- Operands of different signs have a difference of the first one's sign, when it fits.
+difference_signs : (x y : ℤ) → fits i64 x ≡ true → fits i64 y ≡ true → fits i64 (x -ℤ y) ≡ true
+    → (not (beq (ltb_ℤ x (pos 0)) (ltb_ℤ y (pos 0)))
+        && not (beq (ltb_ℤ x (pos 0)) (ltb_ℤ (x -ℤ y) (pos 0)))) ≡ false
+difference_signs (pos a) (pos b) fx fy f = grind_qf (fx, fy, f)
+difference_signs (pos a) (negsuc b) fx fy f = grind_qf (fx, fy, f)
+difference_signs (negsuc a) (pos b) fx fy f = grind_qf (fx, fy, f)
+difference_signs (negsuc a) (negsuc b) fx fy f = grind_qf (fx, fy, f)
+
+-- `(a ^ b) & (c ^ d) < 0` on the i64s of four integers that fit an `i64` reads their signs.
+both_differ_word : (a b c d : ℤ) → fits i64 a ≡ true → fits i64 b ≡ true → fits i64 c ≡ true
+    → fits i64 d ≡ true
+    → below_s 64 (i64_and (i64_xor (modulo a two64) (modulo b two64)) (i64_xor (modulo c two64) (modulo d two64))) 0
+      ≡ (not (beq (ltb_ℤ a (pos 0)) (ltb_ℤ b (pos 0))) && not (beq (ltb_ℤ c (pos 0)) (ltb_ℤ d (pos 0))))
+both_differ_word a b c d fa fb fc fd =
+    let p : ℕ = Prim.Native.Nat.bit_xor (modulo a two64) (modulo b two64) % two64 in
+    let q : ℕ = Prim.Native.Nat.bit_xor (modulo c two64) (modulo d two64) % two64 in
+    let n : ℕ = Prim.Native.Nat.bit_and p q in
+    let small : n % two64 < two64 = grind_qf in
+    sign_bit (n % two64) small
+      ∙ test_bit-mod-two-pow 64 n 63 ∙ test_bit-bit_and p q 63
+      ∙ rw (test_bit-mod-two-pow 64 _ 63,
+            test_bit-mod-two-pow 64 (Prim.Native.Nat.bit_xor (modulo c two64) (modulo d two64)) 63,
+            test_bit-bit_xor (modulo a two64) (modulo b two64) 63,
+            test_bit-bit_xor (modulo c two64) (modulo d two64) 63,
+            sign_word a fa, sign_word b fb, sign_word c fc, sign_word d fd) refl
+
+-- The check `(a ^ b) & (a ^ r) < 0` of a difference is false when the exact result fits an `i64`.
+pub difference_sign_word : (x y : ℤ) → fits i64 x ≡ true → fits i64 y ≡ true → fits i64 (x -ℤ y) ≡ true
+    → below_s 64 (i64_and (i64_xor (modulo x two64) (modulo y two64))
+        (i64_xor (modulo x two64) (modulo (x -ℤ y) two64))) 0 ≡ false
+difference_sign_word x y fx fy f =
+    both_differ_word x y x (x -ℤ y) fx fy fx f ∙ difference_signs x y fx fy f
