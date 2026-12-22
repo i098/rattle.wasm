@@ -17,7 +17,7 @@ from RattleWasm.Syntax use
     BinOp, Module, b_xor, b_add, b_mul, b_sub, b_or, b_div_s, b_div_u, b_rem_s, b_rem_u, b_eq, b_ge_s, b_ge_u, b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u, b_ne, cnil,
     b_and, code_of, const, drop, i32_binop, i64_binop, i64_extend_i32_u, i64_extend_s, if_else, Instr, load_i64, local_get, local_set, select
 from RattleWasm.Values use Val, below_s, i64_and, i64_xor, i64_eq, two64, vi32, vi64
-from RattleWasm.Words use difference_sign_word, sum_sign_word, no_borrow_word, no_carry_word, clamp_fits, difference_fits_s, product_fits_s, product_fits_u, sum_fits_s, sum_fits_u, clamp_s_word, clamp_u_word, add_word, mul_word, sub_word, in_range_s_word, in_range_u_word, rem_fits, min_by_minus_one_word, div_s_safe_word, div_s_word, div_u_word, nonzero_word, rem_s_word, rem_u_word, below_s_word, below_u_word, equal_word, extend_word, mask_word, wide_word, wrap_fits
+from RattleWasm.Words use floor_sub_word, difference_sign_word, sum_sign_word, no_borrow_word, no_carry_word, clamp_fits, difference_fits_s, product_fits_s, product_fits_u, sum_fits_s, sum_fits_u, clamp_s_word, clamp_u_word, add_word, mul_word, sub_word, in_range_s_word, in_range_u_word, rem_fits, min_by_minus_one_word, div_s_safe_word, div_s_word, div_u_word, nonzero_word, rem_s_word, rem_u_word, below_s_word, below_u_word, equal_word, extend_word, mask_word, wide_word, wrap_fits
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length, set, set-set
 from std.Bool use Bool, cond, false, false≢true, not, true
@@ -835,3 +835,74 @@ strict_i64_lowering m s op code a b r x y v picks not_mul gives fx fy at_a at_b 
         (executes_to
           (ap (λ u. record set_r { stack = u ∷ s.stack; code = cnil; outcome = none }) stays)
           (exec_local_get m set_r r _ at_r)))
+
+-- ## Saturating unsigned subtraction
+
+-- `choose` with any test that pushes an i32 and changes nothing else.
+pub choose_with : (m : Module) (s : State) (r value current flag : ℕ) (test : List Instr)
+    → get_elem? s.locals r ≡ some (vi64 current)
+    → ltb r (length s.locals) ≡ true
+    → Executes m test (record s { stack = vi64 current ∷ vi64 value ∷ s.stack })
+        (record s { stack = vi32 flag ∷ vi64 current ∷ vi64 value ∷ s.stack })
+    → Executes m (choose r value test) s
+        (record s { locals = set s.locals r (vi64 (cond (eqb flag 0) current value)) })
+choose_with m s r value current flag test at_r inside tested =
+    executes_to
+      (ap (λ v. record s { locals = set s.locals r v; code = cnil; outcome = none }) (vi64_cond (eqb flag 0) current value))
+      (executes_cons (exec_const m s (vi64 value))
+        (executes_cons (exec_local_get m _ r (vi64 current) at_r)
+          (executes_append tested
+            (executes_cons (exec_select m _ (vi64 value) (vi64 current) flag s.stack refl)
+              (exec_local_set m _ r _ s.stack refl inside)))))
+
+-- The code `emit_saturating_add_sub_mul` emits for an unsigned difference, after it sets `a` and
+-- `b` to the operands' i64s: `r = a - b`, then 0 where `a` is below `b`.
+abbrev pub floor_sub : (ty : IntTy) (a b r : ℕ) → List Instr
+floor_sub ty a b r =
+    [ local_get a, local_get b, i64_binop b_sub, local_set r ]
+      ++ (choose r 0 [ local_get a, local_get b, i64_binop b_lt_u ] ++ (local_get r ∷ canonical ty))
+
+-- MIR's saturating `-` on two unsigned integers of at most 64 bits, as `emit_saturating_add_sub_mul`
+-- lowers it: the code pushes the i64 of MIR's value.
+pub floor_sub_lowering : (m : Module) (s : State) (ty : IntTy) (a b r : ℕ) (x y : ℤ) (v : Value)
+    → is_signed ty ≡ false → leb (width ty) 64 ≡ true
+    → binary_value (sub saturating) (int ty x) (int ty y) ≡ some v
+    → fits ty x ≡ true → fits ty y ≡ true
+    → get_elem? s.locals a ≡ some (vi64 (word_of (int ty x)))
+    → get_elem? s.locals b ≡ some (vi64 (word_of (int ty y)))
+    → eqb r a ≡ false → eqb r b ≡ false
+    → ltb r (length s.locals) ≡ true
+    → Executes m (floor_sub ty a b r) s
+        (record s {
+          locals = set s.locals r (vi64 (modulo (clamp ty (x -ℤ y)) two64));
+          stack = vi64 (word_of v) ∷ s.stack })
+floor_sub_lowering m s ty a b r x y v sign w gives fx fy at_a at_b ar br inside =
+    let wx : ℕ = word_of (int ty x) in
+    let wy : ℕ = word_of (int ty y) in
+    let c : ℤ = clamp ty (x -ℤ y) in
+    let is : int ty c ≡ v = some-injective _ _ (sym (saturating_value (sub saturating) b_sub ty x y refl) ∙ gives) in
+    let set_r = record s { locals = set s.locals r (vi64 (modulo (x -ℤ y) two64)) } in
+    let still_a = get_elem?-set_other s.locals r a _ ar ∙ at_a in
+    let still_b = get_elem?-set_other s.locals r b _ br ∙ at_b in
+    let pushed = record set_r { stack = vi64 (modulo (x -ℤ y) two64) ∷ vi64 0 ∷ s.stack } in
+    let clamped = record s { locals = set s.locals r (vi64 (modulo c two64)) } in
+    let at_c : get_elem? clamped.locals r ≡ some (vi64 (modulo c two64)) = get_elem?-set_same s.locals r _ inside in
+    let stays : int ty (wrap ty c) ≡ v = ap (int ty) (wrap_fits ty c (clamp_fits ty (x -ℤ y))) ∙ is in
+    executes_append
+      (executes_cons (exec_local_get m s a _ at_a)
+        (executes_cons (exec_local_get m _ b _ at_b)
+          (executes_cons (exec_i64_binop m _ b_sub _ _ _ s.stack refl (ap (λ n. some (vi64 n)) (sub_word x y)) refl)
+            (exec_local_set m _ r _ s.stack refl inside))))
+      (executes_append
+        (executes_to
+          (ap (λ n. record s { locals = n; code = cnil; outcome = none })
+            (set-set s.locals r _ _ ∙ ap (λ u. set s.locals r (vi64 u)) (floor_sub_word ty x y sign w fx fy)))
+          (choose_with m set_r r 0 (modulo (x -ℤ y) two64) (cond (ltb wx wy) 1 0) _
+            (get_elem?-set_same s.locals r _ inside) (length_set_inside s.locals r _ inside)
+            (executes_cons (exec_local_get m pushed a _ still_a)
+              (executes_cons (exec_local_get m _ b _ still_b)
+                (exec_i64_binop m _ b_lt_u wx wy _ pushed.stack refl refl refl)))))
+        (executes_cons (exec_local_get m clamped r _ at_c)
+          (executes_to
+            (ap (λ u. record clamped { stack = vi64 (word_of u) ∷ s.stack; code = cnil; outcome = none }) stays)
+            (canonical_lowering m _ ty c s.stack w refl))))
