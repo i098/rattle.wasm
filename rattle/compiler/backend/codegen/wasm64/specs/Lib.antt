@@ -5,10 +5,11 @@
 -- that stand for those instructions in RattleWasm, and it changes nothing else.
 
 from RattleWasm.Encoding use Encodes, EncodesCode
-from RattleWasm.Syntax use Code, Instr
+from RattleWasm.Syntax use Code, Instr, cnil, code_of, if_else
 from Prim.Native.Nat use ℕ
-from std.List use List, ◌++◌
-from std.Path use ◌≡◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- `old` grows by exactly `bytes` at the end.
 abbrev pub Appends : (old new bytes : List ℕ) → Type 0
@@ -21,3 +22,55 @@ Adds old new instr = (bytes : List ℕ) × Encodes bytes instr × Appends old ne
 -- The bytes added stand for a sequence of instructions.
 abbrev pub AddsCode : (old new : List ℕ) → Code → Type 0
 AddsCode old new code = (bytes : List ℕ) × EncodesCode bytes code × Appends old new bytes
+
+-- The bytes added stand for these instructions, one after another. Lowerings state their code in
+-- this form, since a list literal can be built up one instruction at a time with `emits_cons`.
+-- It is shut, so that a goal keeps its list and `emits_cons` reads each instruction from it.
+unfoldable pub Emits : (old new : List ℕ) → List Instr → Type 0
+Emits old new instrs = AddsCode old new (code_of instrs)
+
+pub emits_nil : (old : List ℕ) → Emits old old []
+unfolding Emits
+emits_nil old = ([], refl, sym (append-nil old))
+
+pub emits_cons : {a b c : List ℕ} {first : Instr} {rest : List Instr}
+    → Adds a b first → Emits b c rest → Emits a c (first ∷ rest)
+unfolding Emits
+emits_cons head tail =
+    (head.0 ++ tail.0, (head.0, tail.0, head.1, tail.1, refl),
+      tail.2 ∙ ap (λ b. b ++ tail.0) head.2 ∙ append_assoc _ head.0 tail.0)
+
+-- A single opcode byte, as `op` writes it, is an instruction whose encoding is that byte.
+pub by_op : {a b c : List ℕ} {byte : ℕ} (instr : Instr) {rest : List Instr}
+    → Appends a b [ byte ] → Encodes [ byte ] instr → Emits b c rest → Emits a c (instr ∷ rest)
+by_op instr appended encoded rest = emits_cons ([ _ ], encoded, appended) rest
+
+-- `head`'s instructions, then the bytes that open an `if` with no parameters and no results. The
+-- lowering closes the `if` later with `else` and `end` bytes of its own.
+abbrev pub OpensIf : (old new : List ℕ) → List Instr → Type 0
+OpensIf old new head = (middle : List ℕ) × Emits old middle head × Appends middle new [ 0x04, 0x40 ]
+
+-- `a`, `xs` and `ys` are explicit: `Appends` unfolds, so a caller's facts do not show them.
+pub appends_then : (a : List ℕ) {b c : List ℕ} (xs ys : List ℕ)
+    → Appends a b xs → Appends b c ys → Appends a c (xs ++ ys)
+appends_then a xs ys first second =
+    second ∙ ap (λ b. b ++ ys) first ∙ append_assoc a xs ys
+
+-- An instruction of several bytes, written one piece after another.
+pub by_bytes : {a b c : List ℕ} {bytes : List ℕ} (instr : Instr) {rest : List Instr}
+    → Appends a b bytes → Encodes bytes instr → Emits b c rest → Emits a c (instr ∷ rest)
+by_bytes instr appended encoded rest = emits_cons (_, encoded, appended) rest
+
+-- An `if` with no `else` branch, around code the lowering emits between its two ends.
+pub emits_if : {a b c d : List ℕ} {body : List Instr}
+    → Appends a b [ 0x04, 0x40 ] → Emits b c body → Appends c d [ 0x0b ]
+    → Emits a d [ if_else (code_of body) cnil ]
+unfolding Emits
+emits_if {a} {b} {c} {d} {body} opened inner closed =
+    let inside : Appends a c ([ 0x04, 0x40 ] ++ inner.0) =
+        appends_then a {b = b} {c = c} [ 0x04, 0x40 ] inner.0 opened inner.2 in
+    let whole : Appends a d (([ 0x04, 0x40 ] ++ inner.0) ++ [ 0x0b ]) =
+        appends_then a {b = c} {c = d} ([ 0x04, 0x40 ] ++ inner.0) [ 0x0b ] inside closed in
+    emits_cons {a = a} {b = d} {c = d} {first = if_else (code_of body) cnil} {rest = []}
+      (_, (inner.0, [], inner.1, refl, inr (refl, refl)), whole)
+      (emits_nil d)
