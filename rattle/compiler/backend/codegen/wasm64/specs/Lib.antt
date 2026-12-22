@@ -23,7 +23,7 @@ from RattleWasm.Syntax use
     store_i64, b_div_s, b_div_u, b_rem_s, b_rem_u, drop, i32_binop, local_set, b_mul, b_sub, b_xor, b_shr_s,
     i64_eqz, if_i32, select, FUnOp, f_unop, f_binop, fu_abs, fu_neg, fu_ceil, fu_floor, fu_trunc,
     fu_nearest, fu_sqrt, fb_sub, fb_add, fb_copysign, i64_clz, i64_ctz, i64_popcnt, i64_extend_i32_u,
-    f64_promote_f32, f32_demote_f64, b_rotl
+    f64_promote_f32, f32_demote_f64, b_rotl, b_rotr, FBinOp, fb_mul, fb_div
 from RattleWasm.Values use ValType, t_f32, t_f64, t_i32, t_i64, vf32, vf64, vi32, vi64
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
@@ -750,3 +750,173 @@ unary_code UnaryOp.IsNan scalar _ _ = is_nan_code scalar
 unary_code (UnaryOp.Sqrt _) scalar _ _ = sqrt_code scalar
 unary_code (UnaryOp.ToWhole _ rounding) scalar _ x = to_whole_code rounding scalar x
 unary_code UnaryOp.Canonical _ _ _ = none
+
+-- ## Binary lowerings
+
+abbrev pub float_scalar : Scalar → Bool
+float_scalar (Scalar.Float _) = true
+float_scalar _ = false
+
+-- Two operands, then `code` on them.
+abbrev pub on_both : List Instr → List Piece
+on_both code = [ piece_operand, piece_operand, piece_code code ]
+
+-- The float operation of a binary operator, which `arith_opcode` writes as one byte.
+abbrev pub float_binop : BinaryOp → Option FBinOp
+float_binop (BinaryOp.Add _) = some fb_add
+float_binop (BinaryOp.Sub _) = some fb_sub
+float_binop (BinaryOp.Mul _) = some fb_mul
+float_binop (BinaryOp.Div _) = some fb_div
+float_binop BinaryOp.CopySign = some fb_copysign
+float_binop _ = none
+
+-- The i64 operation of a binary operator that wraps, by the sign of the scalar.
+abbrev pub int_binop : BinaryOp → Bool → Option BinOp
+int_binop (BinaryOp.Add _) _ = some b_add
+int_binop (BinaryOp.Sub _) _ = some b_sub
+int_binop (BinaryOp.Mul _) _ = some b_mul
+int_binop (BinaryOp.Div _) signed = some (cond signed b_div_s b_div_u)
+int_binop (BinaryOp.Rem _) signed = some (cond signed b_rem_s b_rem_u)
+int_binop BinaryOp.BitAnd _ = some b_and
+int_binop BinaryOp.BitOr _ = some b_or
+int_binop BinaryOp.BitXor _ = some b_xor
+int_binop _ _ = none
+
+-- The one instruction of `arith_opcode`.
+abbrev pub arith_instr : BinaryOp → Scalar → Option Instr
+arith_instr op (Scalar.Float format) = option_map (f_binop (format_of format)) (float_binop op)
+arith_instr op (Scalar.Signed _) = option_map i64_binop (int_binop op true)
+arith_instr op Scalar.Bool = option_map i64_binop (int_binop op false)
+arith_instr op (Scalar.Unsigned _) = option_map i64_binop (int_binop op false)
+
+-- `emit_plain`: both operands, the operation, then the result made canonical.
+abbrev pub plain_code : BinaryOp → Scalar → Option (List Piece)
+plain_code op scalar = option_map (λ instr. on_both (instr ∷ canonical_code scalar)) (arith_instr op scalar)
+
+-- A compare of two operands, widened to the backend's i64 boolean.
+abbrev pub compare_code : BinaryOp → Scalar → Option (List Piece)
+compare_code op scalar = option_map (λ instr. on_both [ instr, i64_extend_i32_u ]) (compare_instr op scalar)
+
+-- `emit_min_max` with temporaries `a` and `b`: `select` keeps `a` where `compare` of `a` and `b`
+-- holds, and `b` where it does not.
+abbrev pub min_max_int : Scalar → (compare : Instr) (a b : ℕ) → List Piece
+min_max_int scalar compare a b = [ piece_operand, piece_code [ local_set a ], piece_operand,
+    piece_code ([ local_set b, local_get a, local_get b, local_get a, local_get b, compare, select ]
+      ++ canonical_code scalar) ]
+
+abbrev pub min_max_code : BinaryOp → Scalar → (a b : ℕ) → Option (List Piece)
+min_max_code compare scalar a b = cond (float_scalar scalar) none
+    (option_map (λ instr. min_max_int scalar instr a b) (compare_instr compare scalar))
+
+-- A float's addition, subtraction, multiplication or division, which saturates in no mode.
+abbrev pub float_arith : Mode → BinaryOp → Scalar → Option (List Piece)
+float_arith Mode.Saturating _ _ = none
+float_arith Mode.Strict op scalar = plain_code op scalar
+float_arith Mode.Wrapping op scalar = plain_code op scalar
+float_arith Mode.AnyNan op scalar = plain_code op scalar
+
+-- A boolean does not saturate.
+abbrev pub saturating_int : BinaryOp → Scalar → (a b r : ℕ) → Option (List Piece)
+saturating_int _ Scalar.Bool _ _ _ = none
+saturating_int _ (Scalar.Float _) _ _ _ = none
+saturating_int op (Scalar.Signed int) a b r =
+    option_map (λ instr. saturating_add_sub_mul (Scalar.Signed int) op instr a b r) (add_sub_mul_op op)
+saturating_int op (Scalar.Unsigned int) a b r =
+    option_map (λ instr. saturating_add_sub_mul (Scalar.Unsigned int) op instr a b r) (add_sub_mul_op op)
+
+abbrev pub int_add_sub_mul : Mode → BinaryOp → Scalar → (a b r : ℕ) → Option (List Piece)
+int_add_sub_mul Mode.Saturating op scalar a b r = saturating_int op scalar a b r
+int_add_sub_mul Mode.Strict op scalar a b r =
+    option_map (λ instr. strict_add_sub_mul scalar op instr a b r) (add_sub_mul_op op)
+int_add_sub_mul Mode.Wrapping op scalar _ _ _ = plain_code op scalar
+int_add_sub_mul Mode.AnyNan _ _ _ _ _ = none
+
+-- `emit_add_sub_mul` with temporaries `a`, `b` and `r`.
+abbrev pub add_sub_mul_code : Mode → BinaryOp → Scalar → (a b r : ℕ) → Option (List Piece)
+add_sub_mul_code mode op scalar a b r =
+    cond (float_scalar scalar) (float_arith mode op scalar) (int_add_sub_mul mode op scalar a b r)
+
+-- `emit_wrapping_div_s` with temporaries `a` and `b`.
+abbrev pub wrapping_div_s : Scalar → (a b : ℕ) → List Piece
+wrapping_div_s scalar a b =
+    [ piece_operand, piece_code [ local_set a ], piece_operand,
+      piece_code (local_set b ∷ local_get a ∷ local_get b ∷ i64_binop b_mul ∷ local_get a ∷ const (vi64 1)
+        ∷ local_get b ∷ local_get b ∷ const (vi64 0xffff_ffff_ffff_ffff) ∷ i64_binop b_eq ∷ select
+        ∷ i64_binop b_div_s ∷ local_get b ∷ const (vi64 0xffff_ffff_ffff_ffff) ∷ i64_binop b_eq ∷ select
+        ∷ canonical_code scalar) ]
+
+abbrev pub int_div_rem : Mode → BinaryOp → Scalar → (a b : ℕ) → Option (List Piece)
+int_div_rem Mode.Strict op scalar a b =
+    option_map (λ instr. strict_div_rem scalar instr a b) (div_rem_op op (signed_scalar scalar))
+int_div_rem Mode.Wrapping (BinaryOp.Div mode) scalar a b =
+    cond (signed_scalar scalar) (some (wrapping_div_s scalar a b)) (plain_code (BinaryOp.Div mode) scalar)
+int_div_rem Mode.Wrapping op scalar _ _ = plain_code op scalar
+int_div_rem Mode.Saturating _ _ _ _ = none
+int_div_rem Mode.AnyNan _ _ _ _ = none
+
+-- `emit_div_rem` with temporaries `a` and `b`. A float has a division and no remainder.
+abbrev pub div_rem_code : Mode → BinaryOp → Scalar → (a b : ℕ) → Option (List Piece)
+div_rem_code mode op scalar a b =
+    cond (float_scalar scalar) (float_arith mode op scalar) (int_div_rem mode op scalar a b)
+
+-- A wrapping shift takes its amount modulo the scalar's width.
+abbrev pub wrapping_shift : Scalar → BinOp → List Piece
+wrapping_shift scalar op = on_both
+    (cond (ltb (scalar_bits scalar) 64) [ const (vi64 (scalar_bits scalar - 1)), i64_binop b_and ] []
+      ++ (i64_binop op ∷ canonical_code scalar))
+
+abbrev pub int_shift : Mode → BinaryOp → Scalar → (a b : ℕ) → Option (List Piece)
+int_shift Mode.Strict op scalar a b =
+    option_map (λ instr. strict_shift scalar instr a b) (shift_op (signed_scalar scalar) op)
+int_shift Mode.Wrapping op scalar _ _ = option_map (wrapping_shift scalar) (shift_op (signed_scalar scalar) op)
+int_shift _ _ _ _ _ = none
+
+-- `emit_shift` with temporaries `a` and `b`.
+abbrev pub shift_code : Mode → BinaryOp → Scalar → (a b : ℕ) → Option (List Piece)
+shift_code mode op scalar a b = cond (float_scalar scalar) none (int_shift mode op scalar a b)
+
+-- The copies of a narrow value that fill an i64, so that a 64-bit rotate of the product rotates
+-- the value within its own width.
+abbrev pub rotate_pattern : (width : ℕ) → Option ℕ
+rotate_pattern width = cond (eqb width 8) (some 0x0101_0101_0101_0101)
+    (cond (eqb width 16) (some 0x0001_0001_0001_0001)
+      (cond (eqb width 32) (some 0x0000_0001_0000_0001) none))
+
+abbrev pub rotate_narrow : BinOp → Scalar → (a b pattern : ℕ) → List Piece
+rotate_narrow op scalar a b pattern = [ piece_operand,
+    piece_code [ const (vi64 (max_value false (scalar_bits scalar))), i64_binop b_and,
+      const (vi64 pattern), i64_binop b_mul, local_set a ],
+    piece_operand,
+    piece_code ([ const (vi64 (scalar_bits scalar - 1)), i64_binop b_and, local_set b, local_get a,
+      local_get b, i64_binop op ] ++ canonical_code scalar) ]
+
+-- `emit_rotate` with temporaries `a` and `b`, to the right when `right` holds.
+abbrev pub rotate_code : (right : Bool) → Scalar → (a b : ℕ) → Option (List Piece)
+rotate_code right scalar a b = cond (float_scalar scalar) none
+    (cond (eqb (scalar_bits scalar) 64) (some (on_both (i64_binop (cond right b_rotr b_rotl) ∷ canonical_code scalar)))
+      (option_map (rotate_narrow (cond right b_rotr b_rotl) scalar a b) (rotate_pattern (scalar_bits scalar))))
+
+-- `emit_scalar_binary` with temporaries `a`, `b` and `r`.
+abbrev pub binary_code : BinaryOp → Scalar → (a b r : ℕ) → Option (List Piece)
+binary_code BinaryOp.Eq scalar _ _ _ = compare_code BinaryOp.Eq scalar
+binary_code BinaryOp.Ne scalar _ _ _ = compare_code BinaryOp.Ne scalar
+binary_code BinaryOp.Lt scalar _ _ _ = compare_code BinaryOp.Lt scalar
+binary_code BinaryOp.Le scalar _ _ _ = compare_code BinaryOp.Le scalar
+binary_code BinaryOp.Gt scalar _ _ _ = compare_code BinaryOp.Gt scalar
+binary_code BinaryOp.Ge scalar _ _ _ = compare_code BinaryOp.Ge scalar
+binary_code (BinaryOp.Min _) scalar a b _ = min_max_code BinaryOp.Lt scalar a b
+binary_code (BinaryOp.Max _) scalar a b _ = min_max_code BinaryOp.Gt scalar a b
+binary_code BinaryOp.CopySign scalar _ _ _ = plain_code BinaryOp.CopySign scalar
+binary_code (BinaryOp.Add mode) scalar a b r = add_sub_mul_code mode (BinaryOp.Add mode) scalar a b r
+binary_code (BinaryOp.Sub mode) scalar a b r = add_sub_mul_code mode (BinaryOp.Sub mode) scalar a b r
+binary_code (BinaryOp.Mul mode) scalar a b r = add_sub_mul_code mode (BinaryOp.Mul mode) scalar a b r
+binary_code (BinaryOp.Div mode) scalar a b _ = div_rem_code mode (BinaryOp.Div mode) scalar a b
+binary_code (BinaryOp.Rem mode) scalar a b _ = div_rem_code mode (BinaryOp.Rem mode) scalar a b
+binary_code BinaryOp.BitAnd scalar _ _ _ = plain_code BinaryOp.BitAnd scalar
+binary_code BinaryOp.BitOr scalar _ _ _ = plain_code BinaryOp.BitOr scalar
+binary_code BinaryOp.BitXor scalar _ _ _ = plain_code BinaryOp.BitXor scalar
+binary_code (BinaryOp.Shl mode) scalar a b _ = shift_code mode (BinaryOp.Shl mode) scalar a b
+binary_code (BinaryOp.Shr mode) scalar a b _ = shift_code mode (BinaryOp.Shr mode) scalar a b
+binary_code BinaryOp.RotateLeft scalar a b _ = rotate_code false scalar a b
+binary_code BinaryOp.RotateRight scalar a b _ = rotate_code true scalar a b
+binary_code _ _ _ _ _ = none
