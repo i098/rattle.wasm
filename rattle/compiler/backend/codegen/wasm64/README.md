@@ -21,6 +21,22 @@ Layouts come from `compiler/backend/abi/layout`; `src/abi.rt` maps MIR types to 
 above and encodes the wasm function type. The layouts are the 64-bit little-endian layouts, with
 pointer size 8 and alignment 8.
 
+## Contracts
+
+The crate's contracts say which bytes it writes, against `RattleWasm.Encoding` in
+`compiler/backend/refinement/wasm`. The crate uses `//compiler:wasm_logic`, which adds that
+library to the front end's logic.
+
+- `Emit`, in `src/encode.rt`, is modeled by its list of bytes. Each method appends what it says:
+  `byte` one byte, `raw` the slice, `u32` and `u64` `uleb value`, `i64_bits` `sleb bits`, and
+  `i64` the `sleb` of the value's two's complement bits.
+- `specs/Emits.antt` names the facts a helper gives: `Appends old new bytes`, and
+  `Adds old new instr`, which says the new bytes encode `instr`.
+- The `Codegen` helpers `i64_const`, `i32_const`, `local_get`, `local_set`, `local_tee`,
+  `memory_copy` and `memory_fill` add the one RattleWasm instruction they name, and `op` appends
+  its byte. Each changes nothing else in the `Codegen`.
+- `proofs/` holds the loop invariants of the LEB128 writers and their proofs.
+
 ## Module
 
 `src/module.rt` builds the module sections in order: type (1), import (2, only when there are host

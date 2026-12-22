@@ -84,3 +84,29 @@ shr7_s-bits bits fits =
 
 pub sign6-bits : (low : ℕ) → low < 128 → (not (eqb (bit_and low 64) 0)) ≡ leb 64 low
 sign6-bits low small = grind (bit_and-two-pow 6 low, test_bit_def low 6)
+
+-- One pass of a loop that writes `sleb` with masks and shifts: `fill` holds the sign copies
+-- for the shift, and the loop stops when the rest is all sign bits that the byte also shows.
+pub sleb-pass : (current fill : ℕ) → current < two64
+    → fill ≡ cond (not (eqb (bit_and current 9223372036854775808) 0)) 18302628885633695744 0
+    → sleb current
+      ≡ cond ((eqb (bit_or (current / 128) fill) 0 && not (not (eqb (bit_and (bit_and current 127) 64) 0)))
+              || (eqb (bit_or (current / 128) fill) 18446744073709551615
+                  && not (eqb (bit_and (bit_and current 127) 64) 0)))
+          [ bit_and current 127 ]
+          (bit_or (bit_and current 127) 128 ∷ sleb (bit_or (current / 128) fill))
+sleb-pass current fill fits is_fill =
+    let low : current % 128 < 128 = grind in
+    let tag : bit_or (current % 128) 128 ≡ 128 + current % 128 =
+      bit_or_comm (current % 128) (1 * 2 ^ 7) ∙ mul-two-pow-bit_or 7 1 (current % 128) low in
+    grind (sleb-step current fits, low7-bits current, shr7_s-bits current fits, tag,
+      sign6-bits (current % 128) low)
+
+-- One pass of a loop that writes `uleb` with a mask and a shift.
+pub uleb-pass : (value : ℕ) → 128 ≤ value → value < two64
+    → uleb value ≡ bit_or (bit_and value 127) 128 ∷ uleb (value / 128)
+uleb-pass value big fits =
+    let low : value % 128 < 128 = grind in
+    let tag : bit_or (value % 128) 128 ≡ 128 + value % 128 =
+      bit_or_comm (value % 128) (1 * 2 ^ 7) ∙ mul-two-pow-bit_or 7 1 (value % 128) low in
+    grind (uleb-step value big fits, low7-bits value, tag)

@@ -14,6 +14,9 @@ and the x86-64 and Linux layers.
   and the external events `wrote` (fd_write) and `proc_exit_event`. The modeled host calls use
   the WASI preview 1 signatures from `library/std/src/os/wasi.rt`: `i32` pointers even on
   wasm64, an `i32` errno return, and no return for `proc_exit`.
+- `Encoding`: the binary form of the modeled instructions. `uleb` and `sleb` are LEB128 with
+  no padding, `Encodes bytes instr` and `EncodesCode bytes code` relate an instruction or a list
+  of them to its bytes, and nested blocks, loops and if/else end with `0x0b`.
 - `Machine`: deterministic small-step execution with locals, operand stack, call/block/loop/if
   frames, globals, events and an outcome. `run_for` evaluates a concrete module for a given
   number of steps, and `Run` is the time-indexed sequence of states. `step_host` pops each
@@ -27,6 +30,8 @@ and the x86-64 and Linux layers.
   trace and fairness vocabulary. Traps map to `panicked`, `overflowed` or `crashed`; normal
   returns and `proc_exit` map to `exited`. Observed events must be a subset of the MIR system
   calls the run shows.
+- `Proofs/Encoding`: the steps of LEB128 that a loop writing one byte at a time needs, and
+  the bit identities that connect the backend's masks and shifts to them.
 - `Proofs/Values`, `Proofs/Memory`, `Proofs/Machine`: proved properties of the model (wrapped
   values stay in range, stores read back, unrelated bytes stay put, a state has one
   next state, halted and trapped states stay put, and the start state carries the start
@@ -43,7 +48,8 @@ This library provides the checked model and the stated refinement obligation. It
 that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 
 - There is no proof of `RunsAs` or `IsCompiledFrom` for the code generator in
-  `compiler/backend/codegen/wasm64`. That generator has no AnTT refinement specification yet.
+  `compiler/backend/codegen/wasm64`. The generator states the bytes its byte writer and its
+  small instruction helpers emit against `Encoding`, but not yet what each MIR lowering emits.
 - The model covers a subset of Wasm that the backend can emit. Data segments and memory.init,
   tables and call_indirect, threads, floating-point and SIMD instructions, signed integer
   operations and some control instructions such as br_table are not modeled. Block, loop and
