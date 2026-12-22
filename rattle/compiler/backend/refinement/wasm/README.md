@@ -12,7 +12,8 @@ and the x86-64 and Linux layers.
   grow. The address type of every memory instruction is i64. `f32` and `f64` loads and stores
   move the format's whole bit pattern.
 - `Syntax`: the structured instructions, functions, modules, traps, outcomes, WASI host calls
-  and the external events `wrote` (fd_write) and `proc_exit_event`. The modeled host calls use
+  and the external events `wrote` (an fd_write's four operands and the bytes its iovecs held)
+  and `proc_exit_event`. The modeled host calls use
   the WASI preview 1 signatures from `library/std/src/os/wasi.rt`: `i32` pointers even on
   wasm64, an `i32` errno return, and no return for `proc_exit`.
 - `Encoding`: the binary form of the modeled instructions. `uleb` and `sleb` are LEB128 with
@@ -22,8 +23,8 @@ and the x86-64 and Linux layers.
   frames, globals, events and an outcome. `run_for` evaluates a concrete module for a given
   number of steps, and `Run` is the time-indexed sequence of states. `step_host` pops each
   host call's declared parameters before pushing its result; `fd_write(fd, iovs, iovs_len,
-  nwritten)` reads the iovec array, writes the byte count to `nwritten`, records `wrote`, and
-  pushes errno 0.
+  nwritten)` reads the iovec array, writes the byte count to `nwritten`, records `wrote` with
+  its operands and bytes, and pushes errno 0.
 - `Refinement`: `IsCompiledFrom source m` states that `source` was compiled for `wasm64` with
   `wasi_calls` as its system calls, that
   its `main` has the expected signature, and that `m` is executable for it. `RunsAs` requires
@@ -31,7 +32,8 @@ and the x86-64 and Linux layers.
   be allowed by one fair MIR run (`is_allowed`), using `RattleBehavior.Behavior`'s status,
   trace and fairness vocabulary. Traps map to `panicked`, `overflowed` or `crashed`; normal
   returns and `proc_exit` map to `exited`. Observed events must be a subset of the MIR system
-  calls the run shows.
+  calls the run shows. `RequestOf` reads each event as the request `wasi_calls` makes for the
+  same operands: an `fd_write` shows its four operands and sends no bytes.
 - `SystemCalls`: `wasi_calls`, the WASI preview 1 system call table that a wasm64-wasi
   program's `system_calls` is, as `linux_calls` is for Linux. It lists the 47 `wasi::` names
   that `library/std/src/os/wasi.rt` declares and the backend's `wasi.rt` lowers, with the same
@@ -89,8 +91,9 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 - `wasi_calls` sees each guest pointer as a number, since `wasi.rt` passes pointers to the
   host as `u32`. So the table loads no buffer: a `wasi::fd_write` request shows the descriptor,
   the iovec address, the count and the `nwritten` address but not the bytes, and no call says
-  what it may write into memory. `RequestOf` maps a `wrote` event to a request with its bytes,
-  so `MirExplains` cannot match an `fd_write` event until the raw calls take pointers.
+  what it may write into memory. `RequestOf` shows the same request, so `MirExplains` matches an
+  `fd_write` event (`Proofs/SystemCalls`' `fd_write_matches_its_event`), but neither says which
+  bytes were written: that needs the raw calls to take pointers.
 - `//compiler/backend/codegen/wasm64:wasm64_backend_test` proves the backend's own contracts:
   no overflow, no lossy cast and no out-of-bounds index, for every input. No Rattle proof crate
   mounts this library yet, so no `theorem_test` proves `RunsAs` or `IsCompiledFrom` for wasm.
