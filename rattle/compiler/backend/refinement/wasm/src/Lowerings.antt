@@ -14,10 +14,10 @@ from RattleWasm.Execution use Executes, exec_if_run, get_elem?-set_other, vi64_c
 from RattleWasm.Machine use Frame, State, eval_i64, overflows
 from RattleWasm.Matching use word_of
 from RattleWasm.Syntax use
-    BinOp, Module, b_ne, b_xor, b_add, b_mul, b_sub, b_or, b_div_s, b_div_u, b_rem_s, b_rem_u, b_eq, b_ge_s, b_ge_u, b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u, b_ne, cnil,
+    BinOp, Module, b_shr_s, b_ne, b_xor, b_add, b_mul, b_sub, b_or, b_div_s, b_div_u, b_rem_s, b_rem_u, b_eq, b_ge_s, b_ge_u, b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u, b_ne, cnil,
     b_and, code_of, const, drop, i32_binop, i64_binop, i64_extend_i32_u, i64_extend_s, if_else, Instr, load_i64, local_get, local_set, select
-from RattleWasm.Values use Val, div_s_in, div_s_overflows, i32_and, i32_or, i64_div_u, below_s, i64_and, i64_xor, i64_eq, two64, vi32, vi64
-from RattleWasm.Words use mul_back_s_word, mul_min_word, zero_s_word, zero_word, mul_back_u_word, carry_clamp_word, floor_sub_word, difference_sign_word, sum_sign_word, no_borrow_word, no_carry_word, clamp_fits, difference_fits_s, product_fits_s, product_fits_u, sum_fits_s, sum_fits_u, clamp_s_word, clamp_u_word, add_word, mul_word, sub_word, in_range_s_word, in_range_u_word, rem_fits, min_by_minus_one_word, div_s_safe_word, div_s_word, div_u_word, nonzero_word, rem_s_word, rem_u_word, below_s_word, below_u_word, equal_word, extend_word, mask_word, wide_word, wrap_fits
+from RattleWasm.Values use Val, shr_s_in, div_s_in, div_s_overflows, i32_and, i32_or, i64_div_u, below_s, i64_and, i64_xor, i64_eq, two64, vi32, vi64
+from RattleWasm.Words use saturating_difference_word, saturating_sum_word, mul_back_s_word, mul_min_word, zero_s_word, zero_word, mul_back_u_word, carry_clamp_word, floor_sub_word, difference_sign_word, sum_sign_word, no_borrow_word, no_carry_word, clamp_fits, difference_fits_s, product_fits_s, product_fits_u, sum_fits_s, sum_fits_u, clamp_s_word, clamp_u_word, add_word, mul_word, sub_word, in_range_s_word, in_range_u_word, rem_fits, min_by_minus_one_word, div_s_safe_word, div_s_word, div_u_word, nonzero_word, rem_s_word, rem_u_word, below_s_word, below_u_word, equal_word, extend_word, mask_word, wide_word, wrap_fits
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length, set, set-set
 from std.Bool use Bool, cond, false, false≢true, not, true
@@ -1188,3 +1188,141 @@ strict_i64_mul_lowering m s a b r x y v gives fx fy at_a at_b ar br inside =
         (executes_to
           (ap (λ u. record set_r { stack = u ∷ s.stack; code = cnil; outcome = none }) stays)
           (exec_local_get m set_r r _ at_r)))
+
+-- ## Saturating `i64` addition and subtraction
+
+-- `(p ^ q) & (t ^ u) < 0`, the sign test of a saturating `i64` sum or difference.
+abbrev pub sign_test : (p q t u : ℕ) → List Instr
+sign_test p q t u =
+    [ local_get p, local_get q, i64_binop b_xor, local_get t, local_get u, i64_binop b_xor,
+      i64_binop b_and, const (vi64 0), i64_binop b_lt_s ]
+
+sign_test_lowering : (m : Module) (s : State) (p q t u wp wq wt wu : ℕ)
+    → get_elem? s.locals p ≡ some (vi64 wp) → get_elem? s.locals q ≡ some (vi64 wq)
+    → get_elem? s.locals t ≡ some (vi64 wt) → get_elem? s.locals u ≡ some (vi64 wu)
+    → Executes m (sign_test p q t u) s
+        (record s { stack = vi32 (cond (below_s 64 (i64_and (i64_xor wp wq) (i64_xor wt wu)) 0) 1 0) ∷ s.stack })
+sign_test_lowering m s p q t u wp wq wt wu at_p at_q at_t at_u =
+    let first = record s { stack = vi64 (i64_xor wp wq) ∷ s.stack } in
+    executes_cons (exec_local_get m s p _ at_p)
+      (executes_cons (exec_local_get m _ q _ at_q)
+        (executes_cons (exec_i64_binop m _ b_xor wp wq _ s.stack refl refl refl)
+          (executes_cons (exec_local_get m first t _ at_t)
+            (executes_cons (exec_local_get m _ u _ at_u)
+              (executes_cons (exec_i64_binop m _ b_xor wt wu _ first.stack refl refl refl)
+                (executes_cons (exec_i64_binop m _ b_and (i64_xor wp wq) (i64_xor wt wu) _ s.stack refl refl refl)
+                  (executes_cons (exec_const m _ (vi64 0))
+                    (exec_i64_binop m _ b_lt_s (i64_and (i64_xor wp wq) (i64_xor wt wu)) 0 _ s.stack refl refl refl))))))))
+
+-- The test of a sum reads `(a ^ r) & (b ^ r)`, of a difference `(a ^ b) & (a ^ r)`.
+abbrev pub saturating_test : (subtracts : Bool) (a b r : ℕ) → List Instr
+saturating_test true a b r = sign_test a b a r
+saturating_test false a b r = sign_test a r b r
+
+-- `max ^ (a >> 63)` and `r`, then the test, `select` and `local_set r`: `r` becomes the bound on
+-- `a`'s side where the test flags an overflow.
+abbrev pub saturate_i64 : (subtracts : Bool) (code : BinOp) (a b r : ℕ) → List Instr
+saturate_i64 subtracts code a b r =
+    [ local_get a, local_get b, i64_binop code, local_set r ]
+      ++ ([ const (vi64 9223372036854775807), local_get a, const (vi64 63), i64_binop b_shr_s, i64_binop b_xor,
+            local_get r ]
+        ++ (saturating_test subtracts a b r ++ [ select, local_set r, local_get r ]))
+
+abbrev saturated : (subtracts : Bool) (x y : ℤ) → ℤ
+saturated true x y = x -ℤ y
+saturated false x y = x +ℤ y
+
+abbrev saturated_flag : (subtracts : Bool) (x y : ℤ) → ℕ
+saturated_flag true x y =
+    cond (below_s 64 (i64_and (i64_xor (modulo x two64) (modulo y two64))
+      (i64_xor (modulo x two64) (modulo (x -ℤ y) two64))) 0) 1 0
+saturated_flag false x y =
+    cond (below_s 64 (i64_and (i64_xor (modulo x two64) (modulo (x +ℤ y) two64))
+      (i64_xor (modulo y two64) (modulo (x +ℤ y) two64))) 0) 1 0
+
+saturated_test : (m : Module) (s : State) (subtracts : Bool) (a b r : ℕ) (x y : ℤ)
+    → get_elem? s.locals a ≡ some (vi64 (modulo x two64)) → get_elem? s.locals b ≡ some (vi64 (modulo y two64))
+    → get_elem? s.locals r ≡ some (vi64 (modulo (saturated subtracts x y) two64))
+    → Executes m (saturating_test subtracts a b r) s
+        (record s { stack = vi32 (saturated_flag subtracts x y) ∷ s.stack })
+saturated_test m s true a b r x y at_a at_b at_r = sign_test_lowering m s a b a r _ _ _ _ at_a at_b at_a at_r
+saturated_test m s false a b r x y at_a at_b at_r = sign_test_lowering m s a r b r _ _ _ _ at_a at_r at_b at_r
+
+saturated_word : (subtracts : Bool) (x y : ℤ) → fits i64 x ≡ true → fits i64 y ≡ true
+    → cond (eqb (saturated_flag subtracts x y) 0) (modulo (saturated subtracts x y) two64)
+        (i64_xor 9223372036854775807 (shr_s_in 64 (modulo x two64) 63))
+      ≡ modulo (clamp i64 (saturated subtracts x y)) two64
+saturated_word true x y fx fy = saturating_difference_word x y fx fy
+saturated_word false x y fx fy = saturating_sum_word x y fx fy
+
+abbrev saturated_op : (subtracts : Bool) → BinaryOp
+saturated_op true = sub saturating
+saturated_op false = add saturating
+
+abbrev saturated_code : (subtracts : Bool) → BinOp
+saturated_code true = b_sub
+saturated_code false = b_add
+
+saturated_exact : (subtracts : Bool) (x y : ℤ)
+    → (saturating_op (saturated_op subtracts) ≡ some (saturated_code subtracts))
+      × (exact_result (saturated_op subtracts) x y ≡ saturated subtracts x y)
+saturated_exact true x y = (refl, refl)
+saturated_exact false x y = (refl, refl)
+
+-- MIR's saturating `+` or `-` on two `i64`s, as `emit_saturating_add_sub_mul` lowers it: the code
+-- pushes the i64 of MIR's value and leaves it in `r`.
+pub saturate_i64_lowering : (m : Module) (s : State) (subtracts : Bool) (a b r : ℕ) (x y : ℤ) (v : Value)
+    → binary_value (saturated_op subtracts) (int i64 x) (int i64 y) ≡ some v
+    → fits i64 x ≡ true → fits i64 y ≡ true
+    → get_elem? s.locals a ≡ some (vi64 (word_of (int i64 x)))
+    → get_elem? s.locals b ≡ some (vi64 (word_of (int i64 y)))
+    → eqb r a ≡ false → eqb r b ≡ false
+    → ltb r (length s.locals) ≡ true
+    → Executes m (saturate_i64 subtracts (saturated_code subtracts) a b r) s
+        (record s {
+          locals = set s.locals r (vi64 (modulo (clamp i64 (saturated subtracts x y)) two64));
+          stack = vi64 (word_of v) ∷ s.stack })
+saturate_i64_lowering m s subtracts a b r x y v gives fx fy at_a at_b ar br inside =
+    let op = saturated_op subtracts in
+    let ex = saturated_exact subtracts x y in
+    let wz : ℕ = modulo (saturated subtracts x y) two64 in
+    let bound : ℕ = i64_xor 9223372036854775807 (shr_s_in 64 (modulo x two64) 63) in
+    let word = saturating_word op (saturated_code subtracts) x y ex.0 in
+    let pushes : eval_i64 (saturated_code subtracts) (modulo x two64) (modulo y two64) ≡ some (vi64 wz) =
+      word.0 ∙ ap (λ z. some (vi64 (modulo z two64))) ex.1 in
+    let is : int i64 (clamp i64 (saturated subtracts x y)) ≡ v =
+      some-injective _ _ (ap (λ z. some (int i64 (clamp i64 z))) (sym ex.1)
+        ∙ sym (saturating_value op (saturated_code subtracts) i64 x y ex.0) ∙ gives) in
+    let set_r = record s { locals = set s.locals r (vi64 wz) } in
+    let at_r = get_elem?-set_same s.locals r (vi64 wz) inside in
+    let still_a = get_elem?-set_other s.locals r a _ ar ∙ at_a in
+    let still_b = get_elem?-set_other s.locals r b _ br ∙ at_b in
+    let flag : ℕ = saturated_flag subtracts x y in
+    let one = record set_r { stack = vi64 9223372036854775807 ∷ s.stack } in
+    let two = record set_r { stack = vi64 bound ∷ s.stack } in
+    let tested = record set_r { stack = vi64 wz ∷ vi64 bound ∷ s.stack } in
+    let final : ℕ = modulo (clamp i64 (saturated subtracts x y)) two64 in
+    let done = record s { locals = set s.locals r (vi64 final) } in
+    executes_append
+      (executes_cons (exec_local_get m s a _ at_a)
+        (executes_cons (exec_local_get m _ b _ at_b)
+          (executes_cons (exec_i64_binop m _ (saturated_code subtracts) _ _ _ s.stack refl pushes word.1)
+            (exec_local_set m _ r _ s.stack refl inside))))
+      (executes_cons (exec_const m set_r _)
+        (executes_cons (exec_local_get m one a _ still_a)
+          (executes_cons (exec_const m _ _)
+            (executes_cons (exec_i64_binop m _ b_shr_s _ 63 _ one.stack refl refl refl)
+              (executes_cons (exec_i64_binop m _ b_xor 9223372036854775807 _ _ s.stack refl refl refl)
+                (executes_cons (exec_local_get m two r _ at_r)
+                  (executes_append (saturated_test m tested subtracts a b r x y still_a still_b at_r)
+                    (executes_cons (exec_select m _ (vi64 bound) (vi64 wz) flag s.stack refl)
+                      (executes_cons
+                        (executes_to
+                          (ap (λ n. record s { locals = n; stack = s.stack; code = cnil; outcome = none })
+                            (set-set s.locals r _ _
+                              ∙ ap (λ u. set s.locals r u) (vi64_cond (eqb flag 0) wz bound
+                                ∙ ap vi64 (saturated_word subtracts x y fx fy))))
+                          (exec_local_set m _ r _ s.stack refl (length_set_inside s.locals r _ inside)))
+                        (executes_to
+                          (ap (λ u. record done { stack = vi64 (word_of u) ∷ s.stack; code = cnil; outcome = none }) is)
+                          (exec_local_get m done r _ (get_elem?-set_same s.locals r _ inside))))))))))))
