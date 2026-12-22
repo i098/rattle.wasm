@@ -1,0 +1,239 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading the WebAssembly binary format back: a reader takes bytes and gives a value and the
+-- bytes after it, or none.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌
+from RattleWasm.Encoding use shr7_s, sleb, sleb_in, uleb, uleb_in
+from RattleWasm.Binary use
+    Binary, Body, Export, FuncType, Import, ImportDesc, export_func, export_memory, import_func,
+    import_shared_memory, magic
+from RattleWasm.Proofs.Encoding use spread
+from RattleWasm.Values use ValType, t_f32, t_f64, t_i32, t_i64, two64
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+infixl 10 ◌>>=◌
+abbrev pub ◌>>=◌ : {A B : Type 0} → Option A → (A → Option B) → Option B
+none >>= _ = none
+some a >>= f = f a
+
+-- Unsigned LEB128 in at most `fuel` bytes. Each byte has to be below 256.
+abbrev pub read_uleb_in : (fuel : ℕ) → List ℕ → Option (ℕ × List ℕ)
+read_uleb_in zero _ = none
+read_uleb_in (suc fuel) [] = none
+read_uleb_in (suc fuel) (b ∷ rest) =
+    cond (ltb b 128) (some (b, rest))
+      (cond (ltb b 256)
+        (read_uleb_in fuel rest >>= λ r. some (b - 128 + 128 * r.0, r.1))
+        none)
+
+abbrev pub read_uleb : List ℕ → Option (ℕ × List ℕ)
+read_uleb bytes = read_uleb_in 10 bytes
+
+pub read_uleb_in-uleb_in : (fuel value : ℕ) (rest : List ℕ) → value < 2 ^ (7 * suc fuel)
+    → read_uleb_in (suc fuel) (uleb_in (suc fuel) value ++ rest) ≡ some (value, rest)
+read_uleb_in-uleb_in zero value rest small = grind_qf
+read_uleb_in-uleb_in (suc fuel) value rest small =
+    let inner : read_uleb_in (suc fuel) (uleb_in (suc fuel) (value / 128) ++ rest)
+        ≡ some (value / 128, rest) =
+      read_uleb_in-uleb_in fuel (value / 128) rest (grind) in
+    grind_qf (inner)
+
+pub read_uleb-uleb : (value : ℕ) (rest : List ℕ) → value < 2 ^ 70
+    → read_uleb (uleb value ++ rest) ≡ some (value, rest)
+read_uleb-uleb value rest small = read_uleb_in-uleb_in 9 value rest small
+
+-- Signed LEB128 of a 64-bit pattern: a last byte with bit 6 set fills the high bits with ones.
+abbrev pub read_sleb_in : (fuel : ℕ) → List ℕ → Option (ℕ × List ℕ)
+read_sleb_in zero _ = none
+read_sleb_in (suc fuel) [] = none
+read_sleb_in (suc fuel) (b ∷ rest) =
+    cond (ltb b 128) (some (cond (ltb b 64) b (b + two64 - 128), rest))
+      (cond (ltb b 256)
+        (read_sleb_in fuel rest >>= λ r. some ((b - 128 + 128 * r.0) % two64, r.1))
+        none)
+
+abbrev pub read_sleb : List ℕ → Option (ℕ × List ℕ)
+read_sleb bytes = read_sleb_in 10 bytes
+
+pub read_sleb_in-sleb_in : (fuel bits : ℕ) (rest : List ℕ) → bits < two64
+    → spread bits < 2 ^ (7 * fuel + 6)
+    → read_sleb_in (suc fuel) (sleb_in (suc fuel) bits ++ rest) ≡ some (bits, rest)
+read_sleb_in-sleb_in zero bits rest fits small = grind
+read_sleb_in-sleb_in (suc fuel) bits rest fits small =
+    let inner : read_sleb_in (suc fuel) (sleb_in (suc fuel) (shr7_s bits) ++ rest)
+        ≡ some (shr7_s bits, rest) =
+      read_sleb_in-sleb_in fuel (shr7_s bits) rest (grind) (grind) in
+    grind (inner)
+
+pub read_sleb-sleb : (bits : ℕ) (rest : List ℕ) → bits < two64
+    → read_sleb (sleb bits ++ rest) ≡ some (bits, rest)
+read_sleb-sleb bits rest fits = read_sleb_in-sleb_in 9 bits rest fits (grind)
+
+-- ## Sections
+
+abbrev pub Reader : Type 0 → Type 0
+Reader A = List ℕ → Option (A × List ℕ)
+
+mod _ {A : Type 0} where
+  abbrev pub read_n : ℕ → Reader A → Reader (List A)
+  read_n zero r bytes = some ([], bytes)
+  read_n (suc n) r bytes =
+      r bytes >>= λ first. read_n n r first.1 >>= λ others. some (first.0 ∷ others.0, others.1)
+
+  abbrev pub read_vec : Reader A → Reader (List A)
+  read_vec r bytes = read_uleb bytes >>= λ n. read_n n.0 r n.1
+
+  -- A payload has to be read to its end.
+  abbrev pub whole : Reader A → List ℕ → Option A
+  whole r payload = r payload >>= λ read. elim read.1 [ [] ↦ some read.0 | _ ∷ _ ↦ none ]
+
+abbrev pub read_byte : Reader ℕ
+read_byte [] = none
+read_byte (b ∷ rest) = some (b, rest)
+
+abbrev pub expect : ℕ → List ℕ → Option (List ℕ)
+expect _ [] = none
+expect wanted (b ∷ rest) = cond (eqb b wanted) (some rest) none
+
+abbrev pub read_bytes : ℕ → Reader (List ℕ)
+read_bytes n bytes = cond (leb n (length bytes)) (some (take n bytes, drop n bytes)) none
+
+abbrev pub read_name : Reader (List ℕ)
+read_name bytes = read_uleb bytes >>= λ n. read_bytes n.0 n.1
+
+-- A section with this id: its size, then that many bytes of payload.
+abbrev pub read_section : ℕ → Reader (List ℕ)
+read_section id bytes = expect id bytes >>= read_name
+
+-- A section that may be left out: it is there if the next byte is its id.
+abbrev pub read_optional : {A : Type 0} → ℕ → (List ℕ → Option A) → Reader (Option A)
+read_optional id parse [] = some (none, [])
+read_optional id parse (b ∷ rest) =
+    cond (eqb b id)
+      (read_section id (b ∷ rest) >>= λ s. parse s.0 >>= λ a. some (some a, s.1))
+      (some (none, b ∷ rest))
+
+abbrev pub read_required : {A : Type 0} → ℕ → (List ℕ → Option A) → Reader A
+read_required id parse bytes = read_section id bytes >>= λ s. parse s.0 >>= λ a. some (a, s.1)
+
+-- ## Payloads
+
+abbrev pub read_valtype : Reader ValType
+read_valtype [] = none
+read_valtype (b ∷ rest) =
+    cond (eqb b 0x7f) (some (t_i32, rest))
+      (cond (eqb b 0x7e) (some (t_i64, rest))
+        (cond (eqb b 0x7d) (some (t_f32, rest))
+          (cond (eqb b 0x7c) (some (t_f64, rest)) none)))
+
+abbrev pub read_functype : Reader FuncType
+read_functype bytes =
+    expect 0x60 bytes >>= λ after. read_vec read_valtype after >>= λ params.
+    read_vec read_valtype params.1 >>= λ results. some ((params.0, results.0), results.1)
+
+abbrev pub read_import_desc : Reader ImportDesc
+read_import_desc [] = none
+read_import_desc (b ∷ rest) =
+    cond (eqb b 0x00) (read_uleb rest >>= λ t. some (import_func t.0, t.1))
+      (cond (eqb b 0x02)
+        (expect 0x07 rest >>= λ after. read_uleb after >>= λ min. read_uleb min.1 >>= λ max.
+          some (import_shared_memory min.0 max.0, max.1))
+        none)
+
+abbrev pub read_import : Reader Import
+read_import bytes =
+    read_name bytes >>= λ m. read_name m.1 >>= λ n. read_import_desc n.1 >>= λ d.
+    some (record { host_module = m.0; name = n.0; desc = d.0 }, d.1)
+
+abbrev pub read_export : Reader Export
+read_export bytes =
+    read_name bytes >>= λ n. read_byte n.1 >>= λ kind. read_uleb kind.1 >>= λ i.
+    cond (eqb kind.0 0x00) (some (record { name = n.0; desc = export_func i.0 }, i.1))
+      (cond (eqb kind.0 0x02) (some (record { name = n.0; desc = export_memory i.0 }, i.1)) none)
+
+abbrev pub read_limits : Reader (ℕ × Option ℕ)
+read_limits [] = none
+read_limits (b ∷ rest) =
+    cond (eqb b 0x04) (read_uleb rest >>= λ min. some ((min.0, none), min.1))
+      (cond (eqb b 0x05)
+        (read_uleb rest >>= λ min. read_uleb min.1 >>= λ max. some ((min.0, some max.0), max.1))
+        none)
+
+abbrev pub read_global : Reader ℕ
+read_global bytes =
+    expect 0x7e bytes >>= λ a. expect 0x01 a >>= λ b. expect 0x42 b >>= λ c.
+    read_sleb c >>= λ v. expect 0x0b v.1 >>= λ d. some (v.0, d)
+
+abbrev pub read_run : Reader (ℕ × ValType)
+read_run bytes = read_uleb bytes >>= λ n. read_valtype n.1 >>= λ t. some ((n.0, t.0), t.1)
+
+-- A code entry is read to its end: what follows the locals is the body.
+abbrev pub read_body : Reader Body
+read_body bytes =
+    read_name bytes >>= λ entry. read_vec read_run entry.0 >>= λ runs.
+    some (record { locals = runs.0; code = runs.1 }, entry.1)
+
+abbrev pub read_table : Reader ℕ
+read_table bytes =
+    expect 1 bytes >>= λ a. expect 0x70 a >>= λ b. expect 0x01 b >>= λ c.
+    read_uleb c >>= λ min. read_uleb min.1 >>= λ max.
+    cond (eqb min.0 max.0) (some (min.0, max.1)) none
+
+abbrev pub read_memory : Reader (ℕ × Option ℕ)
+read_memory bytes = expect 1 bytes >>= read_limits
+
+abbrev pub read_elements : Reader (List ℕ)
+read_elements bytes =
+    expect 1 bytes >>= λ a. expect 0 a >>= λ b. expect 0x41 b >>= λ c. expect 0x01 c >>= λ d.
+    expect 0x0b d >>= read_vec read_uleb
+
+abbrev pub read_data : Reader (List ℕ)
+read_data bytes = expect 1 bytes >>= λ a. expect 1 a >>= read_name
+
+abbrev pub read_count : Reader ℕ
+read_count bytes = expect 1 bytes >>= λ a. some (1, a)
+
+-- The data count section is there exactly when the data section is.
+abbrev pub same_presence : Option ℕ → Option (List ℕ) → Bool
+same_presence none none = true
+same_presence (some _) (some _) = true
+same_presence _ _ = false
+
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes [] [] = true
+same_bytes (a ∷ left) (b ∷ right) = eqb a b && same_bytes left right
+same_bytes _ _ = false
+
+abbrev pub is_empty : List ℕ → Bool
+is_empty [] = true
+is_empty (_ ∷ _) = false
+
+abbrev pub read_binary : List ℕ → Option Binary
+read_binary bytes =
+    read_bytes 8 bytes >>= λ head. cond (same_bytes head.0 magic) (some head.1) none >>= λ s0.
+    read_required 1 (whole (read_vec read_functype)) s0 >>= λ types.
+    read_optional 2 (whole (read_vec read_import)) types.1 >>= λ imports.
+    read_required 3 (whole (read_vec read_uleb)) imports.1 >>= λ funcs.
+    read_optional 4 (whole read_table) funcs.1 >>= λ table.
+    read_optional 5 (whole read_memory) table.1 >>= λ memory.
+    read_required 6 (whole (read_vec read_global)) memory.1 >>= λ globals.
+    read_required 7 (whole (read_vec read_export)) globals.1 >>= λ exports.
+    read_optional 9 (whole read_elements) exports.1 >>= λ elements.
+    read_optional 12 (whole read_count) elements.1 >>= λ count.
+    read_required 10 (whole (read_vec read_body)) count.1 >>= λ bodies.
+    read_optional 11 (whole read_data) bodies.1 >>= λ segment.
+    cond (same_presence count.0 segment.0 && is_empty segment.1)
+      (some (record {
+        types = types.0; imports = imports.0; funcs = funcs.0; table = table.0;
+        memory = memory.0; globals = globals.0; exports = exports.0; elements = elements.0;
+        bodies = bodies.0; segment = segment.0;
+      }))
+      none
+

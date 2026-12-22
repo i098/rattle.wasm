@@ -1,0 +1,154 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The sections of a binary module as the wasm64 backend writes them, and their bytes. Function
+-- bodies stay bytes here; `Decoding` reads them as instructions.
+
+from Prim.Native.Nat use ℕ
+from RattleWasm.Encoding use sleb, uleb
+from RattleWasm.Values use ValType, t_f32, t_f64, t_i32, t_i64
+from native.List use length
+from std.List use List, [], flatten, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub valtype_code : ValType → ℕ
+valtype_code t_i32 = 0x7f
+valtype_code t_i64 = 0x7e
+valtype_code t_f32 = 0x7d
+valtype_code t_f64 = 0x7c
+
+-- A function type: its parameters, then its results.
+abbrev pub FuncType : Type 0
+FuncType = List ValType × List ValType
+
+pub data ImportDesc : Type 0 where
+  -- A function of the type with this index.
+  import_func : ℕ → ImportDesc
+  -- A shared memory64 with these limits in pages.
+  import_shared_memory : (min max : ℕ) → ImportDesc
+
+pub record Import : Type 0 where
+  pub host_module : List ℕ
+  pub name : List ℕ
+  pub desc : ImportDesc
+
+pub data ExportDesc : Type 0 where
+  export_func export_memory : ℕ → ExportDesc
+
+pub record Export : Type 0 where
+  pub name : List ℕ
+  pub desc : ExportDesc
+
+-- A code entry: runs of locals as (count, type), then the body's bytes with their end byte.
+pub record Body : Type 0 where
+  pub locals : List (ℕ × ValType)
+  pub code : List ℕ
+
+pub record Binary : Type 0 where
+  pub types : List FuncType
+  -- None when the module has no import section.
+  pub imports : Option (List Import)
+  -- The type index of each defined function.
+  pub funcs : List ℕ
+  -- The size of the one `funcref` table, whose size cannot change.
+  pub table : Option ℕ
+  -- The minimum and maximum pages of a memory the module defines.
+  pub memory : Option (ℕ × Option ℕ)
+  -- The initial value of each mutable i64 global.
+  pub globals : List ℕ
+  pub exports : List Export
+  -- The function indices that one active segment puts in the table from slot 1 on.
+  pub elements : Option (List ℕ)
+  pub bodies : List Body
+  -- One passive data segment, with a data count section before the code.
+  pub segment : Option (List ℕ)
+
+-- ## Bytes
+
+mod _ {A : Type 0} where
+  abbrev pub vec : (A → List ℕ) → List A → List ℕ
+  vec f xs = uleb (length xs) ++ flatten (map f xs)
+
+
+mod _ {A B : Type 0} where
+  abbrev pub optional : (A → List B) → Option A → List B
+  optional f none = []
+  optional f (some a) = f a
+
+abbrev pub bytes_of : List ℕ → List ℕ
+bytes_of name = uleb (length name) ++ name
+
+abbrev pub functype_bytes : FuncType → List ℕ
+functype_bytes type = 0x60 ∷ vec (λ t. [ valtype_code t ]) type.0 ++ vec (λ t. [ valtype_code t ]) type.1
+
+abbrev pub import_desc_bytes : ImportDesc → List ℕ
+import_desc_bytes (import_func type) = 0x00 ∷ uleb type
+-- Kind 2 is a memory; flags 7 are a maximum, shared and memory64.
+import_desc_bytes (import_shared_memory min max) = 0x02 ∷ 0x07 ∷ uleb min ++ uleb max
+
+abbrev pub import_bytes : Import → List ℕ
+import_bytes i = bytes_of i.host_module ++ bytes_of i.name ++ import_desc_bytes i.desc
+
+abbrev pub export_bytes : Export → List ℕ
+export_bytes (record { name = name; desc = export_func index }) = bytes_of name ++ 0x00 ∷ uleb index
+export_bytes (record { name = name; desc = export_memory index }) = bytes_of name ++ 0x02 ∷ uleb index
+
+-- Memory64 limits: flags 4 without a maximum, 5 with one.
+abbrev pub limits_bytes : ℕ × Option ℕ → List ℕ
+limits_bytes (min, none) = 0x04 ∷ uleb min
+limits_bytes (min, some max) = 0x05 ∷ uleb min ++ uleb max
+
+-- A mutable i64 whose initializer is `i64.const initial` and `end`.
+abbrev pub global_bytes : ℕ → List ℕ
+global_bytes initial = 0x7e ∷ 0x01 ∷ 0x42 ∷ sleb initial ++ [ 0x0b ]
+
+abbrev pub entry_bytes : Body → List ℕ
+entry_bytes body = vec (λ run. uleb run.0 ++ [ valtype_code run.1 ]) body.locals ++ body.code
+
+abbrev pub body_bytes : Body → List ℕ
+body_bytes body = bytes_of (entry_bytes body)
+
+abbrev pub table_bytes : ℕ → List ℕ
+table_bytes size = uleb 1 ++ 0x70 ∷ 0x01 ∷ uleb size ++ uleb size
+
+-- Flag 0: active, in table 0, at offset `i32.const 1`.
+abbrev pub elements_bytes : List ℕ → List ℕ
+elements_bytes elements = uleb 1 ++ uleb 0 ++ 0x41 ∷ 0x01 ∷ 0x0b ∷ vec uleb elements
+
+-- Flag 1: passive.
+abbrev pub data_bytes : List ℕ → List ℕ
+data_bytes bytes = uleb 1 ++ uleb 1 ++ bytes_of bytes
+
+abbrev pub section : (id : ℕ) → (payload : List ℕ) → List ℕ
+section id payload = id ∷ bytes_of payload
+
+abbrev pub optional_section : {A : Type 0} → (id : ℕ) → (A → List ℕ) → Option A → List ℕ
+optional_section id f o = optional (λ a. section id (f a)) o
+
+abbrev pub magic : List ℕ
+magic = [ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 ]
+
+-- The sections in the order the format requires. The data count section (12) is there exactly
+-- when the data section (11) is. Each `++` nests to the right, so a reader's rest is a suffix.
+abbrev pub after_exports : Binary → List ℕ
+after_exports b =
+    optional_section 9 elements_bytes b.elements
+    ++ (optional_section 12 (λ _. uleb 1) b.segment
+    ++ (section 10 (vec body_bytes b.bodies)
+    ++ optional_section 11 data_bytes b.segment))
+
+abbrev pub after_funcs : Binary → List ℕ
+after_funcs b =
+    optional_section 4 table_bytes b.table
+    ++ (optional_section 5 (λ limits. uleb 1 ++ limits_bytes limits) b.memory
+    ++ (section 6 (vec global_bytes b.globals)
+    ++ (section 7 (vec export_bytes b.exports)
+    ++ after_exports b)))
+
+abbrev pub binary_bytes : Binary → List ℕ
+binary_bytes b =
+    magic
+    ++ (section 1 (vec functype_bytes b.types)
+    ++ (optional_section 2 (vec import_bytes) b.imports
+    ++ (section 3 (vec uleb b.funcs)
+    ++ after_funcs b)))
