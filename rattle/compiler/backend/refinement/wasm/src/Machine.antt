@@ -6,12 +6,21 @@
 -- state; a halted state steps to itself.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use Format, binary32, binary64, is_nan
+from RattleWasm.Floats use
+    f32_demote_bits, f64_promote_bits, f_binop_bits, f_compare_bits, f_convert_i64_bits,
+    f_unop_bits, i64_trunc_bits, i64_trunc_sat_bits
 from RattleWasm.Memory use
     Memory, copy, fill, grow, in_bounds, load_le, may_grow, read_bytes, store_le
 from RattleWasm.Syntax use
     BinOp, Code, Event, HostCall, Instr, Module, Outcome, Trap,
-    args_get, args_sizes_get, b_add, b_and, b_div_u, b_eq, b_ge_u, b_gt_u, b_le_u, b_lt_u, b_mul,
-    b_ne, b_or, b_rem_u, b_shl, b_shr_u, b_sub, b_xor, block, br, br_if, call, ccons, clock_time_get,
+    args_get, args_sizes_get, b_add, b_and, b_div_s, b_div_u, b_eq, b_ge_s, b_ge_u, b_gt_s, b_gt_u,
+    b_le_s, b_le_u, b_lt_s, b_lt_u, b_mul, b_ne, b_or, b_rem_s, b_rem_u, b_rotl, b_rotr, b_shl,
+    b_shr_s, b_shr_u, b_sub, b_xor, f32_demote_f64, f32_reinterpret_i32, f64_promote_f32,
+    f64_reinterpret_i64, f_binop, f_compare, f_convert_i64, f_unop, i32_reinterpret_f32,
+    i64_extend_s, i64_reinterpret_f64, i64_trunc_f, i64_trunc_sat_f, trap_bad_conversion,
+    trap_int_overflow, block, br, br_if, call, ccons, clock_time_get,
     cnil, const, drop, environ_get, environ_sizes_get, exited, fd_write, global_get, global_set,
     host, i32_binop, i32_eqz as ins_i32_eqz, i32_wrap_i64, i64_binop, i64_clz as ins_i64_clz, i64_ctz as ins_i64_ctz, i64_eqz as ins_i64_eqz, i64_extend_i32_s,
     i64_extend_i32_u, i64_popcnt as ins_i64_popcnt, if_else, load_i32, load_i64, local_get, local_set, local_tee, loop,
@@ -20,7 +29,8 @@ from RattleWasm.Syntax use
     trap_call_stack, trap_div_zero, trap_out_of_bounds, trap_stack_underflow, trap_type,
     trap_unreachable, trapped, unreachable, wrote
 from RattleWasm.Values use
-    Val, ValType, as_i32, as_i64, i32_add, i32_and, i32_div_u, i32_eq, i32_eqz, i32_ge_u, i32_gt_u,
+    Val, ValType, as_f32, as_f64, as_i32, as_i64, below_s, div_s_in, div_s_overflows, rem_s_in,
+    rotl_in, rotr_in, shr_s_in, sign_extend_low, vf32, vf64, i32_add, i32_and, i32_div_u, i32_eq, i32_eqz, i32_ge_u, i32_gt_u,
     i32_le_u, i32_lt_u, i32_mul, i32_ne, i32_or, i32_rem_u, i32_shl, i32_shr_u, i32_sub, i32_xor,
     i64_add, i64_and, i64_clz, i64_ctz, i64_div_u, i64_eq, i64_eqz, i64_ge_u, i64_gt_u, i64_le_u,
     i64_lt_u, i64_mul, i64_ne, i64_or, i64_popcnt, i64_rem_u, i64_shl, i64_shr_u, i64_sub, i64_xor,
@@ -108,6 +118,15 @@ eval_i32 b_lt_u a b = some (vi32 (i32_lt_u a b))
 eval_i32 b_le_u a b = some (vi32 (i32_le_u a b))
 eval_i32 b_gt_u a b = some (vi32 (i32_gt_u a b))
 eval_i32 b_ge_u a b = some (vi32 (i32_ge_u a b))
+eval_i32 b_div_s a b = cond (eqb b 0) none (some (vi32 (div_s_in 32 a b)))
+eval_i32 b_rem_s a b = cond (eqb b 0) none (some (vi32 (rem_s_in 32 a b)))
+eval_i32 b_shr_s a b = some (vi32 (shr_s_in 32 a b))
+eval_i32 b_rotl a b = some (vi32 (rotl_in 32 a b))
+eval_i32 b_rotr a b = some (vi32 (rotr_in 32 a b))
+eval_i32 b_lt_s a b = some (vi32 (cond (below_s 32 a b) 1 0))
+eval_i32 b_gt_s a b = some (vi32 (cond (below_s 32 b a) 1 0))
+eval_i32 b_le_s a b = some (vi32 (cond (below_s 32 b a) 0 1))
+eval_i32 b_ge_s a b = some (vi32 (cond (below_s 32 a b) 0 1))
 
 -- Comparisons on i64 produce an i32, as wasm specifies.
 abbrev pub eval_i64 : BinOp → (a b : ℕ) → Option Val
@@ -127,6 +146,29 @@ eval_i64 b_lt_u a b = some (vi32 (i64_lt_u a b))
 eval_i64 b_le_u a b = some (vi32 (i64_le_u a b))
 eval_i64 b_gt_u a b = some (vi32 (i64_gt_u a b))
 eval_i64 b_ge_u a b = some (vi32 (i64_ge_u a b))
+eval_i64 b_div_s a b = cond (eqb b 0) none (some (vi64 (div_s_in 64 a b)))
+eval_i64 b_rem_s a b = cond (eqb b 0) none (some (vi64 (rem_s_in 64 a b)))
+eval_i64 b_shr_s a b = some (vi64 (shr_s_in 64 a b))
+eval_i64 b_rotl a b = some (vi64 (rotl_in 64 a b))
+eval_i64 b_rotr a b = some (vi64 (rotr_in 64 a b))
+eval_i64 b_lt_s a b = some (vi32 (cond (below_s 64 a b) 1 0))
+eval_i64 b_gt_s a b = some (vi32 (cond (below_s 64 b a) 1 0))
+eval_i64 b_le_s a b = some (vi32 (cond (below_s 64 b a) 0 1))
+eval_i64 b_ge_s a b = some (vi32 (cond (below_s 64 a b) 0 1))
+
+-- Whether an operation has no result in `w` bits: only `div_s` of -2 ^ (w - 1) by -1.
+abbrev pub overflows : (w : ℕ) → BinOp → (a b : ℕ) → Bool
+overflows w b_div_s a b = div_s_overflows w a b
+overflows w _ a b = false
+
+-- A float's pattern, of either format, as a value and back.
+abbrev pub vfloat : Format → ℕ → Val
+vfloat binary32 n = vf32 n
+vfloat binary64 n = vf64 n
+
+abbrev pub as_float : Format → Val → Option ℕ
+as_float binary32 v = as_f32 v
+as_float binary64 v = as_f64 v
 
 -- ## Control frames and states
 
@@ -243,7 +285,9 @@ step_binop_i32 s op =
                       elim (as_i32 second.0) [
                         | some b ↦
                             elim (eval_i32 op a b) [
-                              | some result ↦ record s { stack = result ∷ first.1 }
+                              | some result ↦
+                                  cond (overflows 32 op a b) (trap_state s trap_int_overflow)
+                                    (record s { stack = result ∷ first.1 })
                               | none ↦ trap_state s trap_div_zero
                             ]
                         | none ↦ trap_state s trap_type
@@ -266,7 +310,9 @@ step_binop_i64 s op =
                       elim (as_i64 second.0) [
                         | some b ↦
                             elim (eval_i64 op a b) [
-                              | some result ↦ record s { stack = result ∷ first.1 }
+                              | some result ↦
+                                  cond (overflows 64 op a b) (trap_state s trap_int_overflow)
+                                    (record s { stack = result ∷ first.1 })
                               | none ↦ trap_state s trap_div_zero
                             ]
                         | none ↦ trap_state s trap_type
@@ -295,6 +341,60 @@ step_unary_i64_to_i64 s f =
       | some popped ↦
           elim (as_i64 popped.0) [
             | some n ↦ record s { stack = vi64 (f n) ∷ popped.1 }
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+-- Pops one value read by `read`, and pushes `f` of it, or traps when `f` has no result.
+abbrev pub step_convert : State → (Val → Option ℕ) → (ℕ → Option Val) → Trap → State
+step_convert s read f failure =
+    elim (pop_one s.stack) [
+      | some popped ↦
+          elim (read popped.0) [
+            | some n ↦
+                elim (f n) [
+                  | some result ↦ record s { stack = result ∷ popped.1 }
+                  | none ↦ trap_state s failure
+                ]
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_float_binary : State → Format → (ℕ → ℕ → Val) → State
+step_float_binary s f op =
+    elim (pop_one s.stack) [
+      | some second ↦
+          elim (pop_one second.1) [
+            | some first ↦
+                elim (as_float f first.0) [
+                  | some a ↦
+                      elim (as_float f second.0) [
+                        | some b ↦ record s { stack = op a b ∷ first.1 }
+                        | none ↦ trap_state s trap_type
+                      ]
+                  | none ↦ trap_state s trap_type
+                ]
+            | none ↦ trap_state s trap_stack_underflow
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+-- A float that is NaN traps as a bad conversion, and one out of range as an integer overflow.
+abbrev pub trunc_trap : Format → ℕ → Trap
+trunc_trap f b = cond (is_nan (of_bits f b)) trap_bad_conversion trap_int_overflow
+
+abbrev pub step_i64_trunc : State → Format → Bool → State
+step_i64_trunc s f signed =
+    elim (pop_one s.stack) [
+      | some popped ↦
+          elim (as_float f popped.0) [
+            | some b ↦
+                elim (i64_trunc_bits f signed b) [
+                  | some n ↦ record s { stack = vi64 n ∷ popped.1 }
+                  | none ↦ trap_state s (trunc_trap f b)
+                ]
             | none ↦ trap_state s trap_type
           ]
       | none ↦ trap_state s trap_stack_underflow
@@ -732,6 +832,25 @@ exec_ins m s i64_extend_i32_s =
 exec_ins m s ins_i64_clz = step_unary_i64_to_i64 s i64_clz
 exec_ins m s ins_i64_ctz = step_unary_i64_to_i64 s i64_ctz
 exec_ins m s ins_i64_popcnt = step_unary_i64_to_i64 s i64_popcnt
+exec_ins m s (i64_extend_s bits) = step_unary_i64_to_i64 s (sign_extend_low bits)
+exec_ins m s (f_unop f op) =
+    step_convert s (as_float f) (λ b. some (vfloat f (f_unop_bits f op b))) trap_type
+exec_ins m s (f_binop f op) = step_float_binary s f (λ a b. vfloat f (f_binop_bits f op a b))
+exec_ins m s (f_compare f rel) =
+    step_float_binary s f (λ a b. vi32 (cond (f_compare_bits f rel a b) 1 0))
+exec_ins m s (i64_trunc_f f signed) = step_i64_trunc s f signed
+exec_ins m s (i64_trunc_sat_f f signed) =
+    step_convert s (as_float f) (λ b. some (vi64 (i64_trunc_sat_bits f signed b))) trap_type
+exec_ins m s (f_convert_i64 f signed) =
+    step_convert s as_i64 (λ b. some (vfloat f (f_convert_i64_bits f signed b))) trap_type
+exec_ins m s f32_demote_f64 =
+    step_convert s as_f64 (λ b. some (vf32 (f32_demote_bits b))) trap_type
+exec_ins m s f64_promote_f32 =
+    step_convert s as_f32 (λ b. some (vf64 (f64_promote_bits b))) trap_type
+exec_ins m s i32_reinterpret_f32 = step_convert s as_f32 (λ b. some (vi32 b)) trap_type
+exec_ins m s i64_reinterpret_f64 = step_convert s as_f64 (λ b. some (vi64 b)) trap_type
+exec_ins m s f32_reinterpret_i32 = step_convert s as_i32 (λ b. some (vf32 b)) trap_type
+exec_ins m s f64_reinterpret_i64 = step_convert s as_i64 (λ b. some (vf64 b)) trap_type
 exec_ins m s (load_i32 width signed offset) = step_load_i32 s width signed offset
 exec_ins m s (load_i64 width signed offset) = step_load_i64 s width signed offset
 exec_ins m s (store_i32 width offset) = step_store_i32 s width offset

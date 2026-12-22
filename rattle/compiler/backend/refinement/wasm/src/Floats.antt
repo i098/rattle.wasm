@@ -1,0 +1,124 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Float instructions on bit patterns, by RattleIeee's operations. Where wasm lets a NaN result be
+-- any NaN, this model gives the canonical NaN; wasm allows that choice for every operation here.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleIeee.Arithmetic use
+    add, div, mul, sqrt, sub, ties_even, to_whole, toward_negative, toward_positive, toward_zero
+from RattleIeee.Bits use of_bits, to_bits, top
+from RattleIeee.Compare use eq, le, lt, ne
+from RattleIeee.Convert use of_int, rounded, to_signed
+from RattleIeee.Float use Float, Format, binary32, binary64, canonical_nan, down, fin, inf, is_nan, is_sign_negative, nan, up
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleWasm.Syntax use
+    FBinOp, FRel, FUnOp, fb_add, fb_copysign, fb_div, fb_max, fb_min, fb_mul, fb_sub, fr_eq, fr_ge,
+    fr_gt, fr_le, fr_lt, fr_ne, fu_abs, fu_ceil, fu_floor, fu_nearest, fu_neg, fu_sqrt, fu_trunc
+from RattleWasm.Values use two64
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+-- The sign bit, set or cleared.
+abbrev pub sign_bit : Format → Bool → ℕ → ℕ
+sign_bit f s b = cond s (top f) 0 + b % top f
+
+abbrev pub is_negative_bits : Format → ℕ → Bool
+is_negative_bits f b = leb (top f) b
+
+abbrev pub on_float : Format → (Float → Float) → ℕ → ℕ
+on_float f op b = to_bits f (op (of_bits f b))
+
+abbrev pub on_floats : Format → (Float → Float → Float) → ℕ → ℕ → ℕ
+on_floats f op a b = to_bits f (op (of_bits f a) (of_bits f b))
+
+-- `abs`, `neg` and `copysign` change only the sign bit, NaNs included.
+abbrev pub f_unop_bits : Format → FUnOp → ℕ → ℕ
+f_unop_bits f fu_abs b = sign_bit f false b
+f_unop_bits f fu_neg b = sign_bit f (not (is_negative_bits f b)) b
+f_unop_bits f fu_ceil b = on_float f (to_whole toward_positive f) b
+f_unop_bits f fu_floor b = on_float f (to_whole toward_negative f) b
+f_unop_bits f fu_trunc b = on_float f (to_whole toward_zero f) b
+f_unop_bits f fu_nearest b = on_float f (to_whole ties_even f) b
+f_unop_bits f fu_sqrt b = on_float f (sqrt f) b
+
+-- The lesser of two floats, with -0 below +0 and a NaN if either is one.
+abbrev pub f_min : Float → Float → Float
+f_min x y =
+    cond (is_nan x || is_nan y) canonical_nan
+      (cond (lt x y) x (cond (lt y x) y (cond (is_sign_negative x) x y)))
+
+abbrev pub f_max : Float → Float → Float
+f_max x y =
+    cond (is_nan x || is_nan y) canonical_nan
+      (cond (lt x y) y (cond (lt y x) x (cond (is_sign_negative x) y x)))
+
+abbrev pub f_binop_bits : Format → FBinOp → (a b : ℕ) → ℕ
+f_binop_bits f fb_add a b = on_floats f (add f) a b
+f_binop_bits f fb_sub a b = on_floats f (sub f) a b
+f_binop_bits f fb_mul a b = on_floats f (mul f) a b
+f_binop_bits f fb_div a b = on_floats f (div f) a b
+f_binop_bits f fb_min a b = on_floats f f_min a b
+f_binop_bits f fb_max a b = on_floats f f_max a b
+f_binop_bits f fb_copysign a b = sign_bit f (is_negative_bits f b) a
+
+abbrev pub f_compare_bits : Format → FRel → (a b : ℕ) → Bool
+f_compare_bits f fr_eq a b = eq (of_bits f a) (of_bits f b)
+f_compare_bits f fr_ne a b = ne (of_bits f a) (of_bits f b)
+f_compare_bits f fr_lt a b = lt (of_bits f a) (of_bits f b)
+f_compare_bits f fr_gt a b = lt (of_bits f b) (of_bits f a)
+f_compare_bits f fr_le a b = le (of_bits f a) (of_bits f b)
+f_compare_bits f fr_ge a b = le (of_bits f b) (of_bits f a)
+
+-- An integer as an i64 pattern, for one within range.
+abbrev pub i64_of_ℤ : ℤ → ℕ
+i64_of_ℤ (pos n) = n % two64
+i64_of_ℤ (negsuc n) = two64 - suc n % two64
+
+-- The magnitude of a float rounded toward zero.
+abbrev pub truncated : Float → ℕ
+truncated (nan _ _ _) = 0
+truncated (inf _) = 0
+truncated (fin s m e) = m * up e / down e
+
+-- Whether a float rounded toward zero fits i64 (signed) or u64.
+abbrev pub fits_i64 : (signed : Bool) → Float → Bool
+fits_i64 signed (nan _ _ _) = false
+fits_i64 signed (inf _) = false
+fits_i64 true (fin false m e) = ltb (m * up e / down e) (2 ^ 63)
+fits_i64 true (fin true m e) = leb (m * up e / down e) (2 ^ 63)
+fits_i64 false (fin false m e) = ltb (m * up e / down e) two64
+fits_i64 false (fin true m e) = ltb (m * up e / down e) 1
+
+-- `i64.trunc_f*`: none on a NaN or a value out of range, which trap differently.
+abbrev pub i64_trunc_bits : Format → (signed : Bool) → ℕ → Option ℕ
+i64_trunc_bits f signed b =
+    let x = of_bits f b in
+    cond (fits_i64 signed x)
+      (some (cond (is_sign_negative x) ((two64 - truncated x) % two64) (truncated x)))
+      none
+
+-- `i64.trunc_sat_f*`: out of range saturates, and a NaN gives 0.
+abbrev pub i64_trunc_sat_bits : Format → (signed : Bool) → ℕ → ℕ
+i64_trunc_sat_bits f true b = i64_of_ℤ (to_signed 63 (of_bits f b))
+i64_trunc_sat_bits f false b =
+    let x = of_bits f b in
+    cond (is_nan x) 0
+      (cond (is_sign_negative x) 0
+        (elim x [
+          | inf _ ↦ two64 - 1
+          | nan _ _ _ ↦ 0
+          | fin _ m e ↦ cond (ltb (m * up e / down e) two64) (m * up e / down e) (two64 - 1)
+        ]))
+
+-- `f*.convert_i64_s` and `_u`, rounding to nearest with ties to even.
+abbrev pub f_convert_i64_bits : Format → (signed : Bool) → ℕ → ℕ
+f_convert_i64_bits f signed b =
+    to_bits f (of_int f (cond (signed && leb (2 ^ 63) b) (negsuc (two64 - b - 1)) (pos b)))
+
+abbrev pub f32_demote_bits : ℕ → ℕ
+f32_demote_bits b = to_bits binary32 (rounded binary32 (of_bits binary64 b))
+
+abbrev pub f64_promote_bits : ℕ → ℕ
+f64_promote_bits b = to_bits binary64 (rounded binary64 (of_bits binary32 b))

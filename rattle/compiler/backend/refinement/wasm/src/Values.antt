@@ -6,7 +6,7 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
 from std.Option use Option, none, some
 
 abbrev pub two32 : ℕ
@@ -56,6 +56,14 @@ as_i32 _ = none
 abbrev pub as_i64 : Val → Option ℕ
 as_i64 (vi64 n) = some n
 as_i64 _ = none
+
+abbrev pub as_f32 : Val → Option ℕ
+as_f32 (vf32 n) = some n
+as_f32 _ = none
+
+abbrev pub as_f64 : Val → Option ℕ
+as_f64 (vf64 n) = some n
+as_f64 _ = none
 
 abbrev pub is_i32 : Val → Bool
 is_i32 (vi32 _) = true
@@ -200,3 +208,57 @@ i64_ctz n = trailing_zeroes 64 n
 
 abbrev pub i64_popcnt : ℕ → ℕ
 i64_popcnt n = count_bits 64 n
+
+-- ## Signed operations
+-- A pattern of `w` bits read as two's complement, for w of 32 or 64. Only the patterns below
+-- 2 ^ w are values, as `in_range` says.
+
+abbrev pub negative_in : (w a : ℕ) → Bool
+negative_in w a = leb (2 ^ (w - 1)) a
+
+-- The distance of a signed pattern from zero.
+abbrev pub magnitude_in : (w a : ℕ) → ℕ
+magnitude_in w a = cond (negative_in w a) (2 ^ w - a) a
+
+-- The pattern of ±m, wrapped to `w` bits.
+abbrev pub signed_in : (w : ℕ) → Bool → ℕ → ℕ
+signed_in w negative m = cond negative ((2 ^ w - m % 2 ^ w) % 2 ^ w) (m % 2 ^ w)
+
+-- Whether a is below b as signed numbers.
+abbrev pub below_s : (w a b : ℕ) → Bool
+below_s w a b =
+    cond (negative_in w a)
+      (cond (negative_in w b) (ltb a b) true)
+      (cond (negative_in w b) false (ltb a b))
+
+-- Division rounds toward zero, and a remainder has the dividend's sign. The one quotient too
+-- large for its width, of -2 ^ (w - 1) by -1, has no value here: `div_s_overflows` tells it,
+-- and the machine traps on it.
+abbrev pub div_s_in : (w a b : ℕ) → ℕ
+div_s_in w a b =
+    signed_in w (not (beq (negative_in w a) (negative_in w b)))
+      (magnitude_in w a / magnitude_in w b)
+
+abbrev pub rem_s_in : (w a b : ℕ) → ℕ
+rem_s_in w a b = signed_in w (negative_in w a) (magnitude_in w a % magnitude_in w b)
+
+abbrev pub div_s_overflows : (w a b : ℕ) → Bool
+div_s_overflows w a b = eqb a (2 ^ (w - 1)) && eqb b (2 ^ w - 1)
+
+-- An arithmetic shift copies the sign bit into the bits it frees.
+abbrev pub shr_s_in : (w a b : ℕ) → ℕ
+shr_s_in w a b =
+    let k = b % w in
+    cond (negative_in w a) (a / 2 ^ k + (2 ^ w - 2 ^ (w - k))) (a / 2 ^ k)
+
+abbrev pub rotl_in : (w a b : ℕ) → ℕ
+rotl_in w a b = let k = b % w in a * 2 ^ k % 2 ^ w + a / 2 ^ (w - k)
+
+abbrev pub rotr_in : (w a b : ℕ) → ℕ
+rotr_in w a b = let k = b % w in a / 2 ^ k + a * 2 ^ (w - k) % 2 ^ w
+
+-- `i64.extend8_s`, `extend16_s` and `extend32_s`: the low `bits` bits, read as signed.
+abbrev pub sign_extend_low : (bits a : ℕ) → ℕ
+sign_extend_low bits a =
+    let low = a % 2 ^ bits in
+    cond (leb (2 ^ (bits - 1)) low) (two64 - 2 ^ bits + low) low

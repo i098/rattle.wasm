@@ -6,6 +6,14 @@
 use super::*;
 
 impl<'a> Codegen<'a> {
+    ghost {
+        from RattleWasm.Syntax use
+            b_add, b_and, b_eq, b_lt_s, b_lt_u, b_mul, b_or, b_shr_u, b_sub, b_xor, const, i32_binop,
+            i64_binop, i64_extend_i32_u, local_get, local_set, local_tee
+    };
+    ghost { from std.List use ◌++◌, ◌∷◌ };
+    ghost { from std.Bool use cond };
+    ghost { from RattleWasm.Values use vi64 };
     /// Whether a 128-bit integer of this type is signed, or `None` for any other type. A term
     /// names one when its shape's kind is that integer.
     pub(super) fn wide_signed(&self, ty: Ty) -> Option<bool> {
@@ -246,14 +254,29 @@ impl<'a> Codegen<'a> {
     }
 
     /// Sets `low` to the count on the stack and `high` to zero: a count of bits fits in the low half.
-    pub(super) fn set_wide_count(&mut self, low: I64Local, high: I64Local) {
+    pub(super) fn set_wide_count(&mut self, low: I64Local, high: I64Local)
+        ensures out {
+            specs.Emits self.old.out self.new.out
+              [ local_set low.field-0, const (vi64 0), local_set high.field-0 ]
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_set(low);
         self.i64_const(0);
         self.local_set(high);
     }
 
     /// Pushes whether the 128-bit `(al, ah)` is below `(bl, bh)`, as an `i32`.
-    pub(super) fn push_wide_less(&mut self, signed: bool, al: I64Local, ah: I64Local, bl: I64Local, bh: I64Local) {
+    pub(super) fn push_wide_less(&mut self, signed: bool, al: I64Local, ah: I64Local, bl: I64Local, bh: I64Local)
+        ensures out {
+            specs.Emits self.old.out self.new.out [
+              local_get ah.field-0, local_get bh.field-0, i64_binop (cond signed b_lt_s b_lt_u),
+              local_get ah.field-0, local_get bh.field-0, i64_binop b_eq,
+              local_get al.field-0, local_get bl.field-0, i64_binop b_lt_u,
+              i32_binop b_and, i32_binop b_or ]
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_get(ah);
         self.local_get(bh);
         self.op(if signed { 0x53 } else { 0x54 });
@@ -565,7 +588,17 @@ impl<'a> Codegen<'a> {
 
     /// Negates the 128-bit `(low, high)` if `sign` is all ones, and keeps it if `sign` is 0:
     /// it is `(x ^ sign) - sign`, whose low half carries into the high one exactly when it wraps.
-    pub(super) fn wide_negate_if(&mut self, sign: I64Local, low: I64Local, high: I64Local, spare: I64Local) {
+    pub(super) fn wide_negate_if(&mut self, sign: I64Local, low: I64Local, high: I64Local, spare: I64Local)
+        ensures out {
+            specs.Emits self.old.out self.new.out [
+              local_get low.field-0, local_get sign.field-0, i64_binop b_xor, local_tee spare.field-0,
+              local_get sign.field-0, i64_binop b_sub, local_set low.field-0,
+              local_get high.field-0, local_get sign.field-0, i64_binop b_xor,
+              local_get low.field-0, local_get spare.field-0, i64_binop b_lt_u, i64_extend_i32_u,
+              i64_binop b_add, local_set high.field-0 ]
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_get(low);
         self.local_get(sign);
         self.op(0x85);
@@ -867,7 +900,14 @@ impl<'a> Codegen<'a> {
     }
 
     /// Sets `(rl, rh)` to the 128-bit signed or unsigned minimum or maximum.
-    pub(super) fn set_wide_constant(&mut self, signed: bool, minimum: bool, rl: I64Local, rh: I64Local) {
+    pub(super) fn set_wide_constant(&mut self, signed: bool, minimum: bool, rl: I64Local, rh: I64Local)
+        ensures out {
+            specs.Emits self.old.out self.new.out [
+              const (vi64 (specs.wide_low signed minimum)), local_set rl.field-0,
+              const (vi64 (specs.wide_high signed minimum)), local_set rh.field-0 ]
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         let high = if !signed {
             0xffff_ffff_ffff_ffff
         } else if minimum {
@@ -1504,18 +1544,35 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
-    /// `into = half(a) * half(b)`, where a half is the high 32 bits if `upper`, else the low 32.
-    pub(super) fn half_product(&mut self, a: I64Local, a_upper: bool, b: I64Local, b_upper: bool, into: I64Local) {
-        for (value, upper) in [(a, a_upper), (b, b_upper)] {
-            self.local_get(value);
-            if upper {
-                self.i64_const(32);
-                self.op(0x88);
-            } else {
-                self.i64_const(0xffff_ffff);
-                self.op(0x83);
-            }
+    /// Pushes the high 32 bits of `value` if `upper`, else the low 32.
+    pub(super) fn push_half(&mut self, value: I64Local, upper: bool)
+        ensures out {
+            specs.Emits self.old.out self.new.out (local_get value.field-0 ∷ specs.half_of upper)
         }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.local_get(value);
+        if upper {
+            self.i64_const(32);
+            self.op(0x88);
+        } else {
+            self.i64_const(0xffff_ffff);
+            self.op(0x83);
+        }
+    }
+
+    /// `into = half(a) * half(b)`, where a half is the high 32 bits if `upper`, else the low 32.
+    pub(super) fn half_product(&mut self, a: I64Local, a_upper: bool, b: I64Local, b_upper: bool, into: I64Local)
+        ensures out {
+            specs.Emits self.old.out self.new.out (
+              local_get a.field-0 ∷ specs.half_of a_upper
+                ++ (local_get b.field-0 ∷ specs.half_of b_upper
+                  ++ [ i64_binop b_mul, local_set into.field-0 ]))
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.push_half(a, a_upper);
+        self.push_half(b, b_upper);
         self.op(0x7e);
         self.local_set(into);
     }

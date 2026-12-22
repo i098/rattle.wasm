@@ -6,16 +6,23 @@
 -- the bytes that the backend writes becomes one about the code that the machine runs.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from RattleIeee.Float use Format, binary32, binary64
 from RattleWasm.Syntax use
-    BinOp, Code, Instr, b_add, b_and, b_div_u, b_eq, b_ge_u, b_gt_u, b_le_u, b_lt_u, b_mul, b_ne,
-    b_or, b_rem_u, b_shl, b_shr_u, b_sub, b_xor, block, br, br_if, call, ccons, cnil, const, drop,
-    global_get, global_set, host, i32_binop, i32_eqz, i32_wrap_i64, i64_binop, i64_clz, i64_ctz,
-    i64_eqz, i64_extend_i32_s, i64_extend_i32_u, i64_popcnt, if_else, load_i32, load_i64, local_get,
-    local_set, local_tee, loop, memory_copy, memory_fill, memory_grow, memory_size, nop, return,
-    select, store_i32, store_i64, unreachable
+    BinOp, Code, FBinOp, FRel, FUnOp, Instr, b_add, b_and, b_div_s, b_div_u, b_eq, b_ge_s, b_ge_u,
+    b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u, b_mul, b_ne, b_or, b_rem_s, b_rem_u, b_rotl,
+    b_rotr, b_shl, b_shr_s, b_shr_u, b_sub, b_xor, block, br, br_if, call, ccons, cnil, const, drop,
+    f32_demote_f64, f32_reinterpret_i32, f64_promote_f32, f64_reinterpret_i64, f_binop, f_compare,
+    f_convert_i64, f_unop, fb_add, fb_copysign, fb_div, fb_max, fb_min, fb_mul, fb_sub, fr_eq,
+    fr_ge, fr_gt, fr_le, fr_lt, fr_ne, fu_abs, fu_ceil, fu_floor, fu_nearest, fu_neg, fu_sqrt,
+    fu_trunc, global_get, global_set, host, i32_binop, i32_eqz, i32_reinterpret_f32, i32_wrap_i64,
+    i64_binop, i64_clz, i64_ctz, i64_eqz, i64_extend_i32_s, i64_extend_i32_u, i64_extend_s,
+    i64_popcnt, i64_reinterpret_f64, i64_trunc_f, i64_trunc_sat_f, if_else, load_i32, load_i64,
+    local_get, local_set, local_tee, loop, memory_copy, memory_fill, memory_grow, memory_size, nop,
+    return, select, store_i32, store_i64, unreachable
 from RattleWasm.Values use Val, two32, two64, vf32, vf64, vi32, vi64
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Logic use ◌⊎◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ◌≡◌
 
@@ -79,6 +86,15 @@ i32_binop_code b_lt_u = 0x49
 i32_binop_code b_gt_u = 0x4b
 i32_binop_code b_le_u = 0x4d
 i32_binop_code b_ge_u = 0x4f
+i32_binop_code b_div_s = 0x6d
+i32_binop_code b_rem_s = 0x6f
+i32_binop_code b_shr_s = 0x75
+i32_binop_code b_rotl = 0x77
+i32_binop_code b_rotr = 0x78
+i32_binop_code b_lt_s = 0x48
+i32_binop_code b_gt_s = 0x4a
+i32_binop_code b_le_s = 0x4c
+i32_binop_code b_ge_s = 0x4e
 
 abbrev pub i64_binop_code : BinOp → ℕ
 i64_binop_code b_add = 0x7c
@@ -97,6 +113,74 @@ i64_binop_code b_lt_u = 0x54
 i64_binop_code b_gt_u = 0x56
 i64_binop_code b_le_u = 0x58
 i64_binop_code b_ge_u = 0x5a
+i64_binop_code b_div_s = 0x7f
+i64_binop_code b_rem_s = 0x81
+i64_binop_code b_shr_s = 0x87
+i64_binop_code b_rotl = 0x89
+i64_binop_code b_rotr = 0x8a
+i64_binop_code b_lt_s = 0x53
+i64_binop_code b_gt_s = 0x55
+i64_binop_code b_le_s = 0x57
+i64_binop_code b_ge_s = 0x59
+
+-- The float opcodes: those of f32 and, 14 to 18 past them, of f64.
+abbrev pub f_unop_code : FUnOp → ℕ
+f_unop_code fu_abs = 0x8b
+f_unop_code fu_neg = 0x8c
+f_unop_code fu_ceil = 0x8d
+f_unop_code fu_floor = 0x8e
+f_unop_code fu_trunc = 0x8f
+f_unop_code fu_nearest = 0x90
+f_unop_code fu_sqrt = 0x91
+
+abbrev pub f_binop_code : FBinOp → ℕ
+f_binop_code fb_add = 0x92
+f_binop_code fb_sub = 0x93
+f_binop_code fb_mul = 0x94
+f_binop_code fb_div = 0x95
+f_binop_code fb_min = 0x96
+f_binop_code fb_max = 0x97
+f_binop_code fb_copysign = 0x98
+
+-- f64's arithmetic opcodes are 14 past f32's.
+abbrev pub f_arith_shift : Format → ℕ
+f_arith_shift binary32 = 0
+f_arith_shift binary64 = 14
+
+abbrev pub f_rel_code : FRel → ℕ
+f_rel_code fr_eq = 0x5b
+f_rel_code fr_ne = 0x5c
+f_rel_code fr_lt = 0x5d
+f_rel_code fr_gt = 0x5e
+f_rel_code fr_le = 0x5f
+f_rel_code fr_ge = 0x60
+
+-- f64's comparison opcodes are 6 past f32's.
+abbrev pub f_rel_shift : Format → ℕ
+f_rel_shift binary32 = 0
+f_rel_shift binary64 = 6
+
+abbrev pub i64_trunc_code : Format → Bool → ℕ
+i64_trunc_code binary32 true = 0xae
+i64_trunc_code binary32 false = 0xaf
+i64_trunc_code binary64 true = 0xb0
+i64_trunc_code binary64 false = 0xb1
+
+-- The index after the 0xfc prefix.
+abbrev pub i64_trunc_sat_index : Format → Bool → ℕ
+i64_trunc_sat_index binary32 true = 4
+i64_trunc_sat_index binary32 false = 5
+i64_trunc_sat_index binary64 true = 6
+i64_trunc_sat_index binary64 false = 7
+
+abbrev pub f_convert_code : Format → Bool → ℕ
+f_convert_code binary32 true = 0xb4
+f_convert_code binary32 false = 0xb5
+f_convert_code binary64 true = 0xb9
+f_convert_code binary64 false = 0xba
+
+abbrev pub extend_s_code : ℕ → ℕ
+extend_s_code bits = cond (eqb bits 8) 0xc2 (cond (eqb bits 16) 0xc3 (cond (eqb bits 32) 0xc4 0))
 
 -- Loads and stores of a width in bytes. Any other width has no opcode, and 0 stands for none.
 abbrev pub load_i32_code : (width : ℕ) → (signed : Bool) → ℕ
@@ -172,6 +256,21 @@ abbrev mutual
   Encodes bytes i64_clz = bytes ≡ [ 0x79 ]
   Encodes bytes i64_ctz = bytes ≡ [ 0x7a ]
   Encodes bytes i64_popcnt = bytes ≡ [ 0x7b ]
+  Encodes bytes (i64_extend_s bits) =
+      ((bits ≡ 8) ⊎ (bits ≡ 16) ⊎ (bits ≡ 32)) × (bytes ≡ [ extend_s_code bits ])
+  Encodes bytes (f_unop format op) = bytes ≡ [ f_unop_code op + f_arith_shift format ]
+  Encodes bytes (f_binop format op) = bytes ≡ [ f_binop_code op + f_arith_shift format ]
+  Encodes bytes (f_compare format rel) = bytes ≡ [ f_rel_code rel + f_rel_shift format ]
+  Encodes bytes (i64_trunc_f format signed) = bytes ≡ [ i64_trunc_code format signed ]
+  Encodes bytes (i64_trunc_sat_f format signed) =
+      bytes ≡ 0xfc ∷ uleb (i64_trunc_sat_index format signed)
+  Encodes bytes (f_convert_i64 format signed) = bytes ≡ [ f_convert_code format signed ]
+  Encodes bytes f32_demote_f64 = bytes ≡ [ 0xb6 ]
+  Encodes bytes f64_promote_f32 = bytes ≡ [ 0xbb ]
+  Encodes bytes i32_reinterpret_f32 = bytes ≡ [ 0xbc ]
+  Encodes bytes i64_reinterpret_f64 = bytes ≡ [ 0xbd ]
+  Encodes bytes f32_reinterpret_i32 = bytes ≡ [ 0xbe ]
+  Encodes bytes f64_reinterpret_i64 = bytes ≡ [ 0xbf ]
   Encodes bytes (load_i32 width signed offset) =
       (align : ℕ) × IsAlignFor width align
         × (bytes ≡ load_i32_code width signed ∷ memarg align offset)
@@ -199,7 +298,9 @@ abbrev mutual
         × (bytes ≡ 0x03 ∷ empty_type ∷ inner ++ [ end_code ])
   Encodes bytes (if_else taken other) =
       (first : List ℕ) × (second : List ℕ) × EncodesCode first taken × EncodesCode second other
-        × (bytes ≡ 0x04 ∷ empty_type ∷ first ++ 0x05 ∷ second ++ [ end_code ])
+        × ((bytes ≡ 0x04 ∷ empty_type ∷ first ++ 0x05 ∷ second ++ [ end_code ])
+          -- An `if` with no `else` branch may leave out the `else` byte.
+          ⊎ ((second ≡ []) × (bytes ≡ 0x04 ∷ empty_type ∷ first ++ [ end_code ])))
 
   -- A sequence of instructions, one after another, with no end byte of its own.
   pub EncodesCode : List ℕ → Code → Type 0

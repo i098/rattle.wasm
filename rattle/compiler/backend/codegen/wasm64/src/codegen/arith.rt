@@ -7,7 +7,26 @@
 use super::*;
 
 impl<'a> Codegen<'a> {
-    pub(super) fn compare_opcode(op: BinaryOp, scalar: Scalar) -> Result<u8, Refusal> {
+    ghost {
+        from RattleWasm.Syntax use
+            Instr, b_and, b_eq, b_ne, b_or, b_rotl, b_shl, b_shr_u, b_sub, b_xor, cnil, code_of, const,
+            f32_reinterpret_i32, f64_reinterpret_i64, i32_reinterpret_f32, i32_wrap_i64, i64_binop,
+            i32_binop, i64_extend_i32_u, i64_reinterpret_f64, if_else, load_i64, local_get, local_set, local_tee,
+            select
+    };
+    ghost { from RattleLemmas.Results use IfOk, OnOk };
+    ghost { from std.Bool use cond };
+    ghost { from std.List use ◌++◌ };
+    ghost { from Rattle.core.specs.Numbers.Int use unsigned };
+    ghost { from RattleGenerated.Prelude use pos, ◌%◌, ◌+ℤ◌, ◌^◌ };
+    ghost { from RattleWasm.Encoding use Encodes };
+    ghost { from RattleWasm.Values use vi64 };
+    pub(super) fn compare_opcode(op: BinaryOp, scalar: Scalar) -> Result<u8, Refusal>
+        ensures {
+            IfOk result λ code. (instr : Instr) × (specs.compare_instr op scalar ≡ Some instr)
+              × Encodes [ code ] instr
+        }
+    {
         match scalar {
             Scalar::Float(Format::Binary32) => match op {
                 BinaryOp::Eq => Ok(0x5b),
@@ -42,7 +61,13 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    pub(super) fn emit_compare(&mut self, op: BinaryOp, scalar: Scalar) -> Result<(), Refusal> {
+    pub(super) fn emit_compare(&mut self, op: BinaryOp, scalar: Scalar) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((instr : Instr) × (specs.compare_instr op scalar ≡ Some instr)
+              × specs.Emits self.old.out self.new.out [ instr, i64_extend_i32_u ])
+        }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         let opcode = Self::compare_opcode(op, scalar)?;
         self.op(opcode);
         // Comparisons push an i32; canonical booleans in this backend are i64 zero or one.
@@ -309,7 +334,20 @@ impl<'a> Codegen<'a> {
     /// Reverses the order of the bytes of the `i64` on the stack, and with `bits` also the order of
     /// the bits in each byte. Wasm has no instruction for either, so each step swaps the halves of
     /// every group of bits in parallel, from groups of 2 bits up to the two halves of the word.
-    pub(super) fn emit_reverse(&mut self, scratch: I64Local, bits: bool) {
+    pub(super) fn emit_reverse(&mut self, scratch: I64Local, bits: bool)
+        ensures out {
+            specs.Emits self.old.out self.new.out (
+              cond bits
+                (specs.swap_step scratch.field-0 1 0x5555_5555_5555_5555
+                  ++ (specs.swap_step scratch.field-0 2 0x3333_3333_3333_3333
+                    ++ specs.swap_step scratch.field-0 4 0x0f0f_0f0f_0f0f_0f0f))
+                []
+              ++ (specs.swap_step scratch.field-0 8 0x00ff_00ff_00ff_00ff
+                ++ (specs.swap_step scratch.field-0 16 0x0000_ffff_0000_ffff
+                  ++ [ const (vi64 32), i64_binop b_rotl ])))
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         if bits {
             self.emit_swap_step(scratch, 1, 0x5555_5555_5555_5555);
             self.emit_swap_step(scratch, 2, 0x3333_3333_3333_3333);
@@ -322,7 +360,12 @@ impl<'a> Codegen<'a> {
     }
 
     /// `x = ((x >> shift) & mask) | ((x & mask) << shift)` on the `i64` on the stack.
-    pub(super) fn emit_swap_step(&mut self, scratch: I64Local, shift: u64, mask: u64) {
+    pub(super) fn emit_swap_step(&mut self, scratch: I64Local, shift: u64, mask: u64)
+        ensures out {
+            specs.Emits self.old.out self.new.out (specs.swap_step scratch.field-0 shift mask)
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_tee(scratch);
         self.i64_const(shift);
         self.op(0x88);
@@ -338,16 +381,29 @@ impl<'a> Codegen<'a> {
 
     // An out-of-bounds load faults as a memory trap, which the runner maps to status 133.
     // `unreachable` is kept for panics so the runner can map it to status 132.
-    pub(super) fn trap_overflow(&mut self) {
-        self.op(0x42);
-        self.out.i64_bits(0xffff_ffff_ffff_ffff);
+    pub(super) fn trap_overflow(&mut self)
+        ensures out {
+            specs.Emits self.old.out self.new.out [
+              const (vi64 0xffff_ffff_ffff_ffff), load_i64 8 false 0, Instr.drop ]
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.i64_const(0xffff_ffff_ffff_ffff);
+        // `i64.load` with alignment 2^0 and offset 0.
         self.op(0x29);
         self.op(0x00);
-        self.out.u64(0);
+        self.op(0x00);
         self.op(0x1a);
     }
 
-    pub(super) fn trap_if(&mut self) {
+    pub(super) fn trap_if(&mut self)
+        ensures out {
+            specs.Emits self.old.out self.new.out [
+              if_else (code_of [ const (vi64 0xffff_ffff_ffff_ffff), load_i64 8 false 0, Instr.drop ])
+                cnil ]
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.op(0x04);
         self.op(0x40);
         self.trap_overflow();
@@ -533,12 +589,18 @@ impl<'a> Codegen<'a> {
 
     /// Starts `r = if condition { value } else { r }`; the caller pushes the `i32` condition, then
     /// calls `end_choice`.
-    pub(super) fn begin_choice(&mut self, r: I64Local, value: u64) {
+    pub(super) fn begin_choice(&mut self, r: I64Local, value: u64)
+        ensures out { specs.Emits self.old.out self.new.out [ const (vi64 value), local_get r.field-0 ] }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.i64_const(value);
         self.local_get(r);
     }
 
-    pub(super) fn end_choice(&mut self, r: I64Local) {
+    pub(super) fn end_choice(&mut self, r: I64Local)
+        ensures out { specs.Emits self.old.out self.new.out [ select, local_set r.field-0 ] }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.op(0x1b);
         self.local_set(r);
     }
@@ -1147,7 +1209,14 @@ impl<'a> Codegen<'a> {
     }
 
     /// Replaces the `i64` on the stack with `bound` if `compare` of it and `bound` holds.
-    pub(super) fn clamp_toward(&mut self, tmp: I64Local, bound: u64, compare: u8) {
+    pub(super) fn clamp_toward(&mut self, tmp: I64Local, bound: u64, compare: u8)
+        ensures out {
+            (instr : Instr) → Encodes [ compare ] instr → specs.Emits self.old.out self.new.out [
+              local_set tmp.field-0, const (vi64 bound), local_get tmp.field-0, local_get tmp.field-0,
+              const (vi64 bound), instr, select ]
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_set(tmp);
         self.i64_const(bound);
         self.local_get(tmp);
@@ -1198,34 +1267,65 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    pub(super) fn push_if_void(&mut self) {
+    pub(super) fn push_if_void(&mut self)
+        ensures out { specs.Appends self.old.out self.new.out [ 0x04, 0x40 ] }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.op(0x04);
         self.op(0x40);
     }
 
-    pub(super) fn push_else(&mut self) {
+    pub(super) fn push_else(&mut self)
+        ensures out { specs.Appends self.old.out self.new.out [ 0x05 ] }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.op(0x05);
     }
 
-    pub(super) fn push_end(&mut self) {
+    pub(super) fn push_end(&mut self)
+        ensures out { specs.Appends self.old.out self.new.out [ 0x0b ] }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.op(0x0b);
     }
 
-    pub(super) fn i64_binary(&mut self, a: I64Local, b: I64Local, opcode: u8, out: I64Local) {
+    pub(super) fn i64_binary(&mut self, a: I64Local, b: I64Local, opcode: u8, out: I64Local)
+        ensures out {
+            (instr : Instr) → Encodes [ opcode ] instr
+              → specs.Emits self.old.out self.new.out [
+                  local_get a.field-0, local_get b.field-0, instr, local_set out.field-0 ]
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_get(a);
         self.local_get(b);
         self.op(opcode);
         self.local_set(out);
     }
 
-    pub(super) fn i64_binary_const(&mut self, a: I64Local, constant: u64, opcode: u8, out: I64Local) {
+    pub(super) fn i64_binary_const(&mut self, a: I64Local, constant: u64, opcode: u8, out: I64Local)
+        ensures out {
+            (instr : Instr) → Encodes [ opcode ] instr
+              → specs.Emits self.old.out self.new.out [
+                  local_get a.field-0, const (vi64 constant), instr, local_set out.field-0 ]
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_get(a);
         self.i64_const(constant);
         self.op(opcode);
         self.local_set(out);
     }
 
-    pub(super) fn i64_compare(&mut self, a: I64Local, b: I64Local, opcode: u8, out: I64Local) {
+    pub(super) fn i64_compare(&mut self, a: I64Local, b: I64Local, opcode: u8, out: I64Local)
+        ensures out {
+            (instr : Instr) → Encodes [ opcode ] instr
+              → specs.Emits self.old.out self.new.out [
+                  local_get a.field-0, local_get b.field-0, instr, i64_extend_i32_u,
+                  local_set out.field-0 ]
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_get(a);
         self.local_get(b);
         self.op(opcode);
@@ -1233,7 +1333,15 @@ impl<'a> Codegen<'a> {
         self.local_set(out);
     }
 
-    pub(super) fn i64_compare_const(&mut self, a: I64Local, constant: u64, opcode: u8, out: I64Local) {
+    pub(super) fn i64_compare_const(&mut self, a: I64Local, constant: u64, opcode: u8, out: I64Local)
+        ensures out {
+            (instr : Instr) → Encodes [ opcode ] instr
+              → specs.Emits self.old.out self.new.out [
+                  local_get a.field-0, const (vi64 constant), instr, i64_extend_i32_u,
+                  local_set out.field-0 ]
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_get(a);
         self.i64_const(constant);
         self.op(opcode);
@@ -1241,13 +1349,24 @@ impl<'a> Codegen<'a> {
         self.local_set(out);
     }
 
-    pub(super) fn if_flag(&mut self, flag: I64Local) {
+    pub(super) fn if_flag(&mut self, flag: I64Local)
+        ensures out {
+            specs.OpensIf self.old.out self.new.out [ local_get flag.field-0, i32_wrap_i64 ]
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_get(flag);
         self.op(0xa7);
         self.push_if_void();
     }
 
-    pub(super) fn push_float_from_bits(&mut self, bits: I64Local, single: bool) {
+    pub(super) fn push_float_from_bits(&mut self, bits: I64Local, single: bool)
+        ensures out {
+            specs.Emits self.old.out self.new.out (local_get bits.field-0 ∷
+              cond single [ i32_wrap_i64, f32_reinterpret_i32 ] [ f64_reinterpret_i64 ])
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_get(bits);
         if single {
             self.op(0xa7);
@@ -1257,7 +1376,13 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    pub(super) fn push_bits_from_float(&mut self, single: bool) {
+    pub(super) fn push_bits_from_float(&mut self, single: bool)
+        ensures out {
+            specs.Emits self.old.out self.new.out
+              (cond single [ i32_reinterpret_f32, i64_extend_i32_u ] [ i64_reinterpret_f64 ])
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         if single {
             self.op(0xbc);
             self.op(0xad);
@@ -1273,7 +1398,17 @@ impl<'a> Codegen<'a> {
         f: u32,
         exp_mask: u64,
         sign_mask: u64,
-    ) {
+    )
+        ensures out {
+            specs.Emits self.old.out self.new.out [
+              local_get bits.field-0, const (vi64 f), i64_binop b_shr_u, const (vi64 exp_mask),
+              i64_binop b_and, const (vi64 exp_mask), i64_binop b_eq,
+              local_get bits.field-0, const (vi64 (0xffff_ffff_ffff_ffff - sign_mask)),
+              i64_binop b_and, const (vi64 0), i64_binop b_eq, i32_binop b_or, i64_extend_i32_u,
+              local_set out.field-0 ]
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_get(bits);
         self.i64_const(f as u64);
         self.op(0x88);
@@ -1302,7 +1437,22 @@ impl<'a> Codegen<'a> {
         exp_mask: u64,
         frac_mask: u64,
         min_sub_exp: i64,
-    ) {
+    )
+        ensures out {
+            specs.Emits self.old.out self.new.out [
+              local_get bits.field-0, const (vi64 f), i64_binop b_shr_u, const (vi64 exp_mask),
+              i64_binop b_and, local_set tmp.field-0,
+              local_get bits.field-0, const (vi64 frac_mask), i64_binop b_and, local_set mantissa.field-0,
+              const (vi64 (unsigned 64 min_sub_exp)), local_set exponent.field-0,
+              local_get tmp.field-0, const (vi64 0), i64_binop b_ne,
+              if_else (code_of [
+                local_get mantissa.field-0, const (vi64 (2 ^ (f % 64))), i64_binop b_or,
+                local_set mantissa.field-0,
+                local_get tmp.field-0, const (vi64 (unsigned 64 (bias +ℤ pos f))), i64_binop b_sub,
+                local_set exponent.field-0 ]) cnil ]
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_get(bits);
         self.i64_const(f as u64);
         self.op(0x88);
