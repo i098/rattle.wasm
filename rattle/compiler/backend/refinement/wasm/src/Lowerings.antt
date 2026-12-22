@@ -17,7 +17,7 @@ from RattleWasm.Syntax use
     BinOp, Module, b_shr_s, b_ne, b_xor, b_add, b_mul, b_sub, b_or, b_div_s, b_div_u, b_rem_s, b_rem_u, b_eq, b_ge_s, b_ge_u, b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u, b_ne, cnil,
     b_and, code_of, const, drop, i32_binop, i64_binop, i64_extend_i32_u, i64_extend_s, if_else, Instr, load_i64, local_get, local_set, select
 from RattleWasm.Values use Val, shr_s_in, div_s_in, div_s_overflows, i32_and, i32_or, i64_div_u, below_s, i64_and, i64_xor, i64_eq, two64, vi32, vi64
-from RattleWasm.Words use saturating_difference_word, saturating_sum_word, mul_back_s_word, mul_min_word, zero_s_word, zero_word, mul_back_u_word, carry_clamp_word, floor_sub_word, difference_sign_word, sum_sign_word, no_borrow_word, no_carry_word, clamp_fits, difference_fits_s, product_fits_s, product_fits_u, sum_fits_s, sum_fits_u, clamp_s_word, clamp_u_word, add_word, mul_word, sub_word, in_range_s_word, in_range_u_word, rem_fits, min_by_minus_one_word, div_s_safe_word, div_s_word, div_u_word, nonzero_word, rem_s_word, rem_u_word, below_s_word, below_u_word, equal_word, extend_word, mask_word, wide_word, wrap_fits
+from RattleWasm.Words use div_s_safe64_word, saturating_difference_word, saturating_sum_word, mul_back_s_word, mul_min_word, zero_s_word, zero_word, mul_back_u_word, carry_clamp_word, floor_sub_word, difference_sign_word, sum_sign_word, no_borrow_word, no_carry_word, clamp_fits, difference_fits_s, product_fits_s, product_fits_u, sum_fits_s, sum_fits_u, clamp_s_word, clamp_u_word, add_word, mul_word, sub_word, in_range_s_word, in_range_u_word, rem_fits, min_by_minus_one_word, div_s_safe_word, div_s_word, div_u_word, nonzero_word, rem_s_word, rem_u_word, below_s_word, below_u_word, equal_word, extend_word, mask_word, wide_word, wrap_fits
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length, set, set-set
 from std.Bool use Bool, cond, false, false≢true, not, true
@@ -1326,3 +1326,84 @@ saturate_i64_lowering m s subtracts a b r x y v gives fx fy at_a at_b ar br insi
                         (executes_to
                           (ap (λ u. record done { stack = vi64 (word_of u) ∷ s.stack; code = cnil; outcome = none }) is)
                           (exec_local_get m done r _ (get_elem?-set_same s.locals r _ inside))))))))))))
+
+-- ## Wrapping division and remainder
+
+-- The i64 operation `emit_binary` emits for MIR's wrapping `/` or `%` on integers, by sign.
+abbrev pub wrapping_div_rem_op : Bool → BinaryOp → Option BinOp
+wrapping_div_rem_op signed (div RattleLanguage.Syntax.Mode.wrapping) = some (cond signed b_div_s b_div_u)
+wrapping_div_rem_op signed (rem RattleLanguage.Syntax.Mode.wrapping) = some (cond signed b_rem_s b_rem_u)
+wrapping_div_rem_op _ _ = none
+
+wrapping_parts : (ty : IntTy) (x y z : ℤ) (v : Value) (zero : Bool) → eqb_ℤ y (pos 0) ≡ zero
+    → cond zero none (some (int ty (wrap ty z))) ≡ some v
+    → (eqb_ℤ y (pos 0) ≡ false) × (int ty (wrap ty z) ≡ v)
+wrapping_parts ty x y z v true is gives = absurd (none-ne-some v gives)
+wrapping_parts ty x y z v false is gives = (is, some-injective _ _ gives)
+
+wrapping_rem_parts : (ty : IntTy) (x y : ℤ) (v : Value) → leb (width ty) 64 ≡ true → fits ty x ≡ true
+    → (zero : Bool) → eqb_ℤ y (pos 0) ≡ zero
+    → bind (cond zero none (some (int ty (wrap ty (x /ℤ y))))) (λ _. some (int ty (x %ℤ y))) ≡ some v
+    → (eqb_ℤ y (pos 0) ≡ false) × (int ty (wrap ty (x %ℤ y)) ≡ v)
+wrapping_rem_parts ty x y v w fx true is gives = absurd (none-ne-some v gives)
+wrapping_rem_parts ty x y v w fx false is gives =
+    (is, ap (int ty) (wrap_fits ty (x %ℤ y) (rem_fits ty x y w fx)) ∙ some-injective _ _ gives)
+
+-- MIR's wrapping `/` and `%` are defined where the divisor is not 0, and wrap the exact result.
+wrapping_value : (op : BinaryOp) (signed : Bool) (code : BinOp) (ty : IntTy) (x y : ℤ) (v : Value)
+    → leb (width ty) 64 ≡ true → fits ty x ≡ true
+    → wrapping_div_rem_op signed op ≡ some code
+    → binary_value op (int ty x) (int ty y) ≡ some v
+    → (eqb_ℤ y (pos 0) ≡ false) × (int ty (wrap ty (div_rem_result op x y)) ≡ v)
+wrapping_value (div RattleLanguage.Syntax.Mode.wrapping) signed code ty x y v w fx picks gives =
+    wrapping_parts ty x y (div_rem_result (div RattleLanguage.Syntax.Mode.wrapping) x y) v (eqb_ℤ y (pos 0)) refl
+      (rw (eqb_IntTy_refl ty) refl ∙ gives)
+wrapping_value (rem RattleLanguage.Syntax.Mode.wrapping) signed code ty x y v w fx picks gives =
+    wrapping_rem_parts ty x y v w fx (eqb_ℤ y (pos 0)) refl
+      (rw (eqb_IntTy_refl ty) refl ∙ gives)
+wrapping_value op signed code ty x y v w fx picks gives = absurd (none-ne-some code picks)
+
+-- The i64 operation gives the i64 of the exact result. A signed division traps where the quotient
+-- does not fit an `i64`, which only `i64::MIN / -1` reaches.
+wrap_divides : (signed : Bool) (op : BinaryOp) (code : BinOp) (ty : IntTy) (x y : ℤ)
+    → is_signed ty ≡ signed → leb (width ty) 64 ≡ true → fits ty x ≡ true → fits ty y ≡ true
+    → eqb_ℤ y (pos 0) ≡ false → fits i64 (x /ℤ y) ≡ true
+    → wrapping_div_rem_op signed op ≡ some code
+    → (eval_i64 code (word_of (int ty x)) (word_of (int ty y))
+        ≡ some (vi64 (modulo (div_rem_result op x y) two64)))
+      × (overflows 64 code (word_of (int ty x)) (word_of (int ty y)) ≡ false)
+wrap_divides true (div RattleLanguage.Syntax.Mode.wrapping) code ty x y sign w fx fy nz q picks =
+    rw (sym (some-injective _ _ picks), nonzero_word ty y w fy nz, div_s_word ty x y sign w fx fy)
+      (refl, div_s_safe64_word ty x y sign w fx fy nz q)
+wrap_divides false (div RattleLanguage.Syntax.Mode.wrapping) code ty x y sign w fx fy nz q picks =
+    rw (sym (some-injective _ _ picks), nonzero_word ty y w fy nz, div_u_word ty x y sign w fx fy)
+      (refl, refl)
+wrap_divides true (rem RattleLanguage.Syntax.Mode.wrapping) code ty x y sign w fx fy nz q picks =
+    rw (sym (some-injective _ _ picks), nonzero_word ty y w fy nz, rem_s_word ty x y sign w fx fy)
+      (refl, refl)
+wrap_divides false (rem RattleLanguage.Syntax.Mode.wrapping) code ty x y sign w fx fy nz q picks =
+    rw (sym (some-injective _ _ picks), nonzero_word ty y w fy nz, rem_u_word ty x y sign w fx fy)
+      (refl, refl)
+wrap_divides _ _ code ty x y sign w fx fy nz q picks = absurd (none-ne-some code picks)
+
+-- MIR's wrapping `/` or `%` on integers of at most 64 bits, as `emit_binary` lowers it: where MIR
+-- defines the result and the quotient fits an `i64`, the code pushes the i64 of MIR's value.
+pub wrapping_div_rem_lowering : (m : Module) (s : State) (signed : Bool) (op : BinaryOp) (code : BinOp)
+    (ty : IntTy) (a b : ℕ) (x y : ℤ) (v : Value)
+    → is_signed ty ≡ signed → leb (width ty) 64 ≡ true
+    → wrapping_div_rem_op signed op ≡ some code
+    → binary_value op (int ty x) (int ty y) ≡ some v
+    → fits ty x ≡ true → fits ty y ≡ true → fits i64 (x /ℤ y) ≡ true
+    → get_elem? s.locals a ≡ some (vi64 (word_of (int ty x)))
+    → get_elem? s.locals b ≡ some (vi64 (word_of (int ty y)))
+    → Executes m (local_get a ∷ local_get b ∷ i64_binop code ∷ canonical ty) s
+        (record s { stack = vi64 (word_of v) ∷ s.stack })
+wrapping_div_rem_lowering m s signed op code ty a b x y v sign w picks gives fx fy q at_a at_b =
+    let value = wrapping_value op signed code ty x y v w fx picks gives in
+    let word = wrap_divides signed op code ty x y sign w fx fy value.0 q picks in
+    executes_cons (exec_local_get m s a _ at_a)
+      (executes_cons (exec_local_get m _ b _ at_b)
+        (executes_cons (exec_i64_binop m _ code _ _ _ s.stack refl word.0 word.1)
+          (executes_to
+            (ap (λ u. record s { stack = vi64 (word_of u) ∷ s.stack; code = cnil; outcome = none }) value.1)
+            (canonical_lowering m _ ty (div_rem_result op x y) s.stack w refl))))
