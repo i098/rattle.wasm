@@ -70,9 +70,9 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 
 - There is no proof of `RunsAs` or `IsCompiledFrom` for the code generator in
   `compiler/backend/codegen/wasm64`. The generator states the bytes its byte writer, its
-  small instruction helpers and most of its module section writers emit, but not yet what each
-  MIR lowering emits. The import, export and code section writers, the module assembler and the
-  linker have no byte contract yet, so no contract says that `compile_program`'s bytes decode.
+  small instruction helpers and its module section writers emit, but not yet what each MIR
+  lowering emits. `compile_program`'s bytes are the `binary_bytes` of a `Binary`, but no proof
+  shows that this `Binary` has `Fits`, so `read_binary-binary_bytes` does not yet apply to them.
 - `decode` does not yet decode the instructions the backend emits for data segments
   (`memory.init`, `data.drop`) or tables (`call_indirect`), since `Syntax` has no such
   instructions. Of the twelve modules that the backend's tests write, `read_binary` reads all

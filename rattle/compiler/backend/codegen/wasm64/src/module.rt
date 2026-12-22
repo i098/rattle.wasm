@@ -20,11 +20,14 @@ use mir::Function;
 
 ghost {
     from RattleWasm.Binary use
-        data_bytes, elements_bytes, functype_bytes, global_bytes, limits_bytes, section, table_bytes,
-        vec
+        Binary, binary_bytes, body_bytes, data_bytes, elements_bytes, export_bytes,
+        functype_bytes, global_bytes, import_bytes, limits_bytes, section, table_bytes, vec
 };
+ghost { from RattleLemmas.Results use IfOk };
 ghost { from RattleWasm.Encoding use uleb };
-ghost { from std.List use map };
+ghost { from std.Bool use cond };
+ghost { from std.List use map, zip_with };
+ghost { from std.Option use none };
 
 /// How to build the module's memory and stack.
 #[derive(Clone, Copy, Debug)]
@@ -166,7 +169,16 @@ fn encode_imports(
     type_indices: &[u32],
     options: Options,
     out: &mut Emit,
-) {
+)
+    requires { length type_indices.now ≡ length imports.now }
+    requires { length imports.now < 2 ^ 32 }
+    ensures {
+        out.new ≡ out.old ++ vec import_bytes
+          (zip_with (λ i t. specs.import_of i.module.now i.name.now t) imports.now type_indices.now
+            ++ cond options.import_shared_memory
+              [ specs.shared_memory options.min_pages (specs.page_max options.max_pages) ] [])
+    }
+{
     let total = imports.len().saturating_add(if options.import_shared_memory { 1 } else { 0 });
     out.count(total);
     for (import, type_index) in imports.iter().zip(type_indices.iter()) {
@@ -180,12 +192,9 @@ fn encode_imports(
         out.u32(*type_index);
     }
     if options.import_shared_memory {
-        let module = "wasi".as_bytes();
-        out.count(module.len());
-        out.raw(module);
-        let name = "memory".as_bytes();
-        out.count(name.len());
-        out.raw(name);
+        out.byte(4);
+        out.raw(&[0x77, 0x61, 0x73, 0x69]);
+        memory_name(out);
         // A memory import has kind 2, then shared memory64 limits: maximum present (bit 0),
         // shared (bit 1) and memory64 (bit 2).
         out.byte(0x02);
@@ -196,6 +205,14 @@ fn encode_imports(
             None => out.u64(0),
         }
     }
+}
+
+/// The length and bytes of the name `memory`.
+fn memory_name(out: &mut Emit)
+    ensures { out.new ≡ out.old ++ [ 6, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79 ] }
+{
+    out.byte(6);
+    out.raw(&[0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79]);
 }
 
 fn encode_functions(type_indices: &[u32], out: &mut Emit)
@@ -255,7 +272,14 @@ fn encode_exports(
     exports: &[ResolvedExport<'_>],
     options: Options,
     out: &mut Emit,
-) -> Result<(), Refusal> {
+) -> Result<(), Refusal>
+    requires { length exports.now < 2 ^ 32 }
+    ensures {
+        IfOk result λ _. out.new ≡ out.old ++ vec export_bytes
+          (map (λ e. specs.export_of e.name.now e.function) exports.now
+            ++ cond options.export_memory [ specs.memory_export ] [])
+    }
+{
     for i in 0..exports.len() {
         let name = exports[i].name;
         if options.export_memory && name == "memory" {
@@ -269,8 +293,7 @@ fn encode_exports(
     }
     let total = exports.len().saturating_add(if options.export_memory { 1 } else { 0 });
     out.count(total);
-    for i in 0..exports.len() {
-        let export = &exports[i];
+    for export in exports {
         let bytes = export.name.as_bytes();
         out.count(bytes.len());
         out.raw(bytes);
@@ -278,31 +301,20 @@ fn encode_exports(
         out.u32(export.function);
     }
     if options.export_memory {
-        let name = "memory";
-        let bytes = name.as_bytes();
-        out.count(bytes.len());
-        out.raw(bytes);
+        memory_name(out);
         out.byte(0x02);
         out.u32(0);
     }
     Ok(())
 }
 
-fn encode_code(functions: &[ModuleFunction], out: &mut Emit) {
+fn encode_code(functions: &[ModuleFunction], out: &mut Emit)
+    ensures { out.new ≡ out.old ++ vec body_bytes (map (λ f. specs.body_of f.locals f.code) functions.now) }
+{
     out.count(functions.len());
-    for i in 0..functions.len() {
-        let body = &functions[i];
+    for body in functions {
         let mut entry = Emit::new();
-        // Run-length encode consecutive locals of the same type.
-        // A count is a `u64` so that it cannot wrap; a module whose count does not fit a `u32`
-        // is one a validator refuses.
-        let mut groups: Vec<(u64, ValType)> = Vec::new();
-        for ty in body.locals.iter() {
-            match groups.last_mut() {
-                Some(last) if last.1 == *ty => last.0 = last.0.saturating_add(1),
-                _ => groups.push((1, *ty)),
-            }
-        }
+        let groups = local_runs(&body.locals);
         entry.count(groups.len());
         for group in &groups {
             entry.u64(group.0);
@@ -314,6 +326,31 @@ fn encode_code(functions: &[ModuleFunction], out: &mut Emit) {
     }
 }
 
+/// Run-length encodes consecutive locals of the same type.
+///
+/// A count is a `u64` so that it cannot wrap; a module whose count does not fit a `u32` is one a
+/// validator refuses.
+fn local_runs(locals: &[ValType]) -> Vec<(u64, ValType)>
+    ensures { result ≡ specs.runs none locals.now }
+{
+    let mut groups: Vec<(u64, ValType)> = Vec::new();
+    let mut run: Option<(u64, ValType)> = None;
+    for ty in locals {
+        run = match run {
+            Some(last) if last.1.code() == ty.code() => Some((last.0.saturating_add(1), last.1)),
+            Some(last) => {
+                groups.push(last);
+                Some((1, *ty))
+            }
+            None => Some((1, *ty)),
+        };
+    }
+    if let Some(last) = run {
+        groups.push(last);
+    }
+    groups
+}
+
 /// Encodes lowered functions and host imports into a complete wasm64 (memory64) module.
 ///
 /// Function indices count `imports` first and then `functions`. `exports` names functions a host
@@ -323,7 +360,12 @@ pub fn assemble_module_with_imports(
     imports: &[HostImport<'_>],
     exports: &[ResolvedExport<'_>],
     options: Options,
-) -> Result<Vec<u8>, Refusal> {
+) -> Result<Vec<u8>, Refusal>
+    ensures {
+        IfOk result λ bytes. (b : Binary) × (bytes ≡ binary_bytes b)
+          × (b.bodies ≡ map (λ f. specs.body_of f.locals f.code) functions.now)
+    }
+{
     assemble_module_with_data(functions, imports, exports, Placement::none(), options)
 }
 
@@ -335,9 +377,18 @@ pub fn assemble_module_with_data(
     exports: &[ResolvedExport<'_>],
     data: Placement<'_>,
     options: Options,
-) -> Result<Vec<u8>, Refusal> {
+) -> Result<Vec<u8>, Refusal>
+    ensures {
+        IfOk result λ bytes. (b : Binary) × (bytes ≡ binary_bytes b)
+          × (b.bodies ≡ map (λ f. specs.body_of f.locals f.code) functions.now)
+    }
+{
     if options.import_shared_memory && options.max_pages.is_none() {
         return Err(Refusal::IllTyped);
+    }
+    // A section's count is a u32.
+    if imports.len() > u32::MAX as usize || exports.len() > u32::MAX as usize {
+        return Err(Refusal::TooLarge);
     }
     if let Some(segment) = data.segment {
         if segment.bytes.len() > u32::MAX as usize {
@@ -497,7 +548,12 @@ pub fn assemble_module(
     functions: &[ModuleFunction],
     exports: &[ResolvedExport<'_>],
     options: Options,
-) -> Result<Vec<u8>, Refusal> {
+) -> Result<Vec<u8>, Refusal>
+    ensures {
+        IfOk result λ bytes. (b : Binary) × (bytes ≡ binary_bytes b)
+          × (b.bodies ≡ map (λ f. specs.body_of f.locals f.code) functions.now)
+    }
+{
     assemble_module_with_imports(functions, &[], exports, options)
 }
 

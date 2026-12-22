@@ -4,8 +4,10 @@
 -- What it means for a lowering to emit wasm code: it adds bytes to the end of the function body
 -- that stand for those instructions in RattleWasm, and it changes nothing else.
 
-from Prim.Native.Nat use ℕ
-from RattleWasm.Binary use FuncType
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌^◌
+from RattleWasm.Binary use
+    Body, Export, FuncType, Import, export_func, export_memory, import_func, import_shared_memory,
+    valtype_code
 from Rattle.mir.types use operator-BinaryOp as BinaryOp, ty-Format as MirFormat, ty-IntTy as IntTy
 from Rattle.wasm64_backend.types use F32, F64, I32, I64, abi-Scalar as Scalar, abi-ValType
 from RattleIeee.Float use Format, binary32, binary64
@@ -302,3 +304,51 @@ valtype F64 = t_f64
 
 abbrev pub functype : List abi-ValType × List abi-ValType → FuncType
 functype type = (map valtype type.0, map valtype type.1)
+
+-- An import of a host function, by its module's and its own name, at a type index.
+abbrev pub import_of : (host_module name : List ℕ) → ℕ → Import
+import_of host_module name type =
+    record { host_module = host_module; name = name; desc = import_func type }
+
+-- wasi-threads' shared memory, which the module imports as `wasi` `memory`. With no maximum the
+-- writer puts 0 there, which an assembler refuses before it writes.
+abbrev pub shared_memory : (min max : ℕ) → Import
+shared_memory min max = record {
+  host_module = [ 0x77, 0x61, 0x73, 0x69 ];
+  name = [ 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79 ];
+  desc = import_shared_memory min max
+}
+
+abbrev pub page_max : Option ℕ → ℕ
+page_max none = 0
+page_max (some max) = max
+
+abbrev pub export_of : (name : List ℕ) → (function : ℕ) → Export
+export_of name function = record { name = name; desc = export_func function }
+
+-- The memory, exported as `memory`.
+abbrev pub memory_export : Export
+memory_export = record { name = [ 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79 ]; desc = export_memory 0 }
+
+-- Two value types are one when their codes are.
+abbrev pub same_type : abi-ValType → abi-ValType → Bool
+same_type a b = eqb (valtype_code (valtype a)) (valtype_code (valtype b))
+
+-- Runs of equal locals as (count, type), after the run that is not closed yet. A count stops at
+-- the largest u64, as the writer's does.
+abbrev pub runs : Option (ℕ × abi-ValType) → List abi-ValType → List (ℕ × abi-ValType)
+runs none [] = []
+runs (some last) [] = [ last ]
+runs none (t ∷ ts) = runs (some (1, t)) ts
+runs (some last) (t ∷ ts) =
+    cond (same_type last.1 t) (runs (some (min (last.0 + 1) (2 ^ 64 - 1), last.1)) ts) (last ∷ runs (some (1, t)) ts)
+
+abbrev pub run_of : ℕ × abi-ValType → ℕ × ValType
+run_of run = (run.0, valtype run.1)
+
+-- A lowered function's code entry: its locals as runs, then its code.
+abbrev pub body_of : (locals : List abi-ValType) → (code : List ℕ) → Body
+body_of locals code = record {
+  locals = map run_of (runs none locals);
+  code = code
+}
