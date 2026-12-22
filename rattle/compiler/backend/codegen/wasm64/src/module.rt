@@ -18,6 +18,14 @@ use base::ItemId;
 use layout::Layouts;
 use mir::Function;
 
+ghost {
+    from RattleWasm.Binary use
+        data_bytes, elements_bytes, functype_bytes, global_bytes, limits_bytes, section, table_bytes,
+        vec
+};
+ghost { from RattleWasm.Encoding use uleb };
+ghost { from std.List use map };
+
 /// How to build the module's memory and stack.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -127,7 +135,9 @@ pub struct ResolvedExport<'a> {
     pub function: u32,
 }
 
-fn section(out: &mut Emit, id: u8, payload: &Emit) {
+fn section(out: &mut Emit, id: u8, payload: &Emit)
+    ensures { out.new ≡ out.old ++ section id payload.now }
+{
     out.byte(id);
     out.count(payload.len());
     out.raw(payload.bytes());
@@ -142,10 +152,12 @@ fn find_function(ids: &[(ItemId, u32)], id: ItemId) -> Option<u32> {
     None
 }
 
-fn encode_types(types: &[(Vec<ValType>, Vec<ValType>)], out: &mut Emit) {
+fn encode_types(types: &[(Vec<ValType>, Vec<ValType>)], out: &mut Emit)
+    ensures { out.new ≡ out.old ++ vec functype_bytes (map specs.functype types.now) }
+{
     out.count(types.len());
-    for i in 0..types.len() {
-        abi::encode_func_type(out, &types[i].0, &types[i].1);
+    for ty in types {
+        abi::encode_func_type(out, &ty.0, &ty.1);
     }
 }
 
@@ -186,14 +198,18 @@ fn encode_imports(
     }
 }
 
-fn encode_functions(type_indices: &[u32], out: &mut Emit) {
+fn encode_functions(type_indices: &[u32], out: &mut Emit)
+    ensures { out.new ≡ out.old ++ vec uleb type_indices.now }
+{
     out.count(type_indices.len());
     for index in type_indices {
         out.u32(*index);
     }
 }
 
-fn encode_memory(options: Options, out: &mut Emit) {
+fn encode_memory(options: Options, out: &mut Emit)
+    ensures { out.new ≡ out.old ++ uleb 1 ++ limits_bytes (options.min_pages, options.max_pages) }
+{
     out.u32(1);
     match options.max_pages {
         Some(maximum) => {
@@ -209,7 +225,12 @@ fn encode_memory(options: Options, out: &mut Emit) {
     }
 }
 
-fn encode_global(options: Options, first_thread_local: Option<u64>, out: &mut Emit) {
+fn encode_global(options: Options, first_thread_local: Option<u64>, out: &mut Emit)
+    ensures {
+        out.new ≡ out.old ++ vec global_bytes
+          (elim first_thread_local [ Some address ↦ [ options.stack_top, address ] | None ↦ [ options.stack_top ] ])
+    }
+{
     let count = if first_thread_local.is_some() { 2 } else { 1 };
     out.u32(count);
     // Global 0 is the stack pointer, and global 1 is the address of the thread's first thread
@@ -220,7 +241,9 @@ fn encode_global(options: Options, first_thread_local: Option<u64>, out: &mut Em
     }
 }
 
-fn encode_i64_global(initial: u64, out: &mut Emit) {
+fn encode_i64_global(initial: u64, out: &mut Emit)
+    ensures { out.new ≡ out.old ++ global_bytes initial }
+{
     out.byte(ValType::I64.code());
     out.byte(0x01);
     out.byte(0x42);
@@ -428,7 +451,9 @@ pub fn assemble_module_with_data(
 }
 
 /// One `funcref` table with a slot for each element and slot 0, whose size cannot change.
-fn encode_table(elements: &[u32], out: &mut Emit) {
+fn encode_table(elements: &[u32], out: &mut Emit)
+    ensures { out.new ≡ out.old ++ table_bytes (length elements.now + 1) }
+{
     let size = elements.len().saturating_add(1);
     out.u32(1);
     out.byte(0x70);
@@ -440,7 +465,9 @@ fn encode_table(elements: &[u32], out: &mut Emit) {
 /// One active segment that puts `elements` in table 0 from slot 1 on. A table is not shared, so
 /// each thread's instance fills its own in the same way, and a slot names the same function in
 /// every thread.
-fn encode_elements(elements: &[u32], out: &mut Emit) {
+fn encode_elements(elements: &[u32], out: &mut Emit)
+    ensures { out.new ≡ out.old ++ elements_bytes elements.now }
+{
     out.u32(1);
     // Flag 0: active, in table 0, with function indices.
     out.u32(0);
@@ -453,7 +480,9 @@ fn encode_elements(elements: &[u32], out: &mut Emit) {
     }
 }
 
-fn encode_data(segment: Segment<'_>, out: &mut Emit) {
+fn encode_data(segment: Segment<'_>, out: &mut Emit)
+    ensures { out.new ≡ out.old ++ data_bytes segment.bytes.now }
+{
     out.u32(1);
     // Flag 1: a passive segment.
     out.u32(1);
