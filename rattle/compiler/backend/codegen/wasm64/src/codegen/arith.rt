@@ -766,6 +766,40 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
+    /// MIR's wrapping signed `/`. `i64.div_s` traps on `i64::MIN / -1`, whose wrapped quotient is
+    /// `i64::MIN`, so a divisor of -1 divides by 1 instead and a `select` takes `a * b`, which is
+    /// `-a` wrapped. Below 64 bits no quotient overflows an i64, and `canonicalize` wraps it.
+    pub(super) fn emit_wrapping_div_s(
+        &mut self,
+        scalar: Scalar,
+        left: Operand,
+        right: Operand,
+    ) -> Result<(), Refusal> {
+        let a = self.tmp_i64;
+        let b = self.tmp(1);
+        self.emit_operand_scalar(left)?;
+        self.local_set(a);
+        self.emit_operand_scalar(right)?;
+        self.local_set(b);
+        self.local_get(a);
+        self.local_get(b);
+        self.op(0x7e);
+        self.local_get(a);
+        self.i64_const(1);
+        self.local_get(b);
+        self.local_get(b);
+        self.i64_const(0xffff_ffff_ffff_ffff);
+        self.op(0x51);
+        self.op(0x1b);
+        self.op(0x7f);
+        self.local_get(b);
+        self.i64_const(0xffff_ffff_ffff_ffff);
+        self.op(0x51);
+        self.op(0x1b);
+        self.canonicalize(scalar);
+        Ok(())
+    }
+
     pub(super) fn emit_strict_div_rem(
         &mut self,
         op: BinaryOp,
@@ -978,16 +1012,13 @@ impl<'a> Codegen<'a> {
                     }
                     return Err(Refusal::IllTyped);
                 }
+                if scalar.is_signed() && matches!(op, BinaryOp::Div(_)) {
+                    return self.emit_wrapping_div_s(scalar, left, right);
+                }
                 self.emit_operand_scalar(left)?;
                 self.emit_operand_scalar(right)?;
                 match op {
-                    BinaryOp::Div(_) => {
-                        if scalar.is_signed() {
-                            self.op(0x7f);
-                        } else {
-                            self.op(0x80);
-                        }
-                    }
+                    BinaryOp::Div(_) => self.op(0x80),
                     BinaryOp::Rem(_) => {
                         if scalar.is_signed() {
                             self.op(0x81);
