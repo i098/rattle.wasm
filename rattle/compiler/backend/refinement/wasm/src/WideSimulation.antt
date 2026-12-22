@@ -9,31 +9,32 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleDenotation.Expressions use Locals, update
 from RattleIntegers.Integer use modulo, ℤ, ◌+ℤ◌, ◌-ℤ◌
-from RattleIntegers.Proofs.Modulo use modulo-add, modulo-sub
-from RattleLanguage.Operators use wrap
-from RattleLanguage.Proofs.Value use to_bits-from_bits, to_bits-lt
+from RattleIntegers.Proofs.Modulo use modulo-add, modulo-lt, modulo-sub
+from RattleLanguage.Operators use bitwise, wrap
+from RattleLanguage.Proofs.Value use fits-from_bits, to_bits-from_bits, to_bits-lt
 from native.Bits use two-pow-pos
 from RattleLanguage.Syntax use IntTy, Local
 from RattleLanguage.Value use Value, fits, int, to_bits, width
 from RattleMemory.Memory use Block, has_address, Memory as MirMemory
 from RattleWasm.Execution use
-    Executes, exec_load_i64, exec_local_get, exec_local_set, exec_store_i64, executes_append,
+    Executes, exec_i64_binop, exec_i64_extend_i32_u, exec_load_i64, exec_local_get, exec_local_set, exec_store_i64, executes_append,
     executes_cons, executes_to, loaded_i64
-from RattleWasm.Machine use State
-from RattleWasm.Proofs.Memory use store_le_pages
+from RattleWasm.Machine use State, eval_i64, overflows
+from RattleWasm.Proofs.Memory use
+    load_le_store_apart, mod_mul_split, store_le_outside, store_le_pages, store_le_read_back
 from RattleWasm.Simulation use address_code, push_address
-from RattleWasm.Syntax use Instr, Module, cnil, load_i64, local_get, local_set, store_i64
+from RattleWasm.Syntax use BinOp, Instr, Module, b_add, b_lt_u, b_sub, cnil, i64_binop, i64_extend_i32_u, load_i64, local_get, local_set, store_i64
 from RattleWasm.Matching use Home, Homes, Matches, in_home
 from RattleWasm.Memory use in_bounds, Memory, load_byte, load_le, store_byte, store_le
 from native.Nat use add-zero, div-div-eq-div-mul, pow-add, suc-add, zero-add
-from RattleWasm.Values use i64_add, i64_lt_u, i64_sub, two64, vi64
-from native.Bool use eqb
+from RattleWasm.Values use Val, i64_add, i64_lt_u, i64_sub, two64, vi32, vi64
+from native.Bool use eqb, eqb-eq-true_iff
 from native.List use get_elem?, get_elem?-eq-get_or, get_or-set_same, length, length-set, set
-from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, false≢true, true, ◌&&◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use none, some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Two loads and two stores make one 16-byte access
 
@@ -145,6 +146,10 @@ get_elem?-set-other (x ∷ xs) (suc i) (suc j) a apart = get_elem?-set-other xs 
 abbrev pub wide_word : Value → ℕ
 wide_word (int _ n) = modulo n (two64 * two64)
 wide_word _ = 0
+
+pub wide_word-lt : (value : Value) → wide_word value < two64 * two64
+wide_word-lt (int _ n) = modulo-lt (two64 * two64) (two-pow-pos 128) n
+wide_word-lt _ = omega
 
 -- Whether a value can live in a 16-byte home: a 128-bit integer in its range.
 abbrev pub wide_suits : Value → Bool
@@ -315,3 +320,425 @@ pub wide_wrapping_sub : (ty : IntTy) (a b : ℤ) → width ty ≡ 128
 wide_wrapping_sub ty a b wide =
     rw (word_is_bits ty (wrap ty (a -ℤ b)) wide, to_bits-wrap ty (a -ℤ b),
         modulo-sub (2 ^ width ty) (two-pow-pos (width ty)) a b, wide) refl
+
+-- ## The add and subtract of the halves
+
+-- The code that `assign_wide_binary` emits for a wrapping add (`add` true) or subtract of the
+-- halves in wasm locals `al ah bl bh`, into `rl rh`.
+abbrev pub add_sub_code : (add : Bool) (al ah bl bh rl rh : ℕ) → List Instr
+add_sub_code add al ah bl bh rl rh =
+    let op = cond add b_add b_sub in
+    [ local_get al, local_get bl, i64_binop op, local_set rl,
+      local_get ah, local_get bh, i64_binop op,
+      local_get (cond add rl al), local_get (cond add al bl), i64_binop b_lt_u, i64_extend_i32_u,
+      i64_binop op, local_set rh ]
+
+-- The halves of the add, as `add_halves` names them.
+abbrev pub add_sub_low : Bool → ℕ → ℕ → ℕ
+add_sub_low add a b = cond add (i64_add a b) (i64_sub a b)
+
+abbrev pub add_sub_high : Bool → (al ah bl bh : ℕ) → ℕ
+add_sub_high add al ah bl bh =
+    cond add (i64_add (i64_add ah bh) (i64_lt_u (i64_add al bl) al))
+      (i64_sub (i64_sub ah bh) (i64_lt_u al bl))
+
+pub run_add_sub : (m : Module) (s : State) (add : Bool) (al ah bl bh rl rh av ahv bv bhv : ℕ)
+    → get_elem? s.locals al ≡ some (vi64 av) → get_elem? s.locals ah ≡ some (vi64 ahv)
+    → get_elem? s.locals bl ≡ some (vi64 bv) → get_elem? s.locals bh ≡ some (vi64 bhv)
+    → rl < length s.locals → rh < length s.locals
+    → eqb rl al ≡ false → eqb rl ah ≡ false → eqb rl bl ≡ false → eqb rl bh ≡ false
+    → Executes m (add_sub_code add al ah bl bh rl rh) s
+        (record s {
+          locals = set (set s.locals rl (vi64 (add_sub_low add av bv))) rh
+            (vi64 (add_sub_high add av ahv bv bhv));
+        })
+run_add_sub m s true al ah bl bh rl rh av ahv bv bhv ga gah gb gbh rl_in rh_in d1 d2 d3 d4 =
+  let lo = i64_add av bv in
+  let l1 = set s.locals rl (vi64 lo) in
+  let t = record s { locals = l1 } in
+  let keep : (i v : ℕ) → eqb rl i ≡ false → get_elem? s.locals i ≡ some (vi64 v)
+      → get_elem? l1 i ≡ some (vi64 v) =
+    λ i v apart found. get_elem?-set-other s.locals rl i _ apart ∙ found in
+  let own : get_elem? l1 rl ≡ some (vi64 lo) = get_elem?-set-same s.locals rl _ rl_in in
+  let carry = i64_lt_u lo av in
+  executes_cons (exec_local_get m s al _ ga)
+    (executes_cons (exec_local_get m (record s { stack = vi64 av ∷ s.stack }) bl _ gb)
+    (executes_cons (exec_i64_binop m (record s { stack = vi64 bv ∷ vi64 av ∷ s.stack }) b_add av bv
+        (vi64 lo) s.stack refl refl refl)
+    (executes_cons (exec_local_set m (record s { stack = vi64 lo ∷ s.stack }) rl (vi64 lo) s.stack refl
+        (grind_qf (rl_in)))
+    (executes_cons (exec_local_get m t ah _ (keep ah ahv d2 gah))
+    (executes_cons (exec_local_get m (record t { stack = vi64 ahv ∷ s.stack }) bh _ (keep bh bhv d4 gbh))
+    (executes_cons (exec_i64_binop m (record t { stack = vi64 bhv ∷ vi64 ahv ∷ s.stack }) b_add ahv bhv
+        (vi64 (i64_add ahv bhv)) s.stack refl refl refl)
+    (executes_cons (exec_local_get m (record t { stack = vi64 (i64_add ahv bhv) ∷ s.stack }) rl _ own)
+    (executes_cons (exec_local_get m (record t { stack = vi64 lo ∷ vi64 (i64_add ahv bhv) ∷ s.stack })
+        al _ (keep al av d1 ga))
+    (executes_cons (exec_i64_binop m
+        (record t { stack = vi64 av ∷ vi64 lo ∷ vi64 (i64_add ahv bhv) ∷ s.stack }) b_lt_u lo av
+        (vi32 carry) (vi64 (i64_add ahv bhv) ∷ s.stack) refl refl refl)
+    (executes_cons (exec_i64_extend_i32_u m
+        (record t { stack = vi32 carry ∷ vi64 (i64_add ahv bhv) ∷ s.stack }) carry
+        (vi64 (i64_add ahv bhv) ∷ s.stack) refl)
+    (executes_cons (exec_i64_binop m
+        (record t { stack = vi64 carry ∷ vi64 (i64_add ahv bhv) ∷ s.stack }) b_add (i64_add ahv bhv)
+        carry (vi64 (i64_add (i64_add ahv bhv) carry)) s.stack refl refl refl)
+      (exec_local_set m (record t { stack = vi64 (i64_add (i64_add ahv bhv) carry) ∷ s.stack }) rh _
+        s.stack refl (grind_qf (rh_in, length-set s.locals rl (vi64 lo)))))))))))))))
+run_add_sub m s false al ah bl bh rl rh av ahv bv bhv ga gah gb gbh rl_in rh_in d1 d2 d3 d4 =
+  let lo = i64_sub av bv in
+  let l1 = set s.locals rl (vi64 lo) in
+  let t = record s { locals = l1 } in
+  let keep : (i v : ℕ) → eqb rl i ≡ false → get_elem? s.locals i ≡ some (vi64 v)
+      → get_elem? l1 i ≡ some (vi64 v) =
+    λ i v apart found. get_elem?-set-other s.locals rl i _ apart ∙ found in
+  let borrow = i64_lt_u av bv in
+  executes_cons (exec_local_get m s al _ ga)
+    (executes_cons (exec_local_get m (record s { stack = vi64 av ∷ s.stack }) bl _ gb)
+    (executes_cons (exec_i64_binop m (record s { stack = vi64 bv ∷ vi64 av ∷ s.stack }) b_sub av bv
+        (vi64 lo) s.stack refl refl refl)
+    (executes_cons (exec_local_set m (record s { stack = vi64 lo ∷ s.stack }) rl (vi64 lo) s.stack refl
+        (grind_qf (rl_in)))
+    (executes_cons (exec_local_get m t ah _ (keep ah ahv d2 gah))
+    (executes_cons (exec_local_get m (record t { stack = vi64 ahv ∷ s.stack }) bh _ (keep bh bhv d4 gbh))
+    (executes_cons (exec_i64_binop m (record t { stack = vi64 bhv ∷ vi64 ahv ∷ s.stack }) b_sub ahv bhv
+        (vi64 (i64_sub ahv bhv)) s.stack refl refl refl)
+    (executes_cons (exec_local_get m (record t { stack = vi64 (i64_sub ahv bhv) ∷ s.stack }) al _
+        (keep al av d1 ga))
+    (executes_cons (exec_local_get m (record t { stack = vi64 av ∷ vi64 (i64_sub ahv bhv) ∷ s.stack })
+        bl _ (keep bl bv d3 gb))
+    (executes_cons (exec_i64_binop m
+        (record t { stack = vi64 bv ∷ vi64 av ∷ vi64 (i64_sub ahv bhv) ∷ s.stack }) b_lt_u av bv
+        (vi32 borrow) (vi64 (i64_sub ahv bhv) ∷ s.stack) refl refl refl)
+    (executes_cons (exec_i64_extend_i32_u m
+        (record t { stack = vi32 borrow ∷ vi64 (i64_sub ahv bhv) ∷ s.stack }) borrow
+        (vi64 (i64_sub ahv bhv) ∷ s.stack) refl)
+    (executes_cons (exec_i64_binop m
+        (record t { stack = vi64 borrow ∷ vi64 (i64_sub ahv bhv) ∷ s.stack }) b_sub (i64_sub ahv bhv)
+        borrow (vi64 (i64_sub (i64_sub ahv bhv) borrow)) s.stack refl refl refl)
+      (exec_local_set m (record t { stack = vi64 (i64_sub (i64_sub ahv bhv) borrow) ∷ s.stack }) rh _
+        s.stack refl (grind_qf (rh_in, length-set s.locals rl (vi64 lo)))))))))))))))
+
+-- The halves that `add_sub_code` leaves join to MIR's wrapping sum or difference.
+pub add_sub_value : (add : Bool) (ty : IntTy) (a b : ℤ) → width ty ≡ 128
+    → let x = wide_word (int ty a) in
+      let y = wide_word (int ty b) in
+      joined (add_sub_low add (x % two64) (y % two64))
+        (add_sub_high add (x % two64) (x / two64) (y % two64) (y / two64))
+      ≡ wide_word (int ty (wrap ty (cond add (a +ℤ b) (a -ℤ b))))
+add_sub_value true ty a b wide =
+    let x = wide_word (int ty a) in
+    let y = wide_word (int ty b) in
+    let bx : x < two64 * two64 = modulo-lt (two64 * two64) (two-pow-pos 128) a in
+    let by : y < two64 * two64 = modulo-lt (two64 * two64) (two-pow-pos 128) b in
+    let halves = add_halves (x % two64) (x / two64) (y % two64) (y / two64)
+      (grind_qf) (grind_qf (bx)) (grind_qf) (grind_qf (by)) in
+    let jx : joined (x % two64) (x / two64) ≡ x = grind_qf in
+    let jy : joined (y % two64) (y / two64) ≡ y = grind_qf in
+    halves ∙ rw (jx, jy) (sym (wide_wrapping_add ty a b wide))
+add_sub_value false ty a b wide =
+    let x = wide_word (int ty a) in
+    let y = wide_word (int ty b) in
+    let bx : x < two64 * two64 = modulo-lt (two64 * two64) (two-pow-pos 128) a in
+    let by : y < two64 * two64 = modulo-lt (two64 * two64) (two-pow-pos 128) b in
+    let halves = sub_halves (x % two64) (x / two64) (y % two64) (y / two64)
+      (grind_qf) (grind_qf (bx)) (grind_qf) (grind_qf (by)) in
+    let jx : joined (x % two64) (x / two64) ≡ x = grind_qf in
+    let jy : joined (y % two64) (y / two64) ≡ y = grind_qf in
+    halves ∙ rw (jx, jy) (sym (wide_wrapping_sub ty a b wide))
+
+-- ## Bitwise operations
+
+-- A bitwise operation on 128 bits splits into the same operation on each 64-bit half, as
+-- `assign_wide_binary` lowers `&`, `|` and `^`. `f` is `bit_and`, `bit_or` or `bit_xor`.
+pub bitwise_halves : (f : ℕ → ℕ → ℕ)
+    → ((k a b : ℕ) → f a b % 2 ^ k ≡ f (a % 2 ^ k) (b % 2 ^ k))
+    → ((k a b : ℕ) → f a b / 2 ^ k ≡ f (a / 2 ^ k) (b / 2 ^ k))
+    → (x y : ℕ)
+    → f x y % (two64 * two64)
+      ≡ joined (f (x % two64) (y % two64) % two64) (f (x / two64 % two64) (y / two64 % two64))
+bitwise_halves f mods divs x y =
+    let low : f x y % two64 ≡ f (x % two64) (y % two64) = mods 64 x y in
+    let low2 : f (x % two64) (y % two64) % two64 ≡ f x y % two64 =
+      ap (λ n. n % two64) (sym low) ∙ grind_qf in
+    let high : f x y / two64 % two64 ≡ f (x / two64 % two64) (y / two64 % two64) =
+      ap (λ n. n % two64) (divs 64 x y) ∙ mods 64 (x / two64) (y / two64) in
+    let split = mod_mul_split (f x y) two64 two64 (two-pow-pos 64) in
+    grind_qf (split, low2, high)
+
+-- MIR's 128-bit bitwise operations act on the two's complement bits, as wasm's do.
+pub wide_bitwise : (f : ℕ → ℕ → ℕ) (ty : IntTy) (a b : ℤ) → width ty ≡ 128
+    → ((x y : ℕ) → x < 2 ^ 128 → y < 2 ^ 128 → f x y < 2 ^ 128)
+    → wide_word (int ty (bitwise f ty a b)) ≡ f (wide_word (int ty a)) (wide_word (int ty b))
+wide_bitwise f ty a b wide bounded =
+    let x = to_bits ty a in
+    let y = to_bits ty b in
+    rw (word_is_bits ty (bitwise f ty a b) wide, word_is_bits ty a wide, word_is_bits ty b wide)
+      (to_bits-from_bits ty (f x y) (rw wide (bounded (modulo a (2 ^ 128)) (modulo b (2 ^ 128))
+        (modulo-lt (2 ^ 128) (two-pow-pos 128) a) (modulo-lt (2 ^ 128) (two-pow-pos 128) b))))
+
+-- ## What keeps the match
+
+-- A store of 16 bytes at a wide home that ends below 2 ^ 64 leaves every other home's bytes alone.
+pub wide_matches_store : {homes wide : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    {s : State} (target : Local) (home : Home) (value : Value)
+    → (w : WideMatches homes wide frame_local locals memory s)
+    → wide target ≡ some home
+    → wide_suits value ≡ true
+    → WideMatches homes wide frame_local (update locals target value) memory
+        (record s { mem = store_le 16 (wide_word value) s.mem (w.matched.frame + home.offset) })
+wide_matches_store {homes} {wide} {frame_local} {locals} {memory} {s} target home value w at suited =
+  let frame : ℕ = w.matched.frame in
+  let start : ℕ = frame + home.offset in
+  let new_mem = store_le 16 (wide_word value) s.mem start in
+  let pages : new_mem.pages ≡ s.mem.pages = store_le_pages 16 (wide_word value) s.mem start in
+  let scalar_other : (local : Local) (other : Home) → homes local ≡ some other → eqb local target ≡ false =
+    λ local other found. not_target local other found (eqb local target) refl in
+  let kept_locals : (local : Local) → eqb local target ≡ false
+      → update locals target value local ≡ locals local =
+    λ local apart. rw apart refl in
+  record {
+    matched = record {
+      frame = frame;
+      frame_is = w.matched.frame_is;
+      stack_pointer = w.matched.stack_pointer;
+      apart = w.matched.apart;
+      lives = λ local other found.
+        let old = w.matched.lives local other found in (old.0, rw pages old.1, old.2);
+      holds = λ local other held found has.
+        let has' : locals local ≡ some held =
+          sym (kept_locals local (scalar_other local other found)) ∙ has in
+        let old = w.matched.holds local other held found has' in
+        let apart :
+            (frame + other.offset + other.width ≤ start) ⊎ (start + 16 ≤ frame + other.offset) =
+          elim (w.apart_scalar target local home other at found) [
+          | inl below ↦ inr (omega)
+          | inr above ↦ inl (omega)
+        ] in
+        (old.0, load_le_store_apart other.width 16 (wide_word value) s.mem (frame + other.offset)
+          start apart ∙ old.1);
+      bytes = λ id block address in_memory inside.
+        let kept : new_mem.read address ≡ s.mem.read address =
+          store_le_outside 16 (wide_word value) s.mem start address
+            (w.private id block address target home in_memory at inside) in
+        rw kept (w.matched.bytes id block address in_memory inside);
+      private = w.matched.private;
+    };
+    one_kind = w.one_kind;
+    lives = λ local other found. let old = w.lives local other found in (rw pages old.0, old.1);
+    holds = λ local other held found has. wide_holds local other held found has (eqb local target) refl;
+    apart_scalar = w.apart_scalar;
+    apart_wide = w.apart_wide;
+    private = w.private;
+  }
+  where
+    not_target : (local : Local) (other : Home) → homes local ≡ some other → (same : Bool)
+        → eqb local target ≡ same → eqb local target ≡ false
+    not_target local other found false is = is
+    not_target local other found true is =
+      let same : local ≡ target = (eqb-eq-true_iff local target).0 is in
+      absurd (none-ne-some other (sym (w.one_kind target home at) ∙ ap homes (sym same) ∙ found))
+    wide_holds : (local : Local) (other : Home) (held : Value) → wide local ≡ some other
+        → update locals target value local ≡ some held → (same : Bool) → eqb local target ≡ same
+        → (wide_suits held ≡ true)
+          × (load_le 16 (store_le 16 (wide_word value) s.mem (w.matched.frame + home.offset))
+              (w.matched.frame + other.offset) ≡ wide_word held)
+    wide_holds local other held found has true is_target =
+      let same_local : local ≡ target = (eqb-eq-true_iff local target).0 is_target in
+      let same_home : other ≡ home = some-injective other home (sym found ∙ ap wide same_local ∙ at) in
+      let has' : some value ≡ some held =
+        subst (λ b. cond b (some value) (locals local) ≡ some held) is_target has in
+      let same_value : held ≡ value = sym (some-injective value held has') in
+      let back = store_le_read_back 16 (wide_word value) s.mem (w.matched.frame + home.offset) in
+      let small : wide_word value % 2 ^ (8 * 16) ≡ wide_word value = grind_qf (wide_word-lt value) in
+      rw (same_home, same_value) (suited, back ∙ small)
+    wide_holds local other held found has false not_target =
+      let has' : locals local ≡ some held =
+        subst (λ b. cond b (some value) (locals local) ≡ some held) not_target has in
+      let old = w.holds local other held found has' in
+      let apart :
+          (w.matched.frame + other.offset + 16 ≤ w.matched.frame + home.offset)
+          ⊎ (w.matched.frame + home.offset + 16 ≤ w.matched.frame + other.offset) =
+        elim (w.apart_wide local target other home found at not_target) [
+          | inl below ↦ inl (omega)
+          | inr above ↦ inr (omega)
+        ] in
+      (old.0, load_le_store_apart 16 16 (wide_word value) s.mem
+        (w.matched.frame + other.offset) (w.matched.frame + home.offset) apart ∙ old.1)
+
+-- A state that agrees on the frame pointer, the stack pointer and linear memory matches alike.
+abbrev pub wide_matches_keep : {homes wide : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    {s t : State}
+    → WideMatches homes wide frame_local locals memory s
+    → get_elem? t.locals frame_local ≡ get_elem? s.locals frame_local
+    → get_elem? t.globals 0 ≡ get_elem? s.globals 0
+    → t.mem ≡ s.mem
+    → WideMatches homes wide frame_local locals memory t
+wide_matches_keep w same_frame same_pointer same_mem = record {
+  matched = record {
+    frame = w.matched.frame;
+    frame_is = same_frame ∙ w.matched.frame_is;
+    stack_pointer = same_pointer ∙ w.matched.stack_pointer;
+    apart = w.matched.apart;
+    lives = λ local home found. rw same_mem (w.matched.lives local home found);
+    holds = λ local home value found has. rw same_mem (w.matched.holds local home value found has);
+    bytes = λ id block address found inside.
+      rw same_mem (w.matched.bytes id block address found inside);
+    private = w.matched.private;
+  };
+  one_kind = w.one_kind;
+  lives = λ local home found. rw same_mem (w.lives local home found);
+  holds = λ local home value found has. rw same_mem (w.holds local home value found has);
+  apart_scalar = w.apart_scalar;
+  apart_wide = w.apart_wide;
+  private = w.private;
+}
+
+-- ## The whole statement
+
+-- The seven wasm locals of a 128-bit add or subtract are apart: the frame pointer's, the two
+-- operands' halves and the result's halves, as `assign_wide_binary` takes them.
+abbrev pub apart7 : (fl al ah bl bh rl rh : ℕ) → Bool
+apart7 fl al ah bl bh rl rh =
+    not (eqb al fl) && not (eqb ah fl) && not (eqb bl fl) && not (eqb bh fl) && not (eqb rl fl)
+    && not (eqb rh fl) && not (eqb ah al) && not (eqb bl al) && not (eqb bh al) && not (eqb rl al)
+    && not (eqb bl ah) && not (eqb bh ah) && not (eqb rl ah) && not (eqb bh bl) && not (eqb rl bl)
+    && not (eqb rl bh) && not (eqb rh rl)
+
+-- The code that `assign_wide_binary` emits for `&`, `|` or `^`: the wasm operation on each half.
+abbrev pub bitwise_code : (op : BinOp) (al ah bl bh rl rh : ℕ) → List Instr
+bitwise_code op al ah bl bh rl rh =
+    [ local_get al, local_get bl, i64_binop op, local_set rl,
+      local_get ah, local_get bh, i64_binop op, local_set rh ]
+
+pub run_bitwise : (m : Module) (s : State) (op : BinOp) (g : ℕ → ℕ → ℕ)
+    (al ah bl bh rl rh av ahv bv bhv : ℕ)
+    → ((x y : ℕ) → eval_i64 op x y ≡ some (vi64 (g x y)))
+    → ((x y : ℕ) → overflows 64 op x y ≡ false)
+    → get_elem? s.locals al ≡ some (vi64 av) → get_elem? s.locals ah ≡ some (vi64 ahv)
+    → get_elem? s.locals bl ≡ some (vi64 bv) → get_elem? s.locals bh ≡ some (vi64 bhv)
+    → rl < length s.locals → rh < length s.locals
+    → eqb rl ah ≡ false → eqb rl bh ≡ false
+    → Executes m (bitwise_code op al ah bl bh rl rh) s
+        (record s {
+          locals = set (set s.locals rl (vi64 (g av bv))) rh (vi64 (g ahv bhv));
+        })
+run_bitwise m s op g al ah bl bh rl rh av ahv bv bhv evals fine ga gah gb gbh rl_in rh_in d2 d4 =
+  let t = record s { locals = set s.locals rl (vi64 (g av bv)) } in
+  let keep : (i v : ℕ) → eqb rl i ≡ false → get_elem? s.locals i ≡ some (vi64 v)
+      → get_elem? t.locals i ≡ some (vi64 v) =
+    λ i v apart found. get_elem?-set-other s.locals rl i _ apart ∙ found in
+  executes_cons (exec_local_get m s al _ ga)
+    (executes_cons (exec_local_get m (record s { stack = vi64 av ∷ s.stack }) bl _ gb)
+    (executes_cons (exec_i64_binop m (record s { stack = vi64 bv ∷ vi64 av ∷ s.stack }) op av bv
+        (vi64 (g av bv)) s.stack refl (evals av bv) (fine av bv))
+    (executes_cons (exec_local_set m (record s { stack = vi64 (g av bv) ∷ s.stack }) rl _ s.stack refl
+        (grind_qf (rl_in)))
+    (executes_cons (exec_local_get m t ah _ (keep ah ahv d2 gah))
+    (executes_cons (exec_local_get m (record t { stack = vi64 ahv ∷ s.stack }) bh _ (keep bh bhv d4 gbh))
+    (executes_cons (exec_i64_binop m (record t { stack = vi64 bhv ∷ vi64 ahv ∷ s.stack }) op ahv bhv
+        (vi64 (g ahv bhv)) s.stack refl (evals ahv bhv) (fine ahv bhv))
+      (exec_local_set m (record t { stack = vi64 (g ahv bhv) ∷ s.stack }) rh _ s.stack refl
+        (grind_qf (rh_in, length-set s.locals rl (vi64 (g av bv)))))))))))
+
+
+-- `target = left + right` or `left - right`, wrapping, on 128-bit locals: `assign_wide_binary`
+-- loads both operands' halves, adds or subtracts them with the carry or borrow, and stores the
+-- result's halves in the target's home. The wasm state after it matches the MIR state where the
+-- target holds MIR's wrapped sum or difference.
+pub wide_add_sub_assign : {homes wide : Homes} {frame_local : ℕ} {locals : Locals}
+    {memory : MirMemory}
+    (m : Module) (s : State) (add : Bool) (ty : IntTy) (a b : ℤ)
+    (target left right : Local) (home left_home right_home : Home) (al ah bl bh rl rh : ℕ)
+    → (w : WideMatches homes wide frame_local locals memory s)
+    → width ty ≡ 128
+    → wide target ≡ some home
+    → wide left ≡ some left_home → locals left ≡ some (int ty a)
+    → wide right ≡ some right_home → locals right ≡ some (int ty b)
+    → apart7 frame_local al ah bl bh rl rh ≡ true
+    → al < length s.locals → ah < length s.locals → bl < length s.locals
+    → bh < length s.locals → rl < length s.locals → rh < length s.locals
+    → (t : State)
+      × Executes m
+          (load_halves_code frame_local left_home.offset al ah
+            ++ (load_halves_code frame_local right_home.offset bl bh
+              ++ (add_sub_code add al ah bl bh rl rh
+                ++ store_halves_code frame_local home.offset rl rh)))
+          s t
+      × WideMatches homes wide frame_local
+          (update locals target (int ty (wrap ty (cond add (a +ℤ b) (a -ℤ b))))) memory t
+wide_add_sub_assign {frame_local = fl} {locals = locals} m s add ty a b target left right home
+    left_home right_home al ah bl bh rl rh w wide at lat la rat ra apart al_in ah_in bl_in bh_in
+    rl_in rh_in =
+  let x = wide_word (int ty a) in
+  let y = wide_word (int ty b) in
+  let result : Value = int ty (wrap ty (cond add (a +ℤ b) (a -ℤ b))) in
+  let lv = add_sub_low add (x % two64) (y % two64) in
+  let hv = add_sub_high add (x % two64) (x / two64) (y % two64) (y / two64) in
+  let frame : ℕ = w.matched.frame in
+  let l2 = set (set s.locals al (vi64 (x % two64))) ah (vi64 (x / two64)) in
+  let l4 = set (set l2 bl (vi64 (y % two64))) bh (vi64 (y / two64)) in
+  let l6 = set (set l4 rl (vi64 lv)) rh (vi64 hv) in
+  let s2 = record s { locals = l2 } in
+  let s4 = record s { locals = l4 } in
+  let s6 = record s { locals = l6 } in
+  let f2 : get_elem? l2 fl ≡ some (vi64 frame) =
+    skip ah fl _ _ (grind_qf (apart)) (skip al fl _ _ (grind_qf (apart)) w.matched.frame_is) in
+  let f4 : get_elem? l4 fl ≡ some (vi64 frame) =
+    skip bh fl _ _ (grind_qf (apart)) (skip bl fl _ _ (grind_qf (apart)) f2) in
+  let f6 : get_elem? l6 fl ≡ some (vi64 frame) =
+    skip rh fl _ _ (grind_qf (apart)) (skip rl fl _ _ (grind_qf (apart)) f4) in
+  let w2 = wide_matches_keep {t = s2} w (f2 ∙ sym w.matched.frame_is) refl refl in
+  let w6 = wide_matches_keep {t = s6} w (f6 ∙ sym w.matched.frame_is) refl refl in
+  let len2 : length l2 ≡ length s.locals = grind_qf (length-set s.locals al (vi64 (x % two64)),
+      length-set (set s.locals al (vi64 (x % two64))) ah (vi64 (x / two64))) in
+  let len4 : length l4 ≡ length s.locals = grind_qf (len2, length-set l2 bl (vi64 (y % two64)),
+      length-set (set l2 bl (vi64 (y % two64))) bh (vi64 (y / two64))) in
+  let len5 : length (set l4 rl (vi64 lv)) ≡ length s.locals =
+      grind_qf (len4, length-set l4 rl (vi64 lv)) in
+  let first = load_wide_local m s left left_home (int ty a) al ah w lat la al_in ah_in
+    (grind_qf (apart)) (grind_qf (apart)) in
+  let second = load_wide_local m s2 right right_home (int ty b) bl bh w2 rat ra
+    (grind_qf (bl_in, len2)) (grind_qf (bh_in, len2)) (grind_qf (apart)) (grind_qf (apart)) in
+  let g_al : get_elem? l4 al ≡ some (vi64 (x % two64)) =
+    skip bh al _ _ (grind_qf (apart)) (skip bl al _ _ (grind_qf (apart))
+      (skip ah al _ _ (grind_qf (apart)) (set1 al _ al_in))) in
+  let g_ah : get_elem? l4 ah ≡ some (vi64 (x / two64)) =
+    skip bh ah _ _ (grind_qf (apart)) (skip bl ah _ _ (grind_qf (apart))
+      (set1 ah _ (grind_qf (ah_in, length-set s.locals al (vi64 (x % two64)))))) in
+  let g_bl : get_elem? l4 bl ≡ some (vi64 (y % two64)) =
+    skip bh bl _ _ (grind_qf (apart)) (set1 bl _ (grind_qf (bl_in, len2))) in
+  let g_bh : get_elem? l4 bh ≡ some (vi64 (y / two64)) =
+    set1 bh _ (grind_qf (bh_in, len2, length-set l2 bl (vi64 (y % two64)))) in
+  let third = run_add_sub m s4 add al ah bl bh rl rh (x % two64) (x / two64) (y % two64) (y / two64)
+    g_al g_ah g_bl g_bh (grind_qf (rl_in, len4)) (grind_qf (rh_in, len4))
+    (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart)) in
+  let g_rl : get_elem? l6 rl ≡ some (vi64 lv) =
+    skip rh rl _ _ (grind_qf (apart)) (set1 rl _ (grind_qf (rl_in, len4))) in
+  let g_rh : get_elem? l6 rh ≡ some (vi64 hv) = set1 rh _ (grind_qf (rh_in, len5)) in
+  let lives = w.lives target home at in
+  let low_small : lv < two64 = low_bound add (x % two64) (y % two64) in
+  let fourth = store_wide_local m s6 fl frame home.offset rl rh lv hv f6 g_rl g_rh low_small
+    lives.1 lives.0 in
+  let value : joined lv hv ≡ wide_word result = add_sub_value add ty a b wide in
+  let suited : wide_suits result ≡ true = suits_wrap ty (cond add (a +ℤ b) (a -ℤ b)) wide in
+  let stored = wide_matches_store {s = s6} target home result w6 at suited in
+  ( record s6 { mem = store_le 16 (wide_word result) s.mem (frame + home.offset) },
+    executes_append first (executes_append second (executes_append third
+      (executes_to (ap (λ n. record s6 { mem = store_le 16 n s.mem (frame + home.offset); code = cnil;
+          outcome = none }) value) fourth))),
+    stored )
+  where
+    skip : {l : List Val} (i j : ℕ) (v u : Val) → eqb i j ≡ false → get_elem? l j ≡ some u
+        → get_elem? (set l i v) j ≡ some u
+    skip {l} i j v u d found = get_elem?-set-other l i j v d ∙ found
+    set1 : {l : List Val} (i : ℕ) (v : Val) → i < length l → get_elem? (set l i v) i ≡ some v
+    set1 {l} i v inside = get_elem?-set-same l i v inside
+    low_bound : (add : Bool) (p q : ℕ) → add_sub_low add p q < two64
+    low_bound true p q = grind_qf
+    low_bound false p q = grind_qf
+    suits_wrap : (ty : IntTy) (n : ℤ) → width ty ≡ 128 → wide_suits (int ty (wrap ty n)) ≡ true
+    suits_wrap ty n wide =
+      let fit : fits ty (wrap ty n) ≡ true = fits-from_bits ty (to_bits ty n) (to_bits-lt ty n) in
+      let w128 : eqb (width ty) 128 ≡ true = rw wide refl in
+      grind_qf (fit, w128)
