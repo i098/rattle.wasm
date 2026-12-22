@@ -23,13 +23,21 @@ and the x86-64 and Linux layers.
   host call's declared parameters before pushing its result; `fd_write(fd, iovs, iovs_len,
   nwritten)` reads the iovec array, writes the byte count to `nwritten`, records `wrote`, and
   pushes errno 0.
-- `Refinement`: `IsCompiledFrom source m` states that `source` was compiled for `wasm64`, that
+- `Refinement`: `IsCompiledFrom source m` states that `source` was compiled for `wasm64` with
+  `wasi_calls` as its system calls, that
   its `main` has the expected signature, and that `m` is executable for it. `RunsAs` requires
   every snapshot of a wasm run to be matched by some MIR run (`is_explained`), and every run to
   be allowed by one fair MIR run (`is_allowed`), using `RattleBehavior.Behavior`'s status,
   trace and fairness vocabulary. Traps map to `panicked`, `overflowed` or `crashed`; normal
   returns and `proc_exit` map to `exited`. Observed events must be a subset of the MIR system
   calls the run shows.
+- `SystemCalls`: `wasi_calls`, the WASI preview 1 system call table that a wasm64-wasi
+  program's `system_calls` is, as `linux_calls` is for Linux. It lists the 47 `wasi::` names
+  that `library/std/src/os/wasi.rt` declares and the backend's `wasi.rt` lowers, with the same
+  `i32` and `i64` parameters, and `report` for a panic's message. A call's operands show as its
+  arguments; `i64` ones wrap to 64 bits. Only `wasi::proc_exit` exits. Every other call returns
+  a WASI errno below 2^16, or for `wasi::thread_spawn` a thread id or a negative errno, and may
+  always refuse with ENOSYS (52). `report` sends its message as one buffer.
 - `Proofs/Encoding`: the steps of LEB128 that a loop writing one byte at a time needs, and
   the bit identities that connect the backend's masks and shifts to them.
 - `Proofs/Values`, `Proofs/Memory`, `Proofs/Machine`: proved properties of the model (wrapped
@@ -59,8 +67,11 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   (-52). Calls outside the ten modeled names are not in the syntax yet. `fd_write` traps on an
   out-of-bounds iovec or `nwritten` pointer instead of returning EFAULT, and does not model
   descriptor errors or partial writes.
-- `IsCompiledFrom` checks `target ≡ wasm64` but does not yet tie `program.system_calls` to a
-  WASI system call table as Linux does with `linux_calls`; no AnTT WASI call table exists yet.
+- `wasi_calls` sees each guest pointer as a number, since `wasi.rt` passes pointers to the
+  host as `u32`. So the table loads no buffer: a `wasi::fd_write` request shows the descriptor,
+  the iovec address, the count and the `nwritten` address but not the bytes, and no call says
+  what it may write into memory. `RequestOf` maps a `wrote` event to a request with its bytes,
+  so `MirExplains` cannot match an `fd_write` event until the raw calls take pointers.
 - `//compiler/backend/codegen/wasm64:wasm64_backend_test` proves the backend's own contracts:
   no overflow, no lossy cast and no out-of-bounds index, for every input. No Rattle proof crate
   mounts this library yet, so no `theorem_test` proves `RunsAs` or `IsCompiledFrom` for wasm.

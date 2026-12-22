@@ -1,0 +1,171 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- WASI preview 1's host calls, as MIR sees them: the table that a wasm64-wasi program's
+-- `system_calls` is. Each name is the one that `library/std/src/os/wasi.rt` declares, such as
+-- `wasi::fd_write`, and its operands are the ones that file's raw function takes: `u32` for an
+-- `i32` of the host signature and `i64` for its `i64`. The backend's `wasi.rt` lowers the same
+-- names, so a call that is not here is one the backend refuses. `report`, a panic's message, is
+-- here too, since `core` calls it on every target.
+--
+-- `wasi.rt` passes each guest pointer to the host as a `u32` number, so a request shows the
+-- pointer, not the bytes behind it, and no row loads or fills a buffer. Only `report` sends bytes.
+
+from Prim.Native.Nat use eq, ℕ, ◌-◌
+from Prim.Native.String use String, compare
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Platform use Buffer, Exchange, Footprint, SystemCall
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use bind, find, only_if
+from RattleLanguage.Syntax use i32, i64, u32, u64
+from RattleLanguage.Target use is_report
+from RattleLanguage.Value use Value, fits, int, ptr
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- The wasm type of one operand of a host call.
+pub data Param : Type 0 where
+  w32 w64 : Param
+
+pub record Row : Type 0 where
+  pub name : String
+  pub params : List Param
+  -- `proc_exit` ends the program and returns nothing.
+  pub exits : Bool
+  -- `thread_spawn` returns a signed thread id or a negative errno; every other call an errno.
+  pub signed : Bool
+
+abbrev pub errno_call : String → List Param → Row
+errno_call name params = record { name = name; params = params; exits = false; signed = false }
+
+-- The order and parameters are the backend's `wasi::all`, which the names after `wasi::` follow.
+abbrev pub rows : List Row
+rows = [ errno_call "wasi::args_get" [ w32, w32 ], errno_call "wasi::args_sizes_get" [ w32, w32 ],
+    errno_call "wasi::environ_get" [ w32, w32 ], errno_call "wasi::environ_sizes_get" [ w32, w32 ],
+    errno_call "wasi::clock_res_get" [ w32, w32 ],
+    errno_call "wasi::clock_time_get" [ w32, w64, w32 ],
+    errno_call "wasi::fd_advise" [ w32, w64, w64, w32 ],
+    errno_call "wasi::fd_allocate" [ w32, w64, w64 ], errno_call "wasi::fd_close" [ w32 ],
+    errno_call "wasi::fd_datasync" [ w32 ], errno_call "wasi::fd_fdstat_get" [ w32, w32 ],
+    errno_call "wasi::fd_fdstat_set_flags" [ w32, w32 ],
+    errno_call "wasi::fd_fdstat_set_rights" [ w32, w64, w64 ],
+    errno_call "wasi::fd_filestat_get" [ w32, w32 ],
+    errno_call "wasi::fd_filestat_set_size" [ w32, w64 ],
+    errno_call "wasi::fd_filestat_set_times" [ w32, w64, w64, w32 ],
+    errno_call "wasi::fd_pread" [ w32, w32, w32, w64, w32 ],
+    errno_call "wasi::fd_prestat_get" [ w32, w32 ],
+    errno_call "wasi::fd_prestat_dir_name" [ w32, w32, w32 ],
+    errno_call "wasi::fd_pwrite" [ w32, w32, w32, w64, w32 ],
+    errno_call "wasi::fd_read" [ w32, w32, w32, w32 ],
+    errno_call "wasi::fd_readdir" [ w32, w32, w32, w64, w32 ],
+    errno_call "wasi::fd_renumber" [ w32, w32 ], errno_call "wasi::fd_seek" [ w32, w64, w32, w32 ],
+    errno_call "wasi::fd_sync" [ w32 ], errno_call "wasi::fd_tell" [ w32, w32 ],
+    errno_call "wasi::fd_write" [ w32, w32, w32, w32 ],
+    errno_call "wasi::path_create_directory" [ w32, w32, w32 ],
+    errno_call "wasi::path_filestat_get" [ w32, w32, w32, w32, w32 ],
+    errno_call "wasi::path_filestat_set_times" [ w32, w32, w32, w32, w64, w64, w32 ],
+    errno_call "wasi::path_link" [ w32, w32, w32, w32, w32, w32, w32 ],
+    errno_call "wasi::path_open" [ w32, w32, w32, w32, w32, w64, w64, w32, w32 ],
+    errno_call "wasi::path_readlink" [ w32, w32, w32, w32, w32, w32 ],
+    errno_call "wasi::path_remove_directory" [ w32, w32, w32 ],
+    errno_call "wasi::path_rename" [ w32, w32, w32, w32, w32, w32 ],
+    errno_call "wasi::path_symlink" [ w32, w32, w32, w32, w32 ],
+    errno_call "wasi::path_unlink_file" [ w32, w32, w32 ],
+    errno_call "wasi::poll_oneoff" [ w32, w32, w32, w32 ],
+    record { name = "wasi::proc_exit"; params = [ w32 ]; exits = true; signed = false },
+    errno_call "wasi::proc_raise" [ w32 ], errno_call "wasi::random_get" [ w32, w32 ],
+    errno_call "wasi::sched_yield" [], errno_call "wasi::sock_accept" [ w32, w32, w32 ],
+    errno_call "wasi::sock_recv" [ w32, w32, w32, w32, w32, w32 ],
+    errno_call "wasi::sock_send" [ w32, w32, w32, w32, w32 ],
+    errno_call "wasi::sock_shutdown" [ w32, w32 ],
+    record { name = "wasi::thread_spawn"; params = [ w32 ]; exits = false; signed = true } ]
+
+abbrev pub same_name : String → String → Bool
+same_name a b = elim (compare a b) [ eq ↦ true | _ ↦ false ]
+
+-- Each operand shows as its number. A `u32` is what `wasi.rt` passes for a host `i32`, and an
+-- `i64` for a host `i64`, which shows wrapped to 64 bits as Linux's wide arguments do.
+abbrev pub arguments_of : List Param → List Value → Option (List ℕ)
+arguments_of [] [] = some []
+arguments_of (w32 ∷ params) (int u32 (pos n) ∷ operands) =
+    bind (arguments_of params operands) λ rest. some (n ∷ rest)
+arguments_of (w64 ∷ params) (int i64 (pos n) ∷ operands) =
+    bind (arguments_of params operands) λ rest. some (n ∷ rest)
+arguments_of (w64 ∷ params) (int i64 (negsuc n) ∷ operands) =
+    bind (arguments_of params operands) λ rest. some ((0xffff_ffff_ffff_ffff - n) ∷ rest)
+arguments_of _ _ = none
+
+abbrev pub no_load : Buffer
+no_load = record { start = null; size = 0 }
+
+abbrev pub footprint_of : Row → List Value → Option Footprint
+footprint_of it operands =
+    bind (arguments_of it.params operands)
+      λ arguments. some (record { arguments = arguments; sent = []; filled = [] })
+
+-- An errno is a WASI `u16`. A thread id is positive and below 2^29, and its error is a negative
+-- errno.
+abbrev pub allows_result : (signed : Bool) → ℤ → Bool
+allows_result false (pos errno) = ltb errno 0x1_0000
+allows_result false (negsuc _) = false
+allows_result true (pos id) = ltb id 0x2000_0000
+allows_result true (negsuc errno) = ltb errno 0x1_0000
+
+-- WASI's ENOSYS is 52. Any call may give it, and it fills no buffer.
+abbrev pub enosys : ℕ
+enosys = 52
+
+-- So a host may always refuse a call, and its refusal fits the `i32` that the host returns.
+abbrev pub refusal :
+    (signed : Bool) → (result : ℤ) × (fits i32 result ≡ true) × (allows_result signed result ≡ true)
+refusal false = (pos enosys, refl, refl)
+refusal true = (negsuc (enosys - 1), refl, refl)
+
+abbrev pub call_of : Row → SystemCall
+call_of it = record {
+  header = λ _. no_load;
+  list = λ _ _. no_load;
+  footprint = λ _ _. footprint_of it;
+  accepts = λ _. true;
+  exits = it.exits;
+  allows = λ _ call. allows_result it.signed call.result;
+  can_answer = λ _ _. refusal it.signed;
+}
+
+-- A panic's message: its start and its size. The backend writes it to descriptor 2 with
+-- `fd_write`, and returns the count written or the negated errno. An empty message starts at 1,
+-- as on Linux, since MIR may put a block anywhere.
+abbrev pub report_footprint : List Value → Option Footprint
+report_footprint [ ptr start, int u64 (pos size) ] =
+    only_if (ltb 0 size || eqb start.address 1) (record {
+      arguments = [ size ];
+      sent = [ record { start = start; size = size } ];
+      filled = [];
+    })
+report_footprint _ = none
+
+abbrev pub report_allows : Exchange → Bool
+report_allows call = elim call.result [
+  | pos count ↦ leb count (length (get_or call.request.sent 0 []))
+  | negsuc errno ↦ ltb errno 0x1_0000
+]
+
+abbrev pub report : SystemCall
+report = record {
+  header = λ _. no_load;
+  list = λ _ _. no_load;
+  footprint = λ _ _. report_footprint;
+  accepts = λ _. true;
+  exits = false;
+  allows = λ _. report_allows;
+  can_answer = λ _ _. (negsuc (enosys - 1), refl, refl);
+}
+
+abbrev pub wasi_calls : (name : String) → Option SystemCall
+wasi_calls name =
+    cond (is_report name) (some report)
+      (bind (find (λ (it : Row). same_name it.name name) rows) λ it. some (call_of it))

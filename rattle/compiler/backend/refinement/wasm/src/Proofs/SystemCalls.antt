@@ -1,0 +1,97 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the WASI call table computes for calls as `library/std/src/os/wasi.rt` makes them.
+
+from Prim.Native.String use String
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Platform use Footprint
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use i64, u32, u64
+from RattleLanguage.Value use Value, int, ptr, uninit
+from RattleWasm.SystemCalls use wasi_calls
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- The footprint a call has, if the table lists it.
+abbrev footprint_named : String → List Value → Option Footprint
+footprint_named name operands =
+    bind (wasi_calls name) λ call. call.footprint (λ _. uninit) (λ _. uninit) operands
+
+abbrev exits_named : String → Option Bool
+exits_named name = bind (wasi_calls name) λ call. some call.exits
+
+abbrev allows_named : String → ℤ → Option Bool
+allows_named name result = bind (wasi_calls name) λ call. some (
+    call.allows [] (record {
+      request = record { name = name; arguments = []; sent = [] };
+      received = [];
+      result = result;
+    }))
+
+-- `fd_write(fd, iovs, iovs_len, nwritten)` shows its four `u32` operands as its arguments.
+pub fd_write_arguments :
+    footprint_named "wasi::fd_write"
+      [ int u32 (pos 1), int u32 (pos 64), int u32 (pos 1), int u32 (pos 80) ]
+    ≡ some (record { arguments = [ 1, 64, 1, 80 ]; sent = []; filled = [] })
+fd_write_arguments = refl
+
+-- An `i64` operand, such as `clock_time_get`'s precision, shows wrapped to 64 bits.
+pub clock_time_get_negative_precision :
+    footprint_named "wasi::clock_time_get" [ int u32 (pos 1), int i64 (negsuc 0), int u32 (pos 8) ]
+    ≡ some (record { arguments = [ 1, 0xffff_ffff_ffff_ffff, 8 ]; sent = []; filled = [] })
+clock_time_get_negative_precision = refl
+
+-- A pointer where the host takes an `i32` has no footprint: `wasi.rt` narrows each one first.
+pub fd_write_takes_no_pointer :
+    footprint_named "wasi::fd_write"
+      [ int u32 (pos 1), ptr null, int u32 (pos 1), int u32 (pos 80) ]
+    ≡ none
+fd_write_takes_no_pointer = refl
+
+-- A call with too few operands has no footprint.
+pub fd_close_needs_its_descriptor : footprint_named "wasi::fd_close" [] ≡ none
+fd_close_needs_its_descriptor = refl
+
+-- A Linux name is not a WASI call.
+pub write_is_not_listed : wasi_calls "write" ≡ none
+write_is_not_listed = refl
+
+-- Only `proc_exit` ends the program.
+pub proc_exit_exits : exits_named "wasi::proc_exit" ≡ some true
+proc_exit_exits = refl
+
+pub fd_write_returns : exits_named "wasi::fd_write" ≡ some false
+fd_write_returns = refl
+
+-- An errno call may return an errno, never a negative number.
+pub fd_read_allows_errno : allows_named "wasi::fd_read" (pos 8) ≡ some true
+fd_read_allows_errno = refl
+
+pub fd_read_refuses_negative : allows_named "wasi::fd_read" (negsuc 0) ≡ some false
+fd_read_refuses_negative = refl
+
+-- `thread_spawn` may return a thread id or a negative errno.
+pub thread_spawn_allows_negative : allows_named "wasi::thread_spawn" (negsuc 51) ≡ some true
+thread_spawn_allows_negative = refl
+
+-- A panic's message is sent whole, and its count is at most its size.
+pub report_sends_message :
+    footprint_named "report"
+      [ ptr (record { address = 64; provenance = null.provenance }), int u64 (pos 3) ]
+    ≡ some (record {
+      arguments = [ 3 ];
+      sent = [ record { start = record { address = 64; provenance = null.provenance }; size = 3 } ];
+      filled = [];
+    })
+report_sends_message = refl
+
+-- A `proc_exit` request shows its status as its one argument, as `RequestOf` reads the module's
+-- `proc_exit_event` and as `Shows` reads an exit.
+pub proc_exit_shows_status :
+    footprint_named "wasi::proc_exit" [ int u32 (pos 300) ]
+      ≡ some (record { arguments = [ 300 ]; sent = []; filled = [] })
+proc_exit_shows_status = refl
