@@ -7,12 +7,15 @@
 -- runs chain with `executes_append`.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
-from RattleWasm.Machine use Frame, State, frame_block, eval_i32, eval_i64, overflows, run_for, sign_extend64, step, valid_width
+from RattleIeee.Float use Format, binary32, binary64
+from RattleWasm.Encoding use float_bytes
+from RattleWasm.Floats use f_binop_bits, f_compare_bits, f_unop_bits
+from RattleWasm.Machine use Frame, State, frame_block, eval_i32, eval_i64, overflows, run_for, sign_extend64, step, valid_width, vfloat
 from RattleWasm.Memory use copy, fill, in_bounds, load_le, store_le
 from RattleWasm.Syntax use
-    BinOp, Code, Instr, Module, ccons, cnil, code_of, const, drop, global_get, global_set,
-    i32_binop, i32_wrap_i64, i64_binop, i64_eqz, i64_extend_i32_u, i64_extend_s, if_else, load_i64, local_get, local_set, local_tee,
-    memory_copy, memory_fill, select, store_i64
+    BinOp, Code, FBinOp, FRel, FUnOp, Instr, Module, ccons, cnil, code_of, const, drop, f_binop, f_compare, f_unop, global_get, global_set,
+    i32_binop, i32_wrap_i64, i64_binop, i64_eqz, i64_extend_i32_u, i64_extend_s, if_else, load_f, load_i64, local_get, local_set, local_tee,
+    memory_copy, memory_fill, select, store_f, store_i64
 from RattleWasm.Values use Val, i64_eqz as i64_eqz_value, sign_extend_low, vi32, vi64, wrap32, wrap64
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length, length-set, set
@@ -261,3 +264,43 @@ exec_if_run m s t body flag below top nonzero run counts =
     ap (run_for (n + 1) m) entered ∙ run_for_add n 1 m start
       ∙ ap (run_for 1 m) (ap (λ k. run_for k m start) (sym (counts fs)) ∙ (run fs).lands cnil);
 }
+-- ## Floats
+
+pub exec_load_f : (m : Module) (s : State) (f : Format) (offset address : ℕ) (below : List Val)
+    → s.stack ≡ vi64 address ∷ below
+    → in_bounds s.mem (address + offset) (float_bytes f) ≡ true
+    → Executes m [ load_f f offset ] s
+        (record s { stack = vfloat f (load_le (float_bytes f) s.mem (address + offset)) ∷ below })
+exec_load_f m s f offset address below top fits =
+    record { steps = 1; lands = λ rest. rw (top, fits) refl }
+
+pub exec_store_f : (m : Module) (s : State) (f : Format) (offset address value : ℕ)
+    (below : List Val)
+    → s.stack ≡ vfloat f value ∷ vi64 address ∷ below
+    → in_bounds s.mem (address + offset) (float_bytes f) ≡ true
+    → Executes m [ store_f f offset ] s
+        (record s { stack = below; mem = store_le (float_bytes f) value s.mem (address + offset) })
+exec_store_f m s binary32 offset address value below top fits =
+    record { steps = 1; lands = λ rest. rw (top, fits) refl }
+exec_store_f m s binary64 offset address value below top fits =
+    record { steps = 1; lands = λ rest. rw (top, fits) refl }
+
+-- `a` is pushed first, `b` second.
+pub exec_f_binop : (m : Module) (s : State) (f : Format) (op : FBinOp) (a b : ℕ) (below : List Val)
+    → s.stack ≡ vfloat f b ∷ vfloat f a ∷ below
+    → Executes m [ f_binop f op ] s (record s { stack = vfloat f (f_binop_bits f op a b) ∷ below })
+exec_f_binop m s binary32 op a b below top = record { steps = 1; lands = λ rest. rw top refl }
+exec_f_binop m s binary64 op a b below top = record { steps = 1; lands = λ rest. rw top refl }
+
+pub exec_f_unop : (m : Module) (s : State) (f : Format) (op : FUnOp) (a : ℕ) (below : List Val)
+    → s.stack ≡ vfloat f a ∷ below
+    → Executes m [ f_unop f op ] s (record s { stack = vfloat f (f_unop_bits f op a) ∷ below })
+exec_f_unop m s binary32 op a below top = record { steps = 1; lands = λ rest. rw top refl }
+exec_f_unop m s binary64 op a below top = record { steps = 1; lands = λ rest. rw top refl }
+
+pub exec_f_compare : (m : Module) (s : State) (f : Format) (rel : FRel) (a b : ℕ) (below : List Val)
+    → s.stack ≡ vfloat f b ∷ vfloat f a ∷ below
+    → Executes m [ f_compare f rel ] s
+        (record s { stack = vi32 (cond (f_compare_bits f rel a b) 1 0) ∷ below })
+exec_f_compare m s binary32 rel a b below top = record { steps = 1; lands = λ rest. rw top refl }
+exec_f_compare m s binary64 rel a b below top = record { steps = 1; lands = λ rest. rw top refl }
