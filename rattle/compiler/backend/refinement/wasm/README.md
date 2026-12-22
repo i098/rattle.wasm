@@ -20,7 +20,12 @@ and the x86-64 and Linux layers.
   no padding, `Encodes bytes instr` and `EncodesCode bytes code` relate an instruction or a list
   of them to its bytes, and nested blocks, loops and if/else end with `0x0b`.
 - `Machine`: deterministic small-step execution with locals, operand stack, call/block/loop/if
-  frames, globals, events and an outcome. `run_for` evaluates a concrete module for a given
+  frames, globals, events, passive data segments and an outcome. A `Module` also holds the
+  function types and table 0, slot by slot. `memory.init` copies part of a data segment to
+  memory and traps if the range is outside the segment or memory; `data.drop` empties a
+  segment. `call_indirect` reads its slot as an i32 and calls the function there as `call`
+  does; an empty slot, a slot past the table or a function of another type traps with
+  `trap_indirect_call`, which maps to `crashed`. `run_for` evaluates a concrete module for a given
   number of steps, and `Run` is the time-indexed sequence of states. `step_host` pops each
   host call's declared parameters before pushing its result; `fd_write(fd, iovs, iovs_len,
   nwritten)` reads the iovec array, writes the byte count to `nwritten`, records `wrote` with
@@ -46,9 +51,11 @@ and the x86-64 and Linux layers.
   backend's `module.rt` does.
 - `Decoding`: reads bytes back. `read_binary` reads a `Binary`. `decode` reads a `Module`: it reads
   each body's instructions, maps calls to a modeled host import to `host` and other calls past
-  the imports, and takes `start` from the `_start` export. It gives `none` for an import outside
-  the ten modeled host calls, a module with no `_start` export, or an instruction that `Syntax`
-  does not model, such as `call_indirect`.
+  the imports, and takes `start` from the `_start` export. It also reads `memory.init`, `data.drop` and
+  `call_indirect`, the types, the passive data segment, and the table with the element
+  segment's functions from slot 1 on. It gives `none` for an import outside the ten modeled
+  host calls, a module with no `_start` export, a table that holds a host import or is too
+  small for its elements, or an instruction that `Syntax` does not model.
 - `Proofs/Decoding`: `read_binary-binary_bytes`, that `read_binary` reads back each `Binary`
   whose counts and sizes fit a u64, and `decode-binary_bytes`, that `decode` then gives its
   `module_of`. `small-fits` gives that `Fits` from what a writer knows: that all the bytes are
@@ -106,8 +113,10 @@ and the x86-64 and Linux layers.
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
-  memory64 addresses above 4 GiB, signed extension, stack order across calls and stack
-  restoration at block exit.
+  memory64 addresses above 4 GiB, signed extension, stack order across calls, stack
+  restoration at block exit, and a decoded module that runs `memory.init`, `data.drop` and
+  `call_indirect` as the backend's start code and function pointer calls write them, with the
+  traps for an empty slot, a slot past the table, a wrong type and a dropped segment.
 
 ## What is not proved yet
 
@@ -140,14 +149,12 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   lowering emits. `compile_program`'s bytes are the `binary_bytes` of a `Binary` that has
   `Fits`, so `decode` gives that `Binary`'s `module_of`. No proof yet shows that `module_of`
   gives `some` for it.
-- `decode` does not yet decode the instructions the backend emits for data segments
-  (`memory.init`, `data.drop`) or tables (`call_indirect`), since `Syntax` has no such
-  instructions. Of the twelve modules that the backend's tests write, `read_binary` reads all
+- Of the twelve modules that the backend's tests write, `read_binary` reads all
   twelve and every function body decodes. `decode` gives a `Module` for the one module with a
   `_start` export; the other eleven are library modules, which export their functions by name
   and have no entry point.
-- The model covers a subset of Wasm that the backend can emit. Data segments and memory.init,
-  tables and call_indirect, threads, SIMD instructions, signed integer
+- The model covers a subset of Wasm that the backend can emit. Threads and atomics, SIMD
+  instructions, signed integer
   operations and some control instructions such as br_table are not modeled. Block, loop and
   if frames have no result arity: values leave them through locals or memory, not the stack.
 - `step_host` models only `proc_exit` and `fd_write`. The other modeled WASI calls pop their
