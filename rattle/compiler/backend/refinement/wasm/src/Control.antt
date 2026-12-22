@@ -1,0 +1,199 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Simulation of the backend's control lowerings: `cond`, `block`, `loop`, `exit`, a `switch` arm's
+-- test, `abort` and `unreachable`. Each lowering keeps the frame pointer, the stack pointer and
+-- linear memory, so a matching state stays matching (`matches_keep`); what each lemma shows is the
+-- code and control frames that the run reaches, which is where the MIR statement's flow goes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use Status, overflowed, panicked, status_for
+from RattleLanguage.Syntax use AbortKind, heap_overflow, stack_overflow, table_overflow, type_overflow, user_abort
+from RattleWasm.Execution use Executes, prepend, with_code
+from RattleWasm.Machine use Frame, State, do_branch, frame_block, frame_function, frame_loop, run_for, trap_state
+from RattleWasm.Memory use bytes_in, max_pages, page_bytes
+from RattleWasm.Refinement use outcome_status_of
+from RattleWasm.Syntax use
+    BinOp, Code, Instr, Module, b_eq, b_ne, block, br, ccons, cnil, const, drop, i64_binop,
+    if_else, load_i64, local_get, loop, trap_out_of_bounds, trap_unreachable, trapped, unreachable
+from RattleWasm.Values use Val, i64_eq, i64_ne, two64, vi32, vi64
+from native.Bool use eqb, leb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Abort and unreachable
+
+-- `abort user_abort` and `unreachable` lower to `unreachable`, which traps at once, and the trap
+-- reads as the status that a user abort shows.
+pub abort_user : (m : Module) (s : State) (rest : Code)
+    → run_for 1 m (with_code s (ccons unreachable rest))
+        ≡ trap_state (record s { code = rest; outcome = none }) trap_unreachable
+abort_user m s rest = refl
+
+pub abort_user_status : outcome_status_of (trapped trap_unreachable) ≡ status_for user_abort
+abort_user_status = refl
+
+-- The other aborts lower to an 8-byte load at the top of the address space, which no linear
+-- memory reaches: wasm64 has at most 2^48 pages of 64 KiB, 2^64 bytes.
+abbrev pub overflow_code : List Instr
+overflow_code = [ const (vi64 18446744073709551615), load_i64 8 false 0, drop ]
+
+pub abort_overflow : (m : Module) (s : State) (rest : Code)
+    → s.mem.pages ≤ max_pages
+    → run_for 2 m (with_code s (prepend overflow_code rest))
+        ≡ trap_state (record s {
+            code = ccons drop rest; stack = vi64 18446744073709551615 ∷ s.stack; outcome = none })
+          trap_out_of_bounds
+abort_overflow m s rest small =
+    let beyond : leb (18446744073709551615 + 0 + 8) (s.mem.pages * 65536) ≡ false = grind_qf (small) in
+    rw beyond refl
+
+abbrev pub eqb_abort : AbortKind → Bool
+eqb_abort user_abort = true
+eqb_abort _ = false
+
+-- Every abort but a user abort reads as `overflowed`, the status the out-of-bounds trap shows.
+pub abort_overflow_status : (kind : AbortKind) → eqb_abort kind ≡ false
+    → outcome_status_of (trapped trap_out_of_bounds) ≡ status_for kind
+abort_overflow_status user_abort other = absurd (false≢true (sym other))
+abort_overflow_status stack_overflow _ = refl
+abort_overflow_status heap_overflow _ = refl
+abort_overflow_status type_overflow _ = refl
+abort_overflow_status table_overflow _ = refl
+
+-- ## Blocks and loops
+
+-- `block` enters its body with a block frame that resumes `rest` on the entry stack.
+pub enter_block : (m : Module) (s : State) (body rest : Code)
+    → run_for 1 m (with_code s (ccons (block body) rest))
+        ≡ record s { code = body; frames = frame_block s.stack rest ∷ s.frames; outcome = none }
+enter_block m s body rest = refl
+
+-- A body that runs to its end leaves the block where it was entered: MIR's `after_block` of a
+-- normal flow.
+pub leave_block : (m : Module) (s : State) (entry : List Val) (after : Code) (outer : List Frame)
+    → s.frames ≡ frame_block entry after ∷ outer
+    → run_for 1 m (with_code s cnil) ≡ record s { stack = entry; code = after; frames = outer; outcome = none }
+leave_block m s entry after outer framed = rw framed refl
+
+-- `loop` enters its body with a loop frame. The backend ends the body with `br 0`, which starts
+-- the body again on the entry stack: MIR's `after_iteration` of a normal flow.
+pub enter_loop : (m : Module) (s : State) (body rest : Code)
+    → run_for 1 m (with_code s (ccons (loop body) rest))
+        ≡ record s { code = body; frames = frame_loop s.stack body rest ∷ s.frames; outcome = none }
+enter_loop m s body rest = refl
+
+pub loop_again : (m : Module) (s : State) (entry : List Val) (body after : Code) (outer : List Frame)
+    (rest : Code)
+    → s.frames ≡ frame_loop entry body after ∷ outer
+    → run_for 1 m (with_code s (ccons (br 0) rest))
+        ≡ record s { stack = entry; code = body; frames = frame_loop entry body after ∷ outer; outcome = none }
+loop_again m s entry body after outer rest framed = rw framed refl
+
+-- ## Exit
+
+-- Frames that a branch passes on its way out of a function's own body: blocks, loops and the
+-- block frames of `if`.
+abbrev pub inner_frames : List Frame → Bool
+inner_frames [] = true
+inner_frames (frame_block _ _ ∷ rest) = inner_frames rest
+inner_frames (frame_loop _ _ _ ∷ rest) = inner_frames rest
+inner_frames (frame_function _ _ _ _ ∷ _) = false
+
+-- `br depth` passes the `depth` frames inside its target. MIR's `exit depth` names the
+-- `depth`-th enclosing `block` or `loop`; the backend counts every open frame, `if`s included,
+-- so the wasm depth is the count of frames inside that target.
+pub branch_to_block : (s : State) (inner : List Frame) (entry : List Val) (after : Code)
+    (outer : List Frame)
+    → inner_frames inner ≡ true
+    → do_branch s (length inner) (inner ++ frame_block entry after ∷ outer)
+        ≡ record s { stack = entry; code = after; frames = outer }
+branch_to_block s [] entry after outer _ = refl
+branch_to_block s (frame_block _ _ ∷ rest) entry after outer inside =
+    branch_to_block s rest entry after outer inside
+branch_to_block s (frame_loop _ _ _ ∷ rest) entry after outer inside =
+    branch_to_block s rest entry after outer inside
+branch_to_block s (frame_function _ _ _ _ ∷ _) entry after outer inside =
+    absurd (false≢true inside)
+
+-- To a loop's frame, a branch starts the loop's body again: MIR's `exit` of the loop's own depth
+-- goes round again.
+pub branch_to_loop : (s : State) (inner : List Frame) (entry : List Val) (body after : Code)
+    (outer : List Frame)
+    → inner_frames inner ≡ true
+    → do_branch s (length inner) (inner ++ frame_loop entry body after ∷ outer)
+        ≡ record s { stack = entry; code = body; frames = frame_loop entry body after ∷ outer }
+branch_to_loop s [] entry body after outer _ = refl
+branch_to_loop s (frame_block _ _ ∷ rest) entry body after outer inside =
+    branch_to_loop s rest entry body after outer inside
+branch_to_loop s (frame_loop _ _ _ ∷ rest) entry body after outer inside =
+    branch_to_loop s rest entry body after outer inside
+branch_to_loop s (frame_function _ _ _ _ ∷ _) entry body after outer inside =
+    absurd (false≢true inside)
+
+pub exit_block : (m : Module) (s : State) (inner : List Frame) (entry : List Val) (after : Code)
+    (outer : List Frame) (rest : Code)
+    → s.frames ≡ inner ++ frame_block entry after ∷ outer
+    → inner_frames inner ≡ true
+    → run_for 1 m (with_code s (ccons (br (length inner)) rest))
+        ≡ record s { stack = entry; code = after; frames = outer; outcome = none }
+exit_block m s inner entry after outer rest framed inside =
+    rw framed
+      (branch_to_block (record s { code = rest; frames = inner ++ frame_block entry after ∷ outer; outcome = none })
+        inner entry after outer inside)
+
+pub exit_loop : (m : Module) (s : State) (inner : List Frame) (entry : List Val) (body after : Code)
+    (outer : List Frame) (rest : Code)
+    → s.frames ≡ inner ++ frame_loop entry body after ∷ outer
+    → inner_frames inner ≡ true
+    → run_for 1 m (with_code s (ccons (br (length inner)) rest))
+        ≡ record s {
+            stack = entry; code = body; frames = frame_loop entry body after ∷ outer; outcome = none }
+exit_loop m s inner entry body after outer rest framed inside =
+    rw framed
+      (branch_to_loop (record s { code = rest; frames = inner ++ frame_loop entry body after ∷ outer; outcome = none })
+        inner entry body after outer inside)
+
+-- ## Cond
+
+-- `cond` pushes the condition's i64, tests it against 0 with `i64.ne`, and opens an `if` whose
+-- arms are the two bodies. The run enters MIR's chosen body with a block frame that resumes after
+-- the `if`.
+pub cond_enters : (m : Module) (s : State) (holds : Bool) (below : List Val) (on_true on_false rest : Code)
+    → s.stack ≡ vi64 (cond holds 1 0) ∷ below
+    → run_for 3 m
+        (with_code s (ccons (const (vi64 0)) (ccons (i64_binop b_ne) (ccons (if_else on_true on_false) rest))))
+        ≡ record s {
+            stack = below; code = cond holds on_true on_false;
+            frames = frame_block below rest ∷ s.frames; outcome = none }
+cond_enters m s true below on_true on_false rest top = rw top refl
+cond_enters m s false below on_true on_false rest top = rw top refl
+
+-- ## Switch
+
+-- Each key of a `switch` arm loads the masked subject from a scratch local, compares it with the
+-- key and opens an `if` with no `else`: the arm's body runs exactly when MIR's bits equal the key.
+pub switch_key_test : (m : Module) (s : State) (scratch bits key : ℕ) (body rest : Code)
+    → get_elem? s.locals scratch ≡ some (vi64 bits)
+    → run_for 4 m
+        (with_code s
+          (ccons (local_get scratch) (ccons (const (vi64 key)) (ccons (i64_binop b_eq)
+            (ccons (if_else body cnil) rest)))))
+        ≡ record s {
+            code = cond (eqb bits key) body cnil;
+            frames = frame_block s.stack rest ∷ s.frames; outcome = none }
+switch_key_test m s scratch bits key body rest found = by_key (eqb bits key) refl
+  where
+    by_key : (same : Bool) → eqb bits key ≡ same
+        → run_for 4 m
+            (with_code s
+              (ccons (local_get scratch) (ccons (const (vi64 key)) (ccons (i64_binop b_eq)
+                (ccons (if_else body cnil) rest)))))
+            ≡ record s {
+                code = cond same body cnil;
+                frames = frame_block s.stack rest ∷ s.frames; outcome = none }
+    by_key true is_key = rw (found, is_key) refl
+    by_key false not_key = rw (found, not_key) refl
