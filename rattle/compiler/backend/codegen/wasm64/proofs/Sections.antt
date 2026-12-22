@@ -10,12 +10,17 @@ use Rattle.wasm64_backend.crate.needs as goal
 from Rattle.goal_lemmas.specs.Bridge use usual
 from RattleGenerated.Prelude use inl, inr
 from RattleWasm.Binary use
-    Import, data_bytes, elements_bytes, flatten-map-cons, flatten-map-nil, import_bytes,
+    Binary, Import, binary_bytes, data_bytes, elements_bytes, flatten-map-cons, flatten-map-nil, import_bytes,
     limits_bytes, optional_section, section, table_bytes, vec
 from RattleWasm.Encoding use uleb
-from Prim.Native.Nat use ℕ, ◌+◌
+from RattleWasm.Values use two64
+from RattleWasm.Proofs.Decoding use
+    Every, ExportValues, FitsLimits, Given, ImportValues, Small, Values, every_at, every_append, every_of_zip_with, small-fits
+from Rattle.wasm64_backend.types use abi-ValType
+from native.Nat use min-le_right
+from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌^◌, ◌<◌
 from native.List use length
-from std.Bool use cond
+from std.Bool use Bool, cond, false, true
 from std.List use map
 from std.Option use Option, none, some
 use Rattle.wasm64_backend.specs as specs
@@ -102,12 +107,51 @@ module-encode_code-returns known =
     let done = (rw known.in-None-next.is at known.next.ensures.value.lower).0 in
     grind (usual, done, known.end-out, known.loop-body.invariant, flatten-map-nil, append-nil)
 
+abbrev pub cond-both : {A : Type 0} {P : A → Type 0} (c : Bool) (x y : A) → P x → P y → P (cond c x y)
+cond-both true x y px py = px
+cond-both false x y px py = py
+
+-- A run's count stops at the largest u64, so every count the code section writes fits.
+pub runs-small : (o : Option (ℕ × abi-ValType)) (ts : List abi-ValType)
+    → Given (λ r. Small r.0) o → Every (λ r. Small r.0) (map specs.run_of (specs.runs o ts))
+runs-small none [] _ = tt
+runs-small (some last) [] small = (small, tt)
+runs-small none (t ∷ ts) _ = runs-small (some (1, t)) ts (omega)
+runs-small (some last) (t ∷ ts) small =
+    cond-both {P = λ l. Every (λ r. Small r.0) (map specs.run_of l)} (specs.same_type last.1 t)
+      (specs.runs (some (min (last.0 + 1) (2 ^ 64 - 1), last.1)) ts)
+      (last ∷ specs.runs (some (1, t)) ts)
+      (runs-small (some (min (last.0 + 1) (2 ^ 64 - 1), last.1)) ts
+        (omega (min-le_right (last.0 + 1) (2 ^ 64 - 1))))
+      (small, runs-small (some (1, t)) ts (omega))
+
+pub page_max-small : (o : Option ℕ) → ((m : ℕ) → o ≡ some m → m < 2 ^ 64) → specs.page_max o < 2 ^ 64
+page_max-small none _ = omega
+page_max-small (some m) small = small m refl
+
+pub limits-fits : (min : ℕ) (o : Option ℕ) → min < 2 ^ 64 → ((m : ℕ) → o ≡ some m → m < 2 ^ 64)
+    → FitsLimits (min, o)
+limits-fits min none small _ = (small, tt)
+limits-fits min (some m) small max = (small, max m refl)
+
+pub globals-small : (top : ℕ) (o : Option ℕ) → top < 2 ^ 64 → ((a : ℕ) → o ≡ some a → a < 2 ^ 64)
+    → Every Small (elim o [ some address ↦ [ top, address ] | none ↦ [ top ] ])
+globals-small top none small _ = (small, tt)
+globals-small top (some a) small address = (small, (address a refl, tt))
+
+mod _ {A B : Type 0} {P : B → Type 0} (f : A → B) where
+  pub every-map : (xs : List A) → Every (λ x. P (f x)) xs → Every P (map f xs)
+  every-map [] _ = tt
+  every-map (x ∷ xs) e = (e.0, every-map xs e.1)
+
 -- The assembler writes a section for each optional field exactly when the `Binary` built here
 -- holds it, so each optional section is shown on its own, with the field that leads to it.
 pub module-assemble_module_with_data-returns {𝓁} : goal.module-assemble_module_with_data-returns-goal {𝓁}
 module-assemble_module_with_data-returns known =
+    let max_small = page_max-small known.args.options.max_pages known.ranges.options-max_pages-variants.Some in
     let imports : (o : Option (List Import))
-          × (known.if-has_imports-2.out ≡ known.borrow-section.new ++ optional_section 2 (vec import_bytes) o) =
+          × (known.if-has_imports-2.out ≡ known.borrow-section.new ++ optional_section 2 (vec import_bytes) o)
+          × Given (Every ImportValues) o =
         elim known.if-has_imports-2.branch [
           | inl way ↦ elim known.if-has_imports.branch [
               | inl w ↦ (some (zip_with (λ i t. specs.import_of i.module.now i.name.now t)
@@ -117,40 +161,56 @@ module-assemble_module_with_data-returns known =
                           (specs.page_max known.args.options.max_pages) ] []),
                   grind (usual, way.out-is, way.section-then-has_imports.ensures.value,
                     w.imports_payload-is, w.encode_imports.ensures.value,
-                    known.new-imports_payload.ensures.value))
+                    known.new-imports_payload.ensures.value),
+                  every_append _ _
+                    (every_of_zip_with (λ i t. specs.import_of i.module.now i.name.now t)
+                      known.args.imports.now w.deref-then-has_imports.result.now
+                      (every_at w.deref-then-has_imports.result.now w.deref-then-has_imports.range-items)
+                      (λ i t small. omega small))
+                    (cond-both {P = Every ImportValues} known.args.options.import_shared_memory
+                      [ specs.shared_memory known.args.options.min_pages
+                          (specs.page_max known.args.options.max_pages) ] []
+                      ((known.ranges.options-min_pages, max_small), tt) tt))
               | inr w ↦ absurd (grind (way.if-has_imports-2.is, w.if-has_imports.is))
             ]
-          | inr way ↦ (none, grind (usual, way.out-is, append-nil))
+          | inr way ↦ (none, grind (usual, way.out-is, append-nil), tt)
         ] in
     let table : (o : Option ℕ)
-          × (known.if-has_table.out ≡ known.borrow-section-2.new ++ optional_section 4 table_bytes o) =
+          × (known.if-has_table.out ≡ known.borrow-section-2.new ++ optional_section 4 table_bytes o)
+          × Given Small o =
         elim known.if-has_table.branch [
           | inl way ↦ (some (length known.args.data.elements.now + 1),
               grind (usual, way.out-is, way.section-then-has_table.ensures.value,
-                way.encode_table.ensures.value, way.new-table_payload.ensures.value))
-          | inr way ↦ (none, grind (usual, way.out-is, append-nil))
+                way.encode_table.ensures.value, way.new-table_payload.ensures.value),
+              omega (known.ranges.data-elements-length, known.wide_words.address_space))
+          | inr way ↦ (none, grind (usual, way.out-is, append-nil), tt)
         ] in
     let memory : (o : Option (ℕ × Option ℕ))
           × (known.if-not-import_shared_memory-2.out
-              ≡ known.if-has_table.out ++ optional_section 5 (λ limits. uleb 1 ++ limits_bytes limits) o) =
+              ≡ known.if-has_table.out ++ optional_section 5 (λ limits. uleb 1 ++ limits_bytes limits) o)
+          × Given FitsLimits o =
         elim known.if-not-import_shared_memory-2.branch [
           | inl way ↦ elim known.if-not-import_shared_memory.branch [
               | inl w ↦ (some (known.args.options.min_pages, known.args.options.max_pages),
                   grind (usual, way.out-is, way.section-then-not-import_shared_memory.ensures.value,
                     w.memory_payload-is, w.encode_memory.ensures.value,
-                    known.new-memory_payload.ensures.value))
+                    known.new-memory_payload.ensures.value),
+                  limits-fits known.args.options.min_pages known.args.options.max_pages
+                    known.ranges.options-min_pages known.ranges.options-max_pages-variants.Some)
               | inr w ↦ absurd (grind (way.if-not-import_shared_memory-2.is,
                   w.if-not-import_shared_memory.is))
             ]
-          | inr way ↦ (none, grind (usual, way.out-is, append-nil))
+          | inr way ↦ (none, grind (usual, way.out-is, append-nil), tt)
         ] in
     let elements : (o : Option (List ℕ))
-          × (known.if-len-gt0-2.out ≡ known.borrow-section-4.new ++ optional_section 9 elements_bytes o) =
+          × (known.if-len-gt0-2.out ≡ known.borrow-section-4.new ++ optional_section 9 elements_bytes o)
+          × Given (Every Small) o =
         elim known.if-len-gt0-2.branch [
           | inl way ↦ (some known.args.data.elements.now,
               grind (usual, way.out-is, way.section-then-len-gt0.ensures.value,
-                way.encode_elements.ensures.value, way.new-elements_payload.ensures.value))
-          | inr way ↦ (none, grind (usual, way.out-is, append-nil))
+                way.encode_elements.ensures.value, way.new-elements_payload.ensures.value),
+              every_at known.args.data.elements.now (λ i x at. omega (known.ranges.data-elements-items i x at)))
+          | inr way ↦ (none, grind (usual, way.out-is, append-nil), tt)
         ] in
     let segment : (o : Option (List ℕ))
           × (known.after-match-segment-2.out
@@ -174,7 +234,7 @@ module-assemble_module_with_data-returns known =
             ]
         ] in
     let exports = rw known.in_ok-encode_exports.is at known.encode_exports.ensures.value in
-    (record {
+    let b : Binary = record {
         types = map specs.functype known.deref-3.result.now;
         imports = imports.0;
         funcs = known.deref-4.result.now;
@@ -188,13 +248,32 @@ module-assemble_module_with_data-returns known =
         elements = elements.0;
         bodies = map (λ f. specs.body_of f.locals f.code) known.args.functions.now;
         segment = segment.0
-      },
-      grind (usual, known.into_bytes.ensures.value, segment.1, elements.1, memory.1, table.1,
+      } in
+    let bytes : known.into_bytes.result ≡ binary_bytes b = grind (usual, known.into_bytes.ensures.value, segment.1, elements.1, memory.1, table.1,
         imports.1, known.new-out.ensures.value, known.raw.ensures.value,
         known.section.ensures.value, known.section-2.ensures.value, known.section-3.ensures.value,
         known.section-4.ensures.value, known.encode_types.ensures.value,
         known.new-types_payload.ensures.value, known.encode_functions.ensures.value,
         known.new-functions_payload.ensures.value, known.encode_global.ensures.value,
         known.new-global_payload.ensures.value, exports, known.new-exports_payload.ensures.value,
-        known.encode_code.ensures.value, known.new-code_payload.ensures.value, append_assoc),
-      refl)
+        known.encode_code.ensures.value, known.new-code_payload.ensures.value, append_assoc) in
+    let small : length (binary_bytes b) < two64 =
+      omega (rw bytes at known.into_bytes.range-facts.0, known.wide_words.address_space) in
+    let values : Values b = record {
+        imports = imports.2;
+        funcs = every_at known.deref-4.result.now
+          (λ i x at. omega (known.deref-4.range-items i x at));
+        table = table.2;
+        memory = memory.2;
+        globals = globals-small known.args.options.stack_top known.args.data.first_thread_local
+          known.ranges.options-stack_top known.ranges.data-first_thread_local-variants.Some;
+        exports = every_append _ _
+          (every-map (λ e. specs.export_of e.name.now e.function) known.args.exports.now
+            (every_at known.args.exports.now (λ i x at. omega (known.ranges.exports-items-function i x at))))
+          (cond-both {P = Every ExportValues} known.args.options.export_memory
+            [ specs.memory_export ] [] (omega, tt) tt);
+        elements = elements.2;
+        bodies = every-map (λ f. specs.body_of f.locals f.code) known.args.functions.now
+          (every_at known.args.functions.now (λ i f at. runs-small none f.locals tt))
+      } in
+    (b, bytes, refl, small-fits b small values)

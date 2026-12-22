@@ -45,7 +45,11 @@ library to the front end's logic.
   `ValType` to RattleWasm's and its imports, exports and code entries to `Binary`'s.
 - The assemblers in `src/module.rt` give, when they succeed, the `binary_bytes` of a `Binary`
   whose bodies are their functions' code entries. `link`, `link_with_host`, `link_with_data` and
-  `program::compile_program` give the `binary_bytes` of a `Binary` too.
+  `program::compile_program` give the `binary_bytes` of a `Binary` too. Each of these `Binary`s
+  has `Fits`, so `RattleWasm.Proofs.Decoding.read_binary-binary_bytes` reads it back from those
+  bytes, and `decode-binary_bytes` says that `decode` gives its `module_of`. The bytes are in a
+  `Vec` on a 64-bit target, so they are fewer than 2^64, and so is each section; the counts and
+  numbers in them are `u32`s and `u64`s, and a local run's count stops at the largest u64.
 - `proofs/` holds the loop invariants of the LEB128 and section writers and their proofs;
   `proofs/Sections.antt` proves the import, export and code writers and the assembler.
 
