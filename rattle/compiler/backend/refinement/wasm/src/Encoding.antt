@@ -1,0 +1,209 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The WebAssembly binary format of the instructions in `Syntax`: LEB128 numbers, opcodes and
+-- memory arguments. `Encodes` says which byte lists stand for an instruction, so a statement about
+-- the bytes that the backend writes becomes one about the code that the machine runs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from RattleWasm.Syntax use
+    BinOp, Code, Instr, b_add, b_and, b_div_u, b_eq, b_ge_u, b_gt_u, b_le_u, b_lt_u, b_mul, b_ne,
+    b_or, b_rem_u, b_shl, b_shr_u, b_sub, b_xor, block, br, br_if, call, ccons, cnil, const, drop,
+    global_get, global_set, host, i32_binop, i32_eqz, i32_wrap_i64, i64_binop, i64_clz, i64_ctz,
+    i64_eqz, i64_extend_i32_s, i64_extend_i32_u, i64_popcnt, if_else, load_i32, load_i64, local_get,
+    local_set, local_tee, loop, memory_copy, memory_fill, memory_grow, memory_size, nop, return,
+    select, store_i32, store_i64, unreachable
+from RattleWasm.Values use Val, two32, two64, vf32, vf64, vi32, vi64
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- ## Numbers
+
+-- Unsigned LEB128 in at most `fuel` bytes: seven bits a byte, low bits first, and the top bit set
+-- on each byte but the last.
+abbrev pub uleb_in : (fuel value : ℕ) → List ℕ
+uleb_in zero _ = []
+uleb_in (suc fuel) value =
+    cond (ltb value 128) [ value ] ((value % 128 + 128) ∷ uleb_in fuel (value / 128))
+
+-- A u64 takes 10 bytes at most, and so does any smaller field. Wasm also lets a u32 field be
+-- written longer, with padding bytes; the backend never pads, so this spec has one form.
+abbrev pub uleb : ℕ → List ℕ
+uleb value = uleb_in 10 value
+
+-- The 64-bit pattern shifted right by 7 with its sign bit copied in, as wasm's `i64.shr_s 7`.
+abbrev pub shr7_s : ℕ → ℕ
+shr7_s bits = bits / 128 + cond (leb (2 ^ 63) bits) (two64 - 2 ^ 57) 0
+
+-- Signed LEB128 of a 64-bit two's-complement pattern. It stops once the rest is all copies of
+-- the sign bit of the byte that it writes.
+abbrev pub sleb_in : (fuel bits : ℕ) → List ℕ
+sleb_in zero _ = []
+sleb_in (suc fuel) bits =
+    let low : ℕ = bits % 128 in
+    let rest : ℕ = shr7_s bits in
+    cond ((eqb rest 0 && ltb low 64) || (eqb rest (two64 - 1) && leb 64 low))
+      [ low ]
+      ((low + 128) ∷ sleb_in fuel rest)
+
+abbrev pub sleb : ℕ → List ℕ
+sleb bits = sleb_in 10 bits
+
+-- An i32 pattern is written as the i64 with the same signed value.
+abbrev pub sign_extend32_64 : ℕ → ℕ
+sign_extend32_64 bits = cond (leb (2 ^ 31) bits) (bits + two64 - two32) bits
+
+-- The `count` low bytes of `value`, low byte first.
+abbrev pub little : (count value : ℕ) → List ℕ
+little zero _ = []
+little (suc count) value = value % 256 ∷ little count (value / 256)
+
+-- ## Opcodes
+
+abbrev pub i32_binop_code : BinOp → ℕ
+i32_binop_code b_add = 0x6a
+i32_binop_code b_sub = 0x6b
+i32_binop_code b_mul = 0x6c
+i32_binop_code b_div_u = 0x6e
+i32_binop_code b_rem_u = 0x70
+i32_binop_code b_and = 0x71
+i32_binop_code b_or = 0x72
+i32_binop_code b_xor = 0x73
+i32_binop_code b_shl = 0x74
+i32_binop_code b_shr_u = 0x76
+i32_binop_code b_eq = 0x46
+i32_binop_code b_ne = 0x47
+i32_binop_code b_lt_u = 0x49
+i32_binop_code b_gt_u = 0x4b
+i32_binop_code b_le_u = 0x4d
+i32_binop_code b_ge_u = 0x4f
+
+abbrev pub i64_binop_code : BinOp → ℕ
+i64_binop_code b_add = 0x7c
+i64_binop_code b_sub = 0x7d
+i64_binop_code b_mul = 0x7e
+i64_binop_code b_div_u = 0x80
+i64_binop_code b_rem_u = 0x82
+i64_binop_code b_and = 0x83
+i64_binop_code b_or = 0x84
+i64_binop_code b_xor = 0x85
+i64_binop_code b_shl = 0x86
+i64_binop_code b_shr_u = 0x88
+i64_binop_code b_eq = 0x51
+i64_binop_code b_ne = 0x52
+i64_binop_code b_lt_u = 0x54
+i64_binop_code b_gt_u = 0x56
+i64_binop_code b_le_u = 0x58
+i64_binop_code b_ge_u = 0x5a
+
+-- Loads and stores of a width in bytes. Any other width has no opcode, and 0 stands for none.
+abbrev pub load_i32_code : (width : ℕ) → (signed : Bool) → ℕ
+load_i32_code width signed =
+    cond (eqb width 4) 0x28
+      (cond (eqb width 1) (cond signed 0x2c 0x2d)
+        (cond (eqb width 2) (cond signed 0x2e 0x2f) 0))
+
+abbrev pub load_i64_code : (width : ℕ) → (signed : Bool) → ℕ
+load_i64_code width signed =
+    cond (eqb width 8) 0x29
+      (cond (eqb width 1) (cond signed 0x30 0x31)
+        (cond (eqb width 2) (cond signed 0x32 0x33)
+          (cond (eqb width 4) (cond signed 0x34 0x35) 0)))
+
+abbrev pub store_i32_code : (width : ℕ) → ℕ
+store_i32_code width =
+    cond (eqb width 4) 0x36 (cond (eqb width 1) 0x3a (cond (eqb width 2) 0x3b 0))
+
+abbrev pub store_i64_code : (width : ℕ) → ℕ
+store_i64_code width =
+    cond (eqb width 8) 0x37
+      (cond (eqb width 1) 0x3c (cond (eqb width 2) 0x3d (cond (eqb width 4) 0x3e 0)))
+
+-- A memory argument: the alignment as a power of two, then the offset. Memory64 writes the
+-- offset as a u64. The alignment is a hint that changes no result, so any one up to the width's
+-- is allowed.
+abbrev pub memarg : (align offset : ℕ) → List ℕ
+memarg align offset = uleb align ++ uleb offset
+
+abbrev pub IsAlignFor : (width align : ℕ) → Type 0
+IsAlignFor width align = 2 ^ align ≤ width
+
+abbrev pub const_bytes : Val → List ℕ
+const_bytes (vi32 bits) = 0x41 ∷ sleb (sign_extend32_64 bits)
+const_bytes (vi64 bits) = 0x42 ∷ sleb bits
+const_bytes (vf32 bits) = 0x43 ∷ little 4 bits
+const_bytes (vf64 bits) = 0x44 ∷ little 8 bits
+
+-- A block, loop or if with no parameters and no results has the block type 0x40.
+abbrev pub empty_type : ℕ
+empty_type = 0x40
+
+abbrev pub end_code : ℕ
+end_code = 0x0b
+
+-- ## Which bytes stand for an instruction
+
+-- `call` names a function of the module, and `host` a WASI import. The index of either depends on
+-- how the module lays out its imports, so they are left to the module's own statement.
+abbrev pub Calls : List ℕ → ℕ → Type 0
+Calls bytes index = bytes ≡ 0x10 ∷ uleb index
+
+abbrev mutual
+  pub Encodes : List ℕ → Instr → Type 0
+  Encodes bytes nop = bytes ≡ [ 0x01 ]
+  Encodes bytes unreachable = bytes ≡ [ 0x00 ]
+  Encodes bytes (const value) = bytes ≡ const_bytes value
+  Encodes bytes drop = bytes ≡ [ 0x1a ]
+  Encodes bytes select = bytes ≡ [ 0x1b ]
+  Encodes bytes (local_get index) = bytes ≡ 0x20 ∷ uleb index
+  Encodes bytes (local_set index) = bytes ≡ 0x21 ∷ uleb index
+  Encodes bytes (local_tee index) = bytes ≡ 0x22 ∷ uleb index
+  Encodes bytes (global_get index) = bytes ≡ 0x23 ∷ uleb index
+  Encodes bytes (global_set index) = bytes ≡ 0x24 ∷ uleb index
+  Encodes bytes (i32_binop op) = bytes ≡ [ i32_binop_code op ]
+  Encodes bytes (i64_binop op) = bytes ≡ [ i64_binop_code op ]
+  Encodes bytes i32_eqz = bytes ≡ [ 0x45 ]
+  Encodes bytes i64_eqz = bytes ≡ [ 0x50 ]
+  Encodes bytes i32_wrap_i64 = bytes ≡ [ 0xa7 ]
+  Encodes bytes i64_extend_i32_s = bytes ≡ [ 0xac ]
+  Encodes bytes i64_extend_i32_u = bytes ≡ [ 0xad ]
+  Encodes bytes i64_clz = bytes ≡ [ 0x79 ]
+  Encodes bytes i64_ctz = bytes ≡ [ 0x7a ]
+  Encodes bytes i64_popcnt = bytes ≡ [ 0x7b ]
+  Encodes bytes (load_i32 width signed offset) =
+      (align : ℕ) × IsAlignFor width align
+        × (bytes ≡ load_i32_code width signed ∷ memarg align offset)
+  Encodes bytes (load_i64 width signed offset) =
+      (align : ℕ) × IsAlignFor width align
+        × (bytes ≡ load_i64_code width signed ∷ memarg align offset)
+  Encodes bytes (store_i32 width offset) =
+      (align : ℕ) × IsAlignFor width align × (bytes ≡ store_i32_code width ∷ memarg align offset)
+  Encodes bytes (store_i64 width offset) =
+      (align : ℕ) × IsAlignFor width align × (bytes ≡ store_i64_code width ∷ memarg align offset)
+  Encodes bytes memory_size = bytes ≡ [ 0x3f, 0x00 ]
+  Encodes bytes memory_grow = bytes ≡ [ 0x40, 0x00 ]
+  Encodes bytes memory_fill = bytes ≡ 0xfc ∷ uleb 0x0b ++ uleb 0
+  Encodes bytes memory_copy = bytes ≡ 0xfc ∷ uleb 0x0a ++ uleb 0 ++ uleb 0
+  Encodes bytes (host _) = (index : ℕ) × Calls bytes index
+  Encodes bytes (call index) = Calls bytes index
+  Encodes bytes return = bytes ≡ [ 0x0f ]
+  Encodes bytes (br depth) = bytes ≡ 0x0c ∷ uleb depth
+  Encodes bytes (br_if depth) = bytes ≡ 0x0d ∷ uleb depth
+  Encodes bytes (block body) =
+      (inner : List ℕ) × EncodesCode inner body
+        × (bytes ≡ 0x02 ∷ empty_type ∷ inner ++ [ end_code ])
+  Encodes bytes (loop body) =
+      (inner : List ℕ) × EncodesCode inner body
+        × (bytes ≡ 0x03 ∷ empty_type ∷ inner ++ [ end_code ])
+  Encodes bytes (if_else taken other) =
+      (first : List ℕ) × (second : List ℕ) × EncodesCode first taken × EncodesCode second other
+        × (bytes ≡ 0x04 ∷ empty_type ∷ first ++ 0x05 ∷ second ++ [ end_code ])
+
+  -- A sequence of instructions, one after another, with no end byte of its own.
+  pub EncodesCode : List ℕ → Code → Type 0
+  EncodesCode bytes cnil = bytes ≡ []
+  EncodesCode bytes (ccons first rest) =
+      (head : List ℕ) × (tail : List ℕ) × Encodes head first × EncodesCode tail rest
+        × (bytes ≡ head ++ tail)

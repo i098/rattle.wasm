@@ -2,29 +2,51 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! WebAssembly binary encoding: unsigned and signed LEB128, and byte buffers.
+//!
+//! A clause sees an `Emit` as the list of its bytes, and each method's `ensures` says what it adds
+//! to the end in terms of `RattleWasm.Encoding`.
+
+use std::marker::Model;
 
 #[derive(Drop)]
 pub struct Emit {
     bytes: Vec<u8>,
 }
 
+impl Model for Emit {
+    ghost Value = { List ℕ };
+
+    ghost Emit = {
+        λ bytes. bytes
+    };
+}
+
 impl Emit {
-    pub fn new() -> Emit {
+    ghost { from RattleWasm.Encoding use sleb, uleb };
+    ghost { from Rattle.core.specs.Numbers.Int use unsigned };
+
+    pub fn new() -> Emit
+        ensures { result ≡ [] }
+    {
         Emit { bytes: Vec::new() }
     }
 
-    pub fn byte(&mut self, value: u8) {
+    pub fn byte(&mut self, value: u8)
+        ensures { self.new ≡ self.old ++ [ value ] }
+    {
         self.bytes.push(value);
     }
 
-    pub fn raw(&mut self, values: &[u8]) {
-        for value in values {
-            self.bytes.push(*value);
-        }
+    pub fn raw(&mut self, values: &[u8])
+        ensures { self.new ≡ self.old ++ values.now }
+    {
+        self.bytes.extend_from_slice(values);
     }
 
     /// Unsigned LEB128.
-    pub fn u32(&mut self, mut value: u32) {
+    pub fn u32(&mut self, mut value: u32)
+        ensures { self.new ≡ self.old ++ uleb value }
+    {
         while value >= 0x80 {
             self.byte((value & 0x7f) as u8 | 0x80);
             value >>= 7;
@@ -35,12 +57,16 @@ impl Emit {
     /// A count or a length, as unsigned LEB128. For a count below 2^32 these are the bytes of
     /// `u32`; a larger one, which wasm cannot hold, makes a module that a validator refuses, not
     /// one with a truncated count.
-    pub fn count(&mut self, value: usize) {
+    pub fn count(&mut self, value: usize)
+        ensures { self.new ≡ self.old ++ uleb value }
+    {
         self.u64(value as u64);
     }
 
     /// Unsigned 64-bit LEB128. Memory64 offsets use this.
-    pub fn u64(&mut self, mut value: u64) {
+    pub fn u64(&mut self, mut value: u64)
+        ensures { self.new ≡ self.old ++ uleb value }
+    {
         while value >= 0x80 {
             self.byte((value & 0x7f) as u8 | 0x80);
             value >>= 7;
@@ -49,7 +75,9 @@ impl Emit {
     }
 
     /// Signed LEB128 of the 64-bit two's-complement pattern `bits`.
-    pub fn i64_bits(&mut self, bits: u64) {
+    pub fn i64_bits(&mut self, bits: u64)
+        ensures { self.new ≡ self.old ++ sleb bits }
+    {
         let mut current = bits;
         loop {
             let byte = (current & 0x7f) as u8;
@@ -67,19 +95,27 @@ impl Emit {
     }
 
     /// Signed LEB128 of an `i64`.
-    pub fn i64(&mut self, value: i64) {
+    pub fn i64(&mut self, value: i64)
+        ensures { self.new ≡ self.old ++ sleb (unsigned 64 value) }
+    {
         self.i64_bits(value.cast_unsigned());
     }
 
-    pub fn len(&self) -> usize {
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
         self.bytes.len()
     }
 
-    pub fn bytes(&self) -> &[u8] {
+    pub fn bytes(&self) -> &[u8]
+        ensures { result.now ≡ self.now }
+    {
         self.bytes.as_slice()
     }
 
-    pub fn into_bytes(self) -> Vec<u8> {
+    pub fn into_bytes(self) -> Vec<u8>
+        ensures { result ≡ self }
+    {
         self.bytes
     }
 }
