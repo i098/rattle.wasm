@@ -1020,3 +1020,39 @@ pub product_check_u_lowering : (m : Module) (s : State) (a b r : ℕ) (x y : ℤ
     → Executes m (product_check_u a b r) s s
 product_check_u_lowering m s a b r x y fx fy f at_a at_b at_r =
     product_check_u_by m s a b r x y fx fy f at_a at_b at_r (eqb_ℤ y (pos 0)) refl
+
+abbrev pub strict_u64_mul : (a b r : ℕ) → List Instr
+strict_u64_mul a b r =
+    [ local_get a, local_get b, i64_binop b_mul, local_set r ] ++ (product_check_u a b r ++ [ local_get r ])
+
+-- MIR's strict `*` on two `u64`s, as `emit_strict_add_sub_mul` lowers it: where MIR defines the
+-- product, the code pushes its i64 and does not trap.
+pub strict_u64_mul_lowering : (m : Module) (s : State) (a b r : ℕ) (x y : ℤ) (v : Value)
+    → binary_value (mul strict) (int u64 x) (int u64 y) ≡ some v
+    → fits u64 x ≡ true → fits u64 y ≡ true
+    → get_elem? s.locals a ≡ some (vi64 (word_of (int u64 x)))
+    → get_elem? s.locals b ≡ some (vi64 (word_of (int u64 y)))
+    → eqb r a ≡ false → eqb r b ≡ false
+    → ltb r (length s.locals) ≡ true
+    → Executes m (strict_u64_mul a b r) s
+        (record s {
+          locals = set s.locals r (vi64 (modulo (x *ℤ y) two64));
+          stack = vi64 (word_of v) ∷ s.stack })
+strict_u64_mul_lowering m s a b r x y v gives fx fy at_a at_b ar br inside =
+    let defined = strict_arith_value (mul strict) b_mul u64 x y v refl gives in
+    let set_r = record s { locals = set s.locals r (vi64 (modulo (x *ℤ y) two64)) } in
+    let at_r : get_elem? set_r.locals r ≡ some (vi64 (modulo (x *ℤ y) two64)) =
+      get_elem?-set_same s.locals r _ inside in
+    let still_a = get_elem?-set_other s.locals r a _ ar ∙ at_a in
+    let still_b = get_elem?-set_other s.locals r b _ br ∙ at_b in
+    let stays : vi64 (modulo (x *ℤ y) two64) ≡ vi64 (word_of v) = ap (λ u. vi64 (word_of u)) defined.1 in
+    executes_append
+      (executes_cons (exec_local_get m s a _ at_a)
+        (executes_cons (exec_local_get m _ b _ at_b)
+          (executes_cons (exec_i64_binop m _ b_mul _ _ _ s.stack refl (arith_word (mul strict) b_mul x y refl) refl)
+            (exec_local_set m _ r _ s.stack refl inside))))
+      (executes_append
+        (product_check_u_lowering m set_r a b r x y fx fy defined.0 still_a still_b at_r)
+        (executes_to
+          (ap (λ u. record set_r { stack = u ∷ s.stack; code = cnil; outcome = none }) stays)
+          (exec_local_get m set_r r _ at_r)))
