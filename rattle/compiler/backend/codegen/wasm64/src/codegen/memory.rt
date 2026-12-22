@@ -7,7 +7,13 @@
 use super::*;
 
 impl<'a> Codegen<'a> {
-    pub(super) fn emit_place_address(&mut self, place: Place<'_>) -> Result<PlaceInfo, Refusal> {
+    ghost { from RattleLemmas.Results use OnOk };
+    ghost { from RattleWasm.Syntax use b_add, b_lt_u, br_if, const, i64_binop, local_get, local_set, local_tee, memory_copy, store_i64 };
+    ghost { from std.Logic use ◌⊎◌ };
+    ghost { from RattleWasm.Values use vi64 };
+    pub(super) fn emit_place_address(&mut self, place: Place<'_>) -> Result<PlaceInfo, Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let pointer = place.pointer;
         let root_ty = place.ty;
         let mut projections = place.projections.clone();
@@ -71,7 +77,8 @@ impl<'a> Codegen<'a> {
         local: Local,
         dst_info: LocalInfo,
         rvalue: Rvalue<'_>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+    {
         let size = dst_info.size;
         match rvalue {
             Rvalue::Operand(Operand::Copy(src)) => {
@@ -198,7 +205,9 @@ impl<'a> Codegen<'a> {
         local: Local,
         dst_info: LocalInfo,
         operands: mir::List<'_, Operand>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let mut iter = operands.clone();
         let Some(operand) = iter.next() else {
             return Err(Refusal::IllTyped);
@@ -274,14 +283,33 @@ impl<'a> Codegen<'a> {
 
     /// Starts a loop whose body runs once for each `offset` in `0, stride, ..` below `total`.
     /// The loop is not on `control`: no MIR branch leaves from inside it.
-    pub(super) fn begin_offset_loop(&mut self, offset: I64Local) {
+    pub(super) fn begin_offset_loop(&mut self, offset: I64Local)
+        ensures out {
+            (middle : List ℕ)
+              × specs.AddsAll self.old.out middle [ const (vi64 0), local_set offset.field-0 ]
+              × specs.Appends middle self.new.out [ 0x03, 0x40 ]
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.i64_const(0);
         self.local_set(offset);
         self.op(0x03);
         self.op(0x40);
     }
 
-    pub(super) fn end_offset_loop(&mut self, offset: I64Local, stride: u64, total: u64) {
+    pub(super) fn end_offset_loop(&mut self, offset: I64Local, stride: u64, total: u64)
+        ensures out {
+            (middle : List ℕ)
+              × specs.AddsAll self.old.out middle [
+                  local_get offset.field-0, const (vi64 stride), i64_binop b_add,
+                  local_tee offset.field-0, const (vi64 total), i64_binop b_lt_u, br_if 0,
+                ]
+              × specs.Appends middle self.new.out [ 0x0b ]
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_get(offset);
         self.i64_const(stride);
         self.op(0x7c);
@@ -289,7 +317,7 @@ impl<'a> Codegen<'a> {
         self.i64_const(total);
         self.op(0x54);
         self.op(0x0d);
-        self.out.u32(0);
+        self.uleb32(0);
         self.op(0x0b);
     }
 
@@ -299,7 +327,9 @@ impl<'a> Codegen<'a> {
         ty: Ty,
         variant: u32,
         fields: mir::List<'_, Operand>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let Some(shape) = self.shape_of_ty(ty) else {
             return Err(Refusal::lacks("type without a shape"));
         };
@@ -387,7 +417,11 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
-    pub(super) fn store_tag_op(&mut self, size: u64) -> Result<(), Refusal> {
+    pub(super) fn store_tag_op(&mut self, size: u64) -> Result<(), Refusal>
+        ensures out { OnOk result (specs.Adds self.old.out self.new.out (store_i64 size 0)) }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+        ensures grows { specs.Grows self.old.out self.new.out }
+    {
         let opcode = match size {
             1 => 0x3c,
             2 => 0x3d,
@@ -396,13 +430,15 @@ impl<'a> Codegen<'a> {
             _ => return Err(Refusal::IllTyped),
         };
         self.op(opcode);
-        self.out.u32(0);
-        self.out.u64(0);
+        self.uleb32(0);
+        self.uleb64(0);
         Ok(())
     }
 
     /// Replaces the address of an enum on the stack with the number of its variant.
-    pub(super) fn emit_variant_at_address(&mut self, shape: Option<ShapeId>) -> Result<(), Refusal> {
+    pub(super) fn emit_variant_at_address(&mut self, shape: Option<ShapeId>) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let Some(shape) = shape else {
             return Err(Refusal::IllTyped);
         };
@@ -427,8 +463,8 @@ impl<'a> Codegen<'a> {
             self.op(0x7c);
         }
         self.op(opcode);
-        self.out.u32(0);
-        self.out.u64(0);
+        self.uleb32(0);
+        self.uleb64(0);
         let number = self.tmp_i64;
         let found = self.tmp(1);
         self.local_set(number);
@@ -460,7 +496,9 @@ impl<'a> Codegen<'a> {
         local: Local,
         op: BulkOp,
         operands: mir::List<'_, Operand>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         if operands.len() != 3 {
             return Err(Refusal::IllTyped);
         }
@@ -501,15 +539,15 @@ impl<'a> Codegen<'a> {
                 self.local_get(size);
                 self.op(0x50);
                 self.op(0x0d);
-                self.out.u32(1);
+                self.uleb32(1);
                 self.local_get(left);
                 self.op(0x31);
-                self.out.u32(0);
-                self.out.u64(0);
+                self.uleb32(0);
+                self.uleb64(0);
                 self.local_get(right);
                 self.op(0x31);
-                self.out.u32(0);
-                self.out.u64(0);
+                self.uleb32(0);
+                self.uleb64(0);
                 self.op(0x52);
                 // if the bytes differ: order = left < right ? -1 : 1, then leave
                 self.op(0x04);
@@ -518,23 +556,23 @@ impl<'a> Codegen<'a> {
                 self.i64_const(1);
                 self.local_get(left);
                 self.op(0x31);
-                self.out.u32(0);
-                self.out.u64(0);
+                self.uleb32(0);
+                self.uleb64(0);
                 self.local_get(right);
                 self.op(0x31);
-                self.out.u32(0);
-                self.out.u64(0);
+                self.uleb32(0);
+                self.uleb64(0);
                 self.op(0x54);
                 self.op(0x1b);
                 self.local_set(order);
                 self.op(0x0c);
-                self.out.u32(2);
+                self.uleb32(2);
                 self.op(0x0b);
                 self.add_to_local(left, 1);
                 self.add_to_local(right, 1);
                 self.add_to_local(size, u64::MAX);
                 self.op(0x0c);
-                self.out.u32(0);
+                self.uleb32(0);
                 self.op(0x0b);
                 self.op(0x0b);
                 let info = self.local_info(local)?;
@@ -551,7 +589,11 @@ impl<'a> Codegen<'a> {
 
     /// An atomic access of `scalar`'s width, through the i64 form of the instruction. Narrow
     /// results are zero-extended, so a signed result still needs `canonicalize`.
-    pub(super) fn atomic_op(&mut self, atomic: Atomic, scalar: Scalar) {
+    /// RattleWasm has no atomic instructions, so the contract says only that the code grows.
+    pub(super) fn atomic_op(&mut self, atomic: Atomic, scalar: Scalar)
+        ensures out { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         let bytes = abi::scalar_size(scalar);
         let opcode = match atomic {
             Atomic::Load => match bytes {
@@ -576,13 +618,21 @@ impl<'a> Codegen<'a> {
             },
         };
         self.op(0xfe);
-        self.out.u32(opcode);
+        self.uleb32(opcode);
         // An atomic access has to give its natural alignment.
-        self.out.u32(Codegen::align_exp(bytes, bytes));
-        self.out.u64(0);
+        self.uleb32(Codegen::align_exp(bytes, bytes));
+        self.uleb64(0);
     }
 
-    pub(super) fn add_to_local(&mut self, local: I64Local, bits: u64) {
+    pub(super) fn add_to_local(&mut self, local: I64Local, bits: u64)
+        ensures out {
+            specs.AddsAll self.old.out self.new.out [
+              local_get local.field-0, const (vi64 bits), i64_binop b_add, local_set local.field-0,
+            ]
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_get(local);
         self.i64_const(bits);
         self.op(0x7c);
@@ -607,7 +657,18 @@ impl<'a> Codegen<'a> {
     }
 
     /// Copies one local's bytes into another's, as every local has a frame slot.
-    pub(super) fn copy_slot(&mut self, local: Local, src_local: Local) -> Result<(), Refusal> {
+    pub(super) fn copy_slot(&mut self, local: Local, src_local: Local) -> Result<(), Refusal>
+        ensures out {
+            OnOk result
+              ((self.new.out ≡ self.old.out)
+                ⊎ ((to from size : ℕ) × (first second : List ℕ)
+                    × specs.AddsAll self.old.out first (specs.frame_address self.old.frame_local.field-0 to)
+                    × specs.AddsAll first second (specs.frame_address self.old.frame_local.field-0 from)
+                    × specs.AddsAll second self.new.out [ const (vi64 size), memory_copy ]))
+        }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+    {
         let dst_info = self.local_info(local)?;
         let src_info = self.local_info(src_local)?;
         // The smaller size keeps the copy inside both frame slots if their sizes differ.

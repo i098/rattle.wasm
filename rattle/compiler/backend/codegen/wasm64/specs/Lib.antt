@@ -4,20 +4,21 @@
 -- What it means for a lowering to emit wasm code: it adds bytes to the end of the function body
 -- that stand for those instructions in RattleWasm, and it changes nothing else.
 
-from RattleWasm.Encoding use Encodes, EncodesCode
-from RattleWasm.Syntax use
-    Code, Instr, b_eq, b_ge_s, b_ge_u, b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u, b_ne, cnil,
-    code_of, BinOp, FRel, f_compare, fr_eq, fr_ge, fr_gt, fr_le, fr_lt, fr_ne, i64_binop, if_else
-from Rattle.mir.types use operator-BinaryOp as BinaryOp, ty-Format as MirFormat
+from Prim.Native.Nat use ℕ
+from Rattle.mir.types use operator-BinaryOp as BinaryOp, ty-Format as MirFormat, ty-IntTy as IntTy
 from Rattle.wasm64_backend.types use abi-Scalar as Scalar
 from RattleIeee.Float use Format, binary32, binary64
-from std.Bool use Bool, cond, false, true
-from RattleWasm.Syntax use b_and, b_or, b_shl, b_shr_u, const, local_get, local_tee
+from RattleWasm.Encoding use Encodes, EncodesCode
+from RattleWasm.Syntax use
+    Code, Instr, b_add, b_and, b_eq, b_ge_s, b_ge_u, b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u,
+    b_ne, b_or, b_shl, b_shr_u, cnil, code_of, BinOp, FRel, f_compare, fr_eq, fr_ge, fr_gt, fr_le,
+    fr_lt, fr_ne, const, i64_binop, if_else, load_i64, local_get, local_tee, store_i64
 from RattleWasm.Values use vi64
-from std.Option use Option, none, some
-from Prim.Native.Nat use ℕ
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
-from std.Logic use inr
+from std.Logic use inr, ◌⊎◌
+from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- `old` grows by exactly `bytes` at the end.
@@ -27,6 +28,19 @@ Appends old new bytes = new ≡ old ++ bytes
 -- The bytes added stand for one instruction.
 abbrev pub Adds : (old new : List ℕ) → Instr → Type 0
 Adds old new instr = (bytes : List ℕ) × Encodes bytes instr × Appends old new bytes
+
+-- `old` is the start of `new`.
+unfoldable pub is_prefix : List ℕ → List ℕ → Bool
+is_prefix [] _ = true
+is_prefix (_ ∷ _) [] = false
+is_prefix (x ∷ xs) (y ∷ ys) = eqb x y && is_prefix xs ys
+
+-- Bytes are added at the end, for code that RattleWasm has no instruction for (float constants
+-- and loads, atomics, `call_indirect`, sign extension) or that a contract does not name yet.
+-- It is a test, not the bytes themselves, so that `grind` chains it; `grows-appends` in the
+-- proofs gives the bytes back.
+abbrev pub Grows : (old new : List ℕ) → Type 0
+Grows old new = is_prefix old new ≡ true
 
 -- The bytes added stand for a sequence of instructions.
 abbrev pub AddsCode : (old new : List ℕ) → Code → Type 0
@@ -175,3 +189,101 @@ swap_step scratch shift mask =
     [ local_tee scratch, const (vi64 shift), i64_binop b_shr_u, const (vi64 mask), i64_binop b_and,
       local_get scratch, const (vi64 mask), i64_binop b_and, const (vi64 shift), i64_binop b_shl,
       i64_binop b_or ]
+
+-- The bytes added stand for the instructions of `instrs`, one after another. Each step names the
+-- bytes written so far, so a lowering's contract chains those of the helpers it calls.
+abbrev pub AddsAll : (old new : List ℕ) → List Instr → Type 0
+AddsAll old new [] = new ≡ old
+AddsAll old new (first ∷ rest) = (middle : List ℕ) × Adds old middle first × AddsAll middle new rest
+
+-- ## Scalars in memory
+
+-- The width in bytes of an integer type.
+abbrev pub int_bytes : IntTy → ℕ
+int_bytes IntTy.U8 = 1
+int_bytes IntTy.I8 = 1
+int_bytes IntTy.U16 = 2
+int_bytes IntTy.I16 = 2
+int_bytes IntTy.U32 = 4
+int_bytes IntTy.I32 = 4
+int_bytes IntTy.U64 = 8
+int_bytes IntTy.I64 = 8
+int_bytes IntTy.U128 = 16
+int_bytes IntTy.I128 = 16
+
+-- The width in bytes of a scalar in memory. A boolean stores in one byte.
+abbrev pub scalar_bytes : Scalar → ℕ
+scalar_bytes Scalar.Bool = 1
+scalar_bytes (Scalar.Signed int) = int_bytes int
+scalar_bytes (Scalar.Unsigned int) = int_bytes int
+scalar_bytes (Scalar.Float MirFormat.Binary32) = 4
+scalar_bytes (Scalar.Float MirFormat.Binary64) = 8
+
+-- The RattleWasm load of a scalar at `offset` past the address on the stack. Narrow integers are
+-- extended to the i64 they live in, by the sign of the scalar's own kind. RattleWasm has no float
+-- loads, and no scalar is wider than 8 bytes, so those have none.
+abbrev pub scalar_load : Scalar → (offset : ℕ) → Option Instr
+scalar_load Scalar.Bool offset = some (load_i64 1 false offset)
+scalar_load (Scalar.Signed int) offset =
+    cond (leb (int_bytes int) 8) (some (load_i64 (int_bytes int) true offset)) none
+scalar_load (Scalar.Unsigned int) offset =
+    cond (leb (int_bytes int) 8) (some (load_i64 (int_bytes int) false offset)) none
+scalar_load (Scalar.Float _) _ = none
+
+-- The RattleWasm store of the low bytes of a scalar's i64, as `scalar_load` reads them back.
+abbrev pub scalar_store : Scalar → (offset : ℕ) → Option Instr
+scalar_store Scalar.Bool offset = some (store_i64 1 offset)
+scalar_store (Scalar.Signed int) offset =
+    cond (leb (int_bytes int) 8) (some (store_i64 (int_bytes int) offset)) none
+scalar_store (Scalar.Unsigned int) offset =
+    cond (leb (int_bytes int) 8) (some (store_i64 (int_bytes int) offset)) none
+scalar_store (Scalar.Float _) _ = none
+
+-- The opcodes that the code writes for a scalar's load and store. For 128-bit integers, which
+-- live in memory as fixed values, the code writes the 8-byte forms.
+abbrev pub load_code : Scalar → ℕ
+load_code Scalar.Bool = 0x31
+load_code (Scalar.Signed int) =
+    cond (eqb (int_bytes int) 1) 0x30
+      (cond (eqb (int_bytes int) 2) 0x32 (cond (eqb (int_bytes int) 4) 0x34 0x29))
+load_code (Scalar.Unsigned int) =
+    cond (eqb (int_bytes int) 1) 0x31
+      (cond (eqb (int_bytes int) 2) 0x33 (cond (eqb (int_bytes int) 4) 0x35 0x29))
+load_code (Scalar.Float MirFormat.Binary32) = 0x2a
+load_code (Scalar.Float MirFormat.Binary64) = 0x2b
+
+abbrev pub store_code : Scalar → ℕ
+store_code Scalar.Bool = 0x3c
+store_code (Scalar.Signed int) =
+    cond (eqb (int_bytes int) 1) 0x3c
+      (cond (eqb (int_bytes int) 2) 0x3d (cond (eqb (int_bytes int) 4) 0x3e 0x37))
+store_code (Scalar.Unsigned int) =
+    cond (eqb (int_bytes int) 1) 0x3c
+      (cond (eqb (int_bytes int) 2) 0x3d (cond (eqb (int_bytes int) 4) 0x3e 0x37))
+store_code (Scalar.Float MirFormat.Binary32) = 0x38
+store_code (Scalar.Float MirFormat.Binary64) = 0x39
+
+-- The bytes added stand for `instr`, when there is one.
+abbrev pub AddsSome : (old new : List ℕ) → Option Instr → Type 0
+AddsSome old new (some instr) = Adds old new instr
+AddsSome old new none = Grows old new
+
+-- A scalar constant: an i64 constant, or for a float its f32 or f64 constant.
+abbrev pub PushesConstant : Scalar → (old new : List ℕ) → Type 0
+PushesConstant (Scalar.Float _) old new = Grows old new
+PushesConstant _ old new = (bits : ℕ) × Adds old new (const (vi64 bits))
+
+-- ## Frame addresses
+
+-- The code that pushes the address `offset` bytes past the frame pointer in local `frame`.
+abbrev pub frame_address : (frame offset : ℕ) → List Instr
+frame_address frame offset =
+    local_get frame ∷ cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ]
+
+-- An operand's scalar value: loaded from `offset` in the frame, `at` bytes into its home, or a
+-- constant.
+abbrev pub PushesOperand : (frame : ℕ) → (old new : List ℕ) → Type 0
+PushesOperand frame old new =
+    ((offset at : ℕ) × (scalar : Scalar) × (middle : List ℕ)
+      × AddsAll old middle (frame_address frame offset) × AddsSome middle new (scalar_load scalar at))
+    ⊎ ((scalar : Scalar) × PushesConstant scalar old new)
