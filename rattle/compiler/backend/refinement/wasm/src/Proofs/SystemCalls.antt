@@ -5,14 +5,19 @@
 
 from Prim.Native.String use String
 from RattleDenotation.Intrinsics use null
-from RattleDenotation.Platform use Footprint
+from RattleDenotation.Platform use Event, Footprint, requested
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Options use bind
 from RattleLanguage.Syntax use i64, u32, u64
 from RattleLanguage.Value use Value, int, ptr, uninit
+from RattleWasm.Refinement use RequestOf
 from RattleWasm.SystemCalls use wasi_calls
+from RattleWasm.Examples use print_module
+from RattleWasm.Machine use run_for, starting, trace_of
+from RattleWasm.Syntax use wrote
+from Prim.Native.Nat use ℕ
 from std.Bool use Bool, false, true
-from std.List use List, [], ◌∷◌
+from std.List use List, Subset, Subset-refl, [], map, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
@@ -38,6 +43,33 @@ pub fd_write_arguments :
       [ int u32 (pos 1), int u32 (pos 64), int u32 (pos 1), int u32 (pos 80) ]
     ≡ some (record { arguments = [ 1, 64, 1, 80 ]; sent = []; filled = [] })
 fd_write_arguments = refl
+
+-- MIR's `wasi::fd_write` of four `u32` operands asks with those operands as its arguments and
+-- sends no buffer. `RequestOf` reads the same request from the `fd_write` event of the same
+-- operands, whatever bytes its iovecs held, so `MirExplains` can match the event.
+pub fd_write_matches_its_event :
+    (fd iovs iovs_len nwritten : ℕ) (bytes : List ℕ) →
+    let arguments : List ℕ = [ fd, iovs, iovs_len, nwritten ] in
+    (footprint_named "wasi::fd_write"
+        [ int u32 (pos fd), int u32 (pos iovs), int u32 (pos iovs_len), int u32 (pos nwritten) ]
+      ≡ some (record { arguments = arguments; sent = []; filled = [] }))
+    × (RequestOf (wrote fd iovs iovs_len nwritten bytes)
+      ≡ requested 0 (record { name = "wasi::fd_write"; arguments = arguments; sent = [] }))
+fd_write_matches_its_event fd iovs iovs_len nwritten bytes = (refl, refl)
+
+-- The module that prints "hi!" and exits 0: each event it shows is a request that MIR's calls
+-- with the same operands make, so a MIR run whose trace holds those two requests explains it.
+pub print_module_is_explained :
+    let shown : List Event = [
+      requested 0 (record { name = "wasi::fd_write"; arguments = [ 1, 0, 1, 8 ]; sent = [] }),
+      requested 0 (record { name = "wasi::proc_exit"; arguments = [ 0 ]; sent = [] }) ] in
+    (map RequestOf (trace_of (run_for 7 print_module (starting print_module))) ≡ shown)
+    × Subset (map RequestOf (trace_of (run_for 7 print_module (starting print_module)))) shown
+print_module_is_explained =
+    let shown : List Event = [
+      requested 0 (record { name = "wasi::fd_write"; arguments = [ 1, 0, 1, 8 ]; sent = [] }),
+      requested 0 (record { name = "wasi::proc_exit"; arguments = [ 0 ]; sent = [] }) ] in
+    (refl, Subset-refl shown)
 
 -- An `i64` operand, such as `clock_time_get`'s precision, shows wrapped to 64 bits.
 pub clock_time_get_negative_precision :
