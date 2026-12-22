@@ -55,8 +55,9 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   descriptor errors or partial writes.
 - `IsCompiledFrom` checks `target ≡ wasm64` but does not yet tie `program.system_calls` to a
   WASI system call table as Linux does with `linux_calls`; no AnTT WASI call table exists yet.
-- `theorem_test` targets for wasm do not exist yet, because no Rattle proof crate mounts this
-  library and proves its specification.
+- `//compiler/backend/codegen/wasm64:wasm64_backend_test` proves the backend's own contracts:
+  no overflow, no lossy cast and no out-of-bounds index, for every input. No Rattle proof crate
+  mounts this library yet, so no `theorem_test` proves `RunsAs` or `IsCompiledFrom` for wasm.
 
 Once the backend has specs and proofs, a Rattle proof crate can mount `RattleWasm` and connect
 the refinement result to `RattleBehavior.Allows` and `RattleBehavior.MayReach`.

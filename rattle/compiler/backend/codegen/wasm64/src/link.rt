@@ -30,6 +30,12 @@ pub enum LinkError {
     BadExport,
     /// An object's recorded call site is out of range, out of order, or not a call index.
     Malformed,
+    /// The module would have more functions or types than a wasm index holds.
+    TooLarge,
+}
+
+fn link_index(value: usize) -> Result<u32, LinkError> {
+    u32::try_from(value).map_err(|_| LinkError::TooLarge)
 }
 
 fn find_index(ids: &[(ItemId, u32)], id: ItemId) -> Option<u32> {
@@ -72,10 +78,10 @@ fn has_import(object: &Object, id: ItemId) -> bool {
     false
 }
 
-fn find_host(host: &[HostImport<'_>], id: ItemId) -> Option<usize> {
+fn find_host<'a, 'b>(host: &'a [HostImport<'b>], id: ItemId) -> Option<&'a HostImport<'b>> {
     for i in 0..host.len() {
         if host[i].id == id {
-            return Some(i);
+            return Some(&host[i]);
         }
     }
     None
@@ -98,14 +104,15 @@ fn type_index(
     call_types: &mut Vec<(Vec<ValType>, Vec<ValType>)>,
     params: &[ValType],
     results: &[ValType],
-) -> u32 {
+) -> Result<u32, LinkError> {
     for i in 0..call_types.len() {
         if same_types(&call_types[i].0, params) && same_types(&call_types[i].1, results) {
-            return i as u32;
+            return link_index(i);
         }
     }
+    let index = link_index(call_types.len())?;
     call_types.push((params.to_vec(), results.to_vec()));
-    (call_types.len() - 1) as u32
+    Ok(index)
 }
 
 fn valid_index_bytes(code: &[u8], start: usize, expected: u32) -> bool {
@@ -155,10 +162,9 @@ pub fn link_with_data(
             Some(_) => return Err(LinkError::Duplicate(id)),
             None => {}
         }
-        ids.push((id, i as u32));
+        ids.push((id, link_index(i)?));
     }
-    let offset = host.len() as u32;
-    let mut defined: u32 = 0;
+    let mut next = host.len();
     for i in 0..objects.len() {
         let object = &objects[i];
         for j in 0..object.definitions.len() {
@@ -167,8 +173,8 @@ pub fn link_with_data(
                 Some(_) => return Err(LinkError::Duplicate(id)),
                 None => {}
             }
-            ids.push((id, offset + defined));
-            defined += 1;
+            ids.push((id, link_index(next)?));
+            next = next.checked_add(1).ok_or(LinkError::TooLarge)?;
         }
     }
 
@@ -186,8 +192,8 @@ pub fn link_with_data(
                 }
                 None => match find_host(host, import.id) {
                     Some(h) => {
-                        if !same_types(&host[h].params, &import.params)
-                            || !same_types(&host[h].results, &import.results)
+                        if !same_types(&h.params, &import.params)
+                            || !same_types(&h.results, &import.results)
                         {
                             return Err(LinkError::Stale(import.id));
                         }
@@ -209,10 +215,11 @@ pub fn link_with_data(
             // Both lists are in the order of the code, so they are read together.
             let (mut next_call, mut next_indirect) = (0, 0);
             while next_call < definition.calls.len() || next_indirect < definition.indirect.len() {
-                let is_call = next_indirect == definition.indirect.len()
-                    || (next_call < definition.calls.len()
-                        && definition.calls[next_call].offset
-                            < definition.indirect[next_indirect].offset);
+                let is_call = match (definition.calls.get(next_call), definition.indirect.get(next_indirect)) {
+                    (Some(call), Some(site)) => call.offset < site.offset,
+                    (_, None) => true,
+                    (None, Some(_)) => false,
+                };
                 let (offset, length, opcode) = if is_call {
                     let call = definition.calls[next_call];
                     (call.offset as usize, call.length, 0x10)
@@ -249,7 +256,7 @@ pub fn link_with_data(
                 } else {
                     let site = &definition.indirect[next_indirect];
                     next_indirect += 1;
-                    type_index(&mut call_types, &site.params, &site.results)
+                    type_index(&mut call_types, &site.params, &site.results)?
                 };
                 let chunk = &definition.code[cursor..offset];
                 code.extend_from_slice(chunk);
@@ -257,6 +264,9 @@ pub fn link_with_data(
                 encoded.u32(index);
                 code.extend_from_slice(encoded.bytes());
                 cursor = offset + length as usize;
+            }
+            if cursor > definition.code.len() {
+                return Err(LinkError::Malformed);
             }
             code.extend_from_slice(&definition.code[cursor..definition.code.len()]);
             functions.push(ModuleFunction {

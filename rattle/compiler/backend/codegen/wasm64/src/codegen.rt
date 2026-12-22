@@ -13,10 +13,13 @@
 //! them. Narrow integers are kept canonically extended in `i64` while in a wasm local or on the
 //! stack, and only their low bytes are stored back to memory.
 
-use crate::abi::{self, Passing, Scalar, Signature, TyInfo, ValType, ValueKind};
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from Rattle.layout.specs.Internal.Functions use IsCurrent };
+
+use crate::abi::{self, MAX_LOCAL, Passing, Scalar, Signature, TyInfo, ValType, ValueKind};
 use crate::encode::Emit;
 use crate::pointers;
-use crate::refusal::Refusal;
+use crate::refusal::{Refusal, to_index};
 use crate::runtime;
 use crate::tables;
 use crate::wasi;
@@ -105,28 +108,43 @@ pub struct CompiledFunction {
     pub indirect: Vec<IndirectSite>,
 }
 
-fn align_up(value: u64, align: u64) -> u64 {
+/// `value` rounded up to a multiple of `align`, or `TooLarge` if that passes the largest u64.
+fn align_up(value: u64, align: u64) -> Result<u64, Refusal> {
     if align <= 1 {
-        value
+        Ok(value)
     } else {
-        ((value + align - 1) / align) * align
+        value.checked_next_multiple_of(align).ok_or(Refusal::TooLarge)
     }
 }
 
+/// The low `width` bits of `bits`; a width of 0 keeps none.
 fn mask_bits(bits: u64, width: u32) -> u64 {
     if width >= 64 {
         bits
+    } else if width == 0 {
+        0
     } else {
-        bits & ((1u64 << width) - 1)
+        bits & (u64::MAX >> (64 - width))
     }
 }
 
+/// The width in bits of a tag of `size` bytes. A tag holds at most a `u64`.
+fn tag_bits(size: u64) -> Result<u32, Refusal> {
+    if size > 8 {
+        return Err(Refusal::IllTyped);
+    }
+    Ok((size * 8) as u32)
+}
+
+/// `masked` sign-extended from bit `width - 1`; a width of 0 gives 0.
 fn sign_extend_bits(masked: u64, width: u32) -> u64 {
     if width >= 64 {
         masked
+    } else if width == 0 {
+        0
     } else {
         let sign = 1u64 << (width - 1);
-        let low_mask = (1u64 << width) - 1;
+        let low_mask = u64::MAX >> (64 - width);
         if (masked & sign) != 0 {
             masked | !low_mask
         } else {
@@ -187,12 +205,12 @@ impl<'a> Places<'a> {
 
 /// The generic argument at `index`, if the call gives one.
 fn generic_argument(mut arguments: mir::List<'_, GenericArg>, index: u32) -> Option<GenericArg> {
-    let mut at: u32 = 0;
+    let mut left = index;
     while let Some(argument) = arguments.next() {
-        if at == index {
+        if left == 0 {
             return Some(argument);
         }
-        at += 1;
+        left -= 1;
     }
     None
 }
@@ -279,6 +297,14 @@ struct TermScope {
     witness: I64Local,
     /// The scope's own terms, at indices `base + 1` onwards.
     terms: Vec<OwnedTerm>,
+}
+
+impl TermScope {
+    /// The first term index after this scope's terms.
+    fn end(&self) -> Result<u32, Refusal> {
+        let terms = to_index(self.terms.len())?;
+        self.base.checked_add(1).and_then(|it| it.checked_add(terms)).ok_or(Refusal::TooLarge)
+    }
 }
 
 /// What a term opened by a `WithWitness` stands for.
@@ -384,7 +410,7 @@ impl<'a> Codegen<'a> {
             if align > max_align {
                 max_align = align;
             }
-            offset = align_up(offset, align);
+            offset = align_up(offset, align)?;
             locals.push(LocalInfo {
                 kind: info.kind,
                 offset,
@@ -392,7 +418,7 @@ impl<'a> Codegen<'a> {
                 align,
                 shape: info.shape,
             });
-            offset += info.size;
+            offset = offset.checked_add(info.size).ok_or(Refusal::TooLarge)?;
         }
         let locals_end = offset;
         let (storage_end, storage_align) = storage_extent(function.body.clone(), locals_end, layouts)?;
@@ -409,19 +435,21 @@ impl<'a> Codegen<'a> {
                 }
             }
         }
-        let buffer_offset = align_up(storage_end, buffer_align);
+        let buffer_offset = align_up(storage_end, buffer_align)?;
 
         let frame_align = if max_align > 16 { max_align } else { 16 };
-        let frame_size = align_up(buffer_offset + buffer_size, frame_align);
+        let frame_size =
+            align_up(buffer_offset.checked_add(buffer_size).ok_or(Refusal::TooLarge)?, frame_align)?;
         let frame_end = frame_size;
         let frame_high = frame_size;
-        let wasm_params = signature.wasm_param_count();
+        // Below MAX_LOCAL, so every fixed local index after the parameters fits a u32.
+        let wasm_params = signature.wasm_param_count()?;
         let frame_local = I64Local(wasm_params + FRAME);
         let tmp_i64 = I64Local(wasm_params + TMP_I64);
         let sp_local = I64Local(wasm_params + SP);
         let tmp_f32 = F32Local(wasm_params + TMP_F32);
         let tmp_f64 = F64Local(wasm_params + TMP_F64);
-        let hidden_wasm = if signature.hidden_result {
+        let hidden_wasm = if signature.hidden_result && wasm_params > 0 {
             Some(I64Local(wasm_params - 1))
         } else {
             None
@@ -475,15 +503,15 @@ impl<'a> Codegen<'a> {
     /// declares.
     fn extra(&mut self, index: u32) -> I64Local {
         if index >= self.extra_i64 {
-            self.extra_i64 = index + 1;
+            self.extra_i64 = index.saturating_add(1);
         }
-        I64Local(self.tmp_f64.0 + 1 + index)
+        I64Local(self.tmp_f64.0.wrapping_add(1).wrapping_add(index))
     }
 
     /// One of the four fixed `i64` temporaries, `tmp(0)` being `tmp_i64`.
     fn tmp(&self, index: u32) -> I64Local {
         assert!(index < TMP_I64_COUNT);
-        I64Local(self.tmp_i64.0 + index)
+        I64Local(self.tmp_i64.0.wrapping_add(index))
     }
 
     /// The temporary that holds a value of `scalar`'s wasm type.
@@ -537,8 +565,13 @@ impl<'a> Codegen<'a> {
         self.out.u32(0x00);
     }
 
+    /// Pushes the address of `local`. Callers check `local` with `local_info` first; an unknown
+    /// local, which none passes, gives the frame address.
     fn local_address(&mut self, local: Local) {
-        let offset = self.locals[local as usize].offset;
+        let offset = match self.locals.get(local as usize) {
+            Some(info) => info.offset,
+            None => 0,
+        };
         self.local_get(self.frame_local);
         if offset != 0 {
             self.i64_const(offset);
@@ -572,20 +605,21 @@ impl<'a> Codegen<'a> {
 
         let param_count = self.signature.mir_params.len();
         for i in 0..param_count {
-            let wasm = match self.signature.param_wasms[i] {
-                Some(index) => index,
-                None => continue,
+            let Some(&Some(wasm)) = self.signature.param_wasms.get(i) else {
+                continue;
             };
-            let local = self.locals[i];
+            let Some(&local) = self.locals.get(i) else {
+                return Err(Refusal::IllTyped);
+            };
             match local.kind {
                 ValueKind::Scalar(scalar) => {
-                    self.local_address(i as u32);
+                    self.local_address(to_index(i)?);
                     self.local_get(AnyLocal::of(scalar.val_type(), wasm));
                     self.store_scalar_op(scalar, local.align);
                 }
                 ValueKind::Fixed => {
                     if local.size > 0 {
-                        self.local_address(i as u32);
+                        self.local_address(to_index(i)?);
                         self.local_get(I64Local(wasm));
                         self.i64_const(local.size);
                         self.memory_copy();
@@ -605,13 +639,7 @@ impl<'a> Codegen<'a> {
         if bytes <= 1 {
             return 0;
         }
-        let mut exponent: u32 = 0;
-        let mut n = bytes;
-        while n > 1 {
-            n >>= 1;
-            exponent += 1;
-        }
-        exponent
+        bytes.ilog2()
     }
 
     fn load_scalar_op(&mut self, scalar: Scalar, align: u64) {
@@ -716,7 +744,7 @@ impl<'a> Codegen<'a> {
                             return Err(Refusal::IllTyped);
                         }
                         self.local_address(local);
-                        self.load_scalar_at(lanes.scalar, lanes.align, lane * lanes.size);
+                        self.load_scalar_at(lanes.scalar, lanes.align, lanes.offset(lane)?);
                         Ok(())
                     }
                     ValueKind::Unit => Err(Refusal::IllTyped),
@@ -772,17 +800,29 @@ impl<'a> Codegen<'a> {
     }
 
     fn layout_for_shape(&self, shape: ShapeId) -> &Layouts<'_> {
-        for i in (0..self.scope_layouts.len()).rev() {
-            if self.scope_layouts[i].has_shape(shape) {
-                return &self.scope_layouts[i];
+        for layouts in self.scope_layouts.iter().rev() {
+            if layouts.has_shape(shape) {
+                return layouts;
             }
         }
         self.layouts
     }
 
+    /// The layouts that know `shape`, innermost scope first, or `None` if none does.
+    fn current_layout(&self, shape: ShapeId) -> Option<&Layouts<'_>>
+        ensures { IfSome result λ it. IsCurrent it.now shape }
+    {
+        for layouts in self.scope_layouts.iter().rev() {
+            if layouts.has_shape(shape) {
+                return Some(layouts);
+            }
+        }
+        if self.layouts.has_shape(shape) { Some(self.layouts) } else { None }
+    }
+
     fn shape_of_ty(&self, ty: Ty) -> Option<ShapeId> {
-        for i in (0..self.scope_layouts.len()).rev() {
-            if let Some(shape) = self.scope_layouts[i].shape(ty) {
+        for layouts in self.scope_layouts.iter().rev() {
+            if let Some(shape) = layouts.shape(ty) {
                 return Some(shape);
             }
         }
@@ -802,40 +842,40 @@ impl<'a> Codegen<'a> {
     }
 
     fn shape_offset(&self, shape: ShapeId, variant: u32, index: u64) -> Option<u64> {
-        self.layout_for_shape(shape).find_shape(shape)?.offset(variant, index)
+        self.current_layout(shape)?.find_shape(shape)?.offset(variant, index)
     }
 
     fn shape_field(&self, shape: ShapeId, variant: u32, index: u64) -> Option<ShapeId> {
-        self.layout_for_shape(shape).field(shape, variant, index)
+        self.current_layout(shape)?.field(shape, variant, index)
     }
 
     fn shape_field_shape(&self, shape: ShapeId, variant: u32, index: u64) -> Option<ShapeId> {
-        self.layout_for_shape(shape).field(shape, variant, index)
+        self.current_layout(shape)?.field(shape, variant, index)
     }
 
     fn shape_variant_count(&self, shape: ShapeId) -> Option<u32> {
-        Some(self.layout_for_shape(shape).find_shape(shape)?.variant_count())
+        Some(self.current_layout(shape)?.find_shape(shape)?.variant_count())
     }
 
     fn shape_field_count(&self, shape: ShapeId, variant: u32) -> Option<u64> {
-        self.layout_for_shape(shape).find_shape(shape)?.field_count(variant)
+        self.current_layout(shape)?.find_shape(shape)?.field_count(variant)
     }
 
     fn shape_element(&self, shape: ShapeId) -> Option<ShapeId> {
-        self.layout_for_shape(shape).element(shape)
+        self.current_layout(shape)?.element(shape)
     }
 
     fn shape_tag_at(&self, shape: ShapeId, variant: u32) -> Option<u64> {
-        self.layout_for_shape(shape).find_shape(shape)?.tag_of_variant(variant)
+        self.current_layout(shape)?.find_shape(shape)?.tag_of_variant(variant)
     }
 
     fn shape_tag(&self, shape: ShapeId) -> Option<(u64, u64)> {
-        let tag = self.layout_for_shape(shape).find_shape(shape)?.tag();
+        let tag = self.current_layout(shape)?.find_shape(shape)?.tag();
         Some((tag.offset(), tag.size()))
     }
 
     fn shape_untagged(&self, shape: ShapeId) -> Option<u32> {
-        self.layout_for_shape(shape).find_shape(shape)?.untagged()
+        self.current_layout(shape)?.find_shape(shape)?.untagged()
     }
 
     fn shape_is_simd_or_array(&self, shape: ShapeId) -> Option<u64> {
@@ -915,7 +955,7 @@ impl<'a> Codegen<'a> {
         self.control.push(false);
 
         let width_mask: u128 = if width < 64 {
-            (1u128 << width) - 1
+            u128::MAX >> (128 - width)
         } else {
             0xffff_ffff_ffff_ffffu128
         };
@@ -927,7 +967,7 @@ impl<'a> Codegen<'a> {
             while let Some(key) = key_iter.next() {
                 // A key with bits above the switched integer's width can never match its bits.
                 if key <= width_mask {
-                    let key_bits = key as u64;
+                    let key_bits = (key & u64::MAX as u128) as u64;
                     self.local_get(self.tmp_i64);
                     self.i64_const(key_bits);
                     self.op(0x51);
@@ -935,7 +975,7 @@ impl<'a> Codegen<'a> {
                     self.op(0x40);
                     self.control.push(false);
                     self.emit_body(body.clone())?;
-                    let depth = (self.control.len() - 1 - done_index) as u32;
+                    let depth = self.branch_depth(done_index)?;
                     self.op(0x0c);
                     self.out.u32(depth);
                     let _ = self.control.pop();
@@ -947,6 +987,12 @@ impl<'a> Codegen<'a> {
         let _ = self.control.pop();
         self.op(0x0b);
         Ok(())
+    }
+
+    /// The `br` depth from the innermost open block to the block at `index` of `control`.
+    fn branch_depth(&self, index: usize) -> Result<u32, Refusal> {
+        let below = self.control.len().checked_sub(1).ok_or(Refusal::IllTyped)?;
+        to_index(below.checked_sub(index).ok_or(Refusal::IllTyped)?)
     }
 
     fn emit_statement(&mut self, statement: Statement<'_>) -> Result<(), Refusal> {
@@ -1051,7 +1097,7 @@ impl<'a> Codegen<'a> {
                 let mut target: Option<usize> = None;
                 while position > 0 {
                     position -= 1;
-                    if self.control[position] {
+                    if self.control.get(position) == Some(&true) {
                         if remaining == 0 {
                             target = Some(position);
                             break;
@@ -1062,7 +1108,7 @@ impl<'a> Codegen<'a> {
                 let Some(index) = target else {
                     return Err(Refusal::IllTyped);
                 };
-                let branch = (self.control.len() - 1 - index) as u32;
+                let branch = self.branch_depth(index)?;
                 self.op(0x0c);
                 self.out.u32(branch);
                 Ok(())
@@ -1092,14 +1138,14 @@ impl<'a> Codegen<'a> {
     fn finish(&mut self) -> Result<(), Refusal> {
         let body = self.out.bytes().to_vec();
         self.out = Emit::new();
-        self.frame_size = align_up(self.frame_high, self.frame_align);
+        self.frame_size = align_up(self.frame_high, self.frame_align)?;
         self.emit_prologue()?;
-        let shift = self.out.bytes().len() as u32;
-        for i in 0..self.calls.len() {
-            self.calls[i].offset += shift;
+        let shift = to_index(self.out.len())?;
+        for call in self.calls.iter_mut() {
+            call.offset = call.offset.checked_add(shift).ok_or(Refusal::TooLarge)?;
         }
-        for i in 0..self.indirect.len() {
-            self.indirect[i].offset += shift;
+        for site in self.indirect.iter_mut() {
+            site.offset = site.offset.checked_add(shift).ok_or(Refusal::TooLarge)?;
         }
         self.out.raw(&body);
         self.op(0x00);
@@ -1131,16 +1177,16 @@ enum Atomic {
     Load,
     Store,
     /// A read-modify-write, by the opcode of its full-width i32 form.
-    Rmw(u32),
+    Rmw(u8),
 }
 
-const RMW_ADD: u32 = 0x1e;
-const RMW_SUB: u32 = 0x25;
-const RMW_AND: u32 = 0x2c;
-const RMW_OR: u32 = 0x33;
-const RMW_XOR: u32 = 0x3a;
-const RMW_XCHG: u32 = 0x41;
-const RMW_CMPXCHG: u32 = 0x48;
+const RMW_ADD: u8 = 0x1e;
+const RMW_SUB: u8 = 0x25;
+const RMW_AND: u8 = 0x2c;
+const RMW_OR: u8 = 0x33;
+const RMW_XOR: u8 = 0x3a;
+const RMW_XCHG: u8 = 0x41;
+const RMW_CMPXCHG: u8 = 0x48;
 
 /// An atomic's scalar. Wasm has no atomic float access, so a float is refused.
 fn atomic_scalar(ty: Ty) -> Result<Scalar, Refusal> {
@@ -1161,8 +1207,8 @@ fn storage_extent(mut body: Body<'_>, base: u64, layouts: &Layouts<'_>) -> Resul
             Statement::WithStorage(_, ty, inner) => {
                 let info = abi::ty_info(ty, layouts)?;
                 let ty_align = if info.align == 0 { 1 } else { info.align };
-                let start = align_up(base, ty_align);
-                let (deepest, deepest_align) = storage_extent(inner, start + info.size, layouts)?;
+                let start = align_up(base, ty_align)?;
+                let (deepest, deepest_align) = storage_extent(inner, start.checked_add(info.size).ok_or(Refusal::TooLarge)?, layouts)?;
                 (deepest, deepest_align.max(ty_align))
             }
             Statement::Block(inner) => storage_extent(inner, base, layouts)?,

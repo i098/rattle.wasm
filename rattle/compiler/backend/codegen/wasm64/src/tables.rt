@@ -216,8 +216,13 @@ fn write_handle(types: &Types<'_>, handle: Concrete, key: &mut Vec<u64>) -> Opti
             key.push(MAYBE_UNINIT);
             write_handle(types, inner, key)
         }
-        View::Instance(id) => write_handles(types, NAMED, id, &types.arguments_of(handle), key),
-        View::Witness(id) => write_handles(types, IMPL, id, &types.arguments_of(handle), key),
+        View::Instance(id) if types.owns(handle) => {
+            write_handles(types, NAMED, id, &types.arguments_of(handle), key)
+        }
+        View::Witness(id) if types.owns(handle) => {
+            write_handles(types, IMPL, id, &types.arguments_of(handle), key)
+        }
+        View::Instance(_) | View::Witness(_) => None,
         View::Const(value) => {
             key.push(CONST);
             key.push(value);
@@ -266,12 +271,12 @@ fn format_code(format: Format) -> u64 {
 
 fn nth<'a>(generics: &Generics<'a>, position: u32) -> Option<Term<'a>> {
     let mut terms = generics.terms.clone();
-    let mut at: u32 = 0;
+    let mut left = position;
     while let Some(term) = terms.next() {
-        if at == position {
+        if left == 0 {
             return Some(term);
         }
-        at += 1;
+        left -= 1;
     }
     None
 }
@@ -405,7 +410,10 @@ pub fn complete(functions: &[&Function<'_>], items: &ItemMap) -> Option<Vec<Tabl
                             &types, handle, trait_id, index,
                         ));
                     }
-                    for index in 0..declared.parts.len() as u32 {
+                    for index in 0..u32::try_from(declared.parts.len()).ok()? {
+                        if !types.owns(handle) {
+                            return None;
+                        }
                         let part = types.part(handle, index).ok();
                         table.parts.push(part.and_then(|it| key_of_handle(&types, it)));
                         if let Some(part) = part {
@@ -414,7 +422,10 @@ pub fn complete(functions: &[&Function<'_>], items: &ItemMap) -> Option<Vec<Tabl
                             }
                         }
                     }
-                    for index in 0..declared.methods.len() as u32 {
+                    for index in 0..u32::try_from(declared.methods.len()).ok()? {
+                        if !types.owns(handle) {
+                            return None;
+                        }
                         let method = types.method(handle, declared.trait_id, index).ok();
                         table.methods.push(method.and_then(|it| method_key(&types, it.0, &it.1)));
                     }
@@ -422,6 +433,9 @@ pub fn complete(functions: &[&Function<'_>], items: &ItemMap) -> Option<Vec<Tabl
             }
             Some(View::Const(_)) | None => {}
             Some(_) => {
+                if !types.owns(handle) {
+                    return None;
+                }
                 if let Ok(layout) = types.layout(handle) {
                     table.size = layout.size();
                     table.align = layout.align();
@@ -467,13 +481,16 @@ fn resolve_constant(
         }
         let mut constants = declared.constants;
         let mut constant = None;
-        let mut at: u32 = 0;
+        let mut left = index;
         while let Some(next) = constants.next() {
-            if at == index {
+            if left == 0 {
                 constant = Some(next);
                 break;
             }
-            at += 1;
+            left -= 1;
+        }
+        if !types.owns(current) {
+            return None;
         }
         match constant? {
             ImplConstant::InStatic(id) => return Some(ResolvedConstant::Static(id)),
@@ -544,10 +561,8 @@ pub fn write(
     let mut bytes: Vec<u8> = Vec::new();
     for table in tables {
         let base = find(&placed.addresses, &table.key).unwrap_or(0);
-        let mut index = table.methods.len();
-        while index > 0 {
-            index -= 1;
-            let slot = match &table.methods[index] {
+        for method in table.methods.iter().rev() {
+            let slot = match method {
                 Some(key) => slots.iter().find(|it| it.0 == *key).map(|it| it.1).unwrap_or(0),
                 None => 0,
             };
@@ -561,7 +576,7 @@ pub fn write(
                     statics.iter().find(|it| it.0 == id).map(|it| it.1).unwrap_or(0)
                 }
                 Some(ResolvedConstant::Inline(_)) => {
-                    base + CONSTANT_VALUES_AT + 16 * index
+                    base.wrapping_add(CONSTANT_VALUES_AT + 16 * index)
                 }
                 None => 0,
             };

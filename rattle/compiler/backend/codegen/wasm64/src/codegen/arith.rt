@@ -357,6 +357,8 @@ impl<'a> Codegen<'a> {
     pub(super) fn min_bits(scalar: Scalar, width: u32) -> u64 {
         if width >= 64 {
             0x8000_0000_0000_0000
+        } else if width == 0 {
+            0
         } else {
             sign_extend_bits(1u64 << (width - 1), width)
         }
@@ -369,10 +371,13 @@ impl<'a> Codegen<'a> {
             } else {
                 0xffff_ffff_ffff_ffff
             }
+        } else if width == 0 {
+            0
         } else if scalar.is_signed() {
-            (1u64 << (width - 1)) - 1
+            // A signed width of 1 holds only 0 and -1, whose maximum is 0.
+            if width == 1 { 0 } else { u64::MAX >> (65 - width) }
         } else {
-            (1u64 << width) - 1
+            u64::MAX >> (64 - width)
         }
     }
 
@@ -1308,18 +1313,18 @@ impl<'a> Codegen<'a> {
         self.i64_const(frac_mask);
         self.op(0x83);
         self.local_set(mantissa);
-        self.i64_const(min_sub_exp as u64);
+        self.i64_const(min_sub_exp.cast_unsigned());
         self.local_set(exponent);
         self.local_get(tmp);
         self.i64_const(0);
         self.op(0x52);
         self.push_if_void();
         self.local_get(mantissa);
-        self.i64_const(1u64 << f);
+        self.i64_const(1u64.wrapping_shl(f));
         self.op(0x84);
         self.local_set(mantissa);
         self.local_get(tmp);
-        self.i64_const((bias + f as i64) as u64);
+        self.i64_const(bias.wrapping_add(f as i64).cast_unsigned());
         self.op(0x7d);
         self.local_set(exponent);
         self.push_end();
@@ -1356,7 +1361,10 @@ impl<'a> Codegen<'a> {
         let emax = bias;
         let min_sub_exp = emin - f as i64;
 
-        let l: Vec<I64Local> = (0..60).map(|i| self.extra(i)).collect();
+        let mut l = [I64Local(0); 60];
+        for i in 0..60usize {
+            l[i] = self.extra(i as u32);
+        }
         let (a, b, c, res) = (l[0], l[1], l[2], l[3]);
         let (sign_p, sign_c) = (l[4], l[5]);
         let (ma, mb) = (l[6], l[7]);
@@ -1880,10 +1888,10 @@ impl<'a> Codegen<'a> {
         self.op(0x7c);
         self.local_set(et);
         self.local_get(et);
-        self.i64_const(emin as u64);
+        self.i64_const(emin.cast_unsigned());
         self.op(0x53);
         self.push_if_void();
-        self.i64_const(emin as u64);
+        self.i64_const(emin.cast_unsigned());
         self.local_set(et);
         self.push_end();
         // shift = (p - 1) - (Et - anchor)
@@ -2024,7 +2032,7 @@ impl<'a> Codegen<'a> {
 
         // Carry out of the rounded significand.
         self.local_get(q);
-        self.i64_const(1u64 << p);
+        self.i64_const(1u64.wrapping_shl(p));
         self.op(0x59);
         self.push_if_void();
         self.i64_binary_const(q, 1, 0x88, q);
@@ -2036,7 +2044,7 @@ impl<'a> Codegen<'a> {
 
         // Encode sign, exponent and fraction.
         self.local_get(et);
-        self.i64_const(emax as u64);
+        self.i64_const(emax.cast_unsigned());
         self.op(0x55);
         self.push_if_void();
         self.local_get(sign_res);
@@ -2047,14 +2055,14 @@ impl<'a> Codegen<'a> {
         self.local_set(res);
         self.push_else();
         self.local_get(q);
-        self.i64_const(1u64 << (p - 1));
+        self.i64_const(1u64.wrapping_shl(f));
         self.op(0x59);
         self.push_if_void();
         self.local_get(sign_res);
         self.i64_const(sign_shift as u64);
         self.op(0x86);
         self.local_get(et);
-        self.i64_const(bias as u64);
+        self.i64_const(bias.cast_unsigned());
         self.op(0x7c);
         self.i64_const(f as u64);
         self.op(0x86);
@@ -2161,7 +2169,7 @@ impl<'a> Codegen<'a> {
                     self.load_table_word(0);
                     return Ok(());
                 };
-                if index >= self.outer_term_count() {
+                if index >= self.outer_term_count()? {
                     self.emit_table_arg(arg)?;
                     self.load_table_word(0);
                     return Ok(());
@@ -2176,7 +2184,7 @@ impl<'a> Codegen<'a> {
                     self.load_table_word(8);
                     return Ok(());
                 };
-                if index >= self.outer_term_count() {
+                if index >= self.outer_term_count()? {
                     self.emit_table_arg(arg)?;
                     self.load_table_word(8);
                     return Ok(());
@@ -2234,7 +2242,7 @@ impl<'a> Codegen<'a> {
                 self.emit_method_slot(witness, index)
             }
             Rvalue::IsSame(left, right) => {
-                let outer = self.outer_term_count();
+                let outer = self.outer_term_count()?;
                 if let (GenericArg::Known(a), GenericArg::Known(b)) = (left, right) {
                     if a < outer && b < outer {
                         let same = a == b || self.term_key(a)? == self.term_key(b)?;
@@ -2323,7 +2331,7 @@ impl<'a> Codegen<'a> {
                             return Err(Refusal::IllTyped);
                         }
                         self.emit_operand_scalar(size)?;
-                        self.call_routine(runtime::map_pages_id());
+                        self.call_routine(runtime::map_pages_id())?;
                         Ok(())
                     }
                     Intrinsic::Spawn => {
@@ -2339,7 +2347,7 @@ impl<'a> Codegen<'a> {
                         self.emit_operand_scalar(entry)?;
                         self.emit_operand_scalar(argument)?;
                         self.emit_operand_scalar(stack_size)?;
-                        self.call_routine(runtime::spawn_id());
+                        self.call_routine(runtime::spawn_id())?;
                         Ok(())
                     }
                     // The contract lets it give null for no reason, and the caller then maps anew.

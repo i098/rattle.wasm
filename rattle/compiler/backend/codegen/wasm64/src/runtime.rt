@@ -198,7 +198,7 @@ fn build(
         start_code.byte(0x41);
         start_code.i64(0);
         start_code.byte(0x41);
-        start_code.i64(segment.bytes.len() as u32 as i32 as i64);
+        start_code.i64((segment.bytes.len() as u64 & 0xffff_ffff).cast_signed());
         start_code.byte(0xfc);
         start_code.u32(8);
         start_code.u32(0);
@@ -398,13 +398,13 @@ pub fn thread_start_export<'a>() -> Export<'a> {
 /// pointers and strings live in one mapping that `_map_pages` gives; the sizes come first into
 /// scratch words at `bounds + 48`.
 fn prep_arguments(out: &mut Emit, calls: &mut Vec<CallSite>, bounds: u64) {
-    let scratch = bounds + 48;
+    let scratch = bounds.wrapping_add(48);
     // Sizes into the scratch words.
-    for (i, target) in [(ARGS_SIZES_GET_ID, scratch), (ENVIRON_SIZES_GET_ID, scratch + 8)] {
+    for (i, target) in [(ARGS_SIZES_GET_ID, scratch), (ENVIRON_SIZES_GET_ID, scratch.wrapping_add(8))] {
         out.byte(0x41);
-        out.i64(target as i64);
+        out.i64(target.cast_signed());
         out.byte(0x41);
-        out.i64((target + 4) as i64);
+        out.i64(target.wrapping_add(4).cast_signed());
         call(out, calls, ItemId::from_bits(i));
         out.byte(0x1a);
     }
@@ -412,7 +412,7 @@ fn prep_arguments(out: &mut Emit, calls: &mut Vec<CallSite>, bounds: u64) {
     // 8 env_buf, 9 total bytes, 10 pointer bytes, 11 temporary.
     for (local_index, offset) in [(0u32, 0u64), (1, 4), (2, 8), (3, 12)] {
         out.byte(0x42);
-        out.i64((scratch + offset) as i64);
+        out.i64(scratch.wrapping_add(offset).cast_signed());
         out.byte(0x35);
         out.u32(2);
         out.u64(0);
@@ -537,16 +537,22 @@ fn widen_pointers(out: &mut Emit, pointers: u32, count: u32, counter: u32, temp:
 
 fn store_bound(out: &mut Emit, bounds: u64, offset: u64, source: u32) {
     out.byte(0x42);
-    out.i64((bounds + offset) as i64);
+    out.i64(bounds.wrapping_add(offset).cast_signed());
     local(out, LOCAL_GET, source);
     out.byte(I64_STORE);
     out.u32(3);
     out.u64(0);
 }
 
+/// Where the next byte of a runtime routine's body goes. Each routine is a few hundred bytes, so
+/// an offset always fits a `u32`.
+fn code_offset(out: &Emit) -> u32 {
+    (out.len() as u64 & 0xffff_ffff) as u32
+}
+
 fn call(out: &mut Emit, calls: &mut Vec<CallSite>, target: ItemId) {
     out.byte(0x10);
-    let offset = out.len() as u32;
+    let offset = code_offset(out);
     out.u32(0);
     calls.push(CallSite {
         offset,
@@ -640,7 +646,7 @@ fn memory_op(out: &mut Emit, op: u8) {
 fn round_up(out: &mut Emit) {
     const64(out, (PAGE - 1) as i64);
     out.byte(I64_ADD);
-    const64(out, !(PAGE - 1) as i64);
+    const64(out, (!(PAGE - 1)).cast_signed());
     out.byte(I64_AND);
 }
 
@@ -657,7 +663,7 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
     out.byte(RETURN);
     out.byte(END);
     local(&mut out, LOCAL_GET, 0);
-    const64(&mut out, !(PAGE - 1) as i64);
+    const64(&mut out, (!(PAGE - 1)).cast_signed());
     out.byte(I64_GT_U);
     empty_block(&mut out, IF);
     const64(&mut out, 0);
@@ -682,7 +688,7 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
     // Each pass looks for a range of `need` bytes, then grows the memory and gives the new
     // pages back, so that the next pass finds them.
     empty_block(&mut out, LOOP);
-    const64(&mut out, head as i64);
+    const64(&mut out, head.cast_signed());
     local(&mut out, LOCAL_SET, 2);
     empty_block(&mut out, BLOCK);
     empty_block(&mut out, LOOP);
@@ -820,7 +826,7 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
     out.byte(I64_SUB);
     local(&mut out, LOCAL_SET, 6);
     local(&mut out, LOCAL_GET, 2);
-    const64(&mut out, head as i64);
+    const64(&mut out, head.cast_signed());
     out.byte(I64_NE);
     local(&mut out, LOCAL_GET, 7);
     const64(&mut out, PAGE as i64);
@@ -885,7 +891,7 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
 /// 0 to 1. Leaves the stack as it found it.
 fn lock(out: &mut Emit, head: u64) {
     empty_block(out, LOOP);
-    const64(out, (head + 8) as i64);
+    const64(out, head.wrapping_add(8).cast_signed());
     out.byte(I32_CONST);
     out.i64(0);
     out.byte(I32_CONST);
@@ -905,7 +911,7 @@ fn lock(out: &mut Emit, head: u64) {
 
 /// Releases the free-list lock.
 fn unlock(out: &mut Emit, head: u64) {
-    const64(out, (head + 8) as i64);
+    const64(out, head.wrapping_add(8).cast_signed());
     out.byte(I32_CONST);
     out.i64(0);
     // i32.atomic.store, with a 4-byte alignment.
@@ -1029,7 +1035,7 @@ fn spawn_code(config: ThreadConfig, calls: &mut Vec<CallSite>) -> Vec<u8> {
         local(&mut out, LOCAL_GET, 3);
         out.byte(I64_ADD);
         if align > 1 {
-            const64(&mut out, (align - 1) as i64);
+            const64(&mut out, (align - 1).cast_signed());
             out.byte(I64_ADD);
             out.byte(I64_CONST);
             out.i64_bits(!(align - 1));
@@ -1094,9 +1100,9 @@ fn thread_start_code(
     local(&mut out, LOCAL_GET, 3);
     out.byte(0xa7);
     out.byte(0x11);
-    let offset = out.len() as u32;
+    let offset = code_offset(&out);
     out.u32(0);
-    let length = out.len() as u32 - offset;
+    let length = 1;
     out.u32(0);
     indirect.push(IndirectSite {
         offset,
@@ -1131,7 +1137,7 @@ fn free_pages_code(head: u64) -> Vec<u8> {
     local(&mut out, LOCAL_SET, 2);
 
     // Finds `prev`, the last range before `start`, or the head.
-    const64(&mut out, head as i64);
+    const64(&mut out, head.cast_signed());
     local(&mut out, LOCAL_SET, 3);
     empty_block(&mut out, BLOCK);
     empty_block(&mut out, LOOP);
@@ -1170,7 +1176,7 @@ fn free_pages_code(head: u64) -> Vec<u8> {
 
     // So does a range that ends at its start.
     local(&mut out, LOCAL_GET, 3);
-    const64(&mut out, head as i64);
+    const64(&mut out, head.cast_signed());
     out.byte(I64_NE);
     empty_block(&mut out, IF);
     local(&mut out, LOCAL_GET, 3);

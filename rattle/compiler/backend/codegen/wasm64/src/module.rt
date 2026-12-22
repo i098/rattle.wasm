@@ -12,7 +12,7 @@
 use crate::abi::{self, Signature, ValType};
 use crate::codegen::{self, CompiledFunction};
 use crate::encode::Emit;
-use crate::refusal::Refusal;
+use crate::refusal::{Refusal, to_index};
 use crate::target;
 use base::ItemId;
 use layout::Layouts;
@@ -129,7 +129,7 @@ pub struct ResolvedExport<'a> {
 
 fn section(out: &mut Emit, id: u8, payload: &Emit) {
     out.byte(id);
-    out.u32(payload.len() as u32);
+    out.count(payload.len());
     out.raw(payload.bytes());
 }
 
@@ -143,7 +143,7 @@ fn find_function(ids: &[(ItemId, u32)], id: ItemId) -> Option<u32> {
 }
 
 fn encode_types(types: &[(Vec<ValType>, Vec<ValType>)], out: &mut Emit) {
-    out.u32(types.len() as u32);
+    out.count(types.len());
     for i in 0..types.len() {
         abi::encode_func_type(out, &types[i].0, &types[i].1);
     }
@@ -155,24 +155,24 @@ fn encode_imports(
     options: Options,
     out: &mut Emit,
 ) {
-    let total = imports.len() + if options.import_shared_memory { 1 } else { 0 };
-    out.u32(total as u32);
-    for i in 0..imports.len() {
-        let module = imports[i].module.as_bytes();
-        out.u32(module.len() as u32);
+    let total = imports.len().saturating_add(if options.import_shared_memory { 1 } else { 0 });
+    out.count(total);
+    for (import, type_index) in imports.iter().zip(type_indices.iter()) {
+        let module = import.module.as_bytes();
+        out.count(module.len());
         out.raw(module);
-        let name = imports[i].name.as_bytes();
-        out.u32(name.len() as u32);
+        let name = import.name.as_bytes();
+        out.count(name.len());
         out.raw(name);
         out.byte(0x00);
-        out.u32(type_indices[i]);
+        out.u32(*type_index);
     }
     if options.import_shared_memory {
         let module = "wasi".as_bytes();
-        out.u32(module.len() as u32);
+        out.count(module.len());
         out.raw(module);
         let name = "memory".as_bytes();
-        out.u32(name.len() as u32);
+        out.count(name.len());
         out.raw(name);
         // A memory import has kind 2, then shared memory64 limits: maximum present (bit 0),
         // shared (bit 1) and memory64 (bit 2).
@@ -187,7 +187,7 @@ fn encode_imports(
 }
 
 fn encode_functions(type_indices: &[u32], out: &mut Emit) {
-    out.u32(type_indices.len() as u32);
+    out.count(type_indices.len());
     for index in type_indices {
         out.u32(*index);
     }
@@ -244,12 +244,12 @@ fn encode_exports(
             }
         }
     }
-    let total = exports.len() + if options.export_memory { 1 } else { 0 };
-    out.u32(total as u32);
+    let total = exports.len().saturating_add(if options.export_memory { 1 } else { 0 });
+    out.count(total);
     for i in 0..exports.len() {
         let export = &exports[i];
         let bytes = export.name.as_bytes();
-        out.u32(bytes.len() as u32);
+        out.count(bytes.len());
         out.raw(bytes);
         out.byte(0x00);
         out.u32(export.function);
@@ -257,7 +257,7 @@ fn encode_exports(
     if options.export_memory {
         let name = "memory";
         let bytes = name.as_bytes();
-        out.u32(bytes.len() as u32);
+        out.count(bytes.len());
         out.raw(bytes);
         out.byte(0x02);
         out.u32(0);
@@ -266,33 +266,27 @@ fn encode_exports(
 }
 
 fn encode_code(functions: &[ModuleFunction], out: &mut Emit) {
-    out.u32(functions.len() as u32);
+    out.count(functions.len());
     for i in 0..functions.len() {
         let body = &functions[i];
         let mut entry = Emit::new();
         // Run-length encode consecutive locals of the same type.
-        let mut groups: Vec<(u32, ValType)> = Vec::new();
-        for j in 0..body.locals.len() {
-            let ty = body.locals[j];
-            let mut merged = false;
-            if groups.len() > 0 {
-                let last = groups.len() - 1;
-                if groups[last].1 == ty {
-                    groups[last].0 += 1;
-                    merged = true;
-                }
-            }
-            if !merged {
-                groups.push((1, ty));
+        // A count is a `u64` so that it cannot wrap; a module whose count does not fit a `u32`
+        // is one a validator refuses.
+        let mut groups: Vec<(u64, ValType)> = Vec::new();
+        for ty in body.locals.iter() {
+            match groups.last_mut() {
+                Some(last) if last.1 == *ty => last.0 = last.0.saturating_add(1),
+                _ => groups.push((1, *ty)),
             }
         }
-        entry.u32(groups.len() as u32);
+        entry.count(groups.len());
         for group in &groups {
-            entry.u32(group.0);
+            entry.u64(group.0);
             entry.byte(group.1.code());
         }
         entry.raw(body.code.as_slice());
-        out.u32(entry.len() as u32);
+        out.count(entry.len());
         out.raw(entry.bytes());
     }
 }
@@ -335,16 +329,16 @@ pub fn assemble_module_with_data(
         let mut found: Option<u32> = None;
         for t in 0..type_table.len() {
             if type_table[t].0 == params && type_table[t].1 == results {
-                found = Some(t as u32);
+                found = Some(to_index(t)?);
                 break;
             }
         }
         match found {
             Some(index) => import_types.push(index),
             None => {
-                let index = type_table.len() as u32;
+                let next = to_index(type_table.len())?;
                 type_table.push((params, results));
-                import_types.push(index);
+                import_types.push(next);
             }
         }
     }
@@ -356,16 +350,16 @@ pub fn assemble_module_with_data(
         let mut found: Option<u32> = None;
         for t in 0..type_table.len() {
             if type_table[t].0 == params && type_table[t].1 == results {
-                found = Some(t as u32);
+                found = Some(to_index(t)?);
                 break;
             }
         }
         match found {
             Some(index) => type_indices.push(index),
             None => {
-                let index = type_table.len() as u32;
+                let next = to_index(type_table.len())?;
                 type_table.push((params, results));
-                type_indices.push(index);
+                type_indices.push(next);
             }
         }
     }
@@ -435,12 +429,12 @@ pub fn assemble_module_with_data(
 
 /// One `funcref` table with a slot for each element and slot 0, whose size cannot change.
 fn encode_table(elements: &[u32], out: &mut Emit) {
-    let size = elements.len() as u32 + 1;
+    let size = elements.len().saturating_add(1);
     out.u32(1);
     out.byte(0x70);
     out.byte(0x01);
-    out.u32(size);
-    out.u32(size);
+    out.count(size);
+    out.count(size);
 }
 
 /// One active segment that puts `elements` in table 0 from slot 1 on. A table is not shared, so
@@ -453,7 +447,7 @@ fn encode_elements(elements: &[u32], out: &mut Emit) {
     out.byte(0x41);
     out.byte(0x01);
     out.byte(0x0b);
-    out.u32(elements.len() as u32);
+    out.count(elements.len());
     for index in elements {
         out.u32(*index);
     }
@@ -463,7 +457,7 @@ fn encode_data(segment: Segment<'_>, out: &mut Emit) {
     out.u32(1);
     // Flag 1: a passive segment.
     out.u32(1);
-    out.u32(segment.bytes.len() as u32);
+    out.count(segment.bytes.len());
     out.raw(segment.bytes);
 }
 
@@ -501,18 +495,18 @@ pub fn compile_module(
         }
         let sig = abi::signature(function, layouts)?;
         signatures.push(sig);
-        ids.push((id, i as u32));
+        ids.push((id, to_index(i)?));
     }
 
     let mut functions: Vec<ModuleFunction> = Vec::new();
-    for i in 0..entries.len() {
-        let function = entries[i].function;
-        let layouts = entries[i].layouts;
+    for (entry, signature) in entries.iter().zip(signatures.iter()) {
+        let function = entry.function;
+        let layouts = entry.layouts;
         let compiled: CompiledFunction =
-            codegen::compile_function(function, layouts, &signatures, &ids, &signatures[i])?;
+            codegen::compile_function(function, layouts, &signatures, &ids, signature)?;
         functions.push(ModuleFunction {
-            params: signatures[i].wasm_params.clone(),
-            results: signatures[i].wasm_results.clone(),
+            params: signature.wasm_params.clone(),
+            results: signature.wasm_results.clone(),
             locals: compiled.locals,
             code: compiled.code,
         });
