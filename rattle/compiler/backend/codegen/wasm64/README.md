@@ -28,13 +28,14 @@ The crate's contracts say which bytes it writes, against `RattleWasm.Encoding` i
 library to the front end's logic.
 
 - `Emit`, in `src/encode.rt`, is modeled by its list of bytes. Each method appends what it says:
-  `byte` one byte, `raw` the slice, `u32` and `u64` `uleb value`, `i64_bits` `sleb bits`, and
+  `byte` one byte, `raw` the slice, `u32`, `u64` and `count` `uleb value`, `i64_bits` `sleb bits`, and
   `i64` the `sleb` of the value's two's complement bits.
-- `specs/Emits.antt` names the facts a helper gives: `Appends old new bytes`, and
+- `specs/Lib.antt` names the facts a helper gives: `Appends old new bytes`, and
   `Adds old new instr`, which says the new bytes encode `instr`.
 - The `Codegen` helpers `i64_const`, `i32_const`, `local_get`, `local_set`, `local_tee`,
   `memory_copy` and `memory_fill` add the one RattleWasm instruction they name, and `op` appends
-  its byte. Each changes nothing else in the `Codegen`.
+  its byte. Each changes nothing else in the `Codegen`. A local helper names the local by the
+  `number` ghost member of `WasmLocal`, which `index` returns.
 - `proofs/` holds the loop invariants of the LEB128 writers and their proofs.
 
 ## Module
