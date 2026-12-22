@@ -9,7 +9,8 @@ and the x86-64 and Linux layers.
 - `Values`: i32, i64, f32 and f64 bit patterns; wrapped integer arithmetic, comparisons, shifts
   and the i64 bit-count operations.
 - `Memory`: linear memory64 as pages of 64 KiB, little-endian loads and stores, fill, copy and
-  grow. The address type of every memory instruction is i64.
+  grow. The address type of every memory instruction is i64. `f32` and `f64` loads and stores
+  move the format's whole bit pattern.
 - `Syntax`: the structured instructions, functions, modules, traps, outcomes, WASI host calls
   and the external events `wrote` (fd_write) and `proc_exit_event`. The modeled host calls use
   the WASI preview 1 signatures from `library/std/src/os/wasi.rt`: `i32` pointers even on
@@ -45,7 +46,7 @@ and the x86-64 and Linux layers.
   each body's instructions, maps calls to a modeled host import to `host` and other calls past
   the imports, and takes `start` from the `_start` export. It gives `none` for an import outside
   the ten modeled host calls, a module with no `_start` export, or an instruction that `Syntax`
-  does not model, such as a float load or store.
+  does not model, such as `call_indirect`.
 - `Proofs/Decoding`: `read_binary-binary_bytes`, that `read_binary` reads back each `Binary`
   whose counts and sizes fit a u64.
 - `Proofs/Encoding`: the steps of LEB128 that a loop writing one byte at a time needs, and
@@ -70,13 +71,14 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   small instruction helpers and most of its module section writers emit, but not yet what each
   MIR lowering emits. The import, export and code section writers, the module assembler and the
   linker have no byte contract yet, so no contract says that `compile_program`'s bytes decode.
-- `decode` does not yet decode the instructions the backend emits for floats, data segments
+- `decode` does not yet decode the instructions the backend emits for data segments
   (`memory.init`, `data.drop`) or tables (`call_indirect`), since `Syntax` has no such
   instructions. Of the twelve modules that the backend's tests write, `read_binary` reads all
-  twelve and `decode` gives a `Module` for two: eight have no `_start` export, and two use float
-  loads and stores.
+  twelve and every function body decodes. `decode` gives a `Module` for the one module with a
+  `_start` export; the other eleven are library modules, which export their functions by name
+  and have no entry point.
 - The model covers a subset of Wasm that the backend can emit. Data segments and memory.init,
-  tables and call_indirect, threads, floating-point and SIMD instructions, signed integer
+  tables and call_indirect, threads, SIMD instructions, signed integer
   operations and some control instructions such as br_table are not modeled. Block, loop and
   if frames have no result arity: values leave them through locals or memory, not the stack.
 - `step_host` models only `proc_exit` and `fd_write`. The other modeled WASI calls pop their

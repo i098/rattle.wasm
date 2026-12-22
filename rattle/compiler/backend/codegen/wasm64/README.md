@@ -35,7 +35,9 @@ library to the front end's logic.
 - The `Codegen` helpers `i64_const`, `i32_const`, `local_get`, `local_set`, `local_tee`,
   `memory_copy` and `memory_fill` add the one RattleWasm instruction they name, and `op` appends
   its byte. Each changes nothing else in the `Codegen`. A local helper names the local by the
-  `number` ghost member of `WasmLocal`, which `index` returns.
+  `number` ghost member of `WasmLocal`, which `index` returns. `load_scalar_at` and
+  `store_scalar_at` add the scalar's load or store: an extending `i64` one for a boolean or an
+  integer up to 64 bits, and `f32` or `f64` for a float. A 128-bit integer has none.
 - The section writers in `src/module.rt` (`section`, `encode_types`, `encode_functions`,
   `encode_memory`, `encode_global`, `encode_table`, `encode_elements` and `encode_data`) and
   `abi::encode_func_type` append the bytes that `RattleWasm.Binary` gives for their section.
