@@ -44,7 +44,7 @@ pub(crate) fn complete<'a>(data: &'a [Datum], functions: &[ItemId]) -> (Vec<&'a 
     while changed {
         changed = false;
         for i in 0..data.len() {
-            if !kept[i] {
+            if kept.get(i) != Some(&true) {
                 continue;
             }
             for pointer in &data[i].pointers {
@@ -52,12 +52,14 @@ pub(crate) fn complete<'a>(data: &'a [Datum], functions: &[ItemId]) -> (Vec<&'a 
                     functions.contains(&pointer.target)
                 } else {
                     match find(data, pointer.target) {
-                        Some(j) => kept[j],
+                        Some(j) => kept.get(j) == Some(&true),
                         None => false,
                     }
                 };
                 if !reached {
-                    kept[i] = false;
+                    if let Some(it) = kept.get_mut(i) {
+                        *it = false;
+                    }
                     changed = true;
                     break;
                 }
@@ -66,11 +68,11 @@ pub(crate) fn complete<'a>(data: &'a [Datum], functions: &[ItemId]) -> (Vec<&'a 
     }
     let mut placed = Vec::new();
     let mut dropped = Vec::new();
-    for i in 0..data.len() {
-        if kept[i] {
-            placed.push(&data[i]);
+    for (datum, keep) in data.iter().zip(kept.iter()) {
+        if *keep {
+            placed.push(datum);
         } else {
-            dropped.push(data[i].id);
+            dropped.push(datum.id);
         }
     }
     (placed, dropped)
@@ -97,24 +99,27 @@ pub(crate) fn place(data: &[&Datum], base: u64, slots: &[ItemId]) -> Option<Plac
         end = end.checked_add(datum.bytes.len() as u64)?;
     }
 
-    let mut bytes: Vec<u8> = vec![0; (end - base) as usize];
-    for i in 0..data.len() {
-        let datum = data[i];
-        let start = (addresses[i].1 - base) as usize;
-        bytes[start..start + datum.bytes.len()].copy_from_slice(&datum.bytes);
+    let mut bytes: Vec<u8> = vec![0; usize::try_from(end.checked_sub(base)?).ok()?];
+    for (datum, address) in data.iter().zip(addresses.iter()) {
+        let start = usize::try_from(address.1.checked_sub(base)?).ok()?;
+        bytes
+            .get_mut(start..start.checked_add(datum.bytes.len())?)?
+            .copy_from_slice(&datum.bytes);
         for pointer in &datum.pointers {
             let at = pointer.offset.checked_add(8)?;
             if at > datum.bytes.len() as u64 {
                 return None;
             }
             let target = if pointer.function {
-                slots.iter().position(|it| *it == pointer.target)? as u64 + 1
+                (slots.iter().position(|it| *it == pointer.target)? as u64).checked_add(1)?
             } else {
                 addresses.iter().find(|it| it.0 == pointer.target)?.1
             };
             let value = target.wrapping_add(pointer.addend);
-            let place = start + pointer.offset as usize;
-            bytes[place..place + 8].copy_from_slice(&value.to_le_bytes());
+            let place = start.checked_add(usize::try_from(pointer.offset).ok()?)?;
+            bytes
+                .get_mut(place..place.checked_add(8)?)?
+                .copy_from_slice(&value.to_le_bytes());
         }
     }
     Some(Placed {

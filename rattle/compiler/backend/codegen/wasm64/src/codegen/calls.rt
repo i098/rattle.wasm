@@ -17,14 +17,15 @@ impl<'a> Codegen<'a> {
     }
 
     /// How many terms the function's own generics have, parameters included.
-    pub(super) fn outer_term_count(&self) -> u32 {
-        self.function.generics.parameter_count + self.function.generics.terms.len() as u32
+    pub(super) fn outer_term_count(&self) -> Result<u32, Refusal> {
+        let terms = to_index(self.function.generics.terms.len())?;
+        self.function.generics.parameter_count.checked_add(terms).ok_or(Refusal::TooLarge)
     }
 
     /// How many terms are in scope, including any opened by enclosing `WithWitness` statements.
-    pub(super) fn current_term_count(&self) -> u32 {
+    pub(super) fn current_term_count(&self) -> Result<u32, Refusal> {
         match self.term_scopes.last() {
-            Some(scope) => scope.base + 1 + scope.terms.len() as u32,
+            Some(scope) => scope.end(),
             None => self.outer_term_count(),
         }
     }
@@ -32,11 +33,12 @@ impl<'a> Codegen<'a> {
     /// The arguments of a witness term opened by an enclosing `WithWitness` scope.
     pub(super) fn scope_impl(&self, index: u32) -> Option<(ItemId, Vec<u32>)> {
         for scope in self.term_scopes.iter().rev() {
-            let end = scope.base + 1 + scope.terms.len() as u32;
-            if index > scope.base && index < end {
-                match &scope.terms[(index - scope.base - 1) as usize] {
-                    OwnedTerm::Impl(id, args) => return Some((*id, args.clone())),
-                    _ => return None,
+            if index > scope.base {
+                if let Some(term) = scope.terms.get((index - scope.base - 1) as usize) {
+                    return match term {
+                        OwnedTerm::Impl(id, args) => Some((*id, args.clone())),
+                        _ => None,
+                    };
                 }
             }
         }
@@ -56,11 +58,14 @@ impl<'a> Codegen<'a> {
     /// The table lives in pages from the runtime, since it depends on the outer witness's
     /// table and outlives this call.
     pub(super) fn emit_bundle_table(&mut self, args: &[u32]) -> Result<(), Refusal> {
-        let needed = tables::PARTS_AT + 8 * args.len() as u64;
+        let needed = (args.len() as u64)
+            .checked_mul(8)
+            .and_then(|parts| parts.checked_add(tables::PARTS_AT))
+            .ok_or(Refusal::TooLarge)?;
         let size = needed.checked_next_multiple_of(4096).ok_or(Refusal::TooLarge)?;
         let address = self.extra(self.extra_i64);
         self.i64_const(size);
-        self.call_routine(runtime::map_pages_id());
+        self.call_routine(runtime::map_pages_id())?;
         self.local_set(address);
         let mut at: usize = 0;
         while at < args.len() {
@@ -80,16 +85,16 @@ impl<'a> Codegen<'a> {
     /// What the term at `index` is when it comes from an enclosing `WithWitness` scope.
     pub(super) fn scope_term(&self, index: u32) -> Option<ScopeTerm> {
         for scope in self.term_scopes.iter().rev() {
-            let end = scope.base + 1 + scope.terms.len() as u32;
-            if index >= scope.base && index < end {
-                if index == scope.base {
-                    return Some(ScopeTerm::Witness(scope.witness));
+            if index == scope.base {
+                return Some(ScopeTerm::Witness(scope.witness));
+            }
+            if index > scope.base {
+                if let Some(term) = scope.terms.get((index - scope.base - 1) as usize) {
+                    return Some(match term {
+                        OwnedTerm::Part(witness, part) => ScopeTerm::Part(*witness, *part),
+                        _ => ScopeTerm::Other,
+                    });
                 }
-                let term = &scope.terms[(index - scope.base - 1) as usize];
-                return Some(match term {
-                    OwnedTerm::Part(witness, part) => ScopeTerm::Part(*witness, *part),
-                    _ => ScopeTerm::Other,
-                });
             }
         }
         None
@@ -97,7 +102,7 @@ impl<'a> Codegen<'a> {
 
     /// Pushes the table address of a term, including one opened by a `WithWitness` scope.
     pub(super) fn emit_term_table(&mut self, index: u32) -> Result<(), Refusal> {
-        if index < self.outer_term_count() {
+        if index < self.outer_term_count()? {
             let Some(address) = self.table_address(index)? else {
                 return Err(Refusal::IllTyped);
             };
@@ -139,7 +144,7 @@ impl<'a> Codegen<'a> {
     pub(super) fn emit_table_arg(&mut self, arg: GenericArg) -> Result<(), Refusal> {
         match arg {
             GenericArg::Known(index) => {
-                if index >= self.outer_term_count() {
+                if index >= self.outer_term_count()? {
                     return self.emit_term_table(index);
                 }
                 let address = self.table_address(index)?.unwrap_or(0);
@@ -166,7 +171,7 @@ impl<'a> Codegen<'a> {
     /// Pushes the slot of a witness's method, which lies below the witness's table.
     pub(super) fn emit_method_slot(&mut self, witness: GenericArg, index: u32) -> Result<(), Refusal> {
         if let GenericArg::Known(term) = witness {
-            if term < self.outer_term_count() && self.table_address(term)?.is_none() {
+            if term < self.outer_term_count()? && self.table_address(term)?.is_none() {
                 return Err(Refusal::lacks("a method of a known witness that has no table"));
             }
         }
@@ -190,22 +195,31 @@ impl<'a> Codegen<'a> {
             if position == wanted {
                 return Some(term);
             }
-            position += 1;
+            position = position.checked_add(1)?;
         }
         None
     }
 
     /// A call to a routine of the runtime object, which the linker resolves.
-    pub(super) fn call_routine(&mut self, target: ItemId) {
+    pub(super) fn call_routine(&mut self, target: ItemId) -> Result<(), Refusal> {
         self.op(0x10);
-        let offset = self.out.len() as u32;
-        self.out.u32(0);
-        let length = self.out.len() as u32 - offset;
+        let (offset, length) = self.site_index(0)?;
         self.calls.push(CallSite {
             offset,
             length,
             target,
         });
+        Ok(())
+    }
+
+    /// Writes `index` as the index of a call or call_indirect and gives the offset and length
+    /// the linker rewrites. A body too long for a `u32` offset is refused.
+    pub(super) fn site_index(&mut self, index: u32) -> Result<(u32, u32), Refusal> {
+        let start = self.out.len();
+        self.out.u32(index);
+        let offset = to_index(start)?;
+        let length = to_index(self.out.len().saturating_sub(start))?;
+        Ok((offset, length))
     }
 
     /// An intrinsic whose result is `()`, which may still change memory or the host.
@@ -218,7 +232,7 @@ impl<'a> Codegen<'a> {
             Intrinsic::Prefetch | Intrinsic::SpinLoop => Ok(()),
             Intrinsic::UnmapPages => {
                 self.emit_operands_scalar(operands, 2)?;
-                self.call_routine(runtime::unmap_pages_id());
+                self.call_routine(runtime::unmap_pages_id())?;
                 Ok(())
             }
             Intrinsic::AtomicStore(_, ty) => {
@@ -304,9 +318,7 @@ impl<'a> Codegen<'a> {
             return Err(Refusal::IllTyped);
         }
         self.op(0x10);
-        let offset = self.out.len() as u32;
-        self.out.u32(0);
-        let length = self.out.len() as u32 - offset;
+        let (offset, length) = self.site_index(0)?;
         self.calls.push(CallSite {
             offset,
             length,
@@ -415,9 +427,7 @@ impl<'a> Codegen<'a> {
         self.op(0x7c);
         self.op(0xa7);
         self.op(0x10);
-        let offset = self.out.len() as u32;
-        self.out.u32(0);
-        let length = self.out.len() as u32 - offset;
+        let (offset, length) = self.site_index(0)?;
         self.calls.push(CallSite {
             offset,
             length,
@@ -464,9 +474,7 @@ impl<'a> Codegen<'a> {
         self.op(0x7c);
         self.op(0xa7);
         self.op(0x10);
-        let offset = self.out.len() as u32;
-        self.out.u32(0);
-        let length = self.out.len() as u32 - offset;
+        let (offset, length) = self.site_index(0)?;
         self.calls.push(CallSite {
             offset,
             length,
@@ -501,7 +509,7 @@ impl<'a> Codegen<'a> {
             return Err(Refusal::lacks("a trait constant past the table's slots"));
         }
         if let GenericArg::Known(term) = witness {
-            if term < self.outer_term_count() && self.table_address(term)?.is_none() {
+            if term < self.outer_term_count()? && self.table_address(term)?.is_none() {
                 return Err(Refusal::lacks("a table for a witness whose constant is read"));
             }
         }
@@ -558,36 +566,34 @@ impl<'a> Codegen<'a> {
             other => return Err(Refusal::lacks_value(&other)),
         };
         let callee = self.find_function(target)?;
-        let param_count = self.signatures[callee as usize].mir_params.len();
+        let signatures: &'a [Signature] = self.signatures;
+        let Some(signature) = signatures.get(callee as usize) else {
+            return Err(Refusal::MissingFunction);
+        };
         let mut arg_iter = arguments.clone();
-        let mut i: usize = 0;
         let mut taken: u64 = 0;
-        while i < param_count {
+        for passing in signature.mir_params.iter() {
             let Some(argument) = arg_iter.next() else {
                 return Err(Refusal::IllTyped);
             };
-            let passing = self.signatures[callee as usize].mir_params[i];
-            taken += self.emit_argument(argument, passing)?;
-            i += 1;
+            let size = self.emit_argument(argument, *passing)?;
+            taken = taken.checked_add(size).ok_or(Refusal::TooLarge)?;
         }
         if arg_iter.next().is_some() {
             return Err(Refusal::IllTyped);
         }
-        let hidden = self.signatures[callee as usize].hidden_result;
-        if hidden {
+        if signature.hidden_result {
             self.emit_result_address(dest)?;
         }
         self.op(0x10);
-        let offset = self.out.len() as u32;
-        self.out.u32(callee);
-        let length = self.out.len() as u32 - offset;
+        let (offset, length) = self.site_index(callee)?;
         self.calls.push(CallSite {
             offset,
             length,
             target,
         });
         self.free_stack(taken);
-        let result_passing = self.signatures[callee as usize].result_passing;
+        let result_passing = signature.result_passing;
         self.store_result(dest, result_passing)
     }
 
@@ -606,7 +612,8 @@ impl<'a> Codegen<'a> {
         let mut taken: u64 = 0;
         while let Some(argument) = each.next() {
             let passing = self.operand_passing(argument)?;
-            taken += self.emit_argument(argument, passing)?;
+            let size = self.emit_argument(argument, passing)?;
+            taken = taken.checked_add(size).ok_or(Refusal::TooLarge)?;
             if let Some(ty) = passing.param_type() {
                 params.push(ty);
             }
@@ -630,9 +637,7 @@ impl<'a> Codegen<'a> {
         // i32.wrap_i64: the table is indexed by an `i32`.
         self.op(0xa7);
         self.op(0x11);
-        let offset = self.out.len() as u32;
-        self.out.u32(0);
-        let length = self.out.len() as u32 - offset;
+        let (offset, length) = self.site_index(0)?;
         // Table 0, the function table.
         self.out.u32(0);
         self.indirect.push(IndirectSite {
@@ -802,7 +807,7 @@ impl<'a> Codegen<'a> {
         variables: mir::List<'_, Ty>,
         body: Body<'_>,
     ) -> Result<(), Refusal> {
-        let base = self.current_term_count();
+        let base = self.current_term_count()?;
         let witness = self.extra(self.extra_i64);
         self.emit_operand_scalar(table)?;
         self.local_set(witness);
@@ -862,7 +867,7 @@ impl<'a> Codegen<'a> {
             if align > self.frame_align {
                 self.frame_align = align;
             }
-            let offset = align_up(self.frame_end, align);
+            let offset = align_up(self.frame_end, align)?;
             self.locals.push(LocalInfo {
                 kind: wide.kind,
                 offset,
@@ -870,7 +875,7 @@ impl<'a> Codegen<'a> {
                 align,
                 shape: wide.shape,
             });
-            self.frame_end = offset + wide.size;
+            self.frame_end = offset.checked_add(wide.size).ok_or(Refusal::TooLarge)?;
             if self.frame_end > self.frame_high {
                 self.frame_high = self.frame_end;
             }
@@ -919,7 +924,7 @@ impl<'a> Codegen<'a> {
         };
         let (size, align) = self.ty_size_align(ty)?;
         let enclosing = self.storage_top;
-        let offset = align_up(enclosing, align);
+        let offset = align_up(enclosing, align)?;
         self.local_address(local);
         self.local_get(self.frame_local);
         if offset != 0 {
@@ -927,7 +932,7 @@ impl<'a> Codegen<'a> {
             self.op(0x7c);
         }
         self.store_scalar_op(scalar, info.align);
-        self.storage_top = offset + size;
+        self.storage_top = offset.checked_add(size).ok_or(Refusal::TooLarge)?;
         self.emit_body(body)?;
         self.storage_top = enclosing;
         Ok(())

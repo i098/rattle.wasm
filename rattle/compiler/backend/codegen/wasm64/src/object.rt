@@ -13,7 +13,7 @@ use crate::abi::{self, Signature, ValType};
 use crate::codegen::{self, CallSite, CompiledFunction, IndirectSite, Places};
 use crate::encode::Emit;
 use crate::module::Entry;
-use crate::refusal::Refusal;
+use crate::refusal::{Refusal, to_index};
 use crate::runtime;
 use crate::wasi;
 use base::ItemId;
@@ -129,7 +129,10 @@ pub fn compile_named(
             Ok(sig) => signatures.push(sig),
             Err(refusal) => return Err(Refused { id, refusal }),
         }
-        ids.push((id, i as u32));
+        match to_index(i) {
+            Ok(index) => ids.push((id, index)),
+            Err(refusal) => return Err(Refused { id, refusal }),
+        }
     }
 
     for i in 0..declarations.len() {
@@ -140,7 +143,10 @@ pub fn compile_named(
                 return Err(Refused { id, refusal: Refusal::IllTyped });
             }
         }
-        let index = ids.len() as u32;
+        let index = match to_index(ids.len()) {
+            Ok(index) => index,
+            Err(refusal) => return Err(Refused { id, refusal }),
+        };
         imports.push(Import {
             id,
             params: signature.wasm_params.clone(),
@@ -152,13 +158,17 @@ pub fn compile_named(
 
     let mut definitions: Vec<FunctionObject> = Vec::new();
     for i in 0..entries.len() {
+        // The first loop pushed one signature per entry, so every entry has its signature.
+        let Some(signature) = signatures.get(i) else {
+            return Err(Refused { id: entries[i].id, refusal: Refusal::IllTyped });
+        };
         let compiled = match codegen::compile_function_with_places(
             entries[i].function,
             entries[i].layouts,
             &signatures,
             &ids,
             places,
-            &signatures[i],
+            signature,
         ) {
             Ok(compiled) => compiled,
             Err(refusal) => {
@@ -189,7 +199,7 @@ pub fn compile_named(
                 }
             }
         }
-        definitions.push(function_object(entries[i].id, &signatures[i], compiled));
+        definitions.push(function_object(entries[i].id, signature, compiled));
     }
 
     Ok(Object {
@@ -209,7 +219,7 @@ fn val_type_from_byte(byte: u8) -> Result<ValType, ObjectError> {
 }
 
 fn write_val_types(types: &[ValType], out: &mut Emit) {
-    out.u32(types.len() as u32);
+    out.count(types.len());
     for ty in types {
         out.byte(ty.code());
     }
@@ -231,16 +241,6 @@ fn put_u64_le(out: &mut Emit, value: u64) {
     }
 }
 
-fn read_u64_le(bytes: &[u8]) -> u64 {
-    let mut value: u64 = 0;
-    let mut i: u32 = 0;
-    while i < 8 {
-        value = value | ((bytes[i as usize] as u64) << (8 * i));
-        i += 1;
-    }
-    value
-}
-
 #[derive(Drop)]
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -253,7 +253,7 @@ impl<'a> Reader<'a> {
     }
 
     fn remaining(&self) -> usize {
-        self.bytes.len() - self.pos
+        self.bytes.len().saturating_sub(self.pos)
     }
 
     fn byte(&mut self) -> Result<u8, ObjectError> {
@@ -267,27 +267,23 @@ impl<'a> Reader<'a> {
 
     fn u32(&mut self) -> Result<u32, ObjectError> {
         let mut result: u64 = 0;
-        let mut shift: u32 = 0;
-        loop {
+        for step in 0..5u32 {
             let byte = self.byte()?;
-            result = result | (((byte & 0x7f) as u64) << shift);
+            result = result | (((byte & 0x7f) as u64) << (7 * step));
             if (byte & 0x80) == 0 {
                 if result > 0xffff_ffff {
                     return Err(ObjectError::InvalidValue);
                 }
                 return Ok(result as u32);
             }
-            shift += 7;
-            if shift >= 35 {
-                return Err(ObjectError::InvalidValue);
-            }
         }
+        Err(ObjectError::InvalidValue)
     }
 
     fn u64(&mut self) -> Result<u64, ObjectError> {
         let mut result: u64 = 0;
-        let mut shift: u32 = 0;
-        loop {
+        for step in 0..10u32 {
+            let shift = 7 * step;
             let byte = self.byte()?;
             if shift == 63 && (byte & 0x7e) != 0 {
                 return Err(ObjectError::InvalidValue);
@@ -296,20 +292,20 @@ impl<'a> Reader<'a> {
             if (byte & 0x80) == 0 {
                 return Ok(result);
             }
-            shift += 7;
-            if shift > 63 {
-                return Err(ObjectError::InvalidValue);
-            }
         }
+        Err(ObjectError::InvalidValue)
     }
 
     fn take(&mut self, len: usize) -> Result<&'a [u8], ObjectError> {
-        if len > self.remaining() {
+        let start = self.pos;
+        let Some(end) = start.checked_add(len) else {
+            return Err(ObjectError::Truncated);
+        };
+        if end > self.bytes.len() {
             return Err(ObjectError::Truncated);
         }
-        let start = self.pos;
-        self.pos += len;
-        Ok(&self.bytes[start..self.pos])
+        self.pos = end;
+        Ok(&self.bytes[start..end])
     }
 
     fn val_types(&mut self) -> Result<Vec<ValType>, ObjectError> {
@@ -329,28 +325,28 @@ impl<'a> Reader<'a> {
 pub fn encode_object(object: &Object) -> Vec<u8> {
     let mut body = Emit::new();
 
-    body.u32(object.imports.len() as u32);
+    body.count(object.imports.len());
     for import in &object.imports {
         body.u64(import.id.to_bits());
         write_val_types(&import.params, &mut body);
         write_val_types(&import.results, &mut body);
     }
 
-    body.u32(object.definitions.len() as u32);
+    body.count(object.definitions.len());
     for definition in &object.definitions {
         body.u64(definition.id.to_bits());
         write_val_types(&definition.params, &mut body);
         write_val_types(&definition.results, &mut body);
         write_val_types(&definition.locals, &mut body);
-        body.u32(definition.code.len() as u32);
+        body.count(definition.code.len());
         body.raw(definition.code.as_slice());
-        body.u32(definition.calls.len() as u32);
+        body.count(definition.calls.len());
         for call in &definition.calls {
             body.u32(call.offset);
             body.u32(call.length);
             body.u64(call.target.to_bits());
         }
-        body.u32(definition.indirect.len() as u32);
+        body.count(definition.indirect.len());
         for site in &definition.indirect {
             body.u32(site.offset);
             body.u32(site.length);
@@ -379,7 +375,10 @@ pub fn decode_object(bytes: &[u8]) -> Result<Object, ObjectError> {
     }
     let total = bytes.len();
     let payload_end = total - 8;
-    let stored = read_u64_le(&bytes[payload_end..total]);
+    let Some(trailer) = bytes.last_chunk::<8>() else {
+        return Err(ObjectError::TooShort);
+    };
+    let stored = u64::from_le_bytes(*trailer);
     if stored != checksum(&bytes[0..payload_end]) {
         return Err(ObjectError::BadChecksum);
     }

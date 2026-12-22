@@ -10,8 +10,9 @@
 //! is an aggregate takes a hidden `i64` result pointer after its declared parameters.
 
 use crate::encode::Emit;
-use crate::refusal::Refusal;
+use crate::refusal::{Refusal, to_index};
 use layout::{Kind, Layouts, ShapeId};
+ghost { from RattleLemmas.Results use IfOk };
 use mir::{Format, Function, IntTy, Ty};
 
 /// The WebAssembly value types this backend uses. Booleans and all integer widths up to 64 bits are
@@ -46,7 +47,9 @@ pub enum Scalar {
 
 impl Scalar {
     /// Width in bits of the memory representation. A boolean stores in one byte.
-    pub fn bits(self) -> u32 {
+    pub fn bits(self) -> u32
+        ensures { (8 ≤ result) × (result ≤ 128) }
+    {
         match self {
             Scalar::Bool => 8,
             Scalar::Signed(int) | Scalar::Unsigned(int) => int.width(),
@@ -267,9 +270,18 @@ pub struct Signature {
     pub wasm_results: Vec<ValType>,
 }
 
+/// The most wasm locals a function may number, so that each local index that the generator
+/// adds to another stays below 2^32.
+pub const MAX_LOCAL: u32 = 0x1000_0000;
+
 impl Signature {
-    pub fn wasm_param_count(&self) -> u32 {
-        self.wasm_params.len() as u32
+    pub fn wasm_param_count(&self) -> Result<u32, Refusal>
+        ensures { IfOk result λ it. (it ≡ length self.now.wasm_params) × (it < types.abi-MAX_LOCAL) }
+    {
+        if self.wasm_params.len() >= MAX_LOCAL as usize {
+            return Err(Refusal::TooLarge);
+        }
+        Ok(self.wasm_params.len() as u32)
     }
 }
 
@@ -286,7 +298,7 @@ pub fn signature(function: &Function<'_>, layouts: &Layouts<'_>) -> Result<Signa
         mir_params.push(passing);
         match passing.param_type() {
             Some(val_type) => {
-                param_wasms.push(Some(wasm_params.len() as u32));
+                param_wasms.push(Some(to_index(wasm_params.len())?));
                 wasm_params.push(val_type);
             }
             None => param_wasms.push(None),
@@ -334,11 +346,11 @@ pub fn clone_signature(signature: &Signature) -> Signature {
 /// Encodes a function type in the type section.
 pub fn encode_func_type(out: &mut Emit, params: &[ValType], results: &[ValType]) {
     out.byte(0x60);
-    out.u32(params.len() as u32);
+    out.count(params.len());
     for param in params {
         out.byte(param.code());
     }
-    out.u32(results.len() as u32);
+    out.count(results.len());
     for result in results {
         out.byte(result.code());
     }
