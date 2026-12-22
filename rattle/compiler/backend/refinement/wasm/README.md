@@ -38,6 +38,16 @@ and the x86-64 and Linux layers.
   arguments; `i64` ones wrap to 64 bits. Only `wasi::proc_exit` exits. Every other call returns
   a WASI errno below 2^16, or for `wasi::thread_spawn` a thread id or a negative errno, and may
   always refuse with ENOSYS (52). `report` sends its message as one buffer.
+- `Binary`: a module's sections as bytes. `Binary` holds each section's contents, with function
+  bodies still as bytes, and `binary_bytes` writes them in the order the format requires, as the
+  backend's `module.rt` does.
+- `Decoding`: reads bytes back. `read_binary` reads a `Binary`. `decode` reads a `Module`: it reads
+  each body's instructions, maps calls to a modeled host import to `host` and other calls past
+  the imports, and takes `start` from the `_start` export. It gives `none` for an import outside
+  the ten modeled host calls, a module with no `_start` export, or an instruction that `Syntax`
+  does not model, such as a float load or store.
+- `Proofs/Decoding`: `read_binary-binary_bytes`, that `read_binary` reads back each `Binary`
+  whose counts and sizes fit a u64.
 - `Proofs/Encoding`: the steps of LEB128 that a loop writing one byte at a time needs, and
   the bit identities that connect the backend's masks and shifts to them.
 - `Proofs/Values`, `Proofs/Memory`, `Proofs/Machine`: proved properties of the model (wrapped
@@ -56,8 +66,15 @@ This library provides the checked model and the stated refinement obligation. It
 that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 
 - There is no proof of `RunsAs` or `IsCompiledFrom` for the code generator in
-  `compiler/backend/codegen/wasm64`. The generator states the bytes its byte writer and its
-  small instruction helpers emit against `Encoding`, but not yet what each MIR lowering emits.
+  `compiler/backend/codegen/wasm64`. The generator states the bytes its byte writer, its
+  small instruction helpers and most of its module section writers emit, but not yet what each
+  MIR lowering emits. The import, export and code section writers, the module assembler and the
+  linker have no byte contract yet, so no contract says that `compile_program`'s bytes decode.
+- `decode` does not yet decode the instructions the backend emits for floats, data segments
+  (`memory.init`, `data.drop`) or tables (`call_indirect`), since `Syntax` has no such
+  instructions. Of the twelve modules that the backend's tests write, `read_binary` reads all
+  twelve and `decode` gives a `Module` for two: eight have no `_start` export, and two use float
+  loads and stores.
 - The model covers a subset of Wasm that the backend can emit. Data segments and memory.init,
   tables and call_indirect, threads, floating-point and SIMD instructions, signed integer
   operations and some control instructions such as br_table are not modeled. Block, loop and

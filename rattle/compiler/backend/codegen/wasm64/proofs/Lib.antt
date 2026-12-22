@@ -47,7 +47,10 @@ from Rattle.wasm64_backend.crate.needs use
 
 
     codegen-memory-impl-Codegen-a-end_offset_loop-returns-clause-out-goal,
-    encode-impl-Emit-i64_bits-loop-next-preserved-goal, encode-impl-Emit-i64_bits-returns-goal
+    encode-impl-Emit-i64_bits-loop-next-preserved-goal, encode-impl-Emit-i64_bits-returns-goal,
+    module-encode_elements-returns-goal, module-encode_functions-returns-goal,
+    module-encode_global-returns-goal, module-encode_types-returns-goal,
+    abi-encode_func_type-loop-result-init-goal, abi-encode_func_type-returns-goal
 from RattleWasm.Encoding use uleb
 from RattleWasm.Syntax use Instr, const
 from RattleWasm.Values use vi64
@@ -59,6 +62,8 @@ from std.List use List, append-nil, append_assoc, [], ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 
+from native.List use length-map
+from RattleWasm.Binary use flatten-map-cons, flatten-map-nil
 
 -- One pass of the signed loop: the code's byte, shift and sign test are those of `sleb`.
 pub encode-impl-Emit-i64_bits-loop-next-preserved {𝓁} : encode-impl-Emit-i64_bits-loop-next-preserved-goal {𝓁}
@@ -288,7 +293,7 @@ grows-from-eq {old} is = subst (λ it. Grows old it) (sym is) (grows-refl old)
 
 pub ruleset default_tactic =
     (usual, append_assoc, uleb-pass, uleb-last, sleb-step, grows-refl, grows-trans, grows-app,
-      grows-then-appends, grows-then-adds, grows-then-eq)
+      grows-then-appends, grows-then-adds, grows-then-eq, flatten-map-cons, flatten-map-nil)
 
 -- Thirteen helper calls in a row are past what `grind` chains alone.
 pub codegen-calls-impl-Codegen-a-emit_read_constant-returns-clause-out {𝓁} :
@@ -1029,3 +1034,48 @@ codegen-memory-impl-Codegen-a-emit_variant_at_address-loop-variant-preserved-2 k
     ⨾ known.op-3.ensures.grows
     ⨾ known.op-4.ensures.grows
     ⨾ known.local_set-3.ensures.grows
+
+-- A slice loop ends when `next` gives `None`, so no elements are left and the invariant's
+-- remaining bytes are empty.
+pub module-encode_functions-returns {𝓁} : module-encode_functions-returns-goal {𝓁}
+module-encode_functions-returns known =
+    let done = (rw known.in-None.is at known.next.ensures.value.lower).0 in
+    rw (known.end-out, ← rw (done, flatten-map-nil, append-nil) at known.loop-index.invariant) refl
+
+pub module-encode_elements-returns {𝓁} : module-encode_elements-returns-goal {𝓁}
+module-encode_elements-returns known =
+    let done = (rw known.in-None.is at known.next.ensures.value.lower).0 in
+    rw (known.end-out, ← rw (done, flatten-map-nil, append-nil) at known.loop-index.invariant) refl
+
+pub module-encode_types-returns {𝓁} : module-encode_types-returns-goal {𝓁}
+module-encode_types-returns known =
+    let done = (rw known.in-None.is at known.next.ensures.value.lower).0 in
+    rw (known.end-out, ← rw (done, flatten-map-nil, append-nil) at known.loop-ty.invariant) refl
+
+pub module-encode_global-returns {𝓁} : module-encode_global-returns-goal {𝓁}
+unfolding std.List.flatten
+module-encode_global-returns known =
+    elim known.after-match-first_thread_local.branch [
+      | inl way ↦
+          grind (way.in-Some.is, way.encode_i64_global-in-Some.ensures.value,
+            known.encode_i64_global.ensures.value, known.u32.ensures.value, known.if-is_some,
+            known.is_some.ensures.value, append-nil, append_assoc)
+      | inr way ↦
+          grind (way.in-None.is, way.end-out, known.encode_i64_global.ensures.value,
+            known.u32.ensures.value, known.if-is_some, known.is_some.ensures.value,
+            append-nil, append_assoc)
+    ]
+
+-- The parameter loop ended with no parameters left, so the bytes so far are all but the
+-- results' vector, which the result loop then writes after its count.
+pub abi-encode_func_type-loop-result-init {𝓁} : abi-encode_func_type-loop-result-init-goal {𝓁}
+abi-encode_func_type-loop-result-init known =
+    let done = (rw known.in-None.is at known.next.ensures.value.lower).0 in
+    let param = rw (done, flatten-map-nil, append-nil) at known.loop-param.invariant in
+    grind (param, known.count-2.ensures.value, known.len-2.ensures.value,
+      known.into_iter-2.ensures.value, length-map, append_assoc)
+
+pub abi-encode_func_type-returns {𝓁} : abi-encode_func_type-returns-goal {𝓁}
+abi-encode_func_type-returns known =
+    let done = (rw known.in-None-next.is at known.next-2.ensures.value.lower).0 in
+    rw (known.end-out, ← rw (done, flatten-map-nil, append-nil) at known.loop-result.invariant) refl

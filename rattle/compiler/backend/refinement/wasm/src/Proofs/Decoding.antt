@@ -1,0 +1,322 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading gives back what was written: each reader of `Decoding` takes the bytes of `Binary`'s
+-- writers, followed by anything, to the value and what follows.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleWasm.Binary use
+    Binary, Body, Export, FuncType, Import, after_exports, after_funcs, binary_bytes, body_bytes,
+    bytes_of, data_bytes, elements_bytes, entry_bytes, export_bytes, export_func, export_memory,
+    functype_bytes, global_bytes, import_bytes, import_desc_bytes, import_func,
+    import_shared_memory, limits_bytes, optional_section, section, table_bytes, valtype_code, vec
+from RattleWasm.Decoding use
+    expect, read_binary, read_body, read_bytes, read_count, read_data, read_elements, read_export,
+    read_functype, read_global, read_import, read_import_desc, read_limits, read_memory, read_n,
+    read_name, read_optional, read_required, read_run, read_section, read_sleb, read_sleb-sleb,
+    read_table, read_uleb, read_uleb-uleb, read_valtype, read_vec, whole
+from RattleWasm.Encoding use sleb, uleb
+from RattleWasm.Values use ValType, t_f32, t_f64, t_i32, t_i64, two64
+from native.Bool use eqb-eq-false_iff
+from native.List use drop-append_of_le, drop-length, length, length-append, take-append_of_le, take-length
+from std.List use List, [], append-nil, append_assoc, flatten, map, ◌++◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} where
+  -- Each element of a list has a property.
+  abbrev pub Every : (A → Type 0) → List A → Type 0
+  Every P [] = Unit
+  Every P (x ∷ xs) = P x × Every P xs
+
+  -- A reader that takes back what a writer wrote, for each value with the property `P`.
+  abbrev pub Reads : (List ℕ → Option (A × List ℕ)) → (A → List ℕ) → (A → Type 0) → Type 0
+  Reads r f P = (a : A) (rest : List ℕ) → P a → r (f a ++ rest) ≡ some (a, rest)
+
+  pub read_n-flatten : (r : List ℕ → Option (A × List ℕ)) (f : A → List ℕ) (P : A → Type 0)
+      → Reads r f P → (xs : List A) (rest : List ℕ) → Every P xs
+      → read_n (length xs) r (flatten (map f xs) ++ rest) ≡ some (xs, rest)
+  unfolding flatten
+  read_n-flatten r f P h [] rest e = refl
+  read_n-flatten r f P h (x ∷ xs) rest e =
+      let first : r (f x ++ (flatten (map f xs) ++ rest)) ≡ some (x, flatten (map f xs) ++ rest) =
+        h x (flatten (map f xs) ++ rest) e.0 in
+      let others = read_n-flatten r f P h xs rest e.1 in
+      grind_qf (append_assoc (f x) (flatten (map f xs)) rest, first, others)
+
+  pub read_vec-vec : (r : List ℕ → Option (A × List ℕ)) (f : A → List ℕ) (P : A → Type 0)
+      → Reads r f P → (xs : List A) (rest : List ℕ) → length xs < two64 → Every P xs
+      → read_vec r (vec f xs ++ rest) ≡ some (xs, rest)
+  read_vec-vec r f P h xs rest small e =
+      let count = read_uleb-uleb (length xs) (flatten (map f xs) ++ rest) (grind) in
+      grind_qf (append_assoc (uleb (length xs)) (flatten (map f xs)) rest, count,
+        read_n-flatten r f P h xs rest e)
+
+pub expect-cons : (b : ℕ) (rest : List ℕ) → expect b (b ∷ rest) ≡ some rest
+expect-cons b rest = grind_qf
+
+pub read_bytes-append : (bytes rest : List ℕ) → read_bytes (length bytes) (bytes ++ rest) ≡ some (bytes, rest)
+read_bytes-append bytes rest =
+    grind (take-append_of_le (length bytes) bytes rest (grind),
+      drop-append_of_le (length bytes) bytes rest (grind), take-length bytes, drop-length bytes,
+      length-append bytes rest)
+
+pub read_name-bytes_of : (name rest : List ℕ) → length name < two64
+    → read_name (bytes_of name ++ rest) ≡ some (name, rest)
+read_name-bytes_of name rest small =
+    grind_qf (append_assoc (uleb (length name)) name rest,
+      read_uleb-uleb (length name) (name ++ rest) (grind), read_bytes-append name rest)
+
+-- ## Payloads
+
+pub read_valtype-code : Reads read_valtype (λ t. [ valtype_code t ]) (λ _. Unit)
+read_valtype-code t_i32 rest _ = refl
+read_valtype-code t_i64 rest _ = refl
+read_valtype-code t_f32 rest _ = refl
+read_valtype-code t_f64 rest _ = refl
+
+abbrev pub Small : ℕ → Type 0
+Small n = n < two64
+
+mod _ {A : Type 0} where
+  abbrev pub SmallList : List A → Type 0
+  SmallList xs = Small (length xs)
+
+abbrev pub every_unit : {A : Type 0} (xs : List A) → Every (λ _. Unit) xs
+every_unit [] = tt
+every_unit (x ∷ xs) = (tt, every_unit xs)
+
+abbrev pub FitsType : FuncType → Type 0
+FitsType type = SmallList type.0 × SmallList type.1
+
+pub read_functype-bytes : Reads read_functype functype_bytes FitsType
+read_functype-bytes type rest fits =
+    let v = λ (t : ValType). [ valtype_code t ] in
+    let params = read_vec-vec read_valtype v (λ _. Unit) read_valtype-code type.0
+      (vec v type.1 ++ rest) fits.0 (every_unit type.0) in
+    let results = read_vec-vec read_valtype v (λ _. Unit) read_valtype-code type.1 rest fits.1
+      (every_unit type.1) in
+    grind_qf (append_assoc (vec v type.0) (vec v type.1) rest, params, results)
+
+pub read_uleb-reads : Reads read_uleb uleb Small
+read_uleb-reads value rest small = read_uleb-uleb value rest (grind)
+
+pub read_sleb-reads : Reads read_sleb sleb Small
+read_sleb-reads bits rest small = read_sleb-sleb bits rest small
+
+pub read_global-bytes : Reads read_global global_bytes Small
+read_global-bytes initial rest small =
+    grind_qf (append_assoc (sleb initial) [ 0x0b ] rest, read_sleb-sleb initial (0x0b ∷ rest) small)
+
+abbrev pub FitsName : List ℕ → Type 0
+FitsName name = SmallList name
+
+pub read_import_desc-bytes : Reads read_import_desc import_desc_bytes
+    (λ d. elim d [ import_func t ↦ Small t | import_shared_memory min max ↦ Small min × Small max ])
+read_import_desc-bytes (import_func t) rest small = grind_qf (read_uleb-reads t rest small)
+read_import_desc-bytes (import_shared_memory min max) rest small =
+    grind_qf (append_assoc (uleb min) (uleb max) rest, read_uleb-reads min (uleb max ++ rest) small.0,
+      read_uleb-reads max rest small.1)
+
+abbrev pub FitsImport : Import → Type 0
+FitsImport i =
+    SmallList i.host_module × SmallList i.name
+      × elim i.desc [ import_func t ↦ Small t | import_shared_memory min max ↦ Small min × Small max ]
+
+pub read_import-bytes : Reads read_import import_bytes FitsImport
+read_import-bytes (record { host_module = m; name = n; desc = d }) rest fits =
+    let after_name = read_import_desc-bytes d rest fits.2 in
+    let names = read_name-bytes_of n (import_desc_bytes d ++ rest) fits.1 in
+    let modules = read_name-bytes_of m (bytes_of n ++ (import_desc_bytes d ++ rest)) fits.0 in
+    let shape : bytes_of m ++ bytes_of n ++ import_desc_bytes d ++ rest
+        ≡ bytes_of m ++ (bytes_of n ++ (import_desc_bytes d ++ rest)) =
+      append_assoc (bytes_of m ++ bytes_of n) (import_desc_bytes d) rest
+        ∙ append_assoc (bytes_of m) (bytes_of n) (import_desc_bytes d ++ rest) in
+    ap read_import shape ∙ grind_qf (modules, names, after_name)
+
+abbrev pub FitsExport : Export → Type 0
+FitsExport e = SmallList e.name × elim e.desc [ export_func i ↦ Small i | export_memory i ↦ Small i ]
+
+pub read_export-bytes : Reads read_export export_bytes FitsExport
+read_export-bytes (record { name = name; desc = export_func i }) rest fits =
+    grind_qf (append_assoc (bytes_of name) (0x00 ∷ uleb i) rest,
+      read_name-bytes_of name (0x00 ∷ uleb i ++ rest) fits.0, read_uleb-reads i rest fits.1)
+read_export-bytes (record { name = name; desc = export_memory i }) rest fits =
+    grind_qf (append_assoc (bytes_of name) (0x02 ∷ uleb i) rest,
+      read_name-bytes_of name (0x02 ∷ uleb i ++ rest) fits.0, read_uleb-reads i rest fits.1)
+
+abbrev pub FitsLimits : ℕ × Option ℕ → Type 0
+FitsLimits limits = Small limits.0 × elim limits.1 [ none ↦ Unit | some max ↦ Small max ]
+
+pub read_limits-bytes : Reads read_limits limits_bytes FitsLimits
+read_limits-bytes (min, none) rest fits = grind_qf (read_uleb-reads min rest fits.0)
+read_limits-bytes (min, some max) rest fits =
+    grind_qf (append_assoc (uleb min) (uleb max) rest, read_uleb-reads min (uleb max ++ rest) fits.0,
+      read_uleb-reads max rest fits.1)
+
+pub read_memory-bytes : Reads read_memory (λ limits. uleb 1 ++ limits_bytes limits) FitsLimits
+read_memory-bytes limits rest fits =
+    grind_qf (append_assoc (uleb 1) (limits_bytes limits) rest, read_limits-bytes limits rest fits)
+
+pub read_table-bytes : Reads read_table table_bytes Small
+read_table-bytes size rest small =
+    grind_qf (append_assoc (uleb size) (uleb size) rest,
+      read_uleb-reads size (uleb size ++ rest) small, read_uleb-reads size rest small)
+
+abbrev pub FitsElements : List ℕ → Type 0
+FitsElements elements = SmallList elements × Every Small elements
+
+pub read_elements-bytes : Reads read_elements elements_bytes FitsElements
+read_elements-bytes elements rest fits =
+    grind_qf (read_vec-vec read_uleb uleb Small read_uleb-reads elements rest fits.0 fits.1)
+
+pub read_data-bytes : Reads read_data data_bytes SmallList
+read_data-bytes bytes rest small = grind_qf (read_name-bytes_of bytes rest small)
+
+abbrev pub FitsBody : Body → Type 0
+FitsBody body =
+    SmallList (entry_bytes body) × SmallList body.locals × Every (λ run. Small run.0) body.locals
+
+pub read_run-bytes : Reads read_run (λ run. uleb run.0 ++ [ valtype_code run.1 ]) (λ run. Small run.0)
+read_run-bytes run rest small =
+    grind_qf (append_assoc (uleb run.0) [ valtype_code run.1 ] rest,
+      read_uleb-reads run.0 (valtype_code run.1 ∷ rest) small)
+
+pub read_body-bytes : Reads read_body body_bytes FitsBody
+read_body-bytes body rest fits =
+    grind_qf (read_name-bytes_of (entry_bytes body) rest fits.0,
+      read_vec-vec read_run (λ run. uleb run.0 ++ [ valtype_code run.1 ]) (λ run. Small run.0)
+        read_run-bytes body.locals body.code fits.1 fits.2)
+
+-- ## Sections
+
+pub read_section-section : (id : ℕ) (payload rest : List ℕ) → SmallList payload
+    → read_section id (section id payload ++ rest) ≡ some (payload, rest)
+read_section-section id payload rest small = grind_qf (read_name-bytes_of payload rest small)
+
+mod _ {A : Type 0} where
+  pub whole-reads : (r : List ℕ → Option (A × List ℕ)) (f : A → List ℕ) (P : A → Type 0)
+      → Reads r f P → (a : A) → P a → whole r (f a) ≡ some a
+  whole-reads r f P h a p = grind_qf (append-nil (f a), h a [] p)
+
+  pub read_required-section : (id : ℕ) (r : List ℕ → Option (A × List ℕ)) (f : A → List ℕ)
+      (P : A → Type 0) → Reads r f P → (a : A) (rest : List ℕ) → P a → SmallList (f a)
+      → read_required id (whole r) (section id (f a) ++ rest) ≡ some (a, rest)
+  read_required-section id r f P h a rest p small =
+      grind_qf (read_section-section id (f a) rest small, whole-reads r f P h a p)
+
+  pub read_optional-present : (id : ℕ) (r : List ℕ → Option (A × List ℕ)) (f : A → List ℕ)
+      (P : A → Type 0) → Reads r f P → (a : A) (rest : List ℕ) → P a → SmallList (f a)
+      → read_optional id (whole r) (section id (f a) ++ rest) ≡ some (some a, rest)
+  read_optional-present id r f P h a rest p small =
+      grind_qf (read_section-section id (f a) rest small, whole-reads r f P h a p)
+
+  -- The section is left out: the next byte is another section's id, or there is none.
+  pub read_optional-absent : (id : ℕ) (parse : List ℕ → Option A) (rest : List ℕ)
+      → elim rest [ [] ↦ Unit | b ∷ _ ↦ b ≢ id ]
+      → read_optional id parse rest ≡ some (none, rest)
+  read_optional-absent id parse [] _ = refl
+  read_optional-absent id parse (b ∷ more) other = grind_qf ((eqb-eq-false_iff b id).1 other)
+
+-- The next section's id is not `id`, or no section follows.
+abbrev pub NextIsNot : ℕ → List ℕ → Type 0
+NextIsNot id [] = Unit
+NextIsNot id (b ∷ _) = b ≢ id
+
+mod _ {A : Type 0} where
+  abbrev pub Present : (A → Type 0) → (A → List ℕ) → Option A → Type 0
+  Present P f none = Unit
+  Present P f (some a) = P a × SmallList (f a)
+
+  pub read_optional-section : (id : ℕ) (r : List ℕ → Option (A × List ℕ)) (f : A → List ℕ)
+      (P : A → Type 0) → Reads r f P → (o : Option A) (rest : List ℕ) → Present P f o
+      → NextIsNot id rest
+      → read_optional id (whole r) (optional_section id f o ++ rest) ≡ some (o, rest)
+  read_optional-section id r f P h none rest p next =
+      read_optional-absent id (whole r) rest (grind_qf)
+  read_optional-section id r f P h (some a) rest p next =
+      read_optional-present id r f P h a rest p.0 p.1
+
+  pub read_vec-reads : (r : List ℕ → Option (A × List ℕ)) (f : A → List ℕ) (P : A → Type 0)
+      → Reads r f P → Reads (read_vec r) (vec f) (λ xs. SmallList xs × Every P xs)
+  read_vec-reads r f P h xs rest p = read_vec-vec r f P h xs rest p.0 p.1
+
+-- ## The whole module
+
+-- What `read_binary` needs of a `Binary` to read it back: every count and size fits a u64, as
+-- the backend's `Emit` writes it.
+pub record Fits (b : Binary) : Type 0 where
+  pub types : SmallList b.types × Every FitsType b.types
+  pub types_size : SmallList (vec functype_bytes b.types)
+  pub imports : Present (λ is. SmallList is × Every FitsImport is) (vec import_bytes) b.imports
+  pub funcs : SmallList b.funcs × Every Small b.funcs
+  pub funcs_size : SmallList (vec uleb b.funcs)
+  pub table : Present Small table_bytes b.table
+  pub memory : Present FitsLimits (λ limits. uleb 1 ++ limits_bytes limits) b.memory
+  pub globals : SmallList b.globals × Every Small b.globals
+  pub globals_size : SmallList (vec global_bytes b.globals)
+  pub exports : SmallList b.exports × Every FitsExport b.exports
+  pub exports_size : SmallList (vec export_bytes b.exports)
+  pub elements : Present FitsElements elements_bytes b.elements
+  pub segment : Present SmallList data_bytes b.segment
+  pub bodies : SmallList b.bodies × Every FitsBody b.bodies
+  pub bodies_size : SmallList (vec body_bytes b.bodies)
+
+pub read_count-bytes : Reads read_count (λ _. uleb 1) (λ n. n ≡ 1)
+read_count-bytes n rest one = grind_qf
+
+abbrev pub count_of : Option (List ℕ) → Option ℕ
+count_of none = none
+count_of (some _) = some 1
+
+pub read_count-section : (segment : Option (List ℕ)) (rest : List ℕ) → NextIsNot 12 rest
+    → read_optional 12 (whole read_count) (optional_section 12 (λ _. uleb 1) segment ++ rest)
+      ≡ some (count_of segment, rest)
+read_count-section none rest next = read_optional-absent 12 (whole read_count) rest next
+read_count-section (some bytes) rest next =
+    read_optional-present 12 read_count (λ _. uleb 1) (λ n. n ≡ 1) read_count-bytes 1 rest refl
+      (grind)
+
+pub read_binary-binary_bytes : (b : Binary) → Fits b → read_binary (binary_bytes b) ≡ some b
+read_binary-binary_bytes b fits =
+    let tail11 = optional_section 11 data_bytes b.segment in
+    let tail10 = section 10 (vec body_bytes b.bodies) ++ tail11 in
+    let tail12 = optional_section 12 (λ _. uleb 1) b.segment ++ tail10 in
+    let tail7 = section 7 (vec export_bytes b.exports) ++ after_exports b in
+    let tail6 = section 6 (vec global_bytes b.globals) ++ tail7 in
+    let tail5 = optional_section 5 (λ limits. uleb 1 ++ limits_bytes limits) b.memory ++ tail6 in
+    let tail3 = section 3 (vec uleb b.funcs) ++ after_funcs b in
+    let tail2 = optional_section 2 (vec import_bytes) b.imports ++ tail3 in
+    let types = read_required-section 1 (read_vec read_functype) (vec functype_bytes)
+      (λ ts. SmallList ts × Every FitsType ts)
+      (read_vec-reads read_functype functype_bytes FitsType read_functype-bytes) b.types tail2
+      fits.types fits.types_size in
+    let imports = read_optional-section 2 (read_vec read_import) (vec import_bytes)
+      (λ is. SmallList is × Every FitsImport is)
+      (read_vec-reads read_import import_bytes FitsImport read_import-bytes) b.imports tail3
+      fits.imports (grind_qf) in
+    let funcs = read_required-section 3 (read_vec read_uleb) (vec uleb)
+      (λ fs. SmallList fs × Every Small fs) (read_vec-reads read_uleb uleb Small read_uleb-reads)
+      b.funcs (after_funcs b) fits.funcs fits.funcs_size in
+    let table = read_optional-section 4 read_table table_bytes Small read_table-bytes b.table tail5
+      fits.table (elim b.memory [ none ↦ grind_qf | some _ ↦ grind_qf ]) in
+    let memory = read_optional-section 5 read_memory (λ limits. uleb 1 ++ limits_bytes limits)
+      FitsLimits read_memory-bytes b.memory tail6 fits.memory (grind_qf) in
+    let globals = read_required-section 6 (read_vec read_global) (vec global_bytes)
+      (λ gs. SmallList gs × Every Small gs) (read_vec-reads read_global global_bytes Small
+        read_global-bytes) b.globals tail7 fits.globals fits.globals_size in
+    let exports = read_required-section 7 (read_vec read_export) (vec export_bytes)
+      (λ es. SmallList es × Every FitsExport es) (read_vec-reads read_export export_bytes FitsExport
+        read_export-bytes) b.exports (after_exports b) fits.exports fits.exports_size in
+    let elements = read_optional-section 9 read_elements elements_bytes FitsElements
+      read_elements-bytes b.elements tail12 fits.elements
+      (elim b.segment [ none ↦ grind_qf | some _ ↦ grind_qf ]) in
+    let count = read_count-section b.segment tail10 (grind_qf) in
+    let bodies = read_required-section 10 (read_vec read_body) (vec body_bytes)
+      (λ bs. SmallList bs × Every FitsBody bs) (read_vec-reads read_body body_bytes FitsBody
+        read_body-bytes) b.bodies tail11 fits.bodies fits.bodies_size in
+    let segment = read_optional-section 11 read_data data_bytes SmallList read_data-bytes b.segment []
+      fits.segment tt in
+    grind_qf (types, imports, funcs, table, memory, globals, exports, elements, count, bodies,
+      segment, append-nil tail11)

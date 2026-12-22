@@ -36,7 +36,12 @@ library to the front end's logic.
   `memory_copy` and `memory_fill` add the one RattleWasm instruction they name, and `op` appends
   its byte. Each changes nothing else in the `Codegen`. A local helper names the local by the
   `number` ghost member of `WasmLocal`, which `index` returns.
-- `proofs/` holds the loop invariants of the LEB128 writers and their proofs.
+- The section writers in `src/module.rt` (`section`, `encode_types`, `encode_functions`,
+  `encode_memory`, `encode_global`, `encode_table`, `encode_elements` and `encode_data`) and
+  `abi::encode_func_type` append the bytes that `RattleWasm.Binary` gives for their section.
+  `specs/Lib.antt` maps the backend's `ValType` to RattleWasm's. `encode_imports`,
+  `encode_exports`, `encode_code`, the assembler and `link.rt` have no byte contract yet.
+- `proofs/` holds the loop invariants of the LEB128 and section writers and their proofs.
 
 ## Module
 
