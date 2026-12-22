@@ -17,7 +17,7 @@ from RattleWasm.Syntax use
     BinOp, Module, b_xor, b_add, b_mul, b_sub, b_or, b_div_s, b_div_u, b_rem_s, b_rem_u, b_eq, b_ge_s, b_ge_u, b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u, b_ne, cnil,
     b_and, code_of, const, drop, i32_binop, i64_binop, i64_extend_i32_u, i64_extend_s, if_else, Instr, load_i64, local_get, local_set, select
 from RattleWasm.Values use Val, below_s, i64_and, i64_xor, i64_eq, two64, vi32, vi64
-from RattleWasm.Words use floor_sub_word, difference_sign_word, sum_sign_word, no_borrow_word, no_carry_word, clamp_fits, difference_fits_s, product_fits_s, product_fits_u, sum_fits_s, sum_fits_u, clamp_s_word, clamp_u_word, add_word, mul_word, sub_word, in_range_s_word, in_range_u_word, rem_fits, min_by_minus_one_word, div_s_safe_word, div_s_word, div_u_word, nonzero_word, rem_s_word, rem_u_word, below_s_word, below_u_word, equal_word, extend_word, mask_word, wide_word, wrap_fits
+from RattleWasm.Words use carry_clamp_word, floor_sub_word, difference_sign_word, sum_sign_word, no_borrow_word, no_carry_word, clamp_fits, difference_fits_s, product_fits_s, product_fits_u, sum_fits_s, sum_fits_u, clamp_s_word, clamp_u_word, add_word, mul_word, sub_word, in_range_s_word, in_range_u_word, rem_fits, min_by_minus_one_word, div_s_safe_word, div_s_word, div_u_word, nonzero_word, rem_s_word, rem_u_word, below_s_word, below_u_word, equal_word, extend_word, mask_word, wide_word, wrap_fits
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length, set, set-set
 from std.Bool use Bool, cond, false, false≢true, not, true
@@ -906,3 +906,53 @@ floor_sub_lowering m s ty a b r x y v sign w gives fx fy at_a at_b ar br inside 
           (executes_to
             (ap (λ u. record clamped { stack = vi64 (word_of u) ∷ s.stack; code = cnil; outcome = none }) stays)
             (canonical_lowering m _ ty c s.stack w refl))))
+
+-- ## Saturating `u64` addition
+
+-- The code `emit_saturating_add_sub_mul` emits for a `u64` sum, after it sets `a` and `b`:
+-- `r = a + b`, then the greatest `u64` where `r` wrapped below `a`.
+abbrev pub carry_add : (a b r : ℕ) → List Instr
+carry_add a b r =
+    [ local_get a, local_get b, i64_binop b_add, local_set r ]
+      ++ (choose r 18446744073709551615 [ local_get r, local_get a, i64_binop b_lt_u ] ++ [ local_get r ])
+
+pub carry_add_lowering : (m : Module) (s : State) (a b r : ℕ) (x y : ℤ) (v : Value)
+    → binary_value (add saturating) (int u64 x) (int u64 y) ≡ some v
+    → fits u64 x ≡ true → fits u64 y ≡ true
+    → get_elem? s.locals a ≡ some (vi64 (word_of (int u64 x)))
+    → get_elem? s.locals b ≡ some (vi64 (word_of (int u64 y)))
+    → eqb r a ≡ false
+    → ltb r (length s.locals) ≡ true
+    → Executes m (carry_add a b r) s
+        (record s {
+          locals = set s.locals r (vi64 (modulo (clamp u64 (x +ℤ y)) two64));
+          stack = vi64 (word_of v) ∷ s.stack })
+carry_add_lowering m s a b r x y v gives fx fy at_a at_b ar inside =
+    let wx : ℕ = modulo x two64 in
+    let wr : ℕ = modulo (x +ℤ y) two64 in
+    let c : ℤ = clamp u64 (x +ℤ y) in
+    let is : int u64 c ≡ v = some-injective _ _ (sym (saturating_value (add saturating) b_add u64 x y refl) ∙ gives) in
+    let set_r = record s { locals = set s.locals r (vi64 wr) } in
+    let still_a = get_elem?-set_other s.locals r a _ ar ∙ at_a in
+    let at_r = get_elem?-set_same s.locals r (vi64 wr) inside in
+    let pushed = record set_r { stack = vi64 wr ∷ vi64 18446744073709551615 ∷ s.stack } in
+    let clamped = record s { locals = set s.locals r (vi64 (modulo c two64)) } in
+    let at_c : get_elem? clamped.locals r ≡ some (vi64 (modulo c two64)) = get_elem?-set_same s.locals r _ inside in
+    let stays : vi64 (modulo c two64) ≡ vi64 (word_of v) = ap (λ u. vi64 (word_of u)) is in
+    executes_append
+      (executes_cons (exec_local_get m s a _ at_a)
+        (executes_cons (exec_local_get m _ b _ at_b)
+          (executes_cons (exec_i64_binop m _ b_add _ _ _ s.stack refl (ap (λ n. some (vi64 n)) (add_word x y)) refl)
+            (exec_local_set m _ r _ s.stack refl inside))))
+      (executes_append
+        (executes_to
+          (ap (λ n. record s { locals = n; code = cnil; outcome = none })
+            (set-set s.locals r _ _ ∙ ap (λ u. set s.locals r (vi64 u)) (carry_clamp_word x y fx fy)))
+          (choose_with m set_r r 18446744073709551615 wr (cond (ltb wr wx) 1 0) _ at_r
+            (length_set_inside s.locals r _ inside)
+            (executes_cons (exec_local_get m pushed r _ at_r)
+              (executes_cons (exec_local_get m _ a _ still_a)
+                (exec_i64_binop m _ b_lt_u wr wx _ pushed.stack refl refl refl)))))
+        (executes_to
+          (ap (λ u. record clamped { stack = u ∷ s.stack; code = cnil; outcome = none }) stays)
+          (exec_local_get m clamped r _ at_c)))
