@@ -4,7 +4,7 @@
 -- MIR's integer operators against the i64 operations that the wasm64 backend's lowerings run on
 -- the i64s that MIR values live in (`word_of`).
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleIntegers.Proofs.Modulo use modulo-add, modulo-lt, modulo-mul, modulo-sub
 from RattleIntegers.Integer use ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, eqb_ℤ, leb_ℤ, ltb_ℤ, modulo, negsuc, pos, ℤ, ◌/ℤ◌, ◌%ℤ◌
 from RattleLanguage.Syntax use IntTy, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128
@@ -12,9 +12,9 @@ from RattleLanguage.Value use fits, int, is_signed, max_value, min_value, width
 from RattleLanguage.Operators use clamp, wrap
 from RattleWasm.Machine use eval_i64
 from RattleWasm.Matching use word_of
-from RattleWasm.Values use shr_s_in, i32_or, i64_xor, i64_add, i64_mul, i64_sub, div_s_overflows, i32_and, i64_eq, i64_and, sign_extend_low, below_s, div_s_in, i64_div_u, i64_rem_u, rem_s_in, two64
+from RattleWasm.Values use i64_ne, shr_s_in, i32_or, i64_xor, i64_add, i64_mul, i64_sub, div_s_overflows, i32_and, i64_eq, i64_and, sign_extend_low, below_s, div_s_in, i64_div_u, i64_rem_u, rem_s_in, two64
 from native.Bool use eqb, leb, ltb
-from native.Nat use lt_irrefl, mul-div_cancel, mul-le-mul
+from native.Nat use lt_irrefl, mod-lt, mul-div-le, mul-div_cancel, mul-le-mul
 from RattleLanguage.Proofs.Value use from_bits-to_bits
 from native.Bits use bit_and-two-pow-sub-one, test_bit, test_bit-bit_and, test_bit-bit_xor, test_bit-mod-two-pow, test_bit_def, two-pow-pos
 from std.Bool use Bool, beq, cond, false, false≢true, not, true, ◌&&◌
@@ -785,6 +785,51 @@ mul_back_u_word (negsuc a) y fx fy f nz = grind_qf (fx)
 pub zero_word : (y : ℤ) → fits u64 y ≡ true → eqb_ℤ y (pos 0) ≡ true → eqb (modulo y two64) 0 ≡ true
 zero_word (pos b) fy z = grind_qf (fy, z)
 zero_word (negsuc b) fy z = grind_qf (fy)
+
+-- A `u64` product that does not fit wraps below its true value, so dividing its i64 by the second
+-- factor cannot give back the first.
+pub mul_over_u_word : (x y : ℤ) → fits u64 x ≡ true → fits u64 y ≡ true → fits u64 (x *ℤ y) ≡ false
+    → eqb (i64_div_u (modulo (x *ℤ y) two64) (modulo y two64)) (modulo x two64) ≡ false
+mul_over_u_word (pos a) (pos b) fx fy over =
+    let r : ℕ = (a * b) % two64 in
+    let below : b * (r / b) ≤ r = mul-div-le r b in
+    let small : r < two64 = mod-lt (a * b) {m = two64} omega in
+    grind_qf (fx, fy, over, below, small)
+mul_over_u_word (pos a) (negsuc b) fx fy over = grind_qf (fy)
+mul_over_u_word (negsuc a) y fx fy over = grind_qf (fx)
+
+-- A `u64` product with a zero factor is 0, which fits.
+pub zero_product_u : (x y : ℤ) → fits u64 x ≡ true → eqb_ℤ y (pos 0) ≡ true → fits u64 (x *ℤ y) ≡ true
+zero_product_u (pos a) (pos b) fx z = grind_qf (fx, z)
+zero_product_u (pos a) (negsuc b) fx z = grind_qf (z)
+zero_product_u (negsuc a) y fx z = grind_qf (fx)
+
+-- A `u64` product that does not fit saturates to the greatest `u64`.
+pub over_clamp_u : (x y : ℤ) → fits u64 x ≡ true → fits u64 y ≡ true → fits u64 (x *ℤ y) ≡ false
+    → 18446744073709551615 ≡ modulo (clamp u64 (x *ℤ y)) two64
+over_clamp_u (pos a) (pos b) fx fy over = grind_qf (over)
+over_clamp_u (pos a) (negsuc b) fx fy over = grind_qf (fy)
+over_clamp_u (negsuc a) y fx fy over = grind_qf (fx)
+
+-- The flag of a saturating `u64` product: 0 for a zero second factor, else whether dividing the
+-- product's i64 back fails. Its `select` gives the i64 of MIR's saturated product.
+pub saturating_product_u_word : (x y : ℤ) → fits u64 x ≡ true → fits u64 y ≡ true
+    → cond (eqb (cond (eqb (modulo y two64) 0) 0
+          (i64_ne (i64_div_u (modulo (x *ℤ y) two64) (modulo y two64)) (modulo x two64))) 0)
+        (modulo (x *ℤ y) two64) 18446744073709551615
+      ≡ modulo (clamp u64 (x *ℤ y)) two64
+saturating_product_u_word x y fx fy = by_cases (eqb_ℤ y (pos 0)) refl (fits u64 (x *ℤ y)) refl
+  where
+    by_cases : (zero : Bool) → eqb_ℤ y (pos 0) ≡ zero → (fit : Bool) → fits u64 (x *ℤ y) ≡ fit
+        → cond (eqb (cond (eqb (modulo y two64) 0) 0
+              (i64_ne (i64_div_u (modulo (x *ℤ y) two64) (modulo y two64)) (modulo x two64))) 0)
+            (modulo (x *ℤ y) two64) 18446744073709551615
+          ≡ modulo (clamp u64 (x *ℤ y)) two64
+    by_cases true z fit f = rw (zero_word y fy z, zero_product_u x y fx z) refl
+    by_cases false z true f =
+        rw (nonzero_word u64 y refl fy z, mul_back_u_word x y fx fy f z, f) refl
+    by_cases false z false f =
+        rw (nonzero_word u64 y refl fy z, mul_over_u_word x y fx fy f) (over_clamp_u x y fx fy f)
 
 -- An `i64` product that fits is neither `MIN * -1` nor `-1 * MIN`.
 pub mul_min_word : (x y : ℤ) → fits i64 x ≡ true → fits i64 y ≡ true → fits i64 (x *ℤ y) ≡ true

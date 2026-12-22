@@ -10,14 +10,14 @@ from RattleLanguage.Operators use binary_value, clamp, comparison, wrap
 from RattleLanguage.Proofs.Value use eqb_IntTy_refl
 from RattleLanguage.Syntax use BinaryOp, IntTy, add, mul, sub, div, rem, strict, saturating, eq, ge, gt, le, lt, ne, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128
 from RattleLanguage.Value use Value, bool, fits, int, is_signed, max_value, min_value, width
-from RattleWasm.Execution use Executes, exec_if_run, get_elem?-set_other, vi64_cond, length_set_inside, exec_select, exec_local_set, get_elem?-set_same, executes_append, exec_i32_binop, exec_if_skip, exec_const, exec_local_get, exec_i64_extend_s, executes_nil, exec_i64_binop, exec_i64_extend_i32_u, executes_cons, executes_to
+from RattleWasm.Execution use Executes, exec_i64_eqz, exec_if_i32, exec_if_run, get_elem?-set_other, vi64_cond, length_set_inside, exec_select, exec_local_set, get_elem?-set_same, executes_append, exec_i32_binop, exec_if_skip, exec_const, exec_local_get, exec_i64_extend_s, executes_nil, exec_i64_binop, exec_i64_extend_i32_u, executes_cons, executes_to
 from RattleWasm.Machine use Frame, State, eval_i64, overflows
 from RattleWasm.Matching use word_of
 from RattleWasm.Syntax use
     BinOp, Module, b_shr_s, b_ne, b_xor, b_add, b_mul, b_sub, b_or, b_div_s, b_div_u, b_rem_s, b_rem_u, b_eq, b_ge_s, b_ge_u, b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u, b_ne, cnil,
-    b_and, code_of, const, drop, i32_binop, i64_binop, i64_extend_i32_u, i64_extend_s, if_else, Instr, load_i64, local_get, local_set, select
-from RattleWasm.Values use Val, i64_mul, shr_s_in, div_s_in, div_s_overflows, i32_and, i32_or, i64_div_u, below_s, i64_and, i64_xor, i64_eq, two64, vi32, vi64
-from RattleWasm.Words use by_minus_one, minus_one_word, saturating_difference_word, saturating_sum_word, mul_back_s_word, mul_min_word, zero_s_word, zero_word, mul_back_u_word, carry_clamp_word, floor_sub_word, difference_sign_word, sum_sign_word, no_borrow_word, no_carry_word, clamp_fits, difference_fits_s, product_fits_s, product_fits_u, sum_fits_s, sum_fits_u, clamp_s_word, clamp_u_word, add_word, mul_word, sub_word, in_range_s_word, in_range_u_word, rem_fits, min_by_minus_one_word, div_s_safe_word, div_s_word, div_u_word, nonzero_word, rem_s_word, rem_u_word, below_s_word, below_u_word, equal_word, extend_word, mask_word, wide_word, wrap_fits
+    b_and, code_of, const, drop, i32_binop, i64_binop, i64_eqz, i64_extend_i32_u, i64_extend_s, if_else, if_i32, Instr, load_i64, local_get, local_set, select
+from RattleWasm.Values use Val, i64_eqz as eqz_value, i64_ne, i64_mul, shr_s_in, div_s_in, div_s_overflows, i32_and, i32_or, i64_div_u, below_s, i64_and, i64_xor, i64_eq, two64, vi32, vi64
+from RattleWasm.Words use saturating_product_u_word, by_minus_one, minus_one_word, saturating_difference_word, saturating_sum_word, mul_back_s_word, mul_min_word, zero_s_word, zero_word, mul_back_u_word, carry_clamp_word, floor_sub_word, difference_sign_word, sum_sign_word, no_borrow_word, no_carry_word, clamp_fits, difference_fits_s, product_fits_s, product_fits_u, sum_fits_s, sum_fits_u, clamp_s_word, clamp_u_word, add_word, mul_word, sub_word, in_range_s_word, in_range_u_word, rem_fits, min_by_minus_one_word, div_s_safe_word, div_s_word, div_u_word, nonzero_word, rem_s_word, rem_u_word, below_s_word, below_u_word, equal_word, extend_word, mask_word, wide_word, wrap_fits
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length, set, set-set
 from std.Bool use Bool, cond, false, false≢true, not, true
@@ -1326,6 +1326,126 @@ saturate_i64_lowering m s subtracts a b r x y v gives fx fy at_a at_b ar br insi
                         (executes_to
                           (ap (λ u. record done { stack = vi64 (word_of u) ∷ s.stack; code = cnil; outcome = none }) is)
                           (exec_local_get m done r _ (get_elem?-set_same s.locals r _ inside))))))))))))
+
+-- ## Saturating `u64` multiplication
+
+-- `b == 0 ? 0 : r / b != a`: whether the `u64` product `r = a * b` overflowed, as an `if` with an
+-- i32 result, since the division would trap on a zero `b`.
+abbrev pub back_u : (a b r : ℕ) → List Instr
+back_u a b r = [ local_get r, local_get b, i64_binop b_div_u, local_get a, i64_binop b_ne ]
+
+abbrev pub product_overflows_u : (a b r : ℕ) → List Instr
+product_overflows_u a b r =
+    [ local_get b, i64_eqz, if_i32 (code_of [ const (vi32 0) ]) (code_of (back_u a b r)) ]
+
+abbrev pub overflow_flag_u : (wa wb wr : ℕ) → ℕ
+overflow_flag_u wa wb wr = cond (eqb wb 0) 0 (i64_ne (i64_div_u wr wb) wa)
+
+divides_back_u : (m : Module) (s : State) (a b r wa wb wr : ℕ)
+    → get_elem? s.locals a ≡ some (vi64 wa) → get_elem? s.locals b ≡ some (vi64 wb)
+    → get_elem? s.locals r ≡ some (vi64 wr) → eqb wb 0 ≡ false
+    → Executes m (back_u a b r) s
+        (record s { stack = vi32 (i64_ne (i64_div_u wr wb) wa) ∷ s.stack })
+divides_back_u m s a b r wa wb wr at_a at_b at_r nz =
+    let q = record s { stack = vi64 (i64_div_u wr wb) ∷ s.stack } in
+    executes_cons (exec_local_get m s r _ at_r)
+      (executes_cons (exec_local_get m _ b _ at_b)
+        (executes_cons (exec_i64_binop m _ b_div_u wr wb _ s.stack refl (rw nz refl) refl)
+          (executes_cons (exec_local_get m q a _ at_a)
+            (exec_i64_binop m _ b_ne (i64_div_u wr wb) wa _ s.stack refl refl refl))))
+
+divides_back_u_steps : (m : Module) (s : State) (a b r wa wb wr : ℕ)
+    → (at_a : get_elem? s.locals a ≡ some (vi64 wa)) → (at_b : get_elem? s.locals b ≡ some (vi64 wb))
+    → (at_r : get_elem? s.locals r ≡ some (vi64 wr)) → (nz : eqb wb 0 ≡ false)
+    → (divides_back_u m s a b r wa wb wr at_a at_b at_r nz).steps ≡ 5
+unfolding divides_back_u executes_cons executes_append exec_local_get exec_i64_binop
+divides_back_u_steps m s a b r wa wb wr at_a at_b at_r nz = refl
+
+overflows_u_by : (m : Module) (s : State) (a b r wa wb wr : ℕ)
+    → get_elem? s.locals a ≡ some (vi64 wa) → get_elem? s.locals b ≡ some (vi64 wb)
+    → get_elem? s.locals r ≡ some (vi64 wr)
+    → (zero : Bool) → eqb wb 0 ≡ zero
+    → Executes m (product_overflows_u a b r) s
+        (record s { stack = vi32 (overflow_flag_u wa wb wr) ∷ s.stack })
+unfolding exec_const
+overflows_u_by m s a b r wa wb wr at_a at_b at_r true z =
+    let tested = record s { stack = vi32 (eqz_value wb) ∷ s.stack } in
+    executes_cons (exec_local_get m s b _ at_b)
+      (executes_cons (exec_i64_eqz m _ wb s.stack refl)
+        (executes_to (ap (λ n. record s { stack = vi32 n ∷ s.stack; code = cnil; outcome = none }) (rw z refl))
+          (exec_if_i32 m tested tested [ const (vi32 0) ] (back_u a b r) [ const (vi32 0) ] (eqz_value wb) 0 s.stack refl
+            (rw z refl)
+            (λ fs. exec_const m (record tested { stack = s.stack; frames = fs }) (vi32 0))
+            (λ fs. refl))))
+overflows_u_by m s a b r wa wb wr at_a at_b at_r false z =
+    let tested = record s { stack = vi32 (eqz_value wb) ∷ s.stack } in
+    executes_cons (exec_local_get m s b _ at_b)
+      (executes_cons (exec_i64_eqz m _ wb s.stack refl)
+        (executes_to (ap (λ n. record s { stack = vi32 n ∷ s.stack; code = cnil; outcome = none }) (rw z refl))
+          (exec_if_i32 m tested tested [ const (vi32 0) ] (back_u a b r) (back_u a b r) (eqz_value wb)
+            (i64_ne (i64_div_u wr wb) wa) s.stack refl (rw z refl)
+            (λ fs. divides_back_u m (record tested { stack = s.stack; frames = fs }) a b r wa wb wr at_a at_b at_r z)
+            (λ fs. divides_back_u_steps m (record tested { stack = s.stack; frames = fs }) a b r wa wb wr at_a at_b at_r z
+              ∙ sym (divides_back_u_steps m (record tested { stack = s.stack; frames = s.frames }) a b r wa wb wr at_a at_b at_r z)))))
+
+-- The overflow test pushes its flag and changes nothing else.
+pub product_overflows_u_lowering : (m : Module) (s : State) (a b r wa wb wr : ℕ)
+    → get_elem? s.locals a ≡ some (vi64 wa) → get_elem? s.locals b ≡ some (vi64 wb)
+    → get_elem? s.locals r ≡ some (vi64 wr)
+    → Executes m (product_overflows_u a b r) s
+        (record s { stack = vi32 (overflow_flag_u wa wb wr) ∷ s.stack })
+product_overflows_u_lowering m s a b r wa wb wr at_a at_b at_r =
+    overflows_u_by m s a b r wa wb wr at_a at_b at_r (eqb wb 0) refl
+
+-- The code `emit_saturating_add_sub_mul` emits for a `u64` product, after it sets `a` and `b`:
+-- `r = a * b`, then the greatest `u64` where the product overflowed.
+abbrev pub saturating_u64_mul : (a b r : ℕ) → List Instr
+saturating_u64_mul a b r =
+    [ local_get a, local_get b, i64_binop b_mul, local_set r ]
+      ++ (choose r 18446744073709551615 (product_overflows_u a b r) ++ [ local_get r ])
+
+-- MIR's saturating `*` on two `u64`s, as `emit_saturating_add_sub_mul` lowers it: the code pushes
+-- the i64 of MIR's value and leaves it in `r`.
+pub saturating_u64_mul_lowering : (m : Module) (s : State) (a b r : ℕ) (x y : ℤ) (v : Value)
+    → binary_value (mul saturating) (int u64 x) (int u64 y) ≡ some v
+    → fits u64 x ≡ true → fits u64 y ≡ true
+    → get_elem? s.locals a ≡ some (vi64 (word_of (int u64 x)))
+    → get_elem? s.locals b ≡ some (vi64 (word_of (int u64 y)))
+    → eqb r a ≡ false → eqb r b ≡ false
+    → ltb r (length s.locals) ≡ true
+    → Executes m (saturating_u64_mul a b r) s
+        (record s {
+          locals = set s.locals r (vi64 (modulo (clamp u64 (x *ℤ y)) two64));
+          stack = vi64 (word_of v) ∷ s.stack })
+saturating_u64_mul_lowering m s a b r x y v gives fx fy at_a at_b ar br inside =
+    let wa : ℕ = modulo x two64 in
+    let wb : ℕ = modulo y two64 in
+    let wr : ℕ = modulo (x *ℤ y) two64 in
+    let c : ℤ = clamp u64 (x *ℤ y) in
+    let is : int u64 c ≡ v = some-injective _ _ (sym (saturating_value (mul saturating) b_mul u64 x y refl) ∙ gives) in
+    let set_r = record s { locals = set s.locals r (vi64 wr) } in
+    let still_a = get_elem?-set_other s.locals r a _ ar ∙ at_a in
+    let still_b = get_elem?-set_other s.locals r b _ br ∙ at_b in
+    let at_r = get_elem?-set_same s.locals r (vi64 wr) inside in
+    let pushed = record set_r { stack = vi64 wr ∷ vi64 18446744073709551615 ∷ s.stack } in
+    let clamped = record s { locals = set s.locals r (vi64 (modulo c two64)) } in
+    let at_c : get_elem? clamped.locals r ≡ some (vi64 (modulo c two64)) = get_elem?-set_same s.locals r _ inside in
+    let stays : vi64 (modulo c two64) ≡ vi64 (word_of v) = ap (λ u. vi64 (word_of u)) is in
+    executes_append
+      (executes_cons (exec_local_get m s a _ at_a)
+        (executes_cons (exec_local_get m _ b _ at_b)
+          (executes_cons (exec_i64_binop m _ b_mul _ _ _ s.stack refl (ap (λ n. some (vi64 n)) (mul_word x y)) refl)
+            (exec_local_set m _ r _ s.stack refl inside))))
+      (executes_append
+        (executes_to
+          (ap (λ n. record s { locals = n; code = cnil; outcome = none })
+            (set-set s.locals r _ _ ∙ ap (λ u. set s.locals r (vi64 u)) (saturating_product_u_word x y fx fy)))
+          (choose_with m set_r r 18446744073709551615 wr (overflow_flag_u wa wb wr) _ at_r
+            (length_set_inside s.locals r _ inside)
+            (product_overflows_u_lowering m pushed a b r wa wb wr still_a still_b at_r)))
+        (executes_to
+          (ap (λ u. record clamped { stack = u ∷ s.stack; code = cnil; outcome = none }) stays)
+          (exec_local_get m clamped r _ at_c)))
 
 -- ## Wrapping division and remainder
 
