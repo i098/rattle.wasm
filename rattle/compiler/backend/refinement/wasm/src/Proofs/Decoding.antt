@@ -4,22 +4,22 @@
 -- Reading gives back what was written: each reader of `Decoding` takes the bytes of `Binary`'s
 -- writers, followed by anything, to the value and what follows.
 
-from Prim.Native.Nat use ℕ, ◌<◌
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from RattleWasm.Binary use
     Binary, Body, Export, FuncType, Import, after_exports, after_funcs, binary_bytes, body_bytes,
     bytes_of, data_bytes, elements_bytes, entry_bytes, export_bytes, export_func, export_memory,
-    functype_bytes, global_bytes, import_bytes, import_desc_bytes, import_func,
-    import_shared_memory, limits_bytes, optional_section, section, table_bytes, valtype_code, vec
+    flatten-map-cons, functype_bytes, global_bytes, import_bytes, import_desc_bytes, import_func,
+    import_shared_memory, limits_bytes, magic, optional_section, section, table_bytes, valtype_code, vec
 from RattleWasm.Decoding use
     expect, read_binary, read_body, read_bytes, read_count, read_data, read_elements, read_export,
     read_functype, read_global, read_import, read_import_desc, read_limits, read_memory, read_n,
     read_name, read_optional, read_required, read_run, read_section, read_sleb, read_sleb-sleb,
-    read_table, read_uleb, read_uleb-uleb, read_valtype, read_vec, whole
+    read_table, read_uleb, read_uleb-uleb, read_valtype, read_vec, whole, decode, module_of, ◌>>=◌
 from RattleWasm.Encoding use sleb, uleb
 from RattleWasm.Values use ValType, t_f32, t_f64, t_i32, t_i64, two64
 from native.Bool use eqb-eq-false_iff
-from native.List use drop-append_of_le, drop-length, length, length-append, take-append_of_le, take-length
-from std.List use List, [], append-nil, append_assoc, flatten, map, ◌++◌, ◌∷◌
+from native.List use get_elem?, drop-append_of_le, drop-length, length, length-append, take-append_of_le, take-length
+from std.List use List, [], append-nil, append_assoc, flatten, map, zip_with, ◌++◌, ◌∷◌
 from std.Logic use ◌≢◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
@@ -320,3 +320,242 @@ read_binary-binary_bytes b fits =
       fits.segment tt in
     grind_qf (types, imports, funcs, table, memory, globals, exports, elements, count, bodies,
       segment, append-nil tail11)
+
+pub decode-binary_bytes : (b : Binary) → Fits b → decode (binary_bytes b) ≡ module_of b
+decode-binary_bytes b fits = ap (λ o. o >>= module_of) (read_binary-binary_bytes b fits)
+
+-- ## Sizes and values
+
+-- A writer that leaves counts to `Emit` knows less than `Fits` asks: that all its bytes are
+-- fewer than 2^64, and that each number it writes is below 2^64. Every section, count of a list
+-- and length of a name is part of those bytes, so it is below 2^64 too.
+
+mod _ {A : Type 0} where
+  pub every_map : {P Q : A → Type 0} (xs : List A) → Every P xs → ((x : A) → P x → Q x) → Every Q xs
+  every_map [] _ h = tt
+  every_map (x ∷ xs) e h = (h x e.0, every_map xs e.1 h)
+
+  pub every_both : {P Q R : A → Type 0} (xs : List A) → Every P xs → Every Q xs
+      → ((x : A) → P x → Q x → R x) → Every R xs
+  every_both [] _ _ h = tt
+  every_both (x ∷ xs) p q h = (h x p.0 q.0, every_both xs p.1 q.1 h)
+
+  pub every_append : {P : A → Type 0} (xs ys : List A) → Every P xs → Every P ys → Every P (xs ++ ys)
+  every_append [] ys _ q = q
+  every_append (x ∷ xs) ys p q = (p.0, every_append xs ys p.1 q)
+
+  pub every_of_zip_with : {B C : Type 0} {Q : B → Type 0} {P : C → Type 0} (f : A → B → C)
+      (xs : List A) (ys : List B) → Every Q ys → ((x : A) (y : B) → Q y → P (f x y))
+      → Every P (zip_with f xs ys)
+  unfolding zip_with
+  every_of_zip_with f [] ys q h = tt
+  every_of_zip_with f (x ∷ xs) [] q h = tt
+  every_of_zip_with f (x ∷ xs) (y ∷ ys) q h = (h x y q.0, every_of_zip_with f xs ys q.1 h)
+
+  -- What holds of each element that `get_elem?` finds holds of every element.
+  pub every_at : {P : A → Type 0} (xs : List A) → ((i : ℕ) (x : A) → get_elem? xs i ≡ some x → P x)
+      → Every P xs
+  every_at [] h = tt
+  every_at (x ∷ xs) h = (h 0 x refl, every_at xs (λ i y at. h (suc i) y at))
+
+  -- Each element's bytes are part of the bytes of all of them.
+  pub part_le : (f : A → List ℕ) (xs : List A) → Every (λ x. length (f x) ≤ length (flatten (map f xs))) xs
+  part_le f [] = tt
+  part_le f (x ∷ xs) =
+      let split : length (flatten (map f (x ∷ xs))) ≡ length (f x) + length (flatten (map f xs)) =
+        ap length (flatten-map-cons f x xs) ∙ length-append (f x) (flatten (map f xs)) in
+      (omega (split), every_map xs (part_le f xs) (λ y le. omega (le, split)))
+
+  pub count_le : (f : A → List ℕ) → ((x : A) → 1 ≤ length (f x)) → (xs : List A)
+      → length xs ≤ length (flatten (map f xs))
+  count_le f ne [] = omega
+  count_le f ne (x ∷ xs) =
+      let split : length (flatten (map f (x ∷ xs))) ≡ length (f x) + length (flatten (map f xs)) =
+        ap length (flatten-map-cons f x xs) ∙ length-append (f x) (flatten (map f xs)) in
+      omega (split, ne x, count_le f ne xs)
+
+  -- A vector shorter than 2^64 bytes has fewer than 2^64 elements, each shorter than 2^64 bytes.
+  pub vec_fits : (f : A → List ℕ) → ((x : A) → 1 ≤ length (f x)) → (xs : List A)
+      → SmallList (vec f xs) → SmallList xs × Every (λ x. SmallList (f x)) xs
+  vec_fits f ne xs small =
+      let whole : length (vec f xs) ≡ length (uleb (length xs)) + length (flatten (map f xs)) =
+        length-append (uleb (length xs)) (flatten (map f xs)) in
+      (omega (whole, count_le f ne xs, small),
+       every_map xs (part_le f xs) (λ x le. omega (le, whole, small)))
+
+  pub present_map : {P Q : A → Type 0} {f : A → List ℕ} (o : Option A) → Present P f o
+      → ((a : A) → SmallList (f a) → P a → Q a) → Present Q f o
+  present_map none _ h = tt
+  present_map (some a) p h = (h a p.1 p.0, p.1)
+
+pub uleb-nonempty : (value : ℕ) → 1 ≤ length (uleb value)
+uleb-nonempty value = grind_qf
+
+pub bytes_of-length : (name : List ℕ) → length (bytes_of name) ≡ length (uleb (length name)) + length name
+bytes_of-length name = length-append (uleb (length name)) name
+
+abbrev pub ImportValues : Import → Type 0
+ImportValues i = elim i.desc [ import_func t ↦ Small t | import_shared_memory min max ↦ Small min × Small max ]
+
+abbrev pub ExportValues : Export → Type 0
+ExportValues e = elim e.desc [ export_func i ↦ Small i | export_memory i ↦ Small i ]
+
+-- What a writer that leaves counts to `Emit` knows of the numbers in the `Binary` it writes.
+abbrev pub Given : {A : Type 0} → (A → Type 0) → Option A → Type 0
+Given P none = Unit
+Given P (some a) = P a
+
+pub record Values (b : Binary) : Type 0 where
+  pub imports : Given (Every ImportValues) b.imports
+  pub funcs : Every Small b.funcs
+  pub table : Given Small b.table
+  pub memory : Given FitsLimits b.memory
+  pub globals : Every Small b.globals
+  pub exports : Every ExportValues b.exports
+  pub elements : Given (Every Small) b.elements
+  pub bodies : Every (λ body. Every (λ run. Small run.0) body.locals) b.bodies
+
+pub given_unit : {A : Type 0} (o : Option A) → Given (λ _. Unit) o
+given_unit none = tt
+given_unit (some _) = tt
+
+pub section-length : (id : ℕ) (payload : List ℕ)
+    → length (section id payload) ≡ suc (length (uleb (length payload)) + length payload)
+section-length id payload = ap suc (bytes_of-length payload)
+
+pub present-of : {A : Type 0} {P : A → Type 0} (id : ℕ) (f : A → List ℕ) (o : Option A)
+    → Given P o → length (optional_section id f o) < two64 → Present P f o
+present-of id f none _ _ = tt
+present-of id f (some a) p small = (p, omega (small, section-length id (f a)))
+
+pub functype-fits : (t : FuncType) → SmallList (functype_bytes t) → FitsType t
+functype-fits t small =
+    let v = λ (x : ValType). [ valtype_code x ] in
+    let params = length-append (uleb (length t.0)) (flatten (map v t.0)) in
+    let results = length-append (uleb (length t.1)) (flatten (map v t.1)) in
+    let both = length-append (vec v t.0) (vec v t.1) in
+    (omega (small, params, both, count_le v (λ _. omega) t.0),
+     omega (small, results, both, count_le v (λ _. omega) t.1))
+
+-- `++` groups to the left: an import's bytes are its two names, then its description.
+pub import-length : (i : Import) → length (import_bytes i)
+    ≡ (length (uleb (length i.host_module)) + length i.host_module)
+      + (length (uleb (length i.name)) + length i.name) + length (import_desc_bytes i.desc)
+import-length i =
+    length-append (bytes_of i.host_module ++ bytes_of i.name) (import_desc_bytes i.desc)
+      ∙ ap (λ n. n + length (import_desc_bytes i.desc))
+          (length-append (bytes_of i.host_module) (bytes_of i.name)
+            ∙ ap (λ n. n + length (bytes_of i.name)) (bytes_of-length i.host_module)
+            ∙ ap (λ n. (length (uleb (length i.host_module)) + length i.host_module) + n)
+                (bytes_of-length i.name))
+
+pub import-nonempty : (i : Import) → 1 ≤ length (import_bytes i)
+import-nonempty i = omega (import-length i, uleb-nonempty (length i.host_module))
+
+pub import-fits : (i : Import) → SmallList (import_bytes i) → ImportValues i → FitsImport i
+import-fits i small values =
+    (omega (small, import-length i), omega (small, import-length i), values)
+
+pub export-nonempty : (e : Export) → 1 ≤ length (export_bytes e)
+export-nonempty (record { name = name; desc = export_func i }) =
+    omega (length-append (bytes_of name) (0x00 ∷ uleb i))
+export-nonempty (record { name = name; desc = export_memory i }) =
+    omega (length-append (bytes_of name) (0x02 ∷ uleb i))
+
+pub export-fits : (e : Export) → SmallList (export_bytes e) → ExportValues e → FitsExport e
+export-fits (record { name = name; desc = export_func i }) small values =
+    (omega (small, length-append (bytes_of name) (0x00 ∷ uleb i), bytes_of-length name), values)
+export-fits (record { name = name; desc = export_memory i }) small values =
+    (omega (small, length-append (bytes_of name) (0x02 ∷ uleb i), bytes_of-length name), values)
+
+pub body-nonempty : (body : Body) → 1 ≤ length (body_bytes body)
+body-nonempty body =
+    omega (bytes_of-length (entry_bytes body), uleb-nonempty (length (entry_bytes body)))
+
+pub body-fits : (body : Body) → SmallList (body_bytes body) → Every (λ run. Small run.0) body.locals
+    → FitsBody body
+body-fits body small runs =
+    let r = λ (run : ℕ × ValType). uleb run.0 ++ [ valtype_code run.1 ] in
+    let entry = length-append (vec r body.locals) body.code in
+    let locals = length-append (uleb (length body.locals)) (flatten (map r body.locals)) in
+    let count = count_le r (λ run. omega (length-append (uleb run.0) [ valtype_code run.1 ],
+      uleb-nonempty run.0)) body.locals in
+    (omega (small, bytes_of-length (entry_bytes body)),
+     omega (small, bytes_of-length (entry_bytes body), entry, locals, count),
+     runs)
+
+pub elements-fits : (elements : List ℕ) → SmallList (elements_bytes elements) → SmallList elements
+elements-fits elements small =
+    let head = length-append (uleb 1) (uleb 0 ++ 0x41 ∷ 0x01 ∷ 0x0b ∷ vec uleb elements) in
+    let next = length-append (uleb 0) (0x41 ∷ 0x01 ∷ 0x0b ∷ vec uleb elements) in
+    let v = vec_fits uleb uleb-nonempty elements (omega (small, head, next)) in
+    v.0
+
+pub data-fits : (bytes : List ℕ) → SmallList (data_bytes bytes) → SmallList bytes
+data-fits bytes small =
+    let head = length-append (uleb 1) (uleb 1 ++ bytes_of bytes) in
+    let next = length-append (uleb 1) (bytes_of bytes) in
+    omega (small, head, next, bytes_of-length bytes)
+
+-- `++` nests to the right in `binary_bytes`, so each section's length is part of the whole.
+pub small-fits : (b : Binary) → SmallList (binary_bytes b) → Values b → Fits b
+small-fits b small values =
+    let o2 = optional_section 2 (vec import_bytes) b.imports in
+    let o4 = optional_section 4 table_bytes b.table in
+    let o5 = optional_section 5 (λ limits. uleb 1 ++ limits_bytes limits) b.memory in
+    let o9 = optional_section 9 elements_bytes b.elements in
+    let o12 = optional_section 12 (λ _. uleb 1) b.segment in
+    let o11 = optional_section 11 data_bytes b.segment in
+    let s1 = section 1 (vec functype_bytes b.types) in
+    let s3 = section 3 (vec uleb b.funcs) in
+    let s6 = section 6 (vec global_bytes b.globals) in
+    let s7 = section 7 (vec export_bytes b.exports) in
+    let s10 = section 10 (vec body_bytes b.bodies) in
+    let e10 = length-append s10 o11 in
+    let e12 = length-append o12 (s10 ++ o11) in
+    let e9 = length-append o9 (o12 ++ (s10 ++ o11)) in
+    let e7 = length-append s7 (after_exports b) in
+    let e6 = length-append s6 (s7 ++ after_exports b) in
+    let e5 = length-append o5 (s6 ++ (s7 ++ after_exports b)) in
+    let e4 = length-append o4 (o5 ++ (s6 ++ (s7 ++ after_exports b))) in
+    let e3 = length-append s3 (after_funcs b) in
+    let e2 = length-append o2 (s3 ++ after_funcs b) in
+    let e1 = length-append s1 (o2 ++ (s3 ++ after_funcs b)) in
+    let e0 = length-append magic (s1 ++ (o2 ++ (s3 ++ after_funcs b))) in
+    let types_size : SmallList (vec functype_bytes b.types) =
+      omega (small, e0, e1, e2, e3, e4, e5, e6, e7, e9, e10, e12, section-length 1 (vec functype_bytes b.types)) in
+    let funcs_size : SmallList (vec uleb b.funcs) = omega (small, e0, e1, e2, e3, e4, e5, e6, e7, e9, e10, e12, section-length 3 (vec uleb b.funcs)) in
+    let globals_size : SmallList (vec global_bytes b.globals) =
+      omega (small, e0, e1, e2, e3, e4, e5, e6, e7, e9, e10, e12, section-length 6 (vec global_bytes b.globals)) in
+    let exports_size : SmallList (vec export_bytes b.exports) =
+      omega (small, e0, e1, e2, e3, e4, e5, e6, e7, e9, e10, e12, section-length 7 (vec export_bytes b.exports)) in
+    let bodies_size : SmallList (vec body_bytes b.bodies) =
+      omega (small, e0, e1, e2, e3, e4, e5, e6, e7, e9, e10, e12, section-length 10 (vec body_bytes b.bodies)) in
+    let types = vec_fits functype_bytes (λ t. omega) b.types types_size in
+    let exports = vec_fits export_bytes export-nonempty b.exports exports_size in
+    let bodies = vec_fits body_bytes body-nonempty b.bodies bodies_size in
+    record {
+      types = (types.0, every_map b.types types.1 functype-fits);
+      types_size = types_size;
+      imports = present_map b.imports
+        (present-of 2 (vec import_bytes) b.imports values.imports (omega (small, e0, e1, e2, e3, e4, e5, e6, e7, e9, e10, e12)))
+        (λ is small' each_values.
+          let each = vec_fits import_bytes import-nonempty is small' in
+          (each.0, every_both is each.1 each_values import-fits));
+      funcs = ((vec_fits uleb uleb-nonempty b.funcs funcs_size).0, values.funcs);
+      funcs_size = funcs_size;
+      table = present-of 4 table_bytes b.table values.table (omega (small, e0, e1, e2, e3, e4, e5, e6, e7, e9, e10, e12));
+      memory = present-of 5 (λ limits. uleb 1 ++ limits_bytes limits) b.memory values.memory (omega (small, e0, e1, e2, e3, e4, e5, e6, e7, e9, e10, e12));
+      globals = ((vec_fits global_bytes (λ g. omega) b.globals globals_size).0, values.globals);
+      globals_size = globals_size;
+      exports = (exports.0, every_both b.exports exports.1 values.exports export-fits);
+      exports_size = exports_size;
+      elements = present_map {f = elements_bytes} b.elements
+        (present-of 9 elements_bytes b.elements values.elements (omega (small, e0, e1, e2, e3, e4, e5, e6, e7, e9, e10, e12)))
+        (λ es small' each_values. (elements-fits es small', each_values));
+      segment = present_map {f = data_bytes} b.segment
+        (present-of {P = λ _. Unit} 11 data_bytes b.segment (given_unit b.segment) (omega (small, e0, e1, e2, e3, e4, e5, e6, e7, e9, e10, e12)))
+        (λ bytes small' _. data-fits bytes small');
+      bodies = (bodies.0, every_both b.bodies bodies.1 values.bodies body-fits);
+      bodies_size = bodies_size
+    }

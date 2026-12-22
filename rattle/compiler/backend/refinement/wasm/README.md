@@ -50,7 +50,9 @@ and the x86-64 and Linux layers.
   the ten modeled host calls, a module with no `_start` export, or an instruction that `Syntax`
   does not model, such as `call_indirect`.
 - `Proofs/Decoding`: `read_binary-binary_bytes`, that `read_binary` reads back each `Binary`
-  whose counts and sizes fit a u64.
+  whose counts and sizes fit a u64, and `decode-binary_bytes`, that `decode` then gives its
+  `module_of`. `small-fits` gives that `Fits` from what a writer knows: that all the bytes are
+  fewer than 2^64, and `Values`, that each number in the `Binary` is below 2^64.
 - `Proofs/Encoding`: the steps of LEB128 that a loop writing one byte at a time needs, and
   the bit identities that connect the backend's masks and shifts to them.
 - `Proofs/Values`, `Proofs/Memory`, `Proofs/Machine`: proved properties of the model (wrapped
@@ -135,8 +137,9 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 - There is no proof of `RunsAs` or `IsCompiledFrom` for the code generator in
   `compiler/backend/codegen/wasm64`. The generator states the bytes its byte writer, its
   small instruction helpers and its module section writers emit, but not yet what each MIR
-  lowering emits. `compile_program`'s bytes are the `binary_bytes` of a `Binary`, but no proof
-  shows that this `Binary` has `Fits`, so `read_binary-binary_bytes` does not yet apply to them.
+  lowering emits. `compile_program`'s bytes are the `binary_bytes` of a `Binary` that has
+  `Fits`, so `decode` gives that `Binary`'s `module_of`. No proof yet shows that `module_of`
+  gives `some` for it.
 - `decode` does not yet decode the instructions the backend emits for data segments
   (`memory.init`, `data.drop`) or tables (`call_indirect`), since `Syntax` has no such
   instructions. Of the twelve modules that the backend's tests write, `read_binary` reads all
