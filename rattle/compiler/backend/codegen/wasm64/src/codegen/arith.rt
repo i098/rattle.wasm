@@ -9,7 +9,7 @@ use super::*;
 impl<'a> Codegen<'a> {
     ghost {
         from RattleWasm.Syntax use
-            Instr, b_and, b_eq, b_ne, b_or, b_rotl, b_shl, b_shr_u, b_sub, b_xor, cnil, code_of, const,
+            BinOp, Instr, b_and, b_eq, b_ne, b_or, b_rotl, b_shl, b_shr_u, b_sub, b_xor, cnil, code_of, const,
             f32_reinterpret_i32, f64_reinterpret_i64, i32_reinterpret_f32, i32_wrap_i64, i64_binop,
             i32_binop, i64_extend_i32_u, i64_reinterpret_f64, if_else, load_i64, local_get, local_set, local_tee,
             select
@@ -386,6 +386,7 @@ impl<'a> Codegen<'a> {
             specs.Emits self.old.out self.new.out [
               const (vi64 0xffff_ffff_ffff_ffff), load_i64 8 false 0, Instr.drop ]
         }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.i64_const(0xffff_ffff_ffff_ffff);
@@ -402,6 +403,7 @@ impl<'a> Codegen<'a> {
               if_else (code_of [ const (vi64 0xffff_ffff_ffff_ffff), load_i64 8 false 0, Instr.drop ])
                 cnil ]
         }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.op(0x04);
@@ -410,17 +412,21 @@ impl<'a> Codegen<'a> {
         self.op(0x0b);
     }
 
-    pub(super) fn min_bits(scalar: Scalar, width: u32) -> u64 {
+    pub(super) fn min_bits(scalar: Scalar, width: u32) -> u64
+        ensures { result ≡ specs.min_value width }
+    {
         if width >= 64 {
             0x8000_0000_0000_0000
         } else if width == 0 {
             0
         } else {
-            sign_extend_bits(1u64 << (width - 1), width)
+            0u64.wrapping_sub(1u64 << (width - 1))
         }
     }
 
-    pub(super) fn max_bits(scalar: Scalar, width: u32) -> u64 {
+    pub(super) fn max_bits(scalar: Scalar, width: u32) -> u64
+        ensures { result ≡ specs.max_value (specs.signed_scalar scalar) width }
+    {
         if width >= 64 {
             if scalar.is_signed() {
                 0x7fff_ffff_ffff_ffff
@@ -430,22 +436,31 @@ impl<'a> Codegen<'a> {
         } else if width == 0 {
             0
         } else if scalar.is_signed() {
-            // A signed width of 1 holds only 0 and -1, whose maximum is 0.
-            if width == 1 { 0 } else { u64::MAX >> (65 - width) }
+            (1u64 << (width - 1)) - 1
         } else {
-            u64::MAX >> (64 - width)
+            (1u64 << width) - 1
         }
     }
 
     /// Traps unless `local` is within its scalar type's range. Only useful for widths below 64,
     /// where an `i64` operation holds the exact mathematical result.
-    pub(super) fn trap_unless_in_range(&mut self, scalar: Scalar, local: I64Local) {
+    pub(super) fn trap_unless_in_range(&mut self, scalar: Scalar, local: I64Local)
+        ensures out {
+            specs.Emits self.old.out self.new.out (specs.out_of_range scalar local.field-0 ++ specs.trap_code)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.push_out_of_range(scalar, local);
         self.trap_if();
     }
 
     /// Pushes whether `local` is outside its scalar type's range, as an `i32`.
-    pub(super) fn push_out_of_range(&mut self, scalar: Scalar, local: I64Local) {
+    pub(super) fn push_out_of_range(&mut self, scalar: Scalar, local: I64Local)
+        ensures out { specs.Emits self.old.out self.new.out (specs.out_of_range scalar local.field-0) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         let width = scalar.bits();
         let max = Self::max_bits(scalar, width);
         if scalar.is_signed() {
@@ -470,7 +485,16 @@ impl<'a> Codegen<'a> {
         scalar: Scalar,
         left: Operand,
         right: Operand,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((instr : BinOp) × (specs.add_sub_mul_op op ≡ Some instr)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+                  (specs.strict_add_sub_mul scalar op instr self.old.tmp_i64.field-0
+                    (specs.tmp_at self.old.tmp_i64.field-0 1) (specs.tmp_at self.old.tmp_i64.field-0 2)))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         let opcode = match op {
             BinaryOp::Add(_) => 0x7c,
             BinaryOp::Sub(_) => 0x7d,
@@ -591,6 +615,7 @@ impl<'a> Codegen<'a> {
     /// calls `end_choice`.
     pub(super) fn begin_choice(&mut self, r: I64Local, value: u64)
         ensures out { specs.Emits self.old.out self.new.out [ const (vi64 value), local_get r.field-0 ] }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.i64_const(value);
@@ -599,6 +624,7 @@ impl<'a> Codegen<'a> {
 
     pub(super) fn end_choice(&mut self, r: I64Local)
         ensures out { specs.Emits self.old.out self.new.out [ select, local_set r.field-0 ] }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.op(0x1b);
@@ -611,7 +637,16 @@ impl<'a> Codegen<'a> {
         scalar: Scalar,
         left: Operand,
         right: Operand,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((instr : BinOp) × (specs.add_sub_mul_op op ≡ Some instr)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+                  (specs.saturating_add_sub_mul scalar op instr self.old.tmp_i64.field-0
+                    (specs.tmp_at self.old.tmp_i64.field-0 1) (specs.tmp_at self.old.tmp_i64.field-0 2)))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         let opcode = match op {
             BinaryOp::Add(_) => 0x7c,
             BinaryOp::Sub(_) => 0x7d,
@@ -806,7 +841,16 @@ impl<'a> Codegen<'a> {
         scalar: Scalar,
         left: Operand,
         right: Operand,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((instr : BinOp) × (specs.div_rem_op op (specs.signed_scalar scalar) ≡ Some instr)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+                  (specs.strict_div_rem scalar instr self.old.tmp_i64.field-0
+                    (specs.tmp_at self.old.tmp_i64.field-0 1)))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         let a = self.tmp_i64;
         let b = self.tmp(1);
         self.emit_operand_scalar(left)?;
@@ -854,7 +898,15 @@ impl<'a> Codegen<'a> {
         scalar: Scalar,
         left: Operand,
         right: Operand,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((instr : BinOp) × (specs.shift_op (specs.signed_scalar scalar) op ≡ Some instr)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+                  (specs.strict_shift scalar instr self.old.tmp_i64.field-0 (specs.tmp_at self.old.tmp_i64.field-0 1)))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         let a = self.tmp_i64;
         let b = self.tmp(1);
         self.emit_operand_scalar(left)?;

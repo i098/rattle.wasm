@@ -24,7 +24,7 @@ from RattleWasm.Syntax use
     trap_int_overflow, block, br, br_if, call, ccons, clock_time_get,
     cnil, const, drop, environ_get, environ_sizes_get, exited, fd_write, global_get, global_set,
     host, i32_binop, i32_eqz as ins_i32_eqz, i32_wrap_i64, i64_binop, i64_clz as ins_i64_clz, i64_ctz as ins_i64_ctz, i64_eqz as ins_i64_eqz, i64_extend_i32_s,
-    i64_extend_i32_u, i64_popcnt as ins_i64_popcnt, if_else, load_f, load_i32, load_i64, local_get, local_set, local_tee, loop,
+    i64_extend_i32_u, i64_popcnt as ins_i64_popcnt, if_else, if_i32, load_f, load_i32, load_i64, local_get, local_set, local_tee, loop,
     call_indirect, data_drop, memory_copy, memory_fill, memory_grow, memory_init, memory_size, nop, poll_oneoff, proc_exit,
     proc_exit_event, random_get, return, returned, select, store_f, store_i32, store_i64,
     thread_spawn,
@@ -175,7 +175,8 @@ as_float binary64 v = as_f64 v
 -- ## Control frames and states
 
 pub data Frame : Type 0 where
-  frame_block : (entry : List Val) → (after : Code) → Frame
+  -- `results` values from the top of the stack stay when the block ends or a branch leaves it.
+  frame_block : (entry : List Val) → (results : ℕ) → (after : Code) → Frame
   frame_loop : (entry : List Val) → (body : Code) → (after : Code) → Frame
   frame_function :
       (result_count : ℕ) → (caller_locals : List Val) → (caller_stack : List Val)
@@ -236,8 +237,8 @@ starting m =
 
 abbrev pub finish_frames : State → List Frame → State
 finish_frames s [] = halt_returned s
-finish_frames s (frame_block entry after ∷ rest) =
-    record s { stack = entry; code = after; frames = rest }
+finish_frames s (frame_block entry results after ∷ rest) =
+    record s { stack = take results s.stack ++ entry; code = after; frames = rest }
 finish_frames s (frame_loop entry body after ∷ rest) =
     record s { stack = entry; code = after; frames = rest }
 finish_frames s (frame_function count caller_locals caller_stack caller_code ∷ rest) =
@@ -255,7 +256,7 @@ finish s = finish_frames s s.frames
 
 abbrev pub do_return : State → List Frame → State
 do_return s [] = halt_returned s
-do_return s (frame_block _ _ ∷ rest) = do_return s rest
+do_return s (frame_block _ _ _ ∷ rest) = do_return s rest
 do_return s (frame_loop _ _ _ ∷ rest) = do_return s rest
 do_return s (frame_function count caller_locals caller_stack caller_code ∷ rest) =
     let results = take count s.stack in
@@ -267,13 +268,13 @@ do_return s (frame_function count caller_locals caller_stack caller_code ∷ res
     }
 
 abbrev pub do_branch : State → ℕ → List Frame → State
-do_branch s zero (frame_block entry after ∷ rest) =
-    record s { stack = entry; code = after; frames = rest }
+do_branch s zero (frame_block entry results after ∷ rest) =
+    record s { stack = take results s.stack ++ entry; code = after; frames = rest }
 do_branch s zero (frame_loop entry body after ∷ rest) =
     record s { stack = entry; code = body; frames = frame_loop entry body after ∷ rest }
 do_branch s zero (frame_function count caller_locals caller_stack caller_code ∷ rest) =
     do_return s (frame_function count caller_locals caller_stack caller_code ∷ rest)
-do_branch s (suc depth) (frame_block _ _ ∷ rest) = do_branch s depth rest
+do_branch s (suc depth) (frame_block _ _ _ ∷ rest) = do_branch s depth rest
 do_branch s (suc depth) (frame_loop _ _ _ ∷ rest) = do_branch s depth rest
 do_branch s (suc depth) (frame_function _ _ _ _ ∷ rest) = trap_state s trap_call_stack
 do_branch s depth [] = trap_state s trap_call_stack
@@ -893,7 +894,7 @@ abbrev pub step_block : State → Code → State
 step_block s body =
     record s {
       code = body;
-      frames = frame_block s.stack s.code ∷ s.frames;
+      frames = frame_block s.stack 0 s.code ∷ s.frames;
     }
 
 abbrev pub step_loop : State → Code → State
@@ -903,8 +904,9 @@ step_loop s body =
       frames = frame_loop s.stack body s.code ∷ s.frames;
     }
 
-abbrev pub step_if : State → Code → Code → State
-step_if s then_code else_code =
+-- `results` is 0 for an `if` with no result, and 1 for one that leaves an i32.
+abbrev pub step_if : State → ℕ → Code → Code → State
+step_if s results then_code else_code =
     elim (pop_one s.stack) [
       | some condition ↦
           elim (as_i32 condition.0) [
@@ -913,7 +915,7 @@ step_if s then_code else_code =
                 let state = record s { stack = condition.1 } in
                 record state {
                   code = chosen;
-                  frames = frame_block condition.1 state.code ∷ state.frames;
+                  frames = frame_block condition.1 results state.code ∷ state.frames;
                 }
             | none ↦ trap_state s trap_type
           ]
@@ -1020,7 +1022,8 @@ exec_ins m s (br depth) = do_branch s depth s.frames
 exec_ins m s (br_if depth) = step_br_if s depth
 exec_ins m s (block body) = step_block s body
 exec_ins m s (loop body) = step_loop s body
-exec_ins m s (if_else then_code else_code) = step_if s then_code else_code
+exec_ins m s (if_else then_code else_code) = step_if s 0 then_code else_code
+exec_ins m s (if_i32 then_code else_code) = step_if s 1 then_code else_code
 exec_ins m s unreachable = trap_state s trap_unreachable
 
 -- ## The step function

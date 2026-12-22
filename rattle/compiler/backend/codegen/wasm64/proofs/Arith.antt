@@ -6,12 +6,18 @@ mod Arith ⦃this_target : ThisTarget⦄ where
 
 use Rattle.wasm64_backend.crate.needs as goal
 from Rattle.wasm64_backend.specs use
-    Emits, appends_then, by_bytes, by_op, emits_append, emits_cons, emits_if, emits_nil, swap_step
+    add_sub_mul_op, div_rem_op, out_of_range, wide_overflow_check, max_value, min_value, scalar_bits, signed_scalar, trap_code,
+    Emits, appends_then, by_bytes, by_op, emits_append, emits_cons, emits_if, emits_if_i32, emits_nil, swap_step,
+    choose, not_sub, saturate_wide_signed, saturate_wide_unsigned, shift_op, canonical_code
 from RattleWasm.Syntax use
-    Instr, b_and, b_eq, b_ne, b_or, b_rotl, b_shr_u, b_sub, f32_reinterpret_i32, f64_reinterpret_i64,
+    Instr, b_and, b_eq, b_gt_s, b_gt_u, b_lt_s, b_lt_u, b_ne, b_or, b_rotl, b_shr_u, b_sub, f32_reinterpret_i32, f64_reinterpret_i64,
     i32_binop, i32_reinterpret_f32, i32_wrap_i64, i64_binop, i64_extend_i32_u, i64_reinterpret_f64,
-    const, load_i64, select
+    BinOp, b_add, b_mul, b_xor, b_div_s, b_div_u, b_rem_s, b_rem_u, local_get, local_set,
+    const, load_i64, select, b_shr_s, i64_eqz, b_shl, b_ge_u
 from RattleWasm.Values use vi64
+from std.Bool use ◌||◌
+from RattleWasm.Encoding use Encodes
+from std.Option use some as option_some
 from Rattle.core.specs.Numbers.Int use signed, unsigned, wrapped
 from RattleIntegers.Integer use difference, modulo, negsuc, ℤ
 from native.Bool use leb, ltb
@@ -22,7 +28,8 @@ from std.Bool use Bool, cond, false, true
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌-◌, ◌<◌, ◌^◌
 from std.List use [], ◌++◌, ◌∷◌
 from std.Bool use false
-from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from RattleGenerated.Prelude use ⊤
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 
 -- Two's complement, as the core library proves it: a wrapped `i64` reads back as the same bits.
@@ -236,3 +243,504 @@ codegen-arith-impl-Codegen-a-emit_compare-returns-clause-out known =
     let found = rw known.in_ok-opcode.is at known.compare_opcode-opcode.ensures.value in
     (found.0, found.1, by_op found.0 known.op.ensures.out found.2
       (by_op i64_extend_i32_u known.op-2.ensures.out refl (emits_nil _)))
+
+pub codegen-arith-impl-Codegen-a-min_bits-returns {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-min_bits-returns-goal {𝓁}
+codegen-arith-impl-Codegen-a-min_bits-returns known =
+    elim known.if-width-ge64.branch [
+      inl way ↦ grind (way.value-is, way.if-width-ge64.is)
+    | inr way ↦ elim way.if-width-eq0.branch [
+        inl w ↦ grind (way.value-is, w.value-is, w.if-width-eq0.is, way.if-width-ge64.is)
+      | inr w ↦
+          let below : known.args.width - 1 < 64 = omega only (way.if-width-ge64.is) in
+          let small = two-pow-lt-two-pow (known.args.width - 1) 64 below in
+          let pos = two-pow-pos (known.args.width - 1) in
+          grind (way.value-is, w.value-is, w.wrapping_sub.ensures.value, w.if-width-eq0.is,
+            way.if-width-ge64.is, small, pos, mod-eq_of_lt small) ] ]
+
+pub codegen-arith-impl-Codegen-a-max_bits-overflow_sub-result-then-is_signed {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-max_bits-overflow_sub-result-then-is_signed-goal {𝓁}
+codegen-arith-impl-Codegen-a-max_bits-overflow_sub-result-then-is_signed known =
+    let below : known.args.width - 1 < 64 = omega only (known.if-width-ge64.is) in
+    let small = two-pow-lt-two-pow (known.args.width - 1) 64 below in
+    grind (mod-eq_of_lt small, two-pow-pos (known.args.width - 1))
+
+pub codegen-arith-impl-Codegen-a-max_bits-overflow_sub-result-else-is_signed {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-max_bits-overflow_sub-result-else-is_signed-goal {𝓁}
+codegen-arith-impl-Codegen-a-max_bits-overflow_sub-result-else-is_signed known =
+    let small = two-pow-lt-two-pow known.args.width 64 known.if-width-ge64.is in
+    grind (mod-eq_of_lt small, two-pow-pos known.args.width)
+
+pub codegen-arith-impl-Codegen-a-max_bits-returns {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-max_bits-returns-goal {𝓁}
+codegen-arith-impl-Codegen-a-max_bits-returns known =
+    elim known.if-width-ge64.branch [
+      inl way ↦ elim way.if-is_signed.branch [
+        inl w ↦ grind (way.value-is, w.value-is, w.if-is_signed.is, way.if-width-ge64.is, way.is_signed.ensures.value)
+      | inr w ↦ grind (way.value-is, w.value-is, w.if-is_signed.is, way.if-width-ge64.is, way.is_signed.ensures.value) ]
+    | inr way ↦ elim way.if-width-eq0.branch [
+        inl w ↦ grind (way.value-is, w.value-is, w.if-width-eq0.is, way.if-width-ge64.is)
+      | inr w ↦
+          let below : known.args.width - 1 < 64 = omega only (way.if-width-ge64.is) in
+          let small = two-pow-lt-two-pow (known.args.width - 1) 64 below in
+          let small2 = two-pow-lt-two-pow known.args.width 64 way.if-width-ge64.is in
+          elim w.if-is_signed-else-width-eq0.branch [
+            inl v ↦ grind (way.value-is, w.value-is, v.value-is, v.if-is_signed-else-width-eq0.is,
+              w.is_signed-else-width-eq0.ensures.value, w.if-width-eq0.is, way.if-width-ge64.is, mod-eq_of_lt small)
+          | inr v ↦ grind (way.value-is, w.value-is, v.value-is, v.if-is_signed-else-width-eq0.is,
+              w.is_signed-else-width-eq0.ensures.value, w.if-width-eq0.is, way.if-width-ge64.is, mod-eq_of_lt small2) ] ] ]
+
+pub codegen-arith-impl-Codegen-a-push_out_of_range-returns-clause-out {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-push_out_of_range-returns-clause-out-goal {𝓁}
+codegen-arith-impl-Codegen-a-push_out_of_range-returns-clause-out known =
+    let wid : known.bits-width.result ≡ scalar_bits known.args.scalar = known.bits-width.ensures.value.2 in
+    let hi : known.max_bits-max.result ≡ max_value (signed_scalar known.args.scalar) (scalar_bits known.args.scalar) =
+      known.max_bits-max.ensures.value ∙ ap (max_value (signed_scalar known.args.scalar)) wid in
+    elim known.if-is_signed.branch [
+      inl way ↦
+        let sig : signed_scalar known.args.scalar ≡ true = sym known.is_signed.ensures.value ∙ way.if-is_signed.is in
+        let lo : way.min_bits-min.result ≡ min_value (scalar_bits known.args.scalar) =
+          way.min_bits-min.ensures.value ∙ ap min_value wid in
+        let hit : known.max_bits-max.result ≡ max_value true (scalar_bits known.args.scalar) =
+          hi ∙ ap (λ it. max_value it (scalar_bits known.args.scalar)) sig in
+        rw (sig, sym lo, sym hit)
+          (emits_cons way.local_get.ensures.out (emits_cons way.i64_const.ensures.out
+            (by_op (i64_binop b_lt_s) way.op.ensures.out refl
+              (emits_cons way.local_get-then-is_signed.ensures.out (emits_cons way.i64_const-then-is_signed.ensures.out
+                (by_op (i64_binop b_gt_s) way.op-then-is_signed.ensures.out refl
+                  (by_op (i32_binop b_or) way.op-then-is_signed-2.ensures.out refl (emits_nil _))))))))
+    | inr way ↦
+        let sig : signed_scalar known.args.scalar ≡ false = sym known.is_signed.ensures.value ∙ way.if-is_signed.is in
+        let hif : known.max_bits-max.result ≡ max_value false (scalar_bits known.args.scalar) =
+          hi ∙ ap (λ it. max_value it (scalar_bits known.args.scalar)) sig in
+        rw (sig, sym hif)
+          (emits_cons way.local_get-else-is_signed.ensures.out (emits_cons way.i64_const-else-is_signed.ensures.out
+            (by_op (i64_binop b_gt_u) way.op-else-is_signed.ensures.out refl (emits_nil _)))) ]
+
+pub codegen-arith-impl-Codegen-a-trap_unless_in_range-returns-clause-out {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-trap_unless_in_range-returns-clause-out-goal {𝓁}
+codegen-arith-impl-Codegen-a-trap_unless_in_range-returns-clause-out known =
+    emits_append _ known.push_out_of_range.ensures.out known.trap_if.ensures.out
+
+pub codegen-arith-impl-Codegen-a-emit_strict_div_rem-returns-clause-out {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-emit_strict_div_rem-returns-clause-out-goal {𝓁}
+codegen-arith-impl-Codegen-a-emit_strict_div_rem-returns-clause-out known =
+    let first = rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.out in
+    let kept = rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.same in
+    let frame : known.borrow-local_set.new.frame_local.field-0 ≡ known.args.self.old.frame_local.field-0 =
+      ap (λ it. it.frame_local.field-0) known.local_set.ensures.same ∙ ap (λ it. it.frame_local.field-0) kept in
+    let second = rw frame at (rw known.in_ok-emit_operand_scalar-2.is at known.emit_operand_scalar-2.ensures.out) in
+    let found : (instr : BinOp) × (div_rem_op known.args.op (signed_scalar known.args.scalar) ≡ option_some instr)
+        × Encodes [ known.match-op.opcode ] (i64_binop instr) =
+      elim known.match-op.branch [
+        | inl way ↦ elim way.if-is_signed-in-Div.branch [
+            | inl v ↦ (b_div_s,
+                rw (way.in-Div.is, sym way.is_signed-in-Div.ensures.value, v.if-is_signed-in-Div.is) refl,
+                rw (way.opcode-is, v.opcode-is) refl)
+            | inr v ↦ (b_div_u,
+                rw (way.in-Div.is, sym way.is_signed-in-Div.ensures.value, v.if-is_signed-in-Div.is) refl,
+                rw (way.opcode-is, v.opcode-is) refl) ]
+        | inr way ↦ elim way.if-is_signed-in-Rem.branch [
+            | inl v ↦ (b_rem_s,
+                rw (way.in-Rem.is, sym way.is_signed-in-Rem.ensures.value, v.if-is_signed-in-Rem.is) refl,
+                rw (way.opcode-is, v.opcode-is) refl)
+            | inr v ↦ (b_rem_u,
+                rw (way.in-Rem.is, sym way.is_signed-in-Rem.ensures.value, v.if-is_signed-in-Rem.is) refl,
+                rw (way.opcode-is, v.opcode-is) refl) ] ] in
+    let check : Emits known.borrow-local_set-2.new.out known.if-is_signed.self.out
+        (cond (signed_scalar known.args.scalar)
+          ([ local_get known.args.self.old.tmp_i64.field-0,
+             const (vi64 (min_value (scalar_bits known.args.scalar))), i64_binop b_eq,
+             local_get known.tmp-b.result.field-0, const (vi64 0xffff_ffff_ffff_ffff), i64_binop b_eq,
+             i32_binop b_and ] ++ trap_code) []) =
+      elim known.if-is_signed.branch [
+        | inl way ↦
+            let sig : signed_scalar known.args.scalar ≡ true =
+              sym known.is_signed.ensures.value ∙ way.if-is_signed.is in
+            let lo : way.min_bits-min.result ≡ min_value (scalar_bits known.args.scalar) =
+              way.min_bits-min.ensures.value ∙ ap min_value way.bits.ensures.value.2 in
+            rw (sig, sym lo, ap (λ it. it.out) way.self-is)
+              (emits_append _
+                (emits_cons way.local_get.ensures.out (emits_cons way.i64_const.ensures.out
+                  (by_op (i64_binop b_eq) way.op.ensures.out refl
+                    (emits_cons way.local_get-then-is_signed.ensures.out
+                      (emits_cons way.i64_const-then-is_signed.ensures.out
+                        (by_op (i64_binop b_eq) way.op-then-is_signed.ensures.out refl
+                          (by_op (i32_binop b_and) way.op-then-is_signed-2.ensures.out refl (emits_nil _))))))))
+                way.trap_if.ensures.out)
+        | inr way ↦
+            let sig : signed_scalar known.args.scalar ≡ false =
+              sym known.is_signed.ensures.value ∙ way.if-is_signed.is in
+            rw (sig, ap (λ it. it.out) way.self-is) (emits_nil _) ] in
+    let tail = emits_cons known.local_set-2.ensures.out (emits_append _ check
+      (emits_cons known.local_get-2.ensures.out (emits_cons known.local_get-3.ensures.out
+        (by_op (i64_binop found.0) known.op-2.ensures.out found.2 known.canonicalize.ensures.out)))) in
+    rw (sym known.tmp-b.ensures.value)
+      (found.0, found.1, (_, first, (_, emits_cons known.local_set.ensures.out (emits_nil _),
+        (_, second, (_, tail, refl)))))
+
+pub codegen-arith-impl-Codegen-a-emit_strict_add_sub_mul-returns-clause-out {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-emit_strict_add_sub_mul-returns-clause-out-goal {𝓁}
+codegen-arith-impl-Codegen-a-emit_strict_add_sub_mul-returns-clause-out known =
+    let first = rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.out in
+    let kept = rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.same in
+    let frame : known.borrow-local_set.new.frame_local.field-0 ≡ known.args.self.old.frame_local.field-0 =
+      ap (λ it. it.frame_local.field-0) known.local_set.ensures.same ∙ ap (λ it. it.frame_local.field-0) kept in
+    let second = rw frame at (rw known.in_ok-emit_operand_scalar-2.is at known.emit_operand_scalar-2.ensures.out) in
+    let found : (instr : BinOp) × (add_sub_mul_op known.args.op ≡ option_some instr)
+        × Encodes [ known.match-op.opcode ] (i64_binop instr) =
+      elim known.match-op.branch [
+        | inl way ↦ (b_add, rw way.in-Add.is refl, rw way.opcode-is refl)
+        | inr (inl way) ↦ (b_sub, rw way.in-Sub.is refl, rw way.opcode-is refl)
+        | inr (inr way) ↦ (b_mul, rw way.in-Mul.is refl, rw way.opcode-is refl) ] in
+    let a = known.args.self.old.tmp_i64.field-0 in
+    let b = known.tmp-b.result.field-0 in
+    let r = known.tmp-r.result.field-0 in
+    let wid : known.bits-width.result ≡ scalar_bits known.args.scalar = known.bits-width.ensures.value.2 in
+    let check : Emits known.borrow-local_set-3.new.out known.if-width-lt64.self.out
+        (cond (ltb (scalar_bits known.args.scalar) 64) (out_of_range known.args.scalar r ++ trap_code)
+          (wide_overflow_check (signed_scalar known.args.scalar) known.args.op a b r)) =
+      elim known.if-width-lt64.branch [
+        | inl way ↦
+            let lt : ltb (scalar_bits known.args.scalar) 64 ≡ true =
+              grind (way.if-width-lt64.is, wid) in
+            rw (lt, ap (λ it. it.out) way.self-is) way.trap_unless_in_range.ensures.out
+        | inr way ↦
+            let ge : ltb (scalar_bits known.args.scalar) 64 ≡ false =
+              grind (way.if-width-lt64.is, wid) in
+            elim way.if-is_signed.branch [
+            | inl w ↦
+                let sig : signed_scalar known.args.scalar ≡ true =
+                  sym way.is_signed.ensures.value ∙ w.if-is_signed.is in
+                elim w.match-op-then-is_signed.branch [
+                | inl x ↦ rw (ge, sig, x.in-Add-op.is, ap (λ it. it.out) (way.self-is ∙ w.self-is ∙ x.self-is))
+                    (emits_cons x.local_get-in-Add.ensures.out (emits_cons x.local_get-in-Add-2.ensures.out
+                      (by_op (i64_binop b_xor) x.op-in-Add.ensures.out refl
+                        (emits_cons x.local_get-in-Add-3.ensures.out (emits_cons x.local_get-in-Add-4.ensures.out
+                          (by_op (i64_binop b_xor) x.op-in-Add-2.ensures.out refl
+                            (by_op (i64_binop b_and) x.op-in-Add-3.ensures.out refl
+                              (emits_cons x.i64_const.ensures.out
+                                (by_op (i64_binop b_lt_s) x.op-in-Add-4.ensures.out refl x.trap_if.ensures.out)))))))))
+                | inr (inl x) ↦ rw (ge, sig, x.in-Sub-op.is, ap (λ it. it.out) (way.self-is ∙ w.self-is ∙ x.self-is))
+                    (emits_cons x.local_get-in-Sub.ensures.out (emits_cons x.local_get-in-Sub-2.ensures.out
+                      (by_op (i64_binop b_xor) x.op-in-Sub.ensures.out refl
+                        (emits_cons x.local_get-in-Sub-3.ensures.out (emits_cons x.local_get-in-Sub-4.ensures.out
+                          (by_op (i64_binop b_xor) x.op-in-Sub-2.ensures.out refl
+                            (by_op (i64_binop b_and) x.op-in-Sub-3.ensures.out refl
+                              (emits_cons x.i64_const-in-Sub.ensures.out
+                                (by_op (i64_binop b_lt_s) x.op-in-Sub-4.ensures.out refl x.trap_if-in-Sub.ensures.out)))))))))
+                | inr (inr x) ↦ rw (ge, sig, x.in-Mul-op.is, sym w.min_bits-min.ensures.value,
+                      ap (λ it. it.out) (way.self-is ∙ w.self-is ∙ x.self-is))
+                    (emits_append _
+                      (emits_cons x.local_get-in-Mul.ensures.out (emits_cons x.i64_const-in-Mul.ensures.out
+                        (by_op (i64_binop b_eq) x.op-in-Mul.ensures.out refl
+                          (emits_cons x.local_get-in-Mul-2.ensures.out (emits_cons x.i64_const-in-Mul-2.ensures.out
+                            (by_op (i64_binop b_eq) x.op-in-Mul-2.ensures.out refl
+                              (by_op (i32_binop b_and) x.op-in-Mul-3.ensures.out refl
+                                (emits_cons x.local_get-in-Mul-3.ensures.out (emits_cons x.i64_const-in-Mul-3.ensures.out
+                                  (by_op (i64_binop b_eq) x.op-in-Mul-4.ensures.out refl
+                                    (emits_cons x.local_get-in-Mul-4.ensures.out (emits_cons x.i64_const-in-Mul-4.ensures.out
+                                      (by_op (i64_binop b_eq) x.op-in-Mul-5.ensures.out refl
+                                        (by_op (i32_binop b_and) x.op-in-Mul-6.ensures.out refl
+                                          (by_op (i32_binop b_or) x.op-in-Mul-7.ensures.out refl
+                                            x.trap_if-in-Mul.ensures.out)))))))))))))))
+                      (emits_cons x.local_get-in-Mul-5.ensures.out (emits_cons x.i64_const-in-Mul-5.ensures.out
+                        (by_op (i64_binop b_ne) x.op-in-Mul-8.ensures.out refl
+                          (emits_if (appends_then _ [ 0x04 ] [ 0x40 ] x.op-in-Mul-9.ensures.out x.op-in-Mul-10.ensures.out)
+                            (emits_cons x.local_get-in-Mul-6.ensures.out (emits_cons x.local_get-in-Mul-7.ensures.out
+                              (by_op (i64_binop b_div_s) x.op-in-Mul-11.ensures.out refl
+                                (emits_cons x.local_get-in-Mul-8.ensures.out
+                                  (by_op (i64_binop b_ne) x.op-in-Mul-12.ensures.out refl x.trap_if-in-Mul-2.ensures.out)))))
+                            x.op-in-Mul-13.ensures.out)))))
+            ]
+            | inr w ↦
+                let sig : signed_scalar known.args.scalar ≡ false =
+                  sym way.is_signed.ensures.value ∙ w.if-is_signed.is in
+                elim w.match-op-else-is_signed.branch [
+                | inl x ↦ rw (ge, sig, x.in-Add-op-2.is, ap (λ it. it.out) (way.self-is ∙ w.self-is ∙ x.self-is))
+                    (emits_cons x.local_get-in-Add-5.ensures.out (emits_cons x.local_get-in-Add-6.ensures.out
+                      (by_op (i64_binop b_lt_u) x.op-in-Add-5.ensures.out refl x.trap_if-in-Add.ensures.out)))
+                | inr (inl x) ↦ rw (ge, sig, x.in-Sub-op-2.is, ap (λ it. it.out) (way.self-is ∙ w.self-is ∙ x.self-is))
+                    (emits_cons x.local_get-in-Sub-5.ensures.out (emits_cons x.local_get-in-Sub-6.ensures.out
+                      (by_op (i64_binop b_lt_u) x.op-in-Sub-5.ensures.out refl x.trap_if-in-Sub-2.ensures.out)))
+                | inr (inr x) ↦ rw (ge, sig, x.in-Mul-op-2.is, ap (λ it. it.out) (way.self-is ∙ w.self-is ∙ x.self-is))
+                    (emits_cons x.local_get-in-Mul-9.ensures.out (emits_cons x.i64_const-in-Mul-6.ensures.out
+                      (by_op (i64_binop b_ne) x.op-in-Mul-14.ensures.out refl
+                        (emits_if (appends_then _ [ 0x04 ] [ 0x40 ] x.op-in-Mul-15.ensures.out x.op-in-Mul-16.ensures.out)
+                          (emits_cons x.local_get-in-Mul-10.ensures.out (emits_cons x.local_get-in-Mul-11.ensures.out
+                            (by_op (i64_binop b_div_u) x.op-in-Mul-17.ensures.out refl
+                              (emits_cons x.local_get-in-Mul-12.ensures.out
+                                (by_op (i64_binop b_ne) x.op-in-Mul-18.ensures.out refl x.trap_if-in-Mul-3.ensures.out)))))
+                          x.op-in-Mul-19.ensures.out))))
+            ] ] ] in
+    let tail = emits_cons known.local_set-2.ensures.out (emits_cons known.local_get.ensures.out
+      (emits_cons known.local_get-2.ensures.out
+        (by_op (i64_binop found.0) known.op.ensures.out found.2
+          (emits_cons known.local_set-3.ensures.out (emits_append _ check
+            (emits_cons known.local_get-3.ensures.out known.canonicalize.ensures.out)))))) in
+    rw (sym known.tmp-b.ensures.value, sym known.tmp-r.ensures.value)
+      (found.0, found.1, (_, first, (_, emits_cons known.local_set.ensures.out (emits_nil _),
+        (_, second, (_, tail, refl)))))
+
+pub codegen-arith-impl-Codegen-a-emit_saturating_add_sub_mul-returns-clause-out {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-emit_saturating_add_sub_mul-returns-clause-out-goal {𝓁}
+codegen-arith-impl-Codegen-a-emit_saturating_add_sub_mul-returns-clause-out known = 
+    let first = rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.out in
+    let kept = rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.same in
+    let frame : known.borrow-local_set.new.frame_local.field-0 ≡ known.args.self.old.frame_local.field-0 =
+      ap (λ it. it.frame_local.field-0) known.local_set.ensures.same ∙ ap (λ it. it.frame_local.field-0) kept in
+    let second = rw frame at (rw known.in_ok-emit_operand_scalar-2.is at known.emit_operand_scalar-2.ensures.out) in
+    let found : (instr : BinOp) × (add_sub_mul_op known.args.op ≡ option_some instr)
+        × Encodes [ known.match-op.opcode ] (i64_binop instr) =
+      elim known.match-op.branch [
+        | inl way ↦ (b_add, rw way.in-Add.is refl, rw way.opcode-is refl)
+        | inr (inl way) ↦ (b_sub, rw way.in-Sub.is refl, rw way.opcode-is refl)
+        | inr (inr way) ↦ (b_mul, rw way.in-Mul.is refl, rw way.opcode-is refl) ] in
+    let s = known.args.scalar in
+    let a = known.args.self.old.tmp_i64.field-0 in
+    let b = known.tmp-b.result.field-0 in
+    let r = known.tmp-r.result.field-0 in
+    let wid : known.bits-width.result ≡ scalar_bits s = known.bits-width.ensures.value.2 in
+    let sigval = known.is_signed-signed.ensures.value in
+    let mx : known.max_bits-max.result ≡ max_value (signed_scalar s) (scalar_bits s) =
+      known.max_bits-max.ensures.value ∙ ap (λ w. max_value (signed_scalar s) w) wid in
+    let check : Emits known.borrow-local_set-3.new.out known.after-if-not-signed.self.out
+        (cond (signed_scalar s || not_sub known.args.op)
+          (cond (ltb (scalar_bits s) 64)
+            (cond (signed_scalar s)
+              (choose r (min_value (scalar_bits s)) [ local_get r, const (vi64 (min_value (scalar_bits s))), i64_binop b_lt_s ]
+                ++ choose r (max_value (signed_scalar s) (scalar_bits s))
+                     [ local_get r, const (vi64 (max_value (signed_scalar s) (scalar_bits s))), i64_binop b_gt_s ])
+              (choose r (max_value (signed_scalar s) (scalar_bits s))
+                [ local_get r, const (vi64 (max_value (signed_scalar s) (scalar_bits s))), i64_binop b_gt_u ]))
+            (cond (signed_scalar s) (saturate_wide_signed known.args.op a b r (max_value (signed_scalar s) (scalar_bits s)))
+              (saturate_wide_unsigned known.args.op a b r (max_value (signed_scalar s) (scalar_bits s)))))
+          (choose r 0 [ local_get a, local_get b, i64_binop b_lt_u ])) =
+      elim known.after-if-not-signed.branch [
+      | inl way ↦
+          let sigf : signed_scalar s ≡ false = sym sigval ∙ way.if-not-signed.is in
+          elim way.matches!match-op.branch [
+          | inl m ↦ rw (sigf, m.matches!in-Sub.is, ap (λ it. it.out) way.self-is)
+              (emits_append [ const (vi64 0), local_get r ] way.begin_choice.ensures.out
+                (emits_cons way.local_get-then-matches.ensures.out (emits_cons way.local_get-then-matches-2.ensures.out
+                  (by_op (i64_binop b_lt_u) way.op-then-matches.ensures.out refl way.end_choice.ensures.out))))
+          | inr m ↦ absurd (grind (m.value-is, way.matches!if.is)) ]
+      | inr way ↦
+          let either : (signed_scalar s || not_sub known.args.op) ≡ true =
+            elim way.not-then-not-signed.branch [
+            | inl n ↦ rw (sym sigval ∙ n.if-not-signed.is) refl
+            | inr n ↦ elim n.matches!match-op.branch [
+                | inl m ↦ absurd (grind (m.value-is, n.matches!if.is))
+                | inr m ↦ elim known.match-op.branch [
+                    | inl t ↦ rw (sym sigval ∙ n.if-not-signed.is, t.in-Add.is) refl
+                    | inr (inl t) ↦ absurd (grind (m.matches!in_default.is, t.in-Sub.is))
+                    | inr (inr t) ↦ rw (sym sigval ∙ n.if-not-signed.is, t.in-Mul.is) refl ] ] ] in
+          elim way.if-width-lt64.branch [
+          | inl v ↦
+              let lt : ltb (scalar_bits s) 64 ≡ true = grind (v.if-width-lt64.is, wid) in
+              elim v.if-signed.branch [
+              | inl x ↦
+                  let sig : signed_scalar s ≡ true = sym sigval ∙ x.if-signed.is in
+                  let mxs : known.max_bits-max.result ≡ max_value true (scalar_bits s) =
+                    mx ∙ ap (λ g. max_value g (scalar_bits s)) sig in
+                  let mn : x.min_bits-min.result ≡ min_value (scalar_bits s) =
+                    x.min_bits-min.ensures.value ∙ ap (λ w. min_value w) wid in
+                  rw (either, lt, sig, ap (λ it. it.out) (way.self-is ∙ v.self-is ∙ x.self-is))
+                    (emits_append
+                      (choose r (min_value (scalar_bits s)) [ local_get r, const (vi64 (min_value (scalar_bits s))), i64_binop b_lt_s ])
+                      (emits_append [ const (vi64 (min_value (scalar_bits s))), local_get r ]
+                        (rw mn at x.begin_choice-then-signed.ensures.out)
+                        (emits_cons x.local_get-then-signed.ensures.out (emits_cons (rw mn at x.i64_const.ensures.out)
+                          (by_op (i64_binop b_lt_s) x.op-then-signed.ensures.out refl x.end_choice-then-signed.ensures.out))))
+                      (emits_append [ const (vi64 (max_value true (scalar_bits s))), local_get r ]
+                        (rw mxs at x.begin_choice-then-signed-2.ensures.out)
+                        (emits_cons x.local_get-then-signed-2.ensures.out (emits_cons (rw mxs at x.i64_const-then-signed.ensures.out)
+                          (by_op (i64_binop b_gt_s) x.op-then-signed-2.ensures.out refl x.end_choice-then-signed-2.ensures.out)))))
+              | inr x ↦
+                  let sig : signed_scalar s ≡ false = sym sigval ∙ x.if-signed.is in
+                  let mxs : known.max_bits-max.result ≡ max_value false (scalar_bits s) =
+                    mx ∙ ap (λ g. max_value g (scalar_bits s)) sig in
+                  rw (either, lt, sig, ap (λ it. it.out) (way.self-is ∙ v.self-is ∙ x.self-is))
+                    (emits_append [ const (vi64 (max_value false (scalar_bits s))), local_get r ]
+                      (rw mxs at x.begin_choice-else-signed.ensures.out)
+                      (emits_cons x.local_get-else-signed.ensures.out (emits_cons (rw mxs at x.i64_const-else-signed.ensures.out)
+                        (by_op (i64_binop b_gt_u) x.op-else-signed.ensures.out refl x.end_choice-else-signed.ensures.out)))) ]
+          | inr v ↦
+              let ge : ltb (scalar_bits s) 64 ≡ false = grind (v.if-width-lt64.is, wid) in
+              elim v.if-not-signed-else-width-lt64.branch [
+              | inl y ↦
+                  let sig : signed_scalar s ≡ false = sym sigval ∙ y.if-not-signed-else-width-lt64.is in
+                  let mxs : known.max_bits-max.result ≡ max_value false (scalar_bits s) =
+                    mx ∙ ap (λ g. max_value g (scalar_bits s)) sig in
+                  elim y.match-op-then-not-signed.branch [
+                  | inl x ↦ rw (either, ge, sig, x.in-Add-op.is,
+                        ap (λ it. it.out) (way.self-is ∙ v.self-is ∙ y.self-is ∙ x.self-is))
+                      (emits_append [ const (vi64 (max_value false (scalar_bits s))), local_get r ]
+                        (rw mxs at x.begin_choice-in-Add.ensures.out)
+                        (emits_cons x.local_get-in-Add.ensures.out (emits_cons x.local_get-in-Add-2.ensures.out
+                          (by_op (i64_binop b_lt_u) x.op-in-Add.ensures.out refl x.end_choice-in-Add.ensures.out))))
+                  | inr x ↦ elim known.match-op.branch [
+                      | inl t ↦ absurd (grind (x.in_default-op.is, t.in-Add.is))
+                      | inr (inl t) ↦
+                          let bad : false ≡ true = rw (sig, t.in-Sub.is) at either in
+                          absurd (grind only (bad))
+                      | inr (inr t) ↦ rw (either, ge, sig, t.in-Mul.is,
+                            ap (λ it. it.out) (way.self-is ∙ v.self-is ∙ y.self-is ∙ x.self-is))
+                          (emits_append [ const (vi64 (max_value false (scalar_bits s))), local_get r ]
+                            (rw mxs at x.begin_choice-in_default.ensures.out)
+                            (emits_cons x.local_get-in_default.ensures.out
+                              (by_op i64_eqz x.op-in_default.ensures.out refl
+                                (emits_append [ _ ]
+                                  (emits_if_i32
+                                    (appends_then _ [ 0x04 ] [ 0x7f ] x.op-in_default-2.ensures.out x.op-in_default-3.ensures.out)
+                                    (emits_cons x.i32_const.ensures.out (emits_nil _))
+                                    x.op-in_default-4.ensures.out
+                                    (emits_cons x.local_get-in_default-2.ensures.out (emits_cons x.local_get-in_default-3.ensures.out
+                                      (by_op (i64_binop b_div_u) x.op-in_default-5.ensures.out refl
+                                        (emits_cons x.local_get-in_default-4.ensures.out
+                                          (by_op (i64_binop b_ne) x.op-in_default-6.ensures.out refl (emits_nil _))))))
+                                    x.op-in_default-7.ensures.out)
+                                  x.end_choice-in_default.ensures.out)))) ] ]
+              | inr y ↦
+                  let sig : signed_scalar s ≡ true = sym sigval ∙ y.if-not-signed-else-width-lt64.is in
+                  let mxs : known.max_bits-max.result ≡ max_value true (scalar_bits s) =
+                    mx ∙ ap (λ g. max_value g (scalar_bits s)) sig in
+                  let mn64 = y.min_bits-min-else-not-signed.ensures.value in
+                  let close : Emits y.match-op-else-not-signed.self.out known.after-if-not-signed.self.out
+                      [ select, local_set r ] =
+                    rw (ap (λ it. it.out) (way.self-is ∙ v.self-is ∙ y.self-is)) y.end_choice-else-not-signed.ensures.out in
+                  let shift : Emits y.if-matches.self.out y.borrow-local_get-else-not-signed-2.new.out
+                      [ const (vi64 63), i64_binop b_shr_s, i64_binop b_xor, local_get r ] =
+                    emits_cons y.i64_const-else-not-signed-2.ensures.out
+                      (by_op (i64_binop b_shr_s) y.op-else-not-signed.ensures.out refl
+                        (by_op (i64_binop b_xor) y.op-else-not-signed-2.ensures.out refl
+                          (emits_cons y.local_get-else-not-signed-2.ensures.out (emits_nil _)))) in
+                  let front : Emits known.borrow-local_set-3.new.out y.borrow-local_get-else-not-signed.new.out
+                      [ const (vi64 (max_value true (scalar_bits s))), local_get a ] =
+                    emits_cons (rw mxs at y.i64_const-else-not-signed.ensures.out)
+                      (emits_cons y.local_get-else-not-signed.ensures.out (emits_nil _)) in
+                  elim y.match-op-else-not-signed.branch [
+                  | inl x ↦
+                      let im : y.if-matches.self ≡ y.borrow-local_get-else-not-signed.new =
+                        elim y.if-matches.branch [
+                        | inl i ↦ absurd (elim y.matches!match-op-else-not-signed.branch [
+                            | inl m ↦ grind (m.matches!in-Mul.is, x.in-Add-op-2.is)
+                            | inr m ↦ grind (m.value-is, i.if-matches.is) ])
+                        | inr i ↦ i.self-is ] in
+                      rw (either, ge, sig, x.in-Add-op-2.is)
+                        (emits_append [ const (vi64 (max_value true (scalar_bits s))), local_get a ] front
+                          (emits_append [ const (vi64 63), i64_binop b_shr_s, i64_binop b_xor, local_get r ] (rw im at shift)
+                            (emits_cons x.local_get-in-Add-3.ensures.out (emits_cons x.local_get-in-Add-4.ensures.out
+                              (by_op (i64_binop b_xor) x.op-in-Add-2.ensures.out refl
+                                (emits_cons x.local_get-in-Add-5.ensures.out (emits_cons x.local_get-in-Add-6.ensures.out
+                                  (by_op (i64_binop b_xor) x.op-in-Add-3.ensures.out refl
+                                    (by_op (i64_binop b_and) x.op-in-Add-4.ensures.out refl
+                                      (emits_cons x.i64_const-in-Add.ensures.out
+                                        (by_op (i64_binop b_lt_s) x.op-in-Add-5.ensures.out refl (rw x.self-is at close))))))))))))
+                  | inr (inl x) ↦
+                      let im : y.if-matches.self ≡ y.borrow-local_get-else-not-signed.new =
+                        elim y.if-matches.branch [
+                        | inl i ↦ absurd (elim y.matches!match-op-else-not-signed.branch [
+                            | inl m ↦ grind (m.matches!in-Mul.is, x.in-Sub-op.is)
+                            | inr m ↦ grind (m.value-is, i.if-matches.is) ])
+                        | inr i ↦ i.self-is ] in
+                      rw (either, ge, sig, x.in-Sub-op.is)
+                        (emits_append [ const (vi64 (max_value true (scalar_bits s))), local_get a ] front
+                          (emits_append [ const (vi64 63), i64_binop b_shr_s, i64_binop b_xor, local_get r ] (rw im at shift)
+                            (emits_cons x.local_get-in-Sub.ensures.out (emits_cons x.local_get-in-Sub-2.ensures.out
+                              (by_op (i64_binop b_xor) x.op-in-Sub.ensures.out refl
+                                (emits_cons x.local_get-in-Sub-3.ensures.out (emits_cons x.local_get-in-Sub-4.ensures.out
+                                  (by_op (i64_binop b_xor) x.op-in-Sub-2.ensures.out refl
+                                    (by_op (i64_binop b_and) x.op-in-Sub-3.ensures.out refl
+                                      (emits_cons x.i64_const-in-Sub.ensures.out
+                                        (by_op (i64_binop b_lt_s) x.op-in-Sub-4.ensures.out refl (rw x.self-is at close))))))))))))
+                  | inr (inr x) ↦ elim known.match-op.branch [
+                      | inl t ↦ absurd (grind (x.in_default-op-2.is, t.in-Add.is))
+                      | inr (inl t) ↦ absurd (grind (x.in_default-op-2.is, t.in-Sub.is))
+                      | inr (inr t) ↦
+                          let mulpart =
+                            emits_cons x.local_get-in_default-5.ensures.out
+                              (emits_cons (rw mn64 at x.i64_const-in_default.ensures.out)
+                              (by_op (i64_binop b_eq) x.op-in_default-8.ensures.out refl
+                              (emits_cons x.local_get-in_default-6.ensures.out (emits_cons x.i64_const-in_default-2.ensures.out
+                              (by_op (i64_binop b_eq) x.op-in_default-9.ensures.out refl
+                              (by_op (i32_binop b_and) x.op-in_default-10.ensures.out refl
+                              (emits_cons x.local_get-in_default-7.ensures.out
+                              (emits_cons (rw mn64 at x.i64_const-in_default-3.ensures.out)
+                              (by_op (i64_binop b_eq) x.op-in_default-11.ensures.out refl
+                              (emits_cons x.local_get-in_default-8.ensures.out (emits_cons x.i64_const-in_default-4.ensures.out
+                              (by_op (i64_binop b_eq) x.op-in_default-12.ensures.out refl
+                              (by_op (i32_binop b_and) x.op-in_default-13.ensures.out refl
+                              (by_op (i32_binop b_or) x.op-in_default-14.ensures.out refl
+                              (emits_append [ _ ]
+                                (emits_if_i32
+                                  (appends_then _ [ 0x04 ] [ 0x7f ] x.op-in_default-15.ensures.out x.op-in_default-16.ensures.out)
+                                  (emits_cons x.i32_const-in_default.ensures.out (emits_nil _))
+                                  x.op-in_default-17.ensures.out
+                                  (emits_cons x.local_get-in_default-9.ensures.out
+                                    (by_op i64_eqz x.op-in_default-18.ensures.out refl
+                                      (emits_if_i32
+                                        (appends_then _ [ 0x04 ] [ 0x7f ] x.op-in_default-19.ensures.out x.op-in_default-20.ensures.out)
+                                        (emits_cons x.i32_const-in_default-2.ensures.out (emits_nil _))
+                                        x.op-in_default-21.ensures.out
+                                        (emits_cons x.local_get-in_default-10.ensures.out (emits_cons x.local_get-in_default-11.ensures.out
+                                          (by_op (i64_binop b_div_s) x.op-in_default-22.ensures.out refl
+                                            (emits_cons x.local_get-in_default-12.ensures.out
+                                              (by_op (i64_binop b_ne) x.op-in_default-23.ensures.out refl (emits_nil _))))))
+                                        x.op-in_default-24.ensures.out)))
+                                  x.op-in_default-25.ensures.out)
+                                (rw x.self-is at close)))))))))))))))) in
+                          elim y.if-matches.branch [
+                          | inl i ↦ rw (either, ge, sig, t.in-Mul.is)
+                              (emits_append [ const (vi64 (max_value true (scalar_bits s))), local_get a ] front
+                                (emits_cons i.local_get-then-matches-3.ensures.out
+                                  (by_op (i64_binop b_xor) i.op-then-matches-2.ensures.out refl
+                                    (emits_append [ const (vi64 63), i64_binop b_shr_s, i64_binop b_xor, local_get r ]
+                                      (rw i.self-is at shift) mulpart))))
+                          | inr i ↦ absurd (elim y.matches!match-op-else-not-signed.branch [
+                              | inl m ↦ grind (m.value-is, i.if-matches.is)
+                              | inr m ↦ grind (m.matches!in_default-op.is, t.in-Mul.is) ]) ] ] ] ] ] ] in
+    let tail = emits_cons known.local_set-2.ensures.out (emits_cons known.local_get.ensures.out
+      (emits_cons known.local_get-2.ensures.out
+        (by_op (i64_binop found.0) known.op.ensures.out found.2
+          (emits_cons known.local_set-3.ensures.out (emits_append _ check
+            (emits_cons known.local_get-3.ensures.out known.canonicalize.ensures.out)))))) in
+    rw (sym known.tmp-b.ensures.value, sym known.tmp-r.ensures.value)
+      (found.0, found.1, (_, first, (_, emits_cons known.local_set.ensures.out (emits_nil _),
+        (_, second, (_, tail, refl)))))
+
+pub codegen-arith-impl-Codegen-a-emit_strict_shift-returns-clause-out {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-emit_strict_shift-returns-clause-out-goal {𝓁}
+codegen-arith-impl-Codegen-a-emit_strict_shift-returns-clause-out known =
+    let first = rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.out in
+    let kept = rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.same in
+    let frame : known.borrow-local_set.new.frame_local.field-0 ≡ known.args.self.old.frame_local.field-0 =
+      ap (λ it. it.frame_local.field-0) known.local_set.ensures.same ∙ ap (λ it. it.frame_local.field-0) kept in
+    let second = rw frame at (rw known.in_ok-emit_operand_scalar-2.is at known.emit_operand_scalar-2.ensures.out) in
+    let wid : known.bits-width.result ≡ scalar_bits known.args.scalar = known.bits-width.ensures.value.2 in
+    let found : (instr : BinOp) × (shift_op (signed_scalar known.args.scalar) known.args.op ≡ option_some instr)
+        × Emits known.borrow-local_get-3.new.out known.match-op.self.out [ i64_binop instr ] =
+      elim known.match-op.branch [
+        | inl way ↦ (b_shl, rw way.in-Shl.is refl,
+            rw (ap (λ it. it.out) way.self-is)
+              (by_op (i64_binop b_shl) way.op-in-Shl.ensures.out refl (emits_nil _)))
+        | inr way ↦ elim way.if-is_signed.branch [
+            | inl w ↦
+                let sig : signed_scalar known.args.scalar ≡ true = sym way.is_signed.ensures.value ∙ w.if-is_signed.is in
+                (b_shr_s, rw (way.in-Shr.is, sig) refl,
+                  rw (ap (λ it. it.out) (way.self-is ∙ w.self-is))
+                    (by_op (i64_binop b_shr_s) w.op-then-is_signed.ensures.out refl (emits_nil _)))
+            | inr w ↦
+                let sig : signed_scalar known.args.scalar ≡ false = sym way.is_signed.ensures.value ∙ w.if-is_signed.is in
+                (b_shr_u, rw (way.in-Shr.is, sig) refl,
+                  rw (ap (λ it. it.out) (way.self-is ∙ w.self-is))
+                    (by_op (i64_binop b_shr_u) w.op-else-is_signed.ensures.out refl (emits_nil _))) ] ] in
+    let tail = emits_cons known.local_set-2.ensures.out (emits_cons known.local_get.ensures.out
+      (emits_cons (rw wid at known.i64_const.ensures.out)
+        (by_op (i64_binop b_ge_u) known.op.ensures.out refl
+          (emits_append trap_code known.trap_if.ensures.out
+            (emits_cons known.local_get-2.ensures.out (emits_cons known.local_get-3.ensures.out
+              (emits_append [ _ ] found.2 known.canonicalize.ensures.out))))))) in
+    rw (sym known.tmp-b.ensures.value)
+      (found.0, found.1, (_, first, (_, emits_cons known.local_set.ensures.out (emits_nil _),
+        (_, second, (_, tail, refl)))))
