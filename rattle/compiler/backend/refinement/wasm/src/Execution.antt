@@ -1,0 +1,192 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a straight run of instructions does to a running state. `Executes m instrs s t` says that
+-- with `instrs` in front of any code `c`, the machine reaches `t` with `c` left to run. A
+-- lowering's `Emits` contract names such a run, so its step proof is one `Executes` fact, and
+-- runs chain with `executes_append`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleWasm.Machine use State, eval_i64, overflows, run_for, sign_extend64, step, valid_width
+from RattleWasm.Memory use copy, fill, in_bounds, load_le, store_le
+from RattleWasm.Syntax use
+    BinOp, Code, Instr, Module, ccons, cnil, code_of, const, drop, global_get, global_set,
+    i32_wrap_i64, i64_binop, i64_extend_i32_u, load_i64, local_get, local_set, local_tee,
+    memory_copy, memory_fill, select, store_i64
+from RattleWasm.Values use Val, vi32, vi64, wrap32, wrap64
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- `instrs` run before `rest`.
+abbrev pub prepend : List Instr → Code → Code
+prepend [] rest = rest
+prepend (first ∷ others) rest = ccons first (prepend others rest)
+
+-- `s` running `code`. A run starts from a running state, so the outcome is cleared too.
+abbrev pub with_code : State → Code → State
+with_code s code = record s { code = code; outcome = none }
+
+pub prepend_nil : (instrs : List Instr) → prepend instrs cnil ≡ code_of instrs
+prepend_nil [] = refl
+prepend_nil (first ∷ others) = ap (ccons first) (prepend_nil others)
+
+pub prepend_append : (xs ys : List Instr) (rest : Code)
+    → prepend (xs ++ ys) rest ≡ prepend xs (prepend ys rest)
+prepend_append [] ys rest = refl
+prepend_append (x ∷ xs) ys rest = ap (ccons x) (prepend_append xs ys rest)
+
+pub run_for_add : (a b : ℕ) (m : Module) (s : State)
+    → run_for (a + b) m s ≡ run_for b m (run_for a m s)
+run_for_add zero b m s = let same : 0 + b ≡ b = omega in ap (λ k. run_for k m s) same
+run_for_add (suc a) b m s =
+    let same : suc a + b ≡ suc (a + b) = omega in
+    ap (λ k. run_for k m s) same ∙ run_for_add a b m (step m s)
+
+-- In `steps` steps, `instrs` take `s` to `t` in front of any code. `s.code` and `s.outcome` play
+-- no part, and `t`'s are those of `with_code`.
+pub record Executes (m : Module) (instrs : List Instr) (s t : State) : Type 0 where
+  pub steps : ℕ
+  pub lands : (rest : Code) → run_for steps m (with_code s (prepend instrs rest)) ≡ with_code t rest
+
+pub executes_nil : (m : Module) (s : State) → Executes m [] s s
+executes_nil m s = record { steps = 0; lands = λ rest. refl }
+
+pub executes_append : {m : Module} {xs ys : List Instr} {s t u : State}
+    → Executes m xs s t → Executes m ys t u → Executes m (xs ++ ys) s u
+executes_append {m} {xs} {ys} {s} {t} {u} first second = record {
+  steps = first.steps + second.steps;
+  lands = λ rest.
+    ap (λ code. run_for (first.steps + second.steps) m (with_code s code)) (prepend_append xs ys rest)
+    ∙ run_for_add first.steps second.steps m (with_code s (prepend xs (prepend ys rest)))
+    ∙ ap (run_for second.steps m) (first.lands (prepend ys rest))
+    ∙ second.lands rest;
+}
+
+pub executes_cons : {m : Module} {x : Instr} {ys : List Instr} {s t u : State}
+    → Executes m [ x ] s t → Executes m ys t u → Executes m (x ∷ ys) s u
+executes_cons {x = x} {ys = ys} first second = executes_append {xs = [ x ]} {ys = ys} first second
+
+-- States equal but for their code and outcome run alike.
+pub executes_from : {m : Module} {instrs : List Instr} {s s' t : State}
+    → with_code s cnil ≡ with_code s' cnil → Executes m instrs s t → Executes m instrs s' t
+executes_from {m} {instrs} {s} {s'} {t} same run = record {
+  steps = run.steps;
+  lands = λ rest.
+    sym (ap (λ r. run_for run.steps m (record r { code = prepend instrs rest })) same)
+    ∙ run.lands rest;
+}
+
+pub executes_to : {m : Module} {instrs : List Instr} {s t t' : State}
+    → with_code t cnil ≡ with_code t' cnil → Executes m instrs s t → Executes m instrs s t'
+executes_to {m} {instrs} {s} {t} {t'} same run = record {
+  steps = run.steps;
+  lands = λ rest. run.lands rest ∙ ap (λ r. record r { code = rest }) same;
+}
+
+-- ## One instruction each
+
+pub exec_const : (m : Module) (s : State) (v : Val)
+    → Executes m [ const v ] s (record s { stack = v ∷ s.stack })
+exec_const m s v = record { steps = 1; lands = λ rest. refl }
+
+pub exec_drop : (m : Module) (s : State) (v : Val) (below : List Val)
+    → s.stack ≡ v ∷ below
+    → Executes m [ drop ] s (record s { stack = below })
+exec_drop m s v below top = record { steps = 1; lands = λ rest. rw top refl }
+
+pub exec_local_get : (m : Module) (s : State) (index : ℕ) (v : Val)
+    → get_elem? s.locals index ≡ some v
+    → Executes m [ local_get index ] s (record s { stack = v ∷ s.stack })
+exec_local_get m s index v found = record { steps = 1; lands = λ rest. rw found refl }
+
+pub exec_local_set : (m : Module) (s : State) (index : ℕ) (v : Val) (below : List Val)
+    → s.stack ≡ v ∷ below
+    → ltb index (length s.locals) ≡ true
+    → Executes m [ local_set index ] s (record s { locals = set s.locals index v; stack = below })
+exec_local_set m s index v below top inside =
+    record { steps = 1; lands = λ rest. rw (top, inside) refl }
+
+pub exec_local_tee : (m : Module) (s : State) (index : ℕ) (v : Val) (below : List Val)
+    → s.stack ≡ v ∷ below
+    → ltb index (length s.locals) ≡ true
+    → Executes m [ local_tee index ] s (record s { locals = set s.locals index v })
+exec_local_tee m s index v below top inside =
+    record { steps = 1; lands = λ rest. rw (top, inside) refl }
+
+pub exec_global_get : (m : Module) (s : State) (index : ℕ) (v : Val)
+    → get_elem? s.globals index ≡ some v
+    → Executes m [ global_get index ] s (record s { stack = v ∷ s.stack })
+exec_global_get m s index v found = record { steps = 1; lands = λ rest. rw found refl }
+
+pub exec_global_set : (m : Module) (s : State) (index : ℕ) (v : Val) (below : List Val)
+    → s.stack ≡ v ∷ below
+    → ltb index (length s.globals) ≡ true
+    → Executes m [ global_set index ] s (record s { globals = set s.globals index v; stack = below })
+exec_global_set m s index v below top inside =
+    record { steps = 1; lands = λ rest. rw (top, inside) refl }
+
+-- `x` is pushed first, `y` second, as wasm's binary operators take them.
+pub exec_i64_binop : (m : Module) (s : State) (op : BinOp) (x y : ℕ) (result : Val) (below : List Val)
+    → s.stack ≡ vi64 y ∷ vi64 x ∷ below
+    → eval_i64 op x y ≡ some result
+    → overflows 64 op x y ≡ false
+    → Executes m [ i64_binop op ] s (record s { stack = result ∷ below })
+exec_i64_binop m s op x y result below top value fine =
+    record { steps = 1; lands = λ rest. rw (top, value, fine) refl }
+
+pub exec_i64_extend_i32_u : (m : Module) (s : State) (n : ℕ) (below : List Val)
+    → s.stack ≡ vi32 n ∷ below
+    → Executes m [ i64_extend_i32_u ] s (record s { stack = vi64 n ∷ below })
+exec_i64_extend_i32_u m s n below top = record { steps = 1; lands = λ rest. rw top refl }
+
+pub exec_i32_wrap_i64 : (m : Module) (s : State) (n : ℕ) (below : List Val)
+    → s.stack ≡ vi64 n ∷ below
+    → Executes m [ i32_wrap_i64 ] s (record s { stack = vi32 (wrap32 n) ∷ below })
+exec_i32_wrap_i64 m s n below top = record { steps = 1; lands = λ rest. rw top refl }
+
+-- `select` keeps `first` when the flag is not 0.
+pub exec_select : (m : Module) (s : State) (first second : Val) (flag : ℕ) (below : List Val)
+    → s.stack ≡ vi32 flag ∷ second ∷ first ∷ below
+    → Executes m [ select ] s (record s { stack = cond (eqb flag 0) second first ∷ below })
+exec_select m s first second flag below top = record { steps = 1; lands = λ rest. rw top refl }
+
+-- The value an i64 load of `width` bytes pushes.
+abbrev pub loaded_i64 : (width : ℕ) (signed : Bool) (raw : ℕ) → ℕ
+loaded_i64 width signed raw = cond signed (sign_extend64 width raw) (wrap64 raw)
+
+pub exec_load_i64 : (m : Module) (s : State) (width : ℕ) (signed : Bool) (offset address : ℕ)
+    (below : List Val)
+    → s.stack ≡ vi64 address ∷ below
+    → (valid_width width && in_bounds s.mem (address + offset) width) ≡ true
+    → Executes m [ load_i64 width signed offset ] s
+        (record s {
+          stack = vi64 (loaded_i64 width signed (load_le width s.mem (address + offset))) ∷ below;
+        })
+exec_load_i64 m s width signed offset address below top fits =
+    record { steps = 1; lands = λ rest. rw (top, fits) refl }
+
+pub exec_store_i64 : (m : Module) (s : State) (width offset address value : ℕ) (below : List Val)
+    → s.stack ≡ vi64 value ∷ vi64 address ∷ below
+    → (valid_width width && in_bounds s.mem (address + offset) width) ≡ true
+    → Executes m [ store_i64 width offset ] s
+        (record s { stack = below; mem = store_le width value s.mem (address + offset) })
+exec_store_i64 m s width offset address value below top fits =
+    record { steps = 1; lands = λ rest. rw (top, fits) refl }
+
+pub exec_memory_copy : (m : Module) (s : State) (dest source count : ℕ) (below : List Val)
+    → s.stack ≡ vi64 count ∷ vi64 source ∷ vi64 dest ∷ below
+    → (in_bounds s.mem dest count && in_bounds s.mem source count) ≡ true
+    → Executes m [ memory_copy ] s (record s { stack = below; mem = copy s.mem dest source count })
+exec_memory_copy m s dest source count below top fits =
+    record { steps = 1; lands = λ rest. rw (top, fits) refl }
+
+pub exec_memory_fill : (m : Module) (s : State) (dest value count : ℕ) (below : List Val)
+    → s.stack ≡ vi64 count ∷ vi32 value ∷ vi64 dest ∷ below
+    → in_bounds s.mem dest count ≡ true
+    → Executes m [ memory_fill ] s (record s { stack = below; mem = fill s.mem dest value count })
+exec_memory_fill m s dest value count below top fits =
+    record { steps = 1; lands = λ rest. rw (top, fits) refl }

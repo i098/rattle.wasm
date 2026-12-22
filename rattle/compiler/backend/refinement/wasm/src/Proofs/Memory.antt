@@ -6,9 +6,10 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleWasm.Memory use
     Memory, bytes_in, grow, load_byte, load_le, store_byte, store_le
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from native.Nat use pow-add
-from std.Bool use false
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
 from std.Path use refl, ◌≡◌
 
 pub byte_at : (mem : Memory) (address value : ℕ) → (store_byte mem address value).read address ≡ value % 256
@@ -80,3 +81,62 @@ pub grow_reads_zero :
     → bytes_in mem ≤ address
     → (grow mem delta).read address ≡ 0
 grow_reads_zero mem delta address beyond = grind_qf
+
+-- A store of `size` bytes at `start` leaves bytes from `start + size` on alone.
+pub store_le_keeps_above :
+    (size value : ℕ) (mem : Memory) (start : ℕ) (i : ℕ)
+    → start + size ≤ i
+    → (store_le size value mem start).read i ≡ mem.read i
+store_le_keeps_above zero value mem start i above = refl
+store_le_keeps_above (suc size) value mem start i above =
+    let apart : eqb i start ≡ false = grind_qf in
+    let inner : (store_byte mem start (value % 256)).read i ≡ mem.read i =
+      byte_elsewhere mem start i (value % 256) apart in
+    let rest :
+        (store_le size (value / 256) (store_byte mem start (value % 256)) (start + 1)).read i
+        ≡ (store_byte mem start (value % 256)).read i =
+      store_le_keeps_above size (value / 256) (store_byte mem start (value % 256))
+        (start + 1) i (omega) in
+    grind_qf
+
+pub store_le_pages :
+    (size value : ℕ) (mem : Memory) (start : ℕ) → (store_le size value mem start).pages ≡ mem.pages
+store_le_pages zero value mem start = refl
+store_le_pages (suc size) value mem start =
+    store_le_pages size (value / 256) (store_byte mem start (value % 256)) (start + 1)
+
+-- Two memories that agree on `size` bytes from `address` read the same number there.
+pub load_le_same :
+    (size : ℕ) (mem other : Memory) (address : ℕ)
+    → ((i : ℕ) → address ≤ i → i < address + size → other.read i ≡ mem.read i)
+    → load_le size other address ≡ load_le size mem address
+load_le_same zero mem other address agree = refl
+load_le_same (suc size) mem other address agree =
+    let first : other.read address ≡ mem.read address = agree address (omega) (omega) in
+    let rest = load_le_same size mem other (address + 1)
+        (λ i low high. agree i (omega) (omega)) in
+    grind_qf
+
+-- A store elsewhere leaves a load alone.
+pub load_le_store_apart :
+    (size width value : ℕ) (mem : Memory) (address start : ℕ)
+    → (address + size ≤ start) ⊎ (start + width ≤ address)
+    → load_le size (store_le width value mem start) address ≡ load_le size mem address
+load_le_store_apart size width value mem address start apart =
+    load_le_same size mem (store_le width value mem start) address λ i low high. elim apart [
+      | inl below ↦ store_le_keeps_below width value mem start i (omega)
+      | inr above ↦ store_le_keeps_above width value mem start i (omega)
+    ]
+
+-- A byte outside the store's range is unchanged.
+pub store_le_outside :
+    (size value : ℕ) (mem : Memory) (start address : ℕ)
+    → (not (ltb address start) && ltb address (start + size)) ≡ false
+    → (store_le size value mem start).read address ≡ mem.read address
+store_le_outside size value mem start address outside = by_side (ltb address start) refl
+  where
+    by_side : (below : Bool) → ltb address start ≡ below
+        → (store_le size value mem start).read address ≡ mem.read address
+    by_side true is_below = store_le_keeps_below size value mem start address (grind_qf (is_below))
+    by_side false not_below =
+        store_le_keeps_above size value mem start address (grind_qf (not_below, outside))
