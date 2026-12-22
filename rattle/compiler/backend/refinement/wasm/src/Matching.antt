@@ -1,0 +1,184 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a MIR state matches a RattleWasm state under the wasm64 backend's ABI.
+--
+-- The backend keeps every scalar MIR local in linear memory, in a home at a fixed offset from the
+-- frame pointer, which a wasm local holds. Global 0 is the stack pointer, and while a function
+-- body runs it equals the frame pointer. A scalar lives in the low `width` bytes of an i64, which
+-- a load of its home extends back by the sign of its kind. MIR blocks keep their addresses, and
+-- their bytes are the same in linear memory. Homes are private to the frame: no MIR block holds
+-- one of their bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Expressions use Locals, update
+from RattleLanguage.Syntax use IntTy, Local
+from RattleLanguage.Value use Byte, Value, bool, byte, fits, int, is_signed, ptr, uninit, width
+from RattleIntegers.Integer use modulo
+from RattleMemory.Memory use Block, has_address, Memory as MirMemory
+from RattleWasm.Machine use State, valid_width
+from RattleWasm.Memory use in_bounds, load_byte, load_le, store_le
+from RattleWasm.Proofs.Memory use load_le_store_apart, store_le_outside, store_le_pages, store_le_read_back
+from RattleWasm.Values use two64, vi64
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from native.List use get_elem?
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Option use some-injective
+
+-- Where a scalar local lives: `offset` bytes past the frame pointer, in `width` bytes that a
+-- load extends by sign when `signed`.
+pub record Home : Type 0 where
+  pub offset : ℕ
+  pub width : ℕ
+  pub signed : Bool
+
+-- The homes of a function's scalar locals. A local that is not a scalar has none.
+abbrev pub Homes : Type 0
+Homes = Local → Option Home
+
+-- The i64 that a scalar value lives in: an integer's two's complement in 64 bits, a boolean's 0
+-- or 1, a pointer's address.
+abbrev pub word_of : Value → ℕ
+word_of (bool b) = cond b 1 0
+word_of (int _ n) = modulo n two64
+word_of (ptr p) = p.address
+word_of _ = 0
+
+-- Whether a value can live in a home: a boolean in one byte, an integer of at most 64 bits in
+-- its own width and by its own sign, a pointer in eight bytes.
+abbrev pub suits : Home → Value → Bool
+suits home (bool _) = eqb home.width 1 && not home.signed
+suits home (int ty n) =
+    valid_width home.width && eqb (8 * home.width) (width ty) && beq home.signed (is_signed ty)
+    && fits ty n
+suits home (ptr p) = eqb home.width 8 && not home.signed && ltb p.address two64
+suits _ _ = false
+
+-- The bytes of a home hold this number, as `load_le` reads them.
+abbrev pub stored : Home → Value → ℕ
+stored home value = word_of value % 2 ^ (8 * home.width)
+
+-- No two locals share a byte of their homes.
+abbrev pub Apart : Homes → Type 0
+Apart homes =
+    (a b : Local) (first second : Home) → homes a ≡ some first → homes b ≡ some second
+    → eqb a b ≡ false
+    → (first.offset + first.width ≤ second.offset) ⊎ (second.offset + second.width ≤ first.offset)
+
+-- What linear memory holds of a MIR byte. An uninitialized byte may be anything.
+abbrev pub Encodes : Byte → ℕ → Type 0
+Encodes uninit _ = Unit
+Encodes (byte n _) actual = actual ≡ n
+
+-- Whether a home's byte is at `address`, with the frame pointer at `frame`.
+abbrev pub in_home : (frame : ℕ) → Home → (address : ℕ) → Bool
+in_home frame home address =
+    not (ltb address (frame + home.offset)) && ltb address (frame + home.offset + home.width)
+
+-- The relation. `frame_local` is the wasm local that holds the frame pointer.
+pub record Matches (homes : Homes) (frame_local : ℕ) (locals : Locals) (memory : MirMemory)
+    (s : State) : Type 0 where
+  pub frame : ℕ
+  pub frame_is : get_elem? s.locals frame_local ≡ some (vi64 frame)
+  pub stack_pointer : get_elem? s.globals 0 ≡ some (vi64 frame)
+  pub apart : Apart homes
+  -- Each home is in linear memory, below the top of the 64-bit address space.
+  pub lives : (local : Local) (home : Home) → homes local ≡ some home
+      → (valid_width home.width ≡ true) × (in_bounds s.mem (frame + home.offset) home.width ≡ true)
+        × (frame + home.offset + home.width ≤ two64)
+  -- Each scalar local's value is in its home.
+  pub holds : (local : Local) (home : Home) (value : Value) → homes local ≡ some home
+      → locals local ≡ some value
+      → (suits home value ≡ true) × (load_le home.width s.mem (frame + home.offset) ≡ stored home value)
+  -- MIR's bytes are linear memory's.
+  pub bytes : (id : ℕ) (block : Block) (address : ℕ) → get_elem? memory id ≡ some block
+      → has_address block address ≡ true
+      → Encodes (block.contents address) (load_byte s.mem address)
+  -- No MIR block reaches into a home.
+  pub private : (id : ℕ) (block : Block) (address : ℕ) (local : Local) (home : Home)
+      → get_elem? memory id ≡ some block → homes local ≡ some home
+      → has_address block address ≡ true
+      → in_home frame home address ≡ false
+
+-- ## What keeps a match
+
+-- A state that agrees on the frame pointer, the stack pointer and linear memory matches alike:
+-- the wasm operand stack, other wasm locals and the code are the backend's own.
+pub matches_keep : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    {s t : State}
+    → Matches homes frame_local locals memory s
+    → get_elem? t.locals frame_local ≡ get_elem? s.locals frame_local
+    → get_elem? t.globals 0 ≡ get_elem? s.globals 0
+    → t.mem ≡ s.mem
+    → Matches homes frame_local locals memory t
+matches_keep {s = s} {t = t} matched same_frame same_pointer same_mem = record {
+  frame = matched.frame;
+  frame_is = same_frame ∙ matched.frame_is;
+  stack_pointer = same_pointer ∙ matched.stack_pointer;
+  apart = matched.apart;
+  lives = λ local home found. rw same_mem (matched.lives local home found);
+  holds = λ local home value found has. rw same_mem (matched.holds local home value found has);
+  bytes = λ id block address found inside. rw same_mem (matched.bytes id block address found inside);
+  private = matched.private;
+}
+
+-- Storing a scalar in its local's home, as the backend's assignment does, matches the MIR
+-- state where that local holds the value.
+pub matches_store : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    {s : State} (target : Local) (home : Home) (value : Value)
+    → (matched : Matches homes frame_local locals memory s)
+    → homes target ≡ some home
+    → suits home value ≡ true
+    → Matches homes frame_local (update locals target value) memory
+        (record s { mem = store_le home.width (word_of value) s.mem (matched.frame + home.offset) })
+matches_store {homes} {frame_local} {locals} {memory} {s} target home value matched found suited =
+  let start : ℕ = matched.frame + home.offset in
+  let new_mem = store_le home.width (word_of value) s.mem start in
+  let pages : new_mem.pages ≡ s.mem.pages = store_le_pages home.width (word_of value) s.mem start in
+  record {
+    frame = matched.frame;
+    frame_is = matched.frame_is;
+    stack_pointer = matched.stack_pointer;
+    apart = matched.apart;
+    lives = λ local other at.
+      let old = matched.lives local other at in
+      (old.0, rw pages old.1, old.2);
+    holds = λ local other held found_local has.
+      holds_by local other held found_local has (eqb local target) refl;
+    bytes = λ id block address in_memory inside.
+      let kept : new_mem.read address ≡ s.mem.read address =
+        store_le_outside home.width (word_of value) s.mem start address
+          (matched.private id block address target home in_memory found inside) in
+      rw kept (matched.bytes id block address in_memory inside);
+    private = matched.private;
+  }
+  where
+    holds_by : (local : Local) (other : Home) (held : Value) → homes local ≡ some other
+        → update locals target value local ≡ some held → (same : Bool) → eqb local target ≡ same
+        → (suits other held ≡ true)
+          × (load_le other.width (store_le home.width (word_of value) s.mem (matched.frame + home.offset))
+              (matched.frame + other.offset) ≡ stored other held)
+    holds_by local other held at has true is_target =
+      let same_local : local ≡ target = (eqb-eq-true_iff local target).0 is_target in
+      let same_home : other ≡ home =
+        some-injective other home (sym at ∙ ap homes same_local ∙ found) in
+      let has' : some value ≡ some held =
+        subst (λ b. cond b (some value) (locals local) ≡ some held) is_target has in
+      let same_value : held ≡ value = sym (some-injective value held has') in
+      rw (same_home, same_value)
+        (suited, store_le_read_back home.width (word_of value) s.mem (matched.frame + home.offset))
+    holds_by local other held at has false not_target =
+      let has' : locals local ≡ some held =
+        subst (λ b. cond b (some value) (locals local) ≡ some held) not_target has in
+      let old = matched.holds local other held at has' in
+      let apart :
+          (matched.frame + other.offset + other.width ≤ matched.frame + home.offset)
+          ⊎ (matched.frame + home.offset + home.width ≤ matched.frame + other.offset) = elim (matched.apart local target other home at found not_target) [
+        | inl below ↦ inl (omega)
+        | inr above ↦ inr (omega)
+      ] in
+      (old.0, load_le_store_apart other.width home.width (word_of value) s.mem
+        (matched.frame + other.offset) (matched.frame + home.offset) apart ∙ old.1)

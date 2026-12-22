@@ -1,0 +1,366 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Simulation: the code that the wasm64 backend's lowerings emit steps a matching state to a
+-- matching state, as the MIR statement steps the MIR state.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleWasm.Execution use
+    Executes, exec_const, exec_i64_binop, exec_load_i64, exec_local_get, exec_store_i64,
+    exec_i64_extend_i32_u, executes_append, executes_cons, executes_to, loaded_i64, with_code
+from RattleDenotation.Expressions use Locals, update
+from RattleIntegers.Integer use eqb_ℤ, modulo, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-add, modulo-lt, modulo-mul, modulo-sub
+from RattleLanguage.Operators use binary_value, wrap
+from RattleLanguage.Syntax use add, wrapping
+from RattleLanguage.Syntax use IntTy, Local, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128
+from RattleLanguage.Value use Value, eqb_IntTy, fits, from_bits, to_bits, width, aggregate, any_bytes, bool, float, int, maybe_nan, ptr, unit
+from RattleMemory.Memory use Memory as MirMemory
+from RattleWasm.Machine use State, eval_i64, overflows, valid_width
+from RattleWasm.Matching use Home, Homes, Matches, matches_keep, matches_store, stored, suits, word_of
+from RattleWasm.Memory use in_bounds, load_le, store_le
+from RattleWasm.Syntax use BinOp, Instr, Module, b_add, b_eq, i64_extend_i32_u, b_mul, b_sub, cnil, const, i64_binop, load_i64, local_get, store_i64
+from RattleWasm.Values use vi32, i64_add, i64_eq, i64_mul, i64_sub, two64, vi64
+from RattleLanguage.Proofs.Value use from_bits-to_bits, to_bits-from_bits, to_bits-lt
+from native.Bits use two-pow-pos
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Option use some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The code that pushes the address `offset` bytes past the frame pointer in local `frame_local`:
+-- the backend's `frame_address`.
+abbrev pub address_code : (frame_local offset : ℕ) → List Instr
+address_code frame_local offset =
+    local_get frame_local ∷ cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ]
+
+push_address_by : (m : Module) (s : State) (frame_local frame offset : ℕ)
+    → get_elem? s.locals frame_local ≡ some (vi64 frame)
+    → frame + offset < two64
+    → (test : Bool) → eqb offset 0 ≡ test
+    → Executes m (address_code frame_local offset) s (record s { stack = vi64 (frame + offset) ∷ s.stack })
+push_address_by m s frame_local frame offset found small true is_zero =
+    let same : frame ≡ frame + offset = grind_qf (is_zero) in
+    rw is_zero (executes_to (ap (λ n. record s { stack = vi64 n ∷ s.stack; code = cnil; outcome = none }) same)
+      (exec_local_get m s frame_local (vi64 frame) found))
+push_address_by m s frame_local frame offset found small false not_zero =
+    let fits : (frame + offset) % two64 ≡ frame + offset = grind_qf (small) in
+    rw not_zero (executes_cons (exec_local_get m s frame_local (vi64 frame) found)
+      (executes_cons (exec_const m _ (vi64 offset))
+        (executes_to (ap (λ n. record s { stack = vi64 n ∷ s.stack; code = cnil; outcome = none }) fits)
+          (exec_i64_binop m _ b_add frame offset _ s.stack refl refl refl))))
+
+pub push_address : (m : Module) (s : State) (frame_local frame offset : ℕ)
+    → get_elem? s.locals frame_local ≡ some (vi64 frame)
+    → frame + offset < two64
+    → Executes m (address_code frame_local offset) s (record s { stack = vi64 (frame + offset) ∷ s.stack })
+push_address m s frame_local frame offset found small =
+    push_address_by m s frame_local frame offset found small (eqb offset 0) refl
+
+-- A scalar that suits its home reads back from the home's bytes as the i64 it lives in.
+pub reads_back : (home : Home) (value : Value) → suits home value ≡ true
+    → loaded_i64 home.width home.signed (stored home value) ≡ word_of value
+reads_back home (bool b) fits = grind_qf (fits)
+reads_back home (int u8 (pos k)) fits = grind_qf (fits)
+reads_back home (int u8 (negsuc k)) fits = grind_qf (fits)
+reads_back home (int u16 (pos k)) fits = grind_qf (fits)
+reads_back home (int u16 (negsuc k)) fits = grind_qf (fits)
+reads_back home (int u32 (pos k)) fits = grind_qf (fits)
+reads_back home (int u32 (negsuc k)) fits = grind_qf (fits)
+reads_back home (int u64 (pos k)) fits = grind_qf (fits)
+reads_back home (int u64 (negsuc k)) fits = grind_qf (fits)
+reads_back home (int u128 (pos k)) fits = grind_qf (fits)
+reads_back home (int u128 (negsuc k)) fits = grind_qf (fits)
+reads_back home (int i8 (pos k)) fits = grind_qf (fits)
+reads_back home (int i8 (negsuc k)) fits = grind_qf (fits)
+reads_back home (int i16 (pos k)) fits = grind_qf (fits)
+reads_back home (int i16 (negsuc k)) fits = grind_qf (fits)
+reads_back home (int i32 (pos k)) fits = grind_qf (fits)
+reads_back home (int i32 (negsuc k)) fits = grind_qf (fits)
+reads_back home (int i64 (pos k)) fits = grind_qf (fits)
+reads_back home (int i64 (negsuc k)) fits = grind_qf (fits)
+reads_back home (int i128 (pos k)) fits = grind_qf (fits)
+reads_back home (int i128 (negsuc k)) fits = grind_qf (fits)
+reads_back home (ptr p) fits = grind_qf (fits)
+reads_back home unit fits = absurd (false≢true fits)
+reads_back home (float _ _) fits = absurd (false≢true fits)
+reads_back home (maybe_nan _ _) fits = absurd (false≢true fits)
+reads_back home (any_bytes _ _) fits = absurd (false≢true fits)
+reads_back home (aggregate _ _ _) fits = absurd (false≢true fits)
+
+-- ## Operands
+
+-- Copying a scalar local pushes the i64 its value lives in, and keeps the match.
+pub load_local : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (local : Local) (home : Home) (value : Value)
+    → (matched : Matches homes frame_local locals memory s)
+    → homes local ≡ some home
+    → locals local ≡ some value
+    → Executes m (address_code frame_local home.offset ++ [ load_i64 home.width home.signed 0 ]) s
+        (record s { stack = vi64 (word_of value) ∷ s.stack })
+load_local {frame_local = frame_local} m s local home value matched at has =
+  let lives = matched.lives local home at in
+  let held = matched.holds local home value at has in
+  let address : ℕ = matched.frame + home.offset in
+  let pushed = push_address m s frame_local matched.frame home.offset matched.frame_is
+    (grind_qf (lives.0, lives.2)) in
+  let fits : (valid_width home.width && in_bounds s.mem (address + 0) home.width) ≡ true =
+    grind_qf (lives.0, lives.1) in
+  let loaded = exec_load_i64 m (record s { stack = vi64 address ∷ s.stack }) home.width home.signed
+    0 address s.stack refl fits in
+  let value_is : loaded_i64 home.width home.signed (load_le home.width s.mem (address + 0))
+      ≡ word_of value =
+    let no_offset : address + 0 ≡ address = omega in
+    rw (no_offset, held.1) (reads_back home value held.0) in
+  executes_append pushed
+    (executes_to (ap (λ n. record s { stack = vi64 n ∷ s.stack; code = cnil; outcome = none }) value_is)
+      loaded)
+
+-- ## Assignment
+
+-- Storing the pushed i64 at a local's home address writes the home and pops both.
+pub store_local : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (target : Local) (home : Home) (value : Value)
+    → (matched : Matches homes frame_local locals memory s)
+    → homes target ≡ some home
+    → Executes m [ store_i64 home.width 0 ]
+        (record s { stack = vi64 (word_of value) ∷ vi64 (matched.frame + home.offset) ∷ s.stack })
+        (record s { mem = store_le home.width (word_of value) s.mem (matched.frame + home.offset) })
+store_local m s target home value matched at =
+  let lives = matched.lives target home at in
+  let address : ℕ = matched.frame + home.offset in
+  let no_offset : address + 0 ≡ address = omega in
+  let fits : (valid_width home.width && in_bounds s.mem (address + 0) home.width) ≡ true =
+    grind_qf (lives.0, lives.1) in
+  executes_to
+    (ap (λ a. record s { mem = store_le home.width (word_of value) s.mem a; code = cnil; outcome = none })
+      no_offset)
+    (exec_store_i64 m
+      (record s { stack = vi64 (word_of value) ∷ vi64 address ∷ s.stack })
+      home.width 0 address (word_of value) s.stack refl fits)
+
+-- A scalar assignment `target = rvalue`: the backend pushes the target's home address, runs the
+-- rvalue's code, and stores. When the rvalue's code pushes the i64 of the MIR value and changes
+-- nothing else, the whole runs to a state that matches the MIR state after the assignment.
+pub assign_scalar : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (target : Local) (home : Home) (value : Value) (rvalue : List Instr)
+    → (matched : Matches homes frame_local locals memory s)
+    → homes target ≡ some home
+    → suits home value ≡ true
+    → Executes m rvalue
+        (record s { stack = vi64 (matched.frame + home.offset) ∷ s.stack })
+        (record s { stack = vi64 (word_of value) ∷ vi64 (matched.frame + home.offset) ∷ s.stack })
+    → (t : State)
+      × Executes m (address_code frame_local home.offset ++ (rvalue ++ [ store_i64 home.width 0 ])) s t
+      × Matches homes frame_local (update locals target value) memory t
+assign_scalar {frame_local = frame_local} m s target home value rvalue matched at suited computes =
+  let lives = matched.lives target home at in
+  let pushed = push_address m s frame_local matched.frame home.offset matched.frame_is
+    (grind_qf (lives.0, lives.2)) in
+  ( record s { mem = store_le home.width (word_of value) s.mem (matched.frame + home.offset) }
+  , executes_append pushed (executes_append computes (store_local m s target home value matched at))
+  , matches_store target home value matched at suited )
+
+-- ## Wrapping arithmetic on 64-bit integers
+
+-- The i64 of a 64-bit integer is its two's complement bits.
+word_is_bits : (ty : IntTy) (n : ℤ) → width ty ≡ 64 → modulo n two64 ≡ to_bits ty n
+word_is_bits ty n wide = rw wide refl
+
+to_bits-wrap : (ty : IntTy) (a : ℤ) → to_bits ty (wrap ty a) ≡ to_bits ty a
+to_bits-wrap ty a = to_bits-from_bits ty (to_bits ty a) (to_bits-lt ty a)
+
+-- MIR's wrapping add, subtract and multiply on a 64-bit integer type give the i64 that wasm's
+-- `i64.add`, `i64.sub` and `i64.mul` give on the operands' i64s.
+pub wrapping_add : (ty : IntTy) (a b : ℤ) → width ty ≡ 64
+    → word_of (int ty (wrap ty (a +ℤ b))) ≡ i64_add (word_of (int ty a)) (word_of (int ty b))
+wrapping_add ty a b wide =
+    rw (word_is_bits ty (wrap ty (a +ℤ b)) wide, to_bits-wrap ty (a +ℤ b),
+        modulo-add (2 ^ width ty) (two-pow-pos (width ty)) a b, wide) refl
+
+pub wrapping_sub : (ty : IntTy) (a b : ℤ) → width ty ≡ 64
+    → word_of (int ty (wrap ty (a -ℤ b))) ≡ i64_sub (word_of (int ty a)) (word_of (int ty b))
+wrapping_sub ty a b wide =
+    let small : modulo b two64 < two64 = modulo-lt two64 (two-pow-pos 64) b in
+    rw (word_is_bits ty (wrap ty (a -ℤ b)) wide, to_bits-wrap ty (a -ℤ b),
+        modulo-sub (2 ^ width ty) (two-pow-pos (width ty)) a b, wide)
+      (grind_qf (small))
+
+pub wrapping_mul : (ty : IntTy) (a b : ℤ) → width ty ≡ 64
+    → word_of (int ty (wrap ty (a *ℤ b))) ≡ i64_mul (word_of (int ty a)) (word_of (int ty b))
+wrapping_mul ty a b wide =
+    rw (word_is_bits ty (wrap ty (a *ℤ b)) wide, to_bits-wrap ty (a *ℤ b),
+        modulo-mul (2 ^ width ty) (two-pow-pos (width ty)) a b, wide) refl
+
+-- ## Binary operations on two locals
+
+-- Loading two scalar locals and running one i64 operation pushes its result and keeps the match.
+pub binary_locals : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (op : BinOp) (left right : Local) (left_home right_home : Home)
+    (a b : Value) (result : ℕ)
+    → (matched : Matches homes frame_local locals memory s)
+    → homes left ≡ some left_home → locals left ≡ some a
+    → homes right ≡ some right_home → locals right ≡ some b
+    → eval_i64 op (word_of a) (word_of b) ≡ some (vi64 result)
+    → overflows 64 op (word_of a) (word_of b) ≡ false
+    → Executes m
+        ((address_code frame_local left_home.offset ++ [ load_i64 left_home.width left_home.signed 0 ])
+          ++ ((address_code frame_local right_home.offset
+              ++ [ load_i64 right_home.width right_home.signed 0 ]) ++ [ i64_binop op ]))
+        s (record s { stack = vi64 result ∷ s.stack })
+binary_locals {frame_local = frame_local} m s op left right left_home right_home a b result
+    matched left_at left_has right_at right_has value fine =
+  let pushed_state = record s { stack = vi64 (word_of a) ∷ s.stack } in
+  let still : Matches _ frame_local _ _ pushed_state = matches_keep matched refl refl refl in
+  executes_append (load_local m s left left_home a matched left_at left_has)
+    (executes_append (load_local m pushed_state right right_home b still right_at right_has)
+      (exec_i64_binop m _ op (word_of a) (word_of b) (vi64 result) s.stack refl value fine))
+
+-- MIR's wrapping add on two 64-bit integer locals, as the backend lowers it.
+pub wrapping_add_locals : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (ty : IntTy) (left right : Local) (left_home right_home : Home) (x y : ℤ)
+    → (matched : Matches homes frame_local locals memory s)
+    → width ty ≡ 64
+    → homes left ≡ some left_home → locals left ≡ some (int ty x)
+    → homes right ≡ some right_home → locals right ≡ some (int ty y)
+    → Executes m
+        ((address_code frame_local left_home.offset ++ [ load_i64 left_home.width left_home.signed 0 ])
+          ++ ((address_code frame_local right_home.offset
+              ++ [ load_i64 right_home.width right_home.signed 0 ]) ++ [ i64_binop b_add ]))
+        s (record s { stack = vi64 (word_of (int ty (wrap ty (x +ℤ y)))) ∷ s.stack })
+wrapping_add_locals m s ty left right left_home right_home x y matched wide la lh ra rh =
+  binary_locals m s b_add left right left_home right_home (int ty x) (int ty y) _ matched la lh ra rh
+    (ap (λ n. some (vi64 n)) (sym (wrapping_add ty x y wide))) refl
+
+pub wrapping_sub_locals : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (ty : IntTy) (left right : Local) (left_home right_home : Home) (x y : ℤ)
+    → (matched : Matches homes frame_local locals memory s)
+    → width ty ≡ 64
+    → homes left ≡ some left_home → locals left ≡ some (int ty x)
+    → homes right ≡ some right_home → locals right ≡ some (int ty y)
+    → Executes m
+        ((address_code frame_local left_home.offset ++ [ load_i64 left_home.width left_home.signed 0 ])
+          ++ ((address_code frame_local right_home.offset
+              ++ [ load_i64 right_home.width right_home.signed 0 ]) ++ [ i64_binop b_sub ]))
+        s (record s { stack = vi64 (word_of (int ty (wrap ty (x -ℤ y)))) ∷ s.stack })
+wrapping_sub_locals m s ty left right left_home right_home x y matched wide la lh ra rh =
+  binary_locals m s b_sub left right left_home right_home (int ty x) (int ty y) _ matched la lh ra rh
+    (ap (λ n. some (vi64 n)) (sym (wrapping_sub ty x y wide))) refl
+
+pub wrapping_mul_locals : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (ty : IntTy) (left right : Local) (left_home right_home : Home) (x y : ℤ)
+    → (matched : Matches homes frame_local locals memory s)
+    → width ty ≡ 64
+    → homes left ≡ some left_home → locals left ≡ some (int ty x)
+    → homes right ≡ some right_home → locals right ≡ some (int ty y)
+    → Executes m
+        ((address_code frame_local left_home.offset ++ [ load_i64 left_home.width left_home.signed 0 ])
+          ++ ((address_code frame_local right_home.offset
+              ++ [ load_i64 right_home.width right_home.signed 0 ]) ++ [ i64_binop b_mul ]))
+        s (record s { stack = vi64 (word_of (int ty (wrap ty (x *ℤ y)))) ∷ s.stack })
+wrapping_mul_locals m s ty left right left_home right_home x y matched wide la lh ra rh =
+  binary_locals m s b_mul left right left_home right_home (int ty x) (int ty y) _ matched la lh ra rh
+    (ap (λ n. some (vi64 n)) (sym (wrapping_mul ty x y wide))) refl
+
+-- MIR's wrapping add gives the value that `wrapping_add_locals` pushes.
+pub wrapping_add_value : (ty : IntTy) (x y : ℤ)
+    → binary_value (add wrapping) (int ty x) (int ty y) ≡ some (int ty (wrap ty (x +ℤ y)))
+wrapping_add_value ty x y = rw (eqb_IntTy-same ty) refl
+  where
+    eqb_IntTy-same : (ty : IntTy) → eqb_IntTy ty ty ≡ true
+    eqb_IntTy-same ty = grind_qf
+
+-- The whole statement `target = left + right` with wrapping add on 64-bit integer locals, as the
+-- backend lowers it: it runs to a state that matches the MIR state where `target` holds the sum.
+pub wrapping_add_assign : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (ty : IntTy) (target left right : Local) (home left_home right_home : Home)
+    (x y : ℤ) (sum : Value)
+    → (matched : Matches homes frame_local locals memory s)
+    → width ty ≡ 64
+    → homes target ≡ some home
+    → homes left ≡ some left_home → locals left ≡ some (int ty x)
+    → homes right ≡ some right_home → locals right ≡ some (int ty y)
+    → binary_value (add wrapping) (int ty x) (int ty y) ≡ some sum
+    → suits home sum ≡ true
+    → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ (((address_code frame_local left_home.offset
+                  ++ [ load_i64 left_home.width left_home.signed 0 ])
+                ++ ((address_code frame_local right_home.offset
+                    ++ [ load_i64 right_home.width right_home.signed 0 ]) ++ [ i64_binop b_add ]))
+              ++ [ store_i64 home.width 0 ]))
+          s t
+      × Matches homes frame_local (update locals target sum) memory t
+wrapping_add_assign {frame_local = frame_local} m s ty target left right home left_home right_home
+    x y sum matched wide at la lh ra rh gives suited =
+  let is_sum : int ty (wrap ty (x +ℤ y)) ≡ sum =
+    some-injective _ _ (sym (wrapping_add_value ty x y) ∙ gives) in
+  let pushed = record s { stack = vi64 (matched.frame + home.offset) ∷ s.stack } in
+  let still : Matches _ frame_local _ _ pushed = matches_keep matched refl refl refl in
+  let computes = wrapping_add_locals m pushed ty left right left_home right_home x y still wide
+    la lh ra rh in
+  let computes_sum = subst (λ v. Executes m
+      ((address_code frame_local left_home.offset ++ [ load_i64 left_home.width left_home.signed 0 ])
+        ++ ((address_code frame_local right_home.offset
+            ++ [ load_i64 right_home.width right_home.signed 0 ]) ++ [ i64_binop b_add ]))
+      pushed (record pushed { stack = vi64 (word_of v) ∷ pushed.stack })) is_sum computes in
+  assign_scalar m s target home sum _ matched at suited computes_sum
+
+-- ## Equality on 64-bit integers
+
+-- Two 64-bit integers of a type are equal when their two's complement bits are.
+bits_decide : (ty : IntTy) (x y : ℤ) → fits ty x ≡ true → fits ty y ≡ true
+    → (same : Bool) → eqb (to_bits ty x) (to_bits ty y) ≡ same → eqb_ℤ x y ≡ same
+bits_decide ty x y fx fy true equal =
+    let bits : to_bits ty x ≡ to_bits ty y = (eqb-eq-true_iff _ _).0 equal in
+    let back : x ≡ y =
+      sym (from_bits-to_bits ty x fx) ∙ ap (from_bits ty) bits ∙ from_bits-to_bits ty y fy in
+    rw back (grind_qf)
+bits_decide ty x y fx fy false differ =
+    let apart : eqb_ℤ x y ≡ true → eqb (to_bits ty x) (to_bits ty y) ≡ true = λ e.
+      let same : x ≡ y = grind_qf (e) in
+      rw same (grind_qf) in
+    grind_qf (apart, differ)
+
+-- MIR's `==` on two 64-bit integers gives the boolean whose i64 is `i64.eq` then
+-- `i64.extend_i32_u` of their i64s.
+pub equal_word : (ty : IntTy) (x y : ℤ) → width ty ≡ 64 → fits ty x ≡ true → fits ty y ≡ true
+    → word_of (bool (eqb_ℤ x y)) ≡ i64_eq (word_of (int ty x)) (word_of (int ty y))
+equal_word ty x y wide fx fy =
+    rw (word_is_bits ty x wide, word_is_bits ty y wide,
+        bits_decide ty x y fx fy (eqb (to_bits ty x) (to_bits ty y)) refl) (grind_qf)
+
+-- MIR's `left == right` on two 64-bit integer locals, as the backend lowers it with `emit_compare`:
+-- it pushes the i64 of the MIR boolean.
+pub equal_locals : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (ty : IntTy) (left right : Local) (left_home right_home : Home) (x y : ℤ)
+    → (matched : Matches homes frame_local locals memory s)
+    → width ty ≡ 64
+    → homes left ≡ some left_home → locals left ≡ some (int ty x)
+    → homes right ≡ some right_home → locals right ≡ some (int ty y)
+    → Executes m
+        ((address_code frame_local left_home.offset ++ [ load_i64 left_home.width left_home.signed 0 ])
+          ++ ((address_code frame_local right_home.offset
+              ++ [ load_i64 right_home.width right_home.signed 0 ])
+            ++ [ i64_binop b_eq, i64_extend_i32_u ]))
+        s (record s { stack = vi64 (word_of (bool (eqb_ℤ x y))) ∷ s.stack })
+equal_locals {frame_local = frame_local} m s ty left right left_home right_home x y matched wide
+    la lh ra rh =
+  let fx = (matched.holds left left_home (int ty x) la lh).0 in
+  let fy = (matched.holds right right_home (int ty y) ra rh).0 in
+  let a : ℕ = word_of (int ty x) in
+  let b : ℕ = word_of (int ty y) in
+  let pushed_state = record s { stack = vi64 a ∷ s.stack } in
+  let still : Matches _ frame_local _ _ pushed_state = matches_keep matched refl refl refl in
+  let word = equal_word ty x y wide (grind_qf (fx)) (grind_qf (fy)) in
+  executes_append (load_local m s left left_home (int ty x) matched la lh)
+    (executes_append (load_local m pushed_state right right_home (int ty y) still ra rh)
+      (executes_cons (exec_i64_binop m _ b_eq a b (vi32 (i64_eq a b)) s.stack refl refl refl)
+        (executes_to
+          (ap (λ n. record s { stack = vi64 n ∷ s.stack; code = cnil; outcome = none }) (sym word))
+          (exec_i64_extend_i32_u m _ (i64_eq a b) s.stack refl))))
+
