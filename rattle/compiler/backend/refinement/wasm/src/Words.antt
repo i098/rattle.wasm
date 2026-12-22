@@ -12,7 +12,7 @@ from RattleLanguage.Value use fits, int, is_signed, max_value, min_value, width
 from RattleLanguage.Operators use clamp, wrap
 from RattleWasm.Machine use eval_i64
 from RattleWasm.Matching use word_of
-from RattleWasm.Values use i32_or, i64_xor, i64_add, i64_mul, i64_sub, div_s_overflows, i32_and, i64_eq, i64_and, sign_extend_low, below_s, div_s_in, i64_div_u, i64_rem_u, rem_s_in, two64
+from RattleWasm.Values use shr_s_in, i32_or, i64_xor, i64_add, i64_mul, i64_sub, div_s_overflows, i32_and, i64_eq, i64_and, sign_extend_low, below_s, div_s_in, i64_div_u, i64_rem_u, rem_s_in, two64
 from native.Bool use eqb, leb, ltb
 from native.Nat use lt_irrefl, mul-div_cancel, mul-le-mul
 from RattleLanguage.Proofs.Value use from_bits-to_bits
@@ -810,3 +810,114 @@ mul_back_s_word x y fx fy f nz =
 pub zero_s_word : (y : ℤ) → fits i64 y ≡ true → eqb_ℤ y (pos 0) ≡ true → eqb (modulo y two64) 0 ≡ true
 zero_s_word (pos b) fy z = grind_qf (fy, z)
 zero_s_word (negsuc b) fy z = grind_qf (fy, z)
+
+-- ## Saturating `i64` addition and subtraction
+
+sign_cases : (x : ℤ) → fits i64 x ≡ true
+    → shr_s_in 64 (modulo x two64) 63 ≡ cond (ltb_ℤ x (pos 0)) 18446744073709551615 0
+sign_cases (pos a) f = grind_qf (f)
+sign_cases (negsuc a) f = grind_qf (f)
+
+bound_of_sign : (w : ℕ) (negative : Bool)
+    → shr_s_in 64 w 63 ≡ cond negative 18446744073709551615 0
+    → i64_xor 9223372036854775807 (shr_s_in 64 w 63) ≡ cond negative 9223372036854775808 9223372036854775807
+bound_of_sign w true is = rw is refl
+bound_of_sign w false is = rw is refl
+
+-- `max ^ (a >> 63)` is the bound an `i64` saturates to on the side of `a`'s sign.
+pub sign_bound_word : (x : ℤ) → fits i64 x ≡ true
+    → i64_xor 9223372036854775807 (shr_s_in 64 (modulo x two64) 63)
+      ≡ cond (ltb_ℤ x (pos 0)) 9223372036854775808 9223372036854775807
+sign_bound_word x f = bound_of_sign (modulo x two64) (ltb_ℤ x (pos 0)) (sign_cases x f)
+
+clamp_out : (x z : ℤ) → fits i64 z ≡ false → ltb_ℤ z (pos 0) ≡ ltb_ℤ x (pos 0)
+    → cond (ltb_ℤ x (pos 0)) 9223372036854775808 9223372036854775807 ≡ modulo (clamp i64 z) two64
+clamp_out x (pos c) out same = grind_qf (out, same)
+clamp_out x (negsuc c) out same = grind_qf (out, same)
+
+-- Where the sign check flags an overflow, the exact result does not fit and has `x`'s sign; else
+-- it fits. Either way the `select` gives the i64 of MIR's saturated result.
+pub saturate_s_word : (x z : ℤ) (overflow : Bool) → fits i64 x ≡ true
+    → (overflow ≡ true → (fits i64 z ≡ false) × (ltb_ℤ z (pos 0) ≡ ltb_ℤ x (pos 0)))
+    → (overflow ≡ false → fits i64 z ≡ true)
+    → cond (eqb (cond overflow 1 0) 0) (modulo z two64)
+        (i64_xor 9223372036854775807 (shr_s_in 64 (modulo x two64) 63))
+      ≡ modulo (clamp i64 z) two64
+saturate_s_word x z true fx over under =
+    let o = over refl in
+    rw (sign_bound_word x fx) (clamp_out x z o.0 o.1)
+saturate_s_word x z false fx over under = rw (under refl) refl
+
+
+
+-- `(a ^ b) & (c ^ d) < 0` on four i64s reads their digit 63.
+both_differ_bits : (a b c d : ℕ)
+    → below_s 64 (i64_and (i64_xor a b) (i64_xor c d)) 0
+      ≡ (not (beq (test_bit a 63) (test_bit b 63)) && not (beq (test_bit c 63) (test_bit d 63)))
+both_differ_bits a b c d =
+    let p : ℕ = Prim.Native.Nat.bit_xor a b % two64 in
+    let q : ℕ = Prim.Native.Nat.bit_xor c d % two64 in
+    let n : ℕ = Prim.Native.Nat.bit_and p q in
+    let small : n % two64 < two64 = grind_qf in
+    sign_bit (n % two64) small
+      ∙ test_bit-mod-two-pow 64 n 63 ∙ test_bit-bit_and p q 63
+      ∙ rw (test_bit-mod-two-pow 64 _ 63, test_bit-mod-two-pow 64 (Prim.Native.Nat.bit_xor c d) 63,
+            test_bit-bit_xor a b 63, test_bit-bit_xor c d 63) refl
+
+-- Digit 63 of the i64 of a sum of two `i64`s: the sum's sign where it fits, else the opposite of
+-- `x`'s sign, since it wrapped.
+sum_bit : (x y : ℤ) → fits i64 x ≡ true → fits i64 y ≡ true
+    → test_bit (modulo (x +ℤ y) two64) 63
+      ≡ cond (fits i64 (x +ℤ y)) (ltb_ℤ (x +ℤ y) (pos 0)) (not (ltb_ℤ x (pos 0)))
+sum_bit (pos a) (pos b) fx fy = rw (test_bit_def _ 63) (grind_qf (fx, fy))
+sum_bit (pos a) (negsuc b) fx fy = rw (test_bit_def _ 63) (grind_qf (fx, fy))
+sum_bit (negsuc a) (pos b) fx fy = rw (test_bit_def _ 63) (grind_qf (fx, fy))
+sum_bit (negsuc a) (negsuc b) fx fy = rw (test_bit_def _ 63) (grind_qf (fx, fy))
+
+difference_bit : (x y : ℤ) → fits i64 x ≡ true → fits i64 y ≡ true
+    → test_bit (modulo (x -ℤ y) two64) 63
+      ≡ cond (fits i64 (x -ℤ y)) (ltb_ℤ (x -ℤ y) (pos 0)) (not (ltb_ℤ x (pos 0)))
+difference_bit (pos a) (pos b) fx fy = rw (test_bit_def _ 63) (grind_qf (fx, fy))
+difference_bit (pos a) (negsuc b) fx fy = rw (test_bit_def _ 63) (grind_qf (fx, fy))
+difference_bit (negsuc a) (pos b) fx fy = rw (test_bit_def _ 63) (grind_qf (fx, fy))
+difference_bit (negsuc a) (negsuc b) fx fy = rw (test_bit_def _ 63) (grind_qf (fx, fy))
+
+sum_select : (x y : ℤ) → fits i64 x ≡ true → fits i64 y ≡ true
+    → cond (eqb (cond (not (beq (ltb_ℤ x (pos 0)) (cond (fits i64 (x +ℤ y)) (ltb_ℤ (x +ℤ y) (pos 0)) (not (ltb_ℤ x (pos 0)))))
+            && not (beq (ltb_ℤ y (pos 0)) (cond (fits i64 (x +ℤ y)) (ltb_ℤ (x +ℤ y) (pos 0)) (not (ltb_ℤ x (pos 0)))))) 1 0) 0)
+        (modulo (x +ℤ y) two64) (cond (ltb_ℤ x (pos 0)) 9223372036854775808 9223372036854775807)
+      ≡ modulo (clamp i64 (x +ℤ y)) two64
+sum_select (pos a) (pos b) fx fy = grind_qf (fx, fy)
+sum_select (pos a) (negsuc b) fx fy = grind_qf (fx, fy)
+sum_select (negsuc a) (pos b) fx fy = grind_qf (fx, fy)
+sum_select (negsuc a) (negsuc b) fx fy = grind_qf (fx, fy)
+
+difference_select : (x y : ℤ) → fits i64 x ≡ true → fits i64 y ≡ true
+    → cond (eqb (cond (not (beq (ltb_ℤ x (pos 0)) (ltb_ℤ y (pos 0)))
+            && not (beq (ltb_ℤ x (pos 0)) (cond (fits i64 (x -ℤ y)) (ltb_ℤ (x -ℤ y) (pos 0)) (not (ltb_ℤ x (pos 0)))))) 1 0) 0)
+        (modulo (x -ℤ y) two64) (cond (ltb_ℤ x (pos 0)) 9223372036854775808 9223372036854775807)
+      ≡ modulo (clamp i64 (x -ℤ y)) two64
+difference_select (pos a) (pos b) fx fy = grind_qf (fx, fy)
+difference_select (pos a) (negsuc b) fx fy = grind_qf (fx, fy)
+difference_select (negsuc a) (pos b) fx fy = grind_qf (fx, fy)
+difference_select (negsuc a) (negsuc b) fx fy = grind_qf (fx, fy)
+
+-- The `select` of a saturating `i64` sum gives the i64 of MIR's saturated sum.
+pub saturating_sum_word : (x y : ℤ) → fits i64 x ≡ true → fits i64 y ≡ true
+    → cond (eqb (cond (below_s 64 (i64_and (i64_xor (modulo x two64) (modulo (x +ℤ y) two64))
+            (i64_xor (modulo y two64) (modulo (x +ℤ y) two64))) 0) 1 0) 0)
+        (modulo (x +ℤ y) two64) (i64_xor 9223372036854775807 (shr_s_in 64 (modulo x two64) 63))
+      ≡ modulo (clamp i64 (x +ℤ y)) two64
+saturating_sum_word x y fx fy =
+    rw (both_differ_bits _ _ _ _, sum_bit x y fx fy, sign_word x fx, sign_word y fy, sign_bound_word x fx)
+      (sum_select x y fx fy)
+
+-- The `select` of a saturating `i64` difference.
+pub saturating_difference_word : (x y : ℤ) → fits i64 x ≡ true → fits i64 y ≡ true
+    → cond (eqb (cond (below_s 64 (i64_and (i64_xor (modulo x two64) (modulo y two64))
+            (i64_xor (modulo x two64) (modulo (x -ℤ y) two64))) 0) 1 0) 0)
+        (modulo (x -ℤ y) two64) (i64_xor 9223372036854775807 (shr_s_in 64 (modulo x two64) 63))
+      ≡ modulo (clamp i64 (x -ℤ y)) two64
+saturating_difference_word x y fx fy =
+    rw (both_differ_bits _ _ _ _, difference_bit x y fx fy, sign_word x fx, sign_word y fy, sign_bound_word x fx)
+      (difference_select x y fx fy)
