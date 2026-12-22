@@ -13,7 +13,7 @@ from RattleWasm.Floats use
     f32_demote_bits, f64_promote_bits, f_binop_bits, f_compare_bits, f_convert_i64_bits,
     f_unop_bits, i64_trunc_bits, i64_trunc_sat_bits
 from RattleWasm.Memory use
-    Memory, copy, fill, grow, in_bounds, load_le, may_grow, read_bytes, store_le
+    Memory, copy, fill, grow, in_bounds, load_le, may_grow, read_bytes, store_le, write_bytes
 from RattleWasm.Syntax use
     BinOp, Code, Event, HostCall, Instr, Module, Outcome, Trap,
     args_get, args_sizes_get, b_add, b_and, b_div_s, b_div_u, b_eq, b_ge_s, b_ge_u, b_gt_s, b_gt_u,
@@ -25,10 +25,10 @@ from RattleWasm.Syntax use
     cnil, const, drop, environ_get, environ_sizes_get, exited, fd_write, global_get, global_set,
     host, i32_binop, i32_eqz as ins_i32_eqz, i32_wrap_i64, i64_binop, i64_clz as ins_i64_clz, i64_ctz as ins_i64_ctz, i64_eqz as ins_i64_eqz, i64_extend_i32_s,
     i64_extend_i32_u, i64_popcnt as ins_i64_popcnt, if_else, load_f, load_i32, load_i64, local_get, local_set, local_tee, loop,
-    memory_copy, memory_fill, memory_grow, memory_size, nop, poll_oneoff, proc_exit,
+    call_indirect, data_drop, memory_copy, memory_fill, memory_grow, memory_init, memory_size, nop, poll_oneoff, proc_exit,
     proc_exit_event, random_get, return, returned, select, store_f, store_i32, store_i64,
     thread_spawn,
-    trap_call_stack, trap_div_zero, trap_out_of_bounds, trap_stack_underflow, trap_type,
+    trap_call_stack, trap_div_zero, trap_indirect_call, trap_out_of_bounds, trap_stack_underflow, trap_type,
     trap_unreachable, trapped, unreachable, wrote
 from RattleWasm.Values use
     Val, ValType, as_f32, as_f64, as_i32, as_i64, below_s, div_s_in, div_s_overflows, rem_s_in,
@@ -38,7 +38,7 @@ from RattleWasm.Values use
     i64_lt_u, i64_mul, i64_ne, i64_or, i64_popcnt, i64_rem_u, i64_shl, i64_shr_u, i64_sub, i64_xor,
     t_f32, t_f64, t_i32, t_i64, two32, two64, vi32, vi64, wrap32, wrap64, zero_of
 from native.Bool use eqb, leb, ltb
-from native.List use get_elem?, length, set, take
+from native.List use drop as list_drop, get_elem?, length, set, take
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, reverse, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
@@ -190,6 +190,8 @@ pub record State : Type 0 where
   pub globals : List Val
   pub events : List Event
   pub outcome : Option Outcome
+  -- Each passive data segment's bytes; `data.drop` leaves a segment empty.
+  pub datas : List (List ℕ)
 
 abbrev pub trap_state : State → Trap → State
 trap_state s trap = record s { outcome = some (trapped trap) }
@@ -215,6 +217,7 @@ starting m =
           globals = m.globals;
           events = [];
           outcome = none;
+          datas = m.datas;
         }
       | none ↦ record {
           locals = [];
@@ -225,6 +228,7 @@ starting m =
           globals = m.globals;
           events = [];
           outcome = some (trapped trap_call_stack);
+          datas = m.datas;
         }
     ]
 
@@ -697,6 +701,54 @@ step_memory_copy s =
       | none ↦ trap_state s trap_stack_underflow
     ]
 
+-- `memory.init`: the address in memory (an i64 in memory64), then the offset in the segment and
+-- the length, both i32. The whole range has to lie in the segment and in memory.
+abbrev pub step_memory_init : State → ℕ → State
+step_memory_init s segment =
+    elim (get_elem? s.datas segment) [
+      | some bytes ↦
+          elim (pop_one s.stack) [
+            | some size ↦
+                elim (pop_one size.1) [
+                  | some source ↦
+                      elim (pop_one source.1) [
+                        | some dest ↦
+                            elim (as_i64 dest.0) [
+                              | some address ↦
+                                  elim (as_i32 source.0) [
+                                    | some offset ↦
+                                        elim (as_i32 size.0) [
+                                          | some count ↦
+                                              cond
+                                                (leb (offset + count) (length bytes)
+                                                  && in_bounds s.mem address count)
+                                                (record s {
+                                                  stack = dest.1;
+                                                  mem = write_bytes s.mem address
+                                                    (take count (list_drop offset bytes));
+                                                })
+                                                (trap_state s trap_out_of_bounds)
+                                          | none ↦ trap_state s trap_type
+                                        ]
+                                    | none ↦ trap_state s trap_type
+                                  ]
+                              | none ↦ trap_state s trap_type
+                            ]
+                        | none ↦ trap_state s trap_stack_underflow
+                      ]
+                  | none ↦ trap_state s trap_stack_underflow
+                ]
+            | none ↦ trap_state s trap_stack_underflow
+          ]
+      | none ↦ trap_state s trap_type
+    ]
+
+abbrev pub step_data_drop : State → ℕ → State
+step_data_drop s segment =
+    cond (ltb segment (length s.datas))
+      (record s { datas = set s.datas segment [] })
+      (trap_state s trap_type)
+
 abbrev pub host_error : ℕ
 host_error = 52
 
@@ -784,6 +836,57 @@ step_call m s index =
             | none ↦ trap_state s trap_stack_underflow
           ]
       | none ↦ trap_state s trap_call_stack
+    ]
+
+abbrev pub same_valtype : ValType → ValType → Bool
+same_valtype t_i32 t_i32 = true
+same_valtype t_i64 t_i64 = true
+same_valtype t_f32 t_f32 = true
+same_valtype t_f64 t_f64 = true
+same_valtype _ _ = false
+
+abbrev pub same_valtypes : List ValType → List ValType → Bool
+same_valtypes [] [] = true
+same_valtypes (a ∷ left) (b ∷ right) = same_valtype a b && same_valtypes left right
+same_valtypes _ _ = false
+
+-- The function in a slot of table 0, if the slot holds one of type `expected`.
+abbrev pub slot_function : Module → (List ValType × List ValType) → ℕ → Option ℕ
+slot_function m expected slot =
+    elim (get_elem? m.table slot) [
+      | some held ↦
+          elim held [
+            | some index ↦
+                elim (get_elem? m.funcs index) [
+                  | some f ↦
+                      cond (same_valtypes f.params expected.0 && same_valtypes f.results expected.1)
+                        (some index) none
+                  | none ↦ none
+                ]
+            | none ↦ none
+          ]
+      | none ↦ none
+    ]
+
+-- `call_indirect type`: pops the slot (an i32), checks that its function has the type, and
+-- calls it as `call` would.
+abbrev pub step_call_indirect : Module → State → ℕ → State
+step_call_indirect m s type =
+    elim (get_elem? m.types type) [
+      | some expected ↦
+          elim (pop_one s.stack) [
+            | some popped ↦
+                elim (as_i32 popped.0) [
+                  | some slot ↦
+                      elim (slot_function m expected slot) [
+                        | some index ↦ step_call m (record s { stack = popped.1 }) index
+                        | none ↦ trap_state s trap_indirect_call
+                      ]
+                  | none ↦ trap_state s trap_type
+                ]
+            | none ↦ trap_state s trap_stack_underflow
+          ]
+      | none ↦ trap_state s trap_type
     ]
 
 abbrev pub step_block : State → Code → State
@@ -907,8 +1010,11 @@ exec_ins m s memory_size = record s { stack = vi64 s.mem.pages ∷ s.stack }
 exec_ins m s memory_grow = step_memory_grow s
 exec_ins m s memory_fill = step_memory_fill s
 exec_ins m s memory_copy = step_memory_copy s
+exec_ins m s (memory_init segment) = step_memory_init s segment
+exec_ins m s (data_drop segment) = step_data_drop s segment
 exec_ins m s (host operation) = step_host s operation
 exec_ins m s (call index) = step_call m s index
+exec_ins m s (call_indirect type) = step_call_indirect m s type
 exec_ins m s return = do_return s s.frames
 exec_ins m s (br depth) = do_branch s depth s.frames
 exec_ins m s (br_if depth) = step_br_if s depth

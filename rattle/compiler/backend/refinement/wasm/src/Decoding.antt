@@ -12,7 +12,7 @@ from RattleWasm.Binary use
 from RattleWasm.Proofs.Encoding use spread
 from RattleWasm.Encoding use i32_binop_code, i64_binop_code
 from RattleWasm.Syntax use
-    BinOp, Code, Instr, b_add, b_and, b_div_u, b_eq, b_ge_u, b_gt_u, b_le_u, b_lt_u, b_mul, b_ne,
+    BinOp, Code, Instr, call_indirect, data_drop, memory_init, b_add, b_and, b_div_u, b_eq, b_ge_u, b_gt_u, b_le_u, b_lt_u, b_mul, b_ne,
     b_or, b_rem_u, b_shl, b_shr_u, b_sub, b_xor, block, br, br_if, ccons, cnil, const, drop as ins_drop,
     global_get, global_set, i32_binop, i32_eqz, i32_wrap_i64, i64_binop, i64_clz, i64_ctz,
     i64_eqz, i64_extend_i32_s, i64_extend_i32_u, i64_popcnt, if_else, load_f, load_i32, load_i64,
@@ -341,12 +341,18 @@ read_misc op rest =
     (cond (eqb op 0x39) (read_memarg rest >>= λ m. some (store_f binary64 m.0, m.1))
     (cond (eqb op 0x3f) (expect 0x00 rest >>= λ r. some (memory_size, r))
     (cond (eqb op 0x40) (expect 0x00 rest >>= λ r. some (memory_grow, r))
+    (cond (eqb op 0x11)
+      (read_uleb rest >>= λ t. expect_zero t.1 >>= λ r. some (call_indirect t.0, r))
     (cond (eqb op 0xfc)
       (read_uleb rest >>= λ sub.
         cond (eqb sub.0 0x0b) (expect_zero sub.1 >>= λ r. some (memory_fill, r))
           (cond (eqb sub.0 0x0a)
-            (expect_zero sub.1 >>= λ a. expect_zero a >>= λ r. some (memory_copy, r)) none))
-      none))))))))))
+            (expect_zero sub.1 >>= λ a. expect_zero a >>= λ r. some (memory_copy, r))
+          (cond (eqb sub.0 0x08)
+            (read_uleb sub.1 >>= λ d. expect 0x00 d.1 >>= λ r. some (memory_init d.0, r))
+          (cond (eqb sub.0 0x09)
+            (read_uleb sub.1 >>= λ d. some (data_drop d.0, d.1)) none))))
+      none)))))))))))
 
 -- The instruction after an opcode with no nested code. `callee` says what a `call` stands for.
 abbrev pub read_flat : (callee : ℕ → Option Instr) → (op : ℕ) → Reader Instr
@@ -486,6 +492,37 @@ memory_pages b =
       | none ↦ elim b.imports [ some is ↦ shared_min is | none ↦ 0 ]
     ]
 
+-- The defined functions that the element segment puts in the table, by their index in `funcs`.
+-- A host import in the table is not modeled.
+abbrev pub slots_of : (imported : ℕ) → List ℕ → Option (List (Option ℕ))
+slots_of imported [] = some []
+slots_of imported (index ∷ rest) =
+    cond (leb imported index)
+      (slots_of imported rest >>= λ others. some (some (index - imported) ∷ others))
+      none
+
+abbrev pub empty_slots : ℕ → List (Option ℕ)
+empty_slots zero = []
+empty_slots (suc n) = none ∷ empty_slots n
+
+-- Table 0: slot 0 empty, the elements from slot 1 on, and every other slot empty. The table
+-- has to hold the elements.
+abbrev pub table_of : (imported : ℕ) → Binary → Option (List (Option ℕ))
+table_of imported b =
+    elim b.table [
+      | none ↦ elim b.elements [ none ↦ some [] | some _ ↦ none ]
+      | some size ↦
+          let elements : List ℕ = elim b.elements [ none ↦ [] | some es ↦ es ] in
+          cond (leb (suc (length elements)) size)
+            (slots_of imported elements >>= λ slots.
+              some (none ∷ slots ++ empty_slots (size - suc (length elements))))
+            none
+    ]
+
+abbrev pub datas_of : Option (List ℕ) → List (List ℕ)
+datas_of none = []
+datas_of (some bytes) = [ bytes ]
+
 -- The globals start at their initial i64 values.
 abbrev pub module_of : Binary → Option Module
 module_of b =
@@ -493,12 +530,16 @@ module_of b =
     let imported = length (imports_of b.imports) in
     funcs_of callee b.types b.funcs b.bodies >>= λ funcs.
     export_index (ascii "_start") b.exports >>= λ start.
+    table_of imported b >>= λ table.
     cond (leb imported start)
       (some (record {
         funcs = funcs;
         globals = map vi64 b.globals;
         memory = zeroed (memory_pages b);
         start = start - imported;
+        types = b.types;
+        table = table;
+        datas = datas_of b.segment;
       }))
       none
 
