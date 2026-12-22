@@ -1,0 +1,112 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a loop that writes LEB128 one byte at a time needs: each pass is one step of `uleb` or
+-- `sleb`, as long as the value still fits the fuel that is left.
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleWasm.Encoding use shr7_s, sleb, sleb_in, uleb, uleb_in
+from RattleWasm.Values use two64
+from native.Bits use
+    bit_and-two-pow, bit_and-two-pow-sub-one, bit_or-zero, bit_or_comm,
+    mul-two-pow-bit_or, test_bit_def
+from native.Bool use eqb, leb, ltb
+from std.Bool use cond, not, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Path use ◌∙◌, ◌≡◌
+
+-- Below 2^(7 × (fuel + 1)) the fuel does not run out, so more of it changes nothing.
+pub uleb_in-enough : (fuel more value : ℕ) → value < 2 ^ (7 * suc fuel)
+    → uleb_in (suc fuel + more) value ≡ uleb_in (suc fuel) value
+uleb_in-enough zero more value small = grind_qf
+uleb_in-enough (suc fuel) more value small =
+    let rest : uleb_in (suc fuel + more) (value / 128) ≡ uleb_in (suc fuel) (value / 128) =
+      uleb_in-enough fuel more (value / 128) (grind) in
+    grind_qf (rest)
+
+-- A value of 128 or more writes its low seven bits with the top bit set, then the rest.
+pub uleb_in-step : (fuel value : ℕ) → 128 ≤ value
+    → uleb_in (suc fuel) value ≡ (value % 128 + 128) ∷ uleb_in fuel (value / 128)
+uleb_in-step fuel value big = grind_qf
+
+-- A value below 128 is one byte.
+pub uleb_in-last : (fuel value : ℕ) → value < 128 → uleb_in (suc fuel) value ≡ [ value ]
+uleb_in-last fuel value small = grind_qf
+
+-- How far a pattern is from all-zero or all-one bits: the value itself, or its bitwise not.
+abbrev pub spread : ℕ → ℕ
+spread bits = cond (leb (2 ^ 63) bits) (two64 - 1 - bits) bits
+
+-- Signed LEB128 ends once the spread fits the sign bit of the byte it writes, so a pattern whose
+-- spread is below 2^(7 × fuel + 6) needs at most `fuel + 1` bytes.
+pub sleb_in-enough : (fuel more bits : ℕ) → bits < two64 → spread bits < 2 ^ (7 * fuel + 6)
+    → sleb_in (suc fuel + more) bits ≡ sleb_in (suc fuel) bits
+sleb_in-enough zero more bits fits small = grind
+sleb_in-enough (suc fuel) more bits fits small =
+    let rest : sleb_in (suc fuel + more) (shr7_s bits) ≡ sleb_in (suc fuel) (shr7_s bits) =
+      sleb_in-enough fuel more (shr7_s bits) (grind) (grind) in
+    grind (rest)
+
+-- The steps of `uleb` and `sleb` themselves, for values that a u64 holds.
+pub uleb-step : (value : ℕ) → 128 ≤ value → value < two64
+    → uleb value ≡ (value % 128 + 128) ∷ uleb (value / 128)
+uleb-step value big fits =
+    grind_qf (uleb_in-enough 9 1 value (grind), uleb_in-enough 9 1 (value / 128) (grind))
+
+pub uleb-last : (value : ℕ) → value < 128 → uleb value ≡ [ value ]
+uleb-last value small = grind_qf
+
+pub sleb-step : (bits : ℕ) → bits < two64
+    → sleb bits
+      ≡ cond ((eqb (shr7_s bits) 0 && ltb (bits % 128) 64)
+              || (eqb (shr7_s bits) (two64 - 1) && leb 64 (bits % 128)))
+          [ bits % 128 ]
+          ((bits % 128 + 128) ∷ sleb (shr7_s bits))
+sleb-step bits fits =
+    grind_qf (sleb_in-enough 9 1 bits fits (grind),
+      sleb_in-enough 9 1 (shr7_s bits) (grind) (grind))
+
+-- The bit operations that a loop uses for one signed step: the low seven bits, the shift that
+-- copies the sign bit, and the sign bit of the byte.
+pub low7-bits : (bits : ℕ) → bit_and bits 127 ≡ bits % 128
+low7-bits bits = bit_and-two-pow-sub-one 7 bits
+
+pub shr7_s-bits : (bits : ℕ) → bits < two64
+    → bit_or (bits / 128) (cond (not (eqb (bit_and bits 9223372036854775808) 0)) 18302628885633695744 0)
+      ≡ shr7_s bits
+shr7_s-bits bits fits =
+    let top : bit_and bits (2 ^ 63) ≡ cond (leb (2 ^ 63) bits) (2 ^ 63) 0 =
+      bit_and-two-pow 63 bits ∙ grind (test_bit_def bits 63) in
+    let small : bits / 128 < 2 ^ 57 = grind in
+    let joined : bit_or (bits / 128) (127 * 2 ^ 57) ≡ 127 * 2 ^ 57 + bits / 128 =
+      bit_or_comm (bits / 128) (127 * 2 ^ 57) ∙ mul-two-pow-bit_or 57 127 (bits / 128) small in
+    grind (top, joined, bit_or-zero (bits / 128))
+
+pub sign6-bits : (low : ℕ) → low < 128 → (not (eqb (bit_and low 64) 0)) ≡ leb 64 low
+sign6-bits low small = grind (bit_and-two-pow 6 low, test_bit_def low 6)
+
+-- One pass of a loop that writes `sleb` with masks and shifts: `fill` holds the sign copies
+-- for the shift, and the loop stops when the rest is all sign bits that the byte also shows.
+pub sleb-pass : (current fill : ℕ) → current < two64
+    → fill ≡ cond (not (eqb (bit_and current 9223372036854775808) 0)) 18302628885633695744 0
+    → sleb current
+      ≡ cond ((eqb (bit_or (current / 128) fill) 0 && not (not (eqb (bit_and (bit_and current 127) 64) 0)))
+              || (eqb (bit_or (current / 128) fill) 18446744073709551615
+                  && not (eqb (bit_and (bit_and current 127) 64) 0)))
+          [ bit_and current 127 ]
+          (bit_or (bit_and current 127) 128 ∷ sleb (bit_or (current / 128) fill))
+sleb-pass current fill fits is_fill =
+    let low : current % 128 < 128 = grind in
+    let tag : bit_or (current % 128) 128 ≡ 128 + current % 128 =
+      bit_or_comm (current % 128) (1 * 2 ^ 7) ∙ mul-two-pow-bit_or 7 1 (current % 128) low in
+    grind (sleb-step current fits, low7-bits current, shr7_s-bits current fits, tag,
+      sign6-bits (current % 128) low)
+
+-- One pass of a loop that writes `uleb` with a mask and a shift.
+pub uleb-pass : (value : ℕ) → 128 ≤ value → value < two64
+    → uleb value ≡ bit_or (bit_and value 127) 128 ∷ uleb (value / 128)
+uleb-pass value big fits =
+    let low : value % 128 < 128 = grind in
+    let tag : bit_or (value % 128) 128 ≡ 128 + value % 128 =
+      bit_or_comm (value % 128) (1 * 2 ^ 7) ∙ mul-two-pow-bit_or 7 1 (value % 128) low in
+    grind (uleb-step value big fits, low7-bits value, tag)
