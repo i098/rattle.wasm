@@ -69,6 +69,15 @@ and the x86-64 and Linux layers.
   state: a frame address, a scalar local's load and store, a scalar assignment around any
   rvalue code that pushes the MIR value, wrapping add, subtract and multiply and `==` on two
   64-bit integer locals, and the whole statement `target = left + right` with wrapping add.
+- `Words`: facts on i64 words that the lowerings below rest on: compares, divisions, masks and
+  sign extensions on the i64 of an integer, the sign tests and range tests of overflow checks,
+  and the clamps of saturating results.
+- `Lowerings`: the code that the backend's integer lowerings emit, from operands in wasm locals,
+  pushes the i64 of MIR's value and does not trap wherever MIR defines it: the six comparisons,
+  canonicalizing an i64 to a narrow or signed type, strict `/` and `%` with their zero and
+  `MIN / -1` checks, wrapping `/` and `%`, strict `+`, `-` and `*` with their range, carry, sign
+  and product checks at every width up to 64 bits, and saturating `+` and `-` at every width up to
+  64 bits and `*` below 64 bits.
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
@@ -80,9 +89,12 @@ and the x86-64 and Linux layers.
 This library provides the checked model and the stated refinement obligation. It does not prove
 that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 
-- `Simulation` proves only the lowerings above. Strict, saturating and division lowerings,
-  other comparisons, narrow and signed integers' canonicalizing steps, floats, wide integers,
-  places through pointers, calls and returns, and terminators have no simulation lemma yet.
+- `Simulation` and `Lowerings` prove only the lowerings above. Saturating `*` on 64-bit
+  integers, which needs an `if` with a result, floats, wide integers, places through pointers,
+  calls and returns, and terminators have no simulation lemma yet. `Lowerings` states its own
+  instruction lists, which follow `codegen/arith.rt`; no proof yet ties them to that file.
+- Wrapping `i64::MIN / -1` traps in the code the backend emits, while MIR defines it, so the
+  lemma for wrapping division holds only where the quotient fits an i64.
 - There is no proof of `RunsAs` or `IsCompiledFrom` for the code generator in
   `compiler/backend/codegen/wasm64`. The generator states the bytes its byte writer, its
   small instruction helpers and its module section writers emit, but not yet what each MIR
