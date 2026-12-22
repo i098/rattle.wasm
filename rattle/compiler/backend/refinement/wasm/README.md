@@ -57,6 +57,18 @@ and the x86-64 and Linux layers.
   values stay in range, stores read back, unrelated bytes stay put, a state has one
   next state, halted and trapped states stay put, and the start state carries the start
   function's code, empty stack and zeroed locals).
+- `Execution`: `Executes m instrs s t`, which says that running `instrs` from `s` reaches `t`
+  whatever code follows, with one lemma per instruction the backend's lowerings emit and the
+  lemmas that chain them.
+- `Matching`: `Matches`, how a MIR state (locals and memory) matches a RattleWasm state. Each
+  scalar MIR local has a home in linear memory at a fixed offset from the frame pointer, which a
+  wasm local holds and global 0 (the stack pointer) equals. The home's low bytes hold the i64
+  that the value lives in. MIR blocks keep their addresses and bytes, and no block reaches into
+  a home. A store into a home matches the MIR state with that local updated.
+- `Simulation`: the code that the backend's lowerings emit steps a matching state to a matching
+  state: a frame address, a scalar local's load and store, a scalar assignment around any
+  rvalue code that pushes the MIR value, wrapping add, subtract and multiply and `==` on two
+  64-bit integer locals, and the whole statement `target = left + right` with wrapping add.
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
@@ -68,6 +80,9 @@ and the x86-64 and Linux layers.
 This library provides the checked model and the stated refinement obligation. It does not prove
 that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 
+- `Simulation` proves only the lowerings above. Strict, saturating and division lowerings,
+  other comparisons, narrow and signed integers' canonicalizing steps, floats, wide integers,
+  places through pointers, calls and returns, and terminators have no simulation lemma yet.
 - There is no proof of `RunsAs` or `IsCompiledFrom` for the code generator in
   `compiler/backend/codegen/wasm64`. The generator states the bytes its byte writer, its
   small instruction helpers and its module section writers emit, but not yet what each MIR
