@@ -1,0 +1,494 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Simulation for the wasm64 backend's comparison, canonicalizing, division and strict lowerings:
+-- on the i64s of MIR's operands, the code each one emits computes the i64 of MIR's result.
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, modulo, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌, ◌%ℤ◌
+from RattleLanguage.Operators use binary_value, comparison, wrap
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl
+from RattleLanguage.Syntax use BinaryOp, IntTy, add, mul, sub, div, rem, strict, eq, ge, gt, le, lt, ne, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128
+from RattleLanguage.Value use Value, bool, fits, int, is_signed, max_value, min_value, width
+from RattleWasm.Execution use Executes, exec_local_set, get_elem?-set_same, executes_append, exec_i32_binop, exec_if_skip, exec_const, exec_local_get, exec_i64_extend_s, executes_nil, exec_i64_binop, exec_i64_extend_i32_u, executes_cons, executes_to
+from RattleWasm.Machine use State, eval_i64, overflows
+from RattleWasm.Matching use word_of
+from RattleWasm.Syntax use
+    BinOp, Module, b_add, b_mul, b_sub, b_or, b_div_s, b_div_u, b_rem_s, b_rem_u, b_eq, b_ge_s, b_ge_u, b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u, b_ne, cnil,
+    b_and, code_of, const, drop, i32_binop, i64_binop, i64_extend_i32_u, i64_extend_s, if_else, Instr, load_i64, local_get, local_set
+from RattleWasm.Values use Val, i64_eq, two64, vi32, vi64
+from RattleWasm.Words use add_word, mul_word, sub_word, in_range_s_word, in_range_u_word, rem_fits, min_by_minus_one_word, div_s_safe_word, div_s_word, div_u_word, nonzero_word, rem_s_word, rem_u_word, below_s_word, below_u_word, equal_word, extend_word, mask_word, wide_word, wrap_fits
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, false≢true, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from RattleLanguage.Options use bind, only_if
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Comparisons
+
+-- The i64 compare that `emit_compare` emits for `op`, signed or not; `none` when `op` is no
+-- compare.
+abbrev pub compare_op : Bool → BinaryOp → Option BinOp
+compare_op _ eq = some b_eq
+compare_op _ ne = some b_ne
+compare_op signed lt = some (cond signed b_lt_s b_lt_u)
+compare_op signed gt = some (cond signed b_gt_s b_gt_u)
+compare_op signed le = some (cond signed b_le_s b_le_u)
+compare_op signed ge = some (cond signed b_ge_s b_ge_u)
+compare_op _ _ = none
+
+-- On the i64s of two integers of one type of at most 64 bits, the compare that `emit_compare`
+-- emits pushes, as an i32, the i64 of MIR's boolean.
+pub compare_word : (signed : Bool) (op : BinaryOp) (code : BinOp) (ty : IntTy) (x y : ℤ)
+    → is_signed ty ≡ signed → leb (width ty) 64 ≡ true → fits ty x ≡ true → fits ty y ≡ true
+    → compare_op signed op ≡ some code
+    → eval_i64 code (word_of (int ty x)) (word_of (int ty y))
+      ≡ bind (comparison op x y) (λ v. some (vi32 (word_of v)))
+compare_word true eq code ty x y sign w fx fy picks =
+    rw (sym (some-injective _ _ picks)) (grind_qf (equal_word ty x y w fx fy))
+compare_word false eq code ty x y sign w fx fy picks =
+    rw (sym (some-injective _ _ picks)) (grind_qf (equal_word ty x y w fx fy))
+compare_word true ne code ty x y sign w fx fy picks =
+    rw (sym (some-injective _ _ picks)) (grind_qf (equal_word ty x y w fx fy))
+compare_word false ne code ty x y sign w fx fy picks =
+    rw (sym (some-injective _ _ picks)) (grind_qf (equal_word ty x y w fx fy))
+compare_word true lt code ty x y sign w fx fy picks =
+    rw (sym (some-injective _ _ picks))
+      (grind_qf (below_s_word ty x y sign w fx fy, below_s_word ty y x sign w fy fx))
+compare_word false lt code ty x y sign w fx fy picks =
+    rw (sym (some-injective _ _ picks))
+      (grind_qf (below_u_word ty x y sign w fx fy, below_u_word ty y x sign w fy fx))
+compare_word true gt code ty x y sign w fx fy picks =
+    rw (sym (some-injective _ _ picks))
+      (grind_qf (below_s_word ty x y sign w fx fy, below_s_word ty y x sign w fy fx))
+compare_word false gt code ty x y sign w fx fy picks =
+    rw (sym (some-injective _ _ picks))
+      (grind_qf (below_u_word ty x y sign w fx fy, below_u_word ty y x sign w fy fx))
+compare_word true le code ty x y sign w fx fy picks =
+    rw (sym (some-injective _ _ picks))
+      (grind_qf (below_s_word ty x y sign w fx fy, below_s_word ty y x sign w fy fx))
+compare_word false le code ty x y sign w fx fy picks =
+    rw (sym (some-injective _ _ picks))
+      (grind_qf (below_u_word ty x y sign w fx fy, below_u_word ty y x sign w fy fx))
+compare_word true ge code ty x y sign w fx fy picks =
+    rw (sym (some-injective _ _ picks))
+      (grind_qf (below_s_word ty x y sign w fx fy, below_s_word ty y x sign w fy fx))
+compare_word false ge code ty x y sign w fx fy picks =
+    rw (sym (some-injective _ _ picks))
+      (grind_qf (below_u_word ty x y sign w fx fy, below_u_word ty y x sign w fy fx))
+compare_word _ _ code ty x y sign w fx fy picks = absurd (none-ne-some code picks)
+
+-- Only a compare has a `compare_op`, and MIR compares two integers of one type as numbers.
+compare_value : {signed : Bool} (op : BinaryOp) (ty : IntTy) (x y : ℤ) (code : BinOp) → compare_op signed op ≡ some code
+    → binary_value op (int ty x) (int ty y) ≡ comparison op x y
+compare_value eq ty x y code picks = rw (eqb_IntTy_refl ty) refl
+compare_value ne ty x y code picks = rw (eqb_IntTy_refl ty) refl
+compare_value lt ty x y code picks = rw (eqb_IntTy_refl ty) refl
+compare_value gt ty x y code picks = rw (eqb_IntTy_refl ty) refl
+compare_value le ty x y code picks = rw (eqb_IntTy_refl ty) refl
+compare_value ge ty x y code picks = rw (eqb_IntTy_refl ty) refl
+compare_value _ ty x y code picks = absurd (none-ne-some code picks)
+
+compare_safe : (signed : Bool) (op : BinaryOp) (code : BinOp) (a b : ℕ) → compare_op signed op ≡ some code
+    → overflows 64 code a b ≡ false
+compare_safe true eq code a b picks = rw (sym (some-injective _ _ picks)) refl
+compare_safe false eq code a b picks = rw (sym (some-injective _ _ picks)) refl
+compare_safe true ne code a b picks = rw (sym (some-injective _ _ picks)) refl
+compare_safe false ne code a b picks = rw (sym (some-injective _ _ picks)) refl
+compare_safe true lt code a b picks = rw (sym (some-injective _ _ picks)) refl
+compare_safe false lt code a b picks = rw (sym (some-injective _ _ picks)) refl
+compare_safe true gt code a b picks = rw (sym (some-injective _ _ picks)) refl
+compare_safe false gt code a b picks = rw (sym (some-injective _ _ picks)) refl
+compare_safe true le code a b picks = rw (sym (some-injective _ _ picks)) refl
+compare_safe false le code a b picks = rw (sym (some-injective _ _ picks)) refl
+compare_safe true ge code a b picks = rw (sym (some-injective _ _ picks)) refl
+compare_safe false ge code a b picks = rw (sym (some-injective _ _ picks)) refl
+compare_safe _ _ code a b picks = absurd (none-ne-some code picks)
+
+-- `emit_compare`'s code, the compare and then `i64.extend_i32_u`, on the i64s of two integers of
+-- one type of at most 64 bits pushes the i64 of the boolean MIR's compare gives.
+pub compare_lowering : (m : Module) (s : State) (signed : Bool) (op : BinaryOp) (code : BinOp)
+    (ty : IntTy) (x y : ℤ) (result : Value) (below : List Val)
+    → is_signed ty ≡ signed → leb (width ty) 64 ≡ true → fits ty x ≡ true → fits ty y ≡ true
+    → compare_op signed op ≡ some code
+    → binary_value op (int ty x) (int ty y) ≡ some result
+    → s.stack ≡ vi64 (word_of (int ty y)) ∷ vi64 (word_of (int ty x)) ∷ below
+    → Executes m [ i64_binop code, i64_extend_i32_u ] s (record s { stack = vi64 (word_of result) ∷ below })
+compare_lowering m s signed op code ty x y result below sign w fx fy picks gives top =
+    let pushes : eval_i64 code (word_of (int ty x)) (word_of (int ty y)) ≡ some (vi32 (word_of result)) =
+      compare_word signed op code ty x y sign w fx fy picks
+      ∙ ap (λ o. bind o (λ v. some (vi32 (word_of v)))) (sym (compare_value op ty x y code picks) ∙ gives) in
+    executes_cons
+      (exec_i64_binop m s code (word_of (int ty x)) (word_of (int ty y)) (vi32 (word_of result)) below
+        top pushes (compare_safe signed op code _ _ picks))
+      (exec_i64_extend_i32_u m _ (word_of result) below refl)
+
+-- ## Canonical words
+
+-- The code `canonicalize` adds after an integer's i64 so that only the bits of its type are left:
+-- the low bits sign-extended for a signed type narrower than 64 bits, masked for an unsigned one.
+abbrev pub canonical : IntTy → List Instr
+canonical i8 = [ i64_extend_s 8 ]
+canonical i16 = [ i64_extend_s 16 ]
+canonical i32 = [ i64_extend_s 32 ]
+canonical u8 = [ const (vi64 0xff), i64_binop b_and ]
+canonical u16 = [ const (vi64 0xffff), i64_binop b_and ]
+canonical u32 = [ const (vi64 0xffff_ffff), i64_binop b_and ]
+canonical _ = []
+
+masks : (m : Module) (s : State) (ty : IntTy) (z : ℤ) (below : List Val)
+    → is_signed ty ≡ false → width ty < 64
+    → s.stack ≡ vi64 (modulo z two64) ∷ below
+    → Executes m [ const (vi64 (2 ^ width ty - 1)), i64_binop b_and ] s
+        (record s { stack = vi64 (word_of (int ty (wrap ty z))) ∷ below })
+masks m s ty z below sign narrow top =
+    executes_cons (exec_const m s _)
+      (executes_to
+        (ap (λ n. record s { stack = vi64 n ∷ below; code = cnil; outcome = none })
+          (mask_word ty z sign narrow))
+        (exec_i64_binop m _ b_and (modulo z two64) (2 ^ width ty - 1) _ below (ap (◌∷◌ _) top) refl refl))
+
+extends : (m : Module) (s : State) (ty : IntTy) (z : ℤ) (below : List Val)
+    → is_signed ty ≡ true → width ty < 64
+    → s.stack ≡ vi64 (modulo z two64) ∷ below
+    → Executes m [ i64_extend_s (width ty) ] s
+        (record s { stack = vi64 (word_of (int ty (wrap ty z))) ∷ below })
+extends m s ty z below sign narrow top =
+    executes_to
+      (ap (λ n. record s { stack = vi64 n ∷ below; code = cnil; outcome = none })
+        (extend_word ty z sign narrow))
+      (exec_i64_extend_s m s (width ty) (modulo z two64) below top)
+
+stays : (m : Module) (s : State) (ty : IntTy) (z : ℤ) (below : List Val)
+    → eqb (width ty) 64 ≡ true
+    → s.stack ≡ vi64 (modulo z two64) ∷ below
+    → Executes m [] s (record s { stack = vi64 (word_of (int ty (wrap ty z))) ∷ below })
+stays m s ty z below wide top =
+    executes_to
+      (ap (λ n. record s { code = cnil; outcome = none; stack = n }) top
+       ∙ ap (λ n. record s { stack = vi64 n ∷ below; code = cnil; outcome = none }) (wide_word ty z wide))
+      (executes_nil m s)
+
+-- After an exact i64 result `z`, `canonical` leaves the i64 of `z` wrapped to the type: what a
+-- wrapping operator gives, and, where `z` fits, `z` itself.
+pub canonical_lowering : (m : Module) (s : State) (ty : IntTy) (z : ℤ) (below : List Val)
+    → leb (width ty) 64 ≡ true
+    → s.stack ≡ vi64 (modulo z two64) ∷ below
+    → Executes m (canonical ty) s (record s { stack = vi64 (word_of (int ty (wrap ty z))) ∷ below })
+canonical_lowering m s i8 z below w top = extends m s i8 z below refl omega top
+canonical_lowering m s i16 z below w top = extends m s i16 z below refl omega top
+canonical_lowering m s i32 z below w top = extends m s i32 z below refl omega top
+canonical_lowering m s u8 z below w top = masks m s u8 z below refl omega top
+canonical_lowering m s u16 z below w top = masks m s u16 z below refl omega top
+canonical_lowering m s u32 z below w top = masks m s u32 z below refl omega top
+canonical_lowering m s u64 z below w top = stays m s u64 z below refl top
+canonical_lowering m s i64 z below w top = stays m s i64 z below refl top
+canonical_lowering m s u128 z below w top = absurd (false≢true w)
+canonical_lowering m s i128 z below w top = absurd (false≢true w)
+
+-- ## Strict division and remainder
+
+-- What a strict quotient that MIR defines tells: the divisor is not 0 and the quotient fits.
+quotient_parts : (ty : IntTy) (x y : ℤ) (result : Option Value)
+    → (zero : Bool) → eqb_ℤ y (pos 0) ≡ zero
+    → (fit : Bool) → fits ty (x /ℤ y) ≡ fit
+    → cond zero none (only_if fit (int ty (x /ℤ y))) ≡ result
+    → (v : Value) → result ≡ some v
+    → (eqb_ℤ y (pos 0) ≡ false) × (fits ty (x /ℤ y) ≡ true) × (int ty (x /ℤ y) ≡ v)
+quotient_parts ty x y result true z fit f gives v is = absurd (none-ne-some v (gives ∙ is))
+quotient_parts ty x y result false z false f gives v is = absurd (none-ne-some v (gives ∙ is))
+quotient_parts ty x y result false z true f gives v is = (z, f, some-injective _ _ (gives ∙ is))
+
+remainder_parts : (ty : IntTy) (x y : ℤ) (result : Option Value)
+    → (zero : Bool) → eqb_ℤ y (pos 0) ≡ zero
+    → (fit : Bool) → fits ty (x /ℤ y) ≡ fit
+    → bind (cond zero none (only_if fit (int ty (x /ℤ y)))) (λ _. some (int ty (x %ℤ y))) ≡ result
+    → (v : Value) → result ≡ some v
+    → (eqb_ℤ y (pos 0) ≡ false) × (fits ty (x /ℤ y) ≡ true) × (int ty (x %ℤ y) ≡ v)
+remainder_parts ty x y result true z fit f gives v is = absurd (none-ne-some v (gives ∙ is))
+remainder_parts ty x y result false z false f gives v is = absurd (none-ne-some v (gives ∙ is))
+remainder_parts ty x y result false z true f gives v is = (z, f, some-injective _ _ (gives ∙ is))
+
+-- MIR's strict `/` defines a value only for a divisor that is not 0 and a quotient that fits.
+pub strict_div_value : (ty : IntTy) (x y : ℤ) (v : Value)
+    → binary_value (div strict) (int ty x) (int ty y) ≡ some v
+    → (eqb_ℤ y (pos 0) ≡ false) × (fits ty (x /ℤ y) ≡ true) × (int ty (x /ℤ y) ≡ v)
+strict_div_value ty x y v gives =
+    quotient_parts ty x y _ (eqb_ℤ y (pos 0)) refl (fits ty (x /ℤ y)) refl
+      (sym (rw (eqb_IntTy_refl ty) refl)) v gives
+
+-- MIR's strict `%` has the same conditions, and gives the remainder.
+pub strict_rem_value : (ty : IntTy) (x y : ℤ) (v : Value)
+    → binary_value (rem strict) (int ty x) (int ty y) ≡ some v
+    → (eqb_ℤ y (pos 0) ≡ false) × (fits ty (x /ℤ y) ≡ true) × (int ty (x %ℤ y) ≡ v)
+strict_rem_value ty x y v gives =
+    remainder_parts ty x y _ (eqb_ℤ y (pos 0)) refl (fits ty (x /ℤ y)) refl
+      (sym (rw (eqb_IntTy_refl ty) refl)) v gives
+
+-- `local_get a; local_get b; op` and then `canonical`, where `op` gives the i64 of an exact result
+-- `z` that fits the type: it pushes the i64 of `z`.
+pub exact_lowering : (m : Module) (s : State) (ty : IntTy) (code : BinOp) (a b : ℕ) (wa wb : ℕ)
+    (z : ℤ) (v : Value)
+    → leb (width ty) 64 ≡ true
+    → get_elem? s.locals a ≡ some (vi64 wa) → get_elem? s.locals b ≡ some (vi64 wb)
+    → eval_i64 code wa wb ≡ some (vi64 (modulo z two64))
+    → overflows 64 code wa wb ≡ false
+    → fits ty z ≡ true → int ty z ≡ v
+    → Executes m (local_get a ∷ local_get b ∷ i64_binop code ∷ canonical ty) s
+        (record s { stack = vi64 (word_of v) ∷ s.stack })
+exact_lowering m s ty code a b wa wb z v w at_a at_b gives safe f is =
+    let stays : int ty (wrap ty z) ≡ v = ap (int ty) (wrap_fits ty z f) ∙ is in
+    executes_cons (exec_local_get m s a (vi64 wa) at_a)
+      (executes_cons (exec_local_get m _ b (vi64 wb) at_b)
+        (executes_cons (exec_i64_binop m _ code wa wb _ s.stack refl gives safe)
+          (executes_to
+            (ap (λ u. record s { stack = vi64 (word_of u) ∷ s.stack; code = cnil; outcome = none }) stays)
+            (canonical_lowering m _ ty z s.stack w refl))))
+
+-- The i64 operation `emit_strict_div_rem` emits for MIR's strict `/` or `%`, by sign;
+-- `emit_binary` sends it no other operator.
+abbrev pub div_rem_op : Bool → BinaryOp → Option BinOp
+div_rem_op signed (div strict) = some (cond signed b_div_s b_div_u)
+div_rem_op signed (rem strict) = some (cond signed b_rem_s b_rem_u)
+div_rem_op _ _ = none
+
+-- What MIR's strict `/` or `%` gives as a number.
+abbrev pub div_rem_result : BinaryOp → ℤ → ℤ → ℤ
+div_rem_result (rem _) x y = x %ℤ y
+div_rem_result _ x y = x /ℤ y
+
+-- On the i64s of a divisor that is not 0 and a quotient that fits, the i64 operation gives the
+-- i64 of MIR's result, and does not trap.
+divides : (signed : Bool) (op : BinaryOp) (code : BinOp) (ty : IntTy) (x y : ℤ)
+    → is_signed ty ≡ signed → leb (width ty) 64 ≡ true → fits ty x ≡ true → fits ty y ≡ true
+    → eqb_ℤ y (pos 0) ≡ false → fits ty (x /ℤ y) ≡ true
+    → div_rem_op signed op ≡ some code
+    → (eval_i64 code (word_of (int ty x)) (word_of (int ty y))
+        ≡ some (vi64 (modulo (div_rem_result op x y) two64)))
+      × (overflows 64 code (word_of (int ty x)) (word_of (int ty y)) ≡ false)
+divides true (div strict) code ty x y sign w fx fy nz q picks =
+    rw (sym (some-injective _ _ picks), nonzero_word ty y w fy nz, div_s_word ty x y sign w fx fy)
+      (refl, div_s_safe_word ty x y sign w fx fy nz q)
+divides false (div strict) code ty x y sign w fx fy nz q picks =
+    rw (sym (some-injective _ _ picks), nonzero_word ty y w fy nz, div_u_word ty x y sign w fx fy)
+      (refl, refl)
+divides true (rem strict) code ty x y sign w fx fy nz q picks =
+    rw (sym (some-injective _ _ picks), nonzero_word ty y w fy nz, rem_s_word ty x y sign w fx fy)
+      (refl, refl)
+divides false (rem strict) code ty x y sign w fx fy nz q picks =
+    rw (sym (some-injective _ _ picks), nonzero_word ty y w fy nz, rem_u_word ty x y sign w fx fy)
+      (refl, refl)
+divides _ _ code ty x y sign w fx fy nz q picks = absurd (none-ne-some code picks)
+
+-- The `trap_if` code: when the i32 on the stack is not 0, a load from the last address traps.
+abbrev pub trap_code : List Instr
+trap_code = [ if_else (code_of [ const (vi64 0xffff_ffff_ffff_ffff), load_i64 8 false 0, drop ]) cnil ]
+
+-- The check `emit_strict_div_rem` emits before a signed division: it traps on `MIN / -1`.
+abbrev pub min_by_minus_one : IntTy → (a b : ℕ) → List Instr
+min_by_minus_one ty a b =
+    [ local_get a, const (vi64 (word_of (int ty (min_value ty)))), i64_binop b_eq,
+      local_get b, const (vi64 0xffff_ffff_ffff_ffff), i64_binop b_eq, i32_binop b_and ] ++ trap_code
+
+-- Where MIR's quotient is defined, the check does not trap and changes nothing.
+pub min_by_minus_one_lowering : (m : Module) (s : State) (ty : IntTy) (a b : ℕ) (x y : ℤ)
+    → is_signed ty ≡ true → leb (width ty) 64 ≡ true → fits ty x ≡ true → fits ty y ≡ true
+    → eqb_ℤ y (pos 0) ≡ false → fits ty (x /ℤ y) ≡ true
+    → get_elem? s.locals a ≡ some (vi64 (word_of (int ty x)))
+    → get_elem? s.locals b ≡ some (vi64 (word_of (int ty y)))
+    → Executes m (min_by_minus_one ty a b) s s
+min_by_minus_one_lowering m s ty a b x y sign w fx fy nz q at_a at_b =
+    let wx : ℕ = word_of (int ty x) in
+    let wy : ℕ = word_of (int ty y) in
+    let lo : ℕ = word_of (int ty (min_value ty)) in
+    let first = record s { stack = vi32 (i64_eq wx lo) ∷ s.stack } in
+    executes_cons (exec_local_get m s a (vi64 wx) at_a)
+      (executes_cons (exec_const m _ (vi64 lo))
+        (executes_cons (exec_i64_binop m _ b_eq wx lo _ s.stack refl refl refl)
+          (executes_cons (exec_local_get m first b (vi64 wy) at_b)
+            (executes_cons (exec_const m _ (vi64 0xffff_ffff_ffff_ffff))
+              (executes_cons (exec_i64_binop m _ b_eq wy 0xffff_ffff_ffff_ffff _ first.stack refl refl refl)
+                (executes_cons
+                  (exec_i32_binop m _ b_and (i64_eq wx lo) (i64_eq wy 0xffff_ffff_ffff_ffff) _ s.stack refl
+                    refl refl)
+                  (executes_to (ap (λ st. record s { stack = st; code = cnil; outcome = none }) refl)
+                    (exec_if_skip m _ _ s.stack
+                      (ap (λ n. vi32 n ∷ s.stack) (min_by_minus_one_word ty x y sign w fx fy nz q))))))))))
+
+-- The code `emit_strict_div_rem` emits after it sets its temporaries `a` and `b` to the two
+-- operands' i64s.
+abbrev pub strict_div_rem : (signed : Bool) (ty : IntTy) (code : BinOp) (a b : ℕ) → List Instr
+strict_div_rem signed ty code a b =
+    cond signed (min_by_minus_one ty a b) [] ++ (local_get a ∷ local_get b ∷ i64_binop code ∷ canonical ty)
+
+checked : (m : Module) (s : State) (signed : Bool) (ty : IntTy) (a b : ℕ) (x y : ℤ)
+    → is_signed ty ≡ signed → leb (width ty) 64 ≡ true → fits ty x ≡ true → fits ty y ≡ true
+    → eqb_ℤ y (pos 0) ≡ false → fits ty (x /ℤ y) ≡ true
+    → get_elem? s.locals a ≡ some (vi64 (word_of (int ty x)))
+    → get_elem? s.locals b ≡ some (vi64 (word_of (int ty y)))
+    → Executes m (cond signed (min_by_minus_one ty a b) []) s s
+checked m s true ty a b x y sign w fx fy nz q at_a at_b =
+    min_by_minus_one_lowering m s ty a b x y sign w fx fy nz q at_a at_b
+checked m s false ty a b x y sign w fx fy nz q at_a at_b = executes_nil m s
+
+result_fits : (op : BinaryOp) (ty : IntTy) (x y : ℤ) → leb (width ty) 64 ≡ true → fits ty x ≡ true
+    → fits ty (x /ℤ y) ≡ true → fits ty (div_rem_result op x y) ≡ true
+result_fits (rem _) ty x y w fx q = rem_fits ty x y w fx
+result_fits _ ty x y w fx q = q
+
+-- `emit_strict_div_rem` serves MIR's strict `/` and `%`.
+strict_defined : (signed : Bool) (op : BinaryOp) (code : BinOp) (ty : IntTy) (x y : ℤ) (v : Value)
+    → div_rem_op signed op ≡ some code
+    → binary_value op (int ty x) (int ty y) ≡ some v
+    → (eqb_ℤ y (pos 0) ≡ false) × (fits ty (x /ℤ y) ≡ true) × (int ty (div_rem_result op x y) ≡ v)
+strict_defined signed (div strict) code ty x y v picks gives = strict_div_value ty x y v gives
+strict_defined signed (rem strict) code ty x y v picks gives = strict_rem_value ty x y v gives
+strict_defined signed op code ty x y v picks gives = absurd (none-ne-some code picks)
+
+-- MIR's strict `/` or `%` on two integers of one type of at most 64 bits, as `emit_strict_div_rem`
+-- lowers it: where MIR defines the result, the code pushes its i64 and does not trap.
+pub strict_div_rem_lowering : (m : Module) (s : State) (signed : Bool) (op : BinaryOp) (code : BinOp)
+    (ty : IntTy) (a b : ℕ) (x y : ℤ) (v : Value)
+    → is_signed ty ≡ signed → leb (width ty) 64 ≡ true → fits ty x ≡ true → fits ty y ≡ true
+    → div_rem_op signed op ≡ some code
+    → binary_value op (int ty x) (int ty y) ≡ some v
+    → get_elem? s.locals a ≡ some (vi64 (word_of (int ty x)))
+    → get_elem? s.locals b ≡ some (vi64 (word_of (int ty y)))
+    → Executes m (strict_div_rem signed ty code a b) s (record s { stack = vi64 (word_of v) ∷ s.stack })
+strict_div_rem_lowering m s signed op code ty a b x y v sign w fx fy picks gives at_a at_b =
+    let defined = strict_defined signed op code ty x y v picks gives in
+    let ok = divides signed op code ty x y sign w fx fy defined.0 defined.1 picks in
+    let f : fits ty (div_rem_result op x y) ≡ true = result_fits op ty x y w fx defined.1 in
+    executes_append (checked m s signed ty a b x y sign w fx fy defined.0 defined.1 at_a at_b)
+      (exact_lowering m s ty code a b _ _ (div_rem_result op x y) v w at_a at_b ok.0 ok.1 f defined.2)
+
+-- ## Strict addition, subtraction and multiplication below 64 bits
+
+-- The code `emit_strict_add_sub_mul` emits to push, as an i32, whether the exact result in local
+-- `r` is outside the range of a type narrower than 64 bits.
+abbrev pub out_of_range : (signed : Bool) → IntTy → (r : ℕ) → List Instr
+out_of_range true ty r =
+    [ local_get r, const (vi64 (modulo (min_value ty) two64)), i64_binop b_lt_s,
+      local_get r, const (vi64 (modulo (max_value ty) two64)), i64_binop b_gt_s, i32_binop b_or ]
+out_of_range false ty r = [ local_get r, const (vi64 (modulo (max_value ty) two64)), i64_binop b_gt_u ]
+
+-- A result that fits passes the check: it does not trap, and changes nothing.
+pub range_check_lowering : (m : Module) (s : State) (signed : Bool) (ty : IntTy) (r : ℕ) (z : ℤ)
+    → is_signed ty ≡ signed → width ty < 64 → fits ty z ≡ true
+    → get_elem? s.locals r ≡ some (vi64 (modulo z two64))
+    → Executes m (out_of_range signed ty r ++ trap_code) s s
+range_check_lowering m s true ty r z sign narrow f at_r =
+    let wr : ℕ = modulo z two64 in
+    let lo : ℕ = modulo (min_value ty) two64 in
+    let hi : ℕ = modulo (max_value ty) two64 in
+    let inside = in_range_s_word ty z sign narrow f in
+    let low = record s { stack = vi32 0 ∷ s.stack } in
+    executes_cons (exec_local_get m s r (vi64 wr) at_r)
+      (executes_cons (exec_const m _ (vi64 lo))
+        (executes_cons (exec_i64_binop m _ b_lt_s wr lo (vi32 0) s.stack refl (rw inside.0 refl) refl)
+          (executes_cons (exec_local_get m low r (vi64 wr) at_r)
+            (executes_cons (exec_const m _ (vi64 hi))
+              (executes_cons (exec_i64_binop m _ b_gt_s wr hi (vi32 0) low.stack refl (rw inside.1 refl) refl)
+                (executes_cons (exec_i32_binop m _ b_or 0 0 (vi32 0) s.stack refl refl refl)
+                  (exec_if_skip m _ _ s.stack refl)))))))
+range_check_lowering m s false ty r z sign narrow f at_r =
+    let wr : ℕ = modulo z two64 in
+    let hi : ℕ = modulo (max_value ty) two64 in
+    executes_cons (exec_local_get m s r (vi64 wr) at_r)
+      (executes_cons (exec_const m _ (vi64 hi))
+        (executes_cons
+          (exec_i64_binop m _ b_gt_u wr hi (vi32 0) s.stack refl
+            (rw (in_range_u_word ty z sign narrow f) refl) refl)
+          (exec_if_skip m _ _ s.stack refl)))
+
+-- The i64 operation `emit_strict_add_sub_mul` emits for MIR's strict `+`, `-` or `*`.
+abbrev pub add_sub_mul_op : BinaryOp → Option BinOp
+add_sub_mul_op (add strict) = some b_add
+add_sub_mul_op (sub strict) = some b_sub
+add_sub_mul_op (mul strict) = some b_mul
+add_sub_mul_op _ = none
+
+-- The exact number MIR's `+`, `-` or `*` gives.
+abbrev pub exact_result : BinaryOp → ℤ → ℤ → ℤ
+exact_result (sub _) x y = x -ℤ y
+exact_result (mul _) x y = x *ℤ y
+exact_result _ x y = x +ℤ y
+
+exact_parts : (ty : IntTy) (z : ℤ) (result : Option Value) → (fit : Bool) → fits ty z ≡ fit
+    → only_if fit (int ty z) ≡ result → (v : Value) → result ≡ some v
+    → (fits ty z ≡ true) × (int ty z ≡ v)
+exact_parts ty z result false f gives v is = absurd (none-ne-some v (gives ∙ is))
+exact_parts ty z result true f gives v is = (f, some-injective _ _ (gives ∙ is))
+
+-- MIR's strict `+`, `-` or `*` defines a value only when the exact result fits, and then gives it.
+pub strict_arith_value : (op : BinaryOp) (code : BinOp) (ty : IntTy) (x y : ℤ) (v : Value)
+    → add_sub_mul_op op ≡ some code
+    → binary_value op (int ty x) (int ty y) ≡ some v
+    → (fits ty (exact_result op x y) ≡ true) × (int ty (exact_result op x y) ≡ v)
+strict_arith_value (add strict) code ty x y v picks gives =
+    exact_parts ty _ _ (fits ty (x +ℤ y)) refl (sym (rw (eqb_IntTy_refl ty) refl)) v gives
+strict_arith_value (sub strict) code ty x y v picks gives =
+    exact_parts ty _ _ (fits ty (x -ℤ y)) refl (sym (rw (eqb_IntTy_refl ty) refl)) v gives
+strict_arith_value (mul strict) code ty x y v picks gives =
+    exact_parts ty _ _ (fits ty (x *ℤ y)) refl (sym (rw (eqb_IntTy_refl ty) refl)) v gives
+strict_arith_value op code ty x y v picks gives = absurd (none-ne-some code picks)
+
+-- On the i64s of two integers, the i64 operation gives the i64 of the exact result.
+pub arith_word : (op : BinaryOp) (code : BinOp) (x y : ℤ) → add_sub_mul_op op ≡ some code
+    → eval_i64 code (modulo x two64) (modulo y two64) ≡ some (vi64 (modulo (exact_result op x y) two64))
+arith_word (add strict) code x y picks = rw (sym (some-injective _ _ picks), add_word x y) refl
+arith_word (sub strict) code x y picks = rw (sym (some-injective _ _ picks), sub_word x y) refl
+arith_word (mul strict) code x y picks = rw (sym (some-injective _ _ picks), mul_word x y) refl
+arith_word op code x y picks = absurd (none-ne-some code picks)
+
+arith_safe : (op : BinaryOp) (code : BinOp) (a b : ℕ) → add_sub_mul_op op ≡ some code
+    → overflows 64 code a b ≡ false
+arith_safe (add strict) code a b picks = rw (sym (some-injective _ _ picks)) refl
+arith_safe (sub strict) code a b picks = rw (sym (some-injective _ _ picks)) refl
+arith_safe (mul strict) code a b picks = rw (sym (some-injective _ _ picks)) refl
+arith_safe op code a b picks = absurd (none-ne-some code picks)
+
+-- The code `emit_strict_add_sub_mul` emits for a type narrower than 64 bits, after it sets its
+-- temporaries `a` and `b` to the operands' i64s: `r = a op b`, a trap when `r` is out of range,
+-- then `r` made canonical.
+abbrev pub strict_narrow : (signed : Bool) (ty : IntTy) (code : BinOp) (a b r : ℕ) → List Instr
+strict_narrow signed ty code a b r =
+    [ local_get a, local_get b, i64_binop code, local_set r ]
+      ++ ((out_of_range signed ty r ++ trap_code) ++ (local_get r ∷ canonical ty))
+
+-- MIR's strict `+`, `-` or `*` on two integers of a type narrower than 64 bits, as
+-- `emit_strict_add_sub_mul` lowers it: where MIR defines the result, the code pushes its i64, does
+-- not trap, and leaves the exact result in `r`.
+pub strict_narrow_lowering : (m : Module) (s : State) (signed : Bool) (op : BinaryOp) (code : BinOp)
+    (ty : IntTy) (a b r : ℕ) (x y : ℤ) (v : Value)
+    → is_signed ty ≡ signed → width ty < 64
+    → add_sub_mul_op op ≡ some code
+    → binary_value op (int ty x) (int ty y) ≡ some v
+    → get_elem? s.locals a ≡ some (vi64 (word_of (int ty x)))
+    → get_elem? s.locals b ≡ some (vi64 (word_of (int ty y)))
+    → ltb r (length s.locals) ≡ true
+    → Executes m (strict_narrow signed ty code a b r) s
+        (record s {
+          locals = set s.locals r (vi64 (modulo (exact_result op x y) two64));
+          stack = vi64 (word_of v) ∷ s.stack })
+strict_narrow_lowering m s signed op code ty a b r x y v sign narrow picks gives at_a at_b inside =
+    let z : ℤ = exact_result op x y in
+    let defined = strict_arith_value op code ty x y v picks gives in
+    let set_r = record s { locals = set s.locals r (vi64 (modulo z two64)) } in
+    let at_r : get_elem? set_r.locals r ≡ some (vi64 (modulo z two64)) =
+      get_elem?-set_same s.locals r _ inside in
+    let w : leb (width ty) 64 ≡ true = grind_qf (narrow) in
+    let stays : int ty (wrap ty z) ≡ v = ap (int ty) (wrap_fits ty z defined.0) ∙ defined.1 in
+    executes_append
+      (executes_cons (exec_local_get m s a _ at_a)
+        (executes_cons (exec_local_get m _ b _ at_b)
+          (executes_cons (exec_i64_binop m _ code _ _ _ s.stack refl (arith_word op code x y picks)
+              (arith_safe op code _ _ picks))
+            (exec_local_set m _ r _ s.stack refl inside))))
+      (executes_append (range_check_lowering m set_r signed ty r z sign narrow defined.0 at_r)
+        (executes_cons (exec_local_get m set_r r _ at_r)
+          (executes_to
+            (ap (λ u. record set_r { stack = vi64 (word_of u) ∷ s.stack; code = cnil; outcome = none }) stays)
+            (canonical_lowering m _ ty z s.stack w refl))))
