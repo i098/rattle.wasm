@@ -1,0 +1,165 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Simulation of calls and returns. A call pushes the arguments' i64s and enters the callee with
+-- those words as its first locals and a function frame that keeps the caller's locals, stack and
+-- code. The callee's prologue moves the stack pointer down to a fresh frame; its return puts the
+-- saved stack pointer back in global 0 and gives its result word to the caller. Global 0 is then
+-- the caller's frame pointer again, and the caller's locals are back, so the caller's match
+-- holds for every home that the callee's frame did not touch.
+
+from Prim.Native.Nat use zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleWasm.Execution use prepend, with_code
+from RattleWasm.Machine use pop_args, Frame, State, do_return, frame_block, frame_function, frame_loop, run_for, zeroes
+from RattleDenotation.Expressions use Locals
+from RattleLanguage.Syntax use Local
+from RattleMemory.Memory use Block, Memory as MirMemory, has_address
+from RattleWasm.Control use inner_frames
+from RattleWasm.Matching use Encodes, Home, Homes, Matches
+from RattleWasm.Memory use load_byte, load_le
+from RattleWasm.Syntax use b_sub, global_get, i64_binop, local_tee, const, Code, Func, Module, call, ccons, cnil, global_set, local_get, return
+from RattleWasm.Values use Val, two64, vi64
+from native.Bool use ltb
+from native.List use get_elem?, length, set, take
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Call
+
+-- A list put back to front onto `onto`: the callee's arguments in order, from the stack with the
+-- last argument on top.
+abbrev pub reverse_onto : List Val → List Val → List Val
+reverse_onto [] onto = onto
+reverse_onto (first ∷ rest) onto = reverse_onto rest (first ∷ onto)
+
+-- `pop_args` takes the top `length top` words and gives them back in the order they were pushed.
+pub pop_top : (top below collected : List Val)
+    → pop_args (length top) (top ++ below) collected ≡ some (reverse_onto top collected, below)
+pop_top [] below collected = refl
+pop_top (first ∷ rest) below collected = pop_top rest below (first ∷ collected)
+
+-- `call` with the arguments' words on top of the stack, the last on top, enters the callee: its
+-- locals are the arguments in order and then its own zeroed locals, and a function frame keeps
+-- the caller's locals, the stack below the arguments and the code after the call.
+pub enter_call : (m : Module) (s : State) (index : ℕ) (f : Func) (top below : List Val) (rest : Code)
+    → get_elem? m.funcs index ≡ some f
+    → length top ≡ length f.params
+    → s.stack ≡ top ++ below
+    → run_for 1 m (with_code s (ccons (call index) rest))
+        ≡ record s {
+            locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+            frames = frame_function (length f.results) s.locals below rest ∷ s.frames; outcome = none }
+enter_call m s index f top below rest found count on_top =
+    rw (found, on_top, sym count, pop_top top below []) refl
+
+-- ## Return
+
+-- `return` passes the blocks and loops that the body has open and leaves through the function
+-- frame: the caller's locals, stack and code come back, with the callee's top `count` words on
+-- the caller's stack.
+pub return_through : (s : State) (inner : List Frame) (count : ℕ) (caller_locals caller_stack : List Val)
+    (caller_code : Code) (outer : List Frame)
+    → inner_frames inner ≡ true
+    → do_return s (inner ++ frame_function count caller_locals caller_stack caller_code ∷ outer)
+        ≡ record s {
+            locals = caller_locals; stack = take count s.stack ++ caller_stack; code = caller_code;
+            frames = outer }
+return_through s [] count caller_locals caller_stack caller_code outer _ = refl
+return_through s (frame_block _ _ ∷ rest) count caller_locals caller_stack caller_code outer inside =
+    return_through s rest count caller_locals caller_stack caller_code outer inside
+return_through s (frame_loop _ _ _ ∷ rest) count caller_locals caller_stack caller_code outer inside =
+    return_through s rest count caller_locals caller_stack caller_code outer inside
+return_through s (frame_function _ _ _ _ ∷ _) count caller_locals caller_stack caller_code outer inside =
+    absurd (false≢true inside)
+
+-- The backend's return: `local.get sp; global.set 0` puts back the stack pointer that the
+-- prologue saved, then the result's word is pushed, then `return`. A statement starts on an
+-- empty operand stack. The caller gets the word on
+-- its stack and global 0 is its own stack pointer again.
+pub return_word : (m : Module) (s : State) (sp_local saved word : ℕ) (inner : List Frame)
+    (caller_locals caller_stack : List Val) (caller_code rest : Code) (outer : List Frame)
+    → get_elem? s.locals sp_local ≡ some (vi64 saved)
+    → ltb 0 (length s.globals) ≡ true
+    → s.stack ≡ []
+    → s.frames ≡ inner ++ frame_function 1 caller_locals caller_stack caller_code ∷ outer
+    → inner_frames inner ≡ true
+    → run_for 4 m
+        (with_code s (ccons (local_get sp_local) (ccons (global_set 0) (ccons (const (vi64 word))
+          (ccons return rest)))))
+        ≡ record s {
+            locals = caller_locals; stack = vi64 word ∷ caller_stack; code = caller_code;
+            frames = outer; globals = set s.globals 0 (vi64 saved); outcome = none }
+return_word m s sp_local saved word inner caller_locals caller_stack caller_code rest outer
+    found has_global empty framed inside =
+    rw (found, has_global, empty, framed,
+        return_through
+          (record s {
+            stack = [ vi64 word ]; code = rest;
+            frames = inner ++ frame_function 1 caller_locals caller_stack caller_code ∷ outer;
+            globals = set s.globals 0 (vi64 saved); outcome = none })
+          inner 1 caller_locals caller_stack caller_code outer inside)
+      refl
+
+-- ## The caller's match after a return
+
+-- The caller's match comes back after a return: the caller's frame local is back with its
+-- locals, global 0 is the stack pointer saved at entry, which is the caller's frame pointer, and
+-- the callee changed no home byte of the caller and kept MIR's blocks matched.
+pub caller_matches : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory after : MirMemory}
+    (s t : State)
+    → (matched : Matches homes frame_local locals memory s)
+    → get_elem? t.locals frame_local ≡ get_elem? s.locals frame_local
+    → get_elem? t.globals 0 ≡ some (vi64 matched.frame)
+    → t.mem.pages ≡ s.mem.pages
+    → ((local : Local) (home : Home) → homes local ≡ some home
+        → load_le home.width t.mem (matched.frame + home.offset) ≡ load_le home.width s.mem (matched.frame + home.offset))
+    → ((id : ℕ) (block : Block) (address : ℕ) → get_elem? after id ≡ some block → has_address block address ≡ true
+        → Encodes (block.contents address) (load_byte t.mem address))
+    → ((id : ℕ) (block : Block) (address : ℕ) → get_elem? after id ≡ some block → has_address block address ≡ true
+        → (old : Block) × (get_elem? memory id ≡ some old) × (has_address old address ≡ true))
+    → Matches homes frame_local locals after t
+caller_matches s t matched same_frame pointer pages homes_kept blocks_matched blocks_kept = record {
+  frame = matched.frame;
+  frame_is = same_frame ∙ matched.frame_is;
+  stack_pointer = pointer;
+  apart = matched.apart;
+  lives = λ local home at. let old = matched.lives local home at in (old.0, rw pages old.1, old.2);
+  holds = λ local home value at has.
+    let old = matched.holds local home value at has in (old.0, homes_kept local home at ∙ old.1);
+  bytes = blocks_matched;
+  in_memory = λ id block address at has.
+    let old = blocks_kept id block address at has in
+    rw pages (matched.in_memory id old.0 address old.1 old.2);
+  private = λ id block address local home at home_at has.
+    let old = blocks_kept id block address at has in
+    matched.private id old.0 address local home old.1 home_at old.2;
+}
+
+-- ## Prologue
+
+-- The callee's prologue with a frame alignment of at most 1: it saves the stack pointer in
+-- `sp_local`, moves it down by the frame size, and makes that both the frame pointer in
+-- `frame_local` and the new stack pointer. Then the callee's frame pointer equals global 0, as
+-- `Matches` asks.
+pub prologue : (m : Module) (s : State) (sp_local frame_local pointer size : ℕ)
+    → get_elem? s.globals 0 ≡ some (vi64 pointer)
+    → size ≤ pointer
+    → pointer < two64
+    → ltb sp_local (length s.locals) ≡ true
+    → ltb frame_local (length s.locals) ≡ true
+    → s.stack ≡ []
+    → run_for 6 m
+        (with_code s (prepend
+          [ global_get 0, local_tee sp_local, const (vi64 size), i64_binop b_sub, local_tee frame_local,
+            global_set 0 ] cnil))
+        ≡ record s {
+            locals = set (set s.locals sp_local (vi64 pointer)) frame_local (vi64 (pointer - size));
+            globals = set s.globals 0 (vi64 (pointer - size)); code = cnil; outcome = none }
+prologue m s sp_local frame_local pointer size found fits small sp_in frame_in empty =
+    let difference : (pointer + two64 - size) % two64 ≡ pointer - size = grind_qf (fits, small) in
+    let still : ltb frame_local (length (set s.locals sp_local (vi64 pointer))) ≡ true =
+      rw (native.List.length-set s.locals sp_local (vi64 pointer)) frame_in in
+    let has_global : ltb 0 (length s.globals) ≡ true = grind_qf (found) in
+    rw (found, sp_in, still, empty, difference, has_global) refl

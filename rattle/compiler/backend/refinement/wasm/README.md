@@ -87,6 +87,20 @@ and the x86-64 and Linux layers.
   `store_halves`, the code `assign_wide_binary` emits for wrapping add and subtract (with the
   carry or borrow) and for `&`, `|` and `^`, that these give MIR's 128-bit results, and the whole
   statement `target = left + right` or `left - right` with wrapping on 128-bit locals.
+- `Control`: terminators. `unreachable` and the overflow trap (a load from the last address)
+  give the exit status of a user abort and of each other abort kind; entering and leaving
+  blocks and loops; `br` to a block's end or a loop's start through frames that hold no
+  function frame; the condition test of `Cond` and the key test of a switch arm.
+- `Pointers`: places through a pointer. A field or element projection adds its offset to the
+  address on the stack. A scalar integer load through a pointer reads the value that MIR's
+  `load_bytes` reads, and a store writes linear memory so that it matches MIR's memory after
+  MIR's `store_bytes`, given that MIR's blocks do not overlap (`Disjoint`). `Matches` now also
+  says that each address of a MIR block is inside linear memory, so such a load cannot trap.
+- `Calls`: `call` enters the callee with its arguments in order as its first locals and a
+  function frame that keeps the caller's locals, stack and code; the prologue (frame alignment
+  1) saves the stack pointer and moves it down by the frame size; `return` goes through the open
+  blocks and loops, puts back the saved stack pointer and gives the result word to the caller;
+  and the caller's match comes back when the callee kept the caller's homes and MIR's blocks.
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
@@ -98,9 +112,13 @@ and the x86-64 and Linux layers.
 This library provides the checked model and the stated refinement obligation. It does not prove
 that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 
-- `Simulation` and `Lowerings` prove only the lowerings above. Saturating `*` on 64-bit
-  integers, which needs an `if` with a result, places through pointers, calls and returns, and
-  terminators have no simulation lemma yet. `Lowerings` states its own
+- `Simulation`, `Lowerings`, `Control`, `Pointers` and `Calls` prove only the lowerings above.
+  Saturating `*` on 64-bit integers, which needs an `if` with a result, has no simulation lemma
+  yet. Places through pointers cover scalar integers only: float, wide and aggregate copies
+  through a pointer (`memory.copy`) are not proved. Calls cover one result word: results passed
+  by a hidden address, a prologue that aligns the frame down, and the proof that a callee keeps
+  the caller's homes and blocks (which `caller_matches` takes as premises) are not proved. No
+  lemma yet joins the per-terminator steps into one step of a whole MIR block. `Lowerings` states its own
   instruction lists, which follow `codegen/arith.rt`; no proof yet ties them to that file.
 - Wrapping `i64::MIN / -1` traps in the code the backend emits, while MIR defines it, so the
   lemma for wrapping division holds only where the quotient fits an i64.

@@ -1,0 +1,615 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Simulation of places through pointers: the address that a place's projections compute, and a
+-- scalar load or store at that address. A MIR load reads its bytes from a block, which `Matches`
+-- keeps byte for byte in linear memory, so wasm's little-endian load reads the same number. A
+-- store writes the same number into both.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Bytes use Bytes, number_bytes, read_number, Range, digits, from_offset, in_range, is_inside, overlap, overwrite, range, read_digits
+from RattleLanguage.Options use any
+from RattleMemory.Memory use Block, Memory as MirMemory, access, block_id, has_address, load_bytes, store_bytes
+from RattleMemory.Result use Result, done, impossible, undefined
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Syntax use IntTy, Local, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128
+from RattleLanguage.Value use no_provenance, to_bits, BlockId, Byte, Pointer, Provenance, byte, from_bits, int, is_signed, uninit, width
+from RattleWasm.Execution use executes_to, Executes, exec_store_i64, exec_load_i64, executes_cons, exec_const, exec_i64_binop, loaded_i64
+from RattleWasm.Machine use State, valid_width
+from RattleDenotation.Expressions use Locals, offset_by
+from RattleIntegers.Integer use floor_div, modulo, negative_part, positive_part, ℤ
+from RattleIntegers.Proofs.Modulo use floor_div-modulo, modulo_of_congruent
+from RattleLanguage.Proofs.Value use to_bits-lt
+from RattleWasm.Matching use matches_keep, Encodes, Home, in_home, Homes, Matches, word_of
+from RattleWasm.Memory use Memory, store_byte, in_bounds, load_byte, load_le, store_le
+from RattleMemory.Proofs.Memory use Disjoint, found_has as block_has
+from RattleWasm.Proofs.Memory use load_le_same, store_le_outside, store_le_pages, store_byte_load_byte, store_le_keeps_below
+from RattleWasm.Syntax use cnil, Module, store_i64, load_i64, b_add, b_mul, const, i64_binop
+from RattleWasm.Values use Val, two64, vi64
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Reading the same number
+
+-- Linear memory holds each of `size` MIR bytes from `address`.
+abbrev pub Holds : (size : ℕ) → Bytes → Memory → (address : ℕ) → Type 0
+Holds size bytes mem address = (i : ℕ) → i < size → Encodes (bytes i) (load_byte mem (address + i))
+
+-- One byte of a little-endian read: the low byte, then the rest, which `rest` reads.
+load_reads_step : (size : ℕ) (bytes : Bytes) (mem : Memory) (address n : ℕ)
+    → Encodes (bytes 0) (load_byte mem (address + 0))
+    → read_digits (suc size) bytes ≡ some n
+    → ((high : ℕ) → read_digits size (λ i. bytes (suc i)) ≡ some high
+        → load_le size mem (address + 1) ≡ high)
+    → load_le (suc size) mem address ≡ n
+load_reads_step size bytes mem address n low_held read rest = by_low (bytes 0) refl low_held
+  where
+    by_low : (first : Byte) → bytes 0 ≡ first → Encodes first (load_byte mem (address + 0))
+        → load_le (suc size) mem address ≡ n
+    by_low uninit is_first _ = absurd (none-ne-some n (rw is_first at read))
+    by_low (byte low _) is_first held_low =
+        by_high (read_digits size λ i. bytes (suc i)) refl
+      where
+        by_high : (high : Option ℕ) → read_digits size (λ i. bytes (suc i)) ≡ high
+            → load_le (suc size) mem address ≡ n
+        by_high none no_high = absurd (none-ne-some n (rw (is_first, no_high) at read))
+        by_high (some high) is_high =
+            let sum : low + 256 * high ≡ n = some-injective _ n (rw (is_first, is_high) at read) in
+            let at_zero : address + 0 ≡ address = omega in
+            let first : load_byte mem address ≡ low = rw at_zero at held_low in
+            rw (first, rest high is_high) sum
+
+-- Bytes that MIR reads as `n` are bytes that wasm's little-endian load reads as `n`. An
+-- uninitialized byte reads as no number in MIR, so it never reaches the load.
+pub load_reads : (size : ℕ) (bytes : Bytes) (mem : Memory) (address n : ℕ)
+    → Holds size bytes mem address
+    → read_digits size bytes ≡ some n
+    → load_le size mem address ≡ n
+load_reads zero bytes mem address n held read = some-injective 0 n read
+load_reads (suc size) bytes mem address n held read =
+    let shift : (i : ℕ) → address + 1 + i ≡ address + suc i = λ i. omega in
+    load_reads_step size bytes mem address n (held 0 omega) read λ high is_high.
+      load_reads size (λ i. bytes (suc i)) mem (address + 1) high
+        (λ i below. rw (shift i) (held (suc i) omega)) is_high
+
+-- A load of an integer's bits, extended by the type's sign, gives the i64 that MIR's decoded
+-- integer lives in.
+pub loads_int : (ty : IntTy) (bits : ℕ) → bits < 2 ^ width ty → leb (width ty) 64 ≡ true
+    → loaded_i64 (width ty / 8) (is_signed ty) bits ≡ word_of (int ty (from_bits ty bits))
+loads_int u8 bits small _ = grind_qf (small)
+loads_int u16 bits small _ = grind_qf (small)
+loads_int u32 bits small _ = grind_qf (small)
+loads_int u64 bits small _ = grind_qf (small)
+loads_int u128 bits _ narrow = absurd (false≢true narrow)
+loads_int i8 bits small _ = grind_qf (small)
+loads_int i16 bits small _ = grind_qf (small)
+loads_int i32 bits small _ = grind_qf (small)
+loads_int i64 bits small _ = grind_qf (small)
+loads_int i128 bits _ narrow = absurd (false≢true narrow)
+
+-- ## A defined access is in a block
+
+-- A byte inside a range that misses every hole is in no hole.
+pub misses_holes : (holes : List Range) (r : Range) (i : ℕ) → i < r.size
+    → any (overlap r) holes ≡ false
+    → any (λ hole. in_range hole (r.start + i)) holes ≡ false
+misses_holes [] r i below _ = refl
+misses_holes (hole ∷ rest) r i below missed =
+    let first : overlap r hole ≡ false = grind_qf (missed) in
+    let others : any (overlap r) rest ≡ false = grind_qf (missed) in
+    let here : in_range hole (r.start + i) ≡ false = grind_qf (first, below) in
+    grind_qf (here, misses_holes rest r i below others)
+
+-- Each byte of an access that MIR allows is a byte of the block it found.
+pub accessed_has : (block : Block) (address size i : ℕ) → i < size
+    → (block.live && is_inside (range address size) block.addresses) ≡ true
+    → not (any (overlap (range address size)) block.holes) ≡ true
+    → has_address block (address + i) ≡ true
+accessed_has block address size i below inside clear =
+    let missed : any (overlap (range address size)) block.holes ≡ false = grind_qf (clear) in
+    let no_hole = misses_holes block.holes (range address size) i below missed in
+    grind_qf (inside, below, no_hole)
+
+-- What a defined access of `size` bytes at `pointer` found: a block of MIR's memory that holds
+-- every byte of it.
+pub record Found (memory : MirMemory) (pointer : Pointer) (size : ℕ) : Type 0 where
+  pub id : ℕ
+  pub block : Block
+  pub at : get_elem? memory id ≡ some block
+  pub inside : (block.live && is_inside (range pointer.address size) block.addresses) ≡ true
+  pub clear : not (any (overlap (range pointer.address size)) block.holes) ≡ true
+
+pub found_has : {memory : MirMemory} {pointer : Pointer} {size : ℕ} (found : Found memory pointer size)
+    (i : ℕ) → i < size → has_address found.block (pointer.address + i) ≡ true
+found_has found i below = accessed_has found.block _ _ i below found.inside found.clear
+
+abbrev undefined_not_done : {A : Type 0} (a : A) → undefined ≡ done a → ⊥
+undefined_not_done a same = subst (λ r. elim r [ done _ ↦ ⊥ | _ ↦ Unit ]) same tt
+
+abbrev impossible_not_done : {A : Type 0} (a : A) → impossible ≡ done a → ⊥
+impossible_not_done a same = subst (λ r. elim r [ done _ ↦ ⊥ | _ ↦ Unit ]) same tt
+
+abbrev done_injective : {A : Type 0} {a b : A} → done a ≡ done b → a ≡ b
+done_injective {a = a} same = ap (λ r. elim r [ done x ↦ x | _ ↦ a ]) same
+
+pub access_found : (memory : MirMemory) (pointer : Pointer) (size : ℕ) (result : BlockId × Block)
+    → access memory pointer size ≡ done result
+    → (found : Found memory pointer size) × (found.block ≡ result.1) × (found.id ≡ result.0)
+access_found memory pointer size result accessed =
+    by_id (block_id pointer) refl
+  where
+    by_id : (id : Option BlockId) → block_id pointer ≡ id
+        → (found : Found memory pointer size) × (found.block ≡ result.1) × (found.id ≡ result.0)
+    by_id none no_id = absurd (undefined_not_done result (rw no_id at accessed))
+    by_id (some id) is_id = by_block (get_elem? memory id) refl
+      where
+        by_block : (block : Option Block) → get_elem? memory id ≡ block
+            → (found : Found memory pointer size) × (found.block ≡ result.1) × (found.id ≡ result.0)
+        by_block none no_block = absurd (undefined_not_done result (rw (is_id, no_block) at accessed))
+        by_block (some block) is_block =
+            by_tests (block.live && is_inside (range pointer.address size) block.addresses)
+              (not (any (overlap (range pointer.address size)) block.holes)) refl refl
+          where
+            by_tests : (inside clear : Bool)
+                → (block.live && is_inside (range pointer.address size) block.addresses) ≡ inside
+                → not (any (overlap (range pointer.address size)) block.holes) ≡ clear
+                → (found : Found memory pointer size) × (found.block ≡ result.1) × (found.id ≡ result.0)
+            by_tests true true is_inside is_clear =
+                let same : done (id, block) ≡ done result = rw (is_id, is_block, is_inside, is_clear) at accessed in
+                (record { id = id; block = block; at = is_block; inside = is_inside; clear = is_clear },
+                  ap (λ r. r.1) (done_injective same), ap (λ r. r.0) (done_injective same))
+            by_tests false _ is_inside _ =
+                absurd (undefined_not_done result (rw (is_id, is_block, is_inside) at accessed))
+            by_tests true false is_inside is_clear =
+                absurd (undefined_not_done result (rw (is_id, is_block, is_inside, is_clear) at accessed))
+
+
+-- ## Loads through a pointer
+
+-- The bytes that a defined MIR load gives are in linear memory at the pointer's address.
+pub loaded_holds : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory} {s : State}
+    (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+    → Matches homes frame_local locals memory s
+    → load_bytes memory pointer size align ≡ done bytes
+    → Holds size bytes s.mem pointer.address
+loaded_holds {memory = memory} {s = s} pointer size align bytes matched loaded i below =
+    by_size (eqb (pointer.address % align) 0) (eqb size 0) refl refl
+  where
+    by_size : (aligned empty : Bool) → eqb (pointer.address % align) 0 ≡ aligned → eqb size 0 ≡ empty
+        → Encodes (bytes i) (load_byte s.mem (pointer.address + i))
+    by_size false _ is_aligned _ = absurd (undefined_not_done bytes (rw is_aligned at loaded))
+    by_size true true _ is_empty =
+        let none_left : size ≡ 0 = grind_qf (is_empty) in
+        absurd (omega (none_left, below))
+    by_size true false is_aligned not_empty =
+        by_access (access memory pointer size) refl
+      where
+        by_access : (found : Result (BlockId × Block)) → access memory pointer size ≡ found
+            → Encodes (bytes i) (load_byte s.mem (pointer.address + i))
+        by_access (done result) accessed =
+            let at = access_found memory pointer size result accessed in
+            let gives : done (overwrite (range 0 size) (from_offset pointer.address result.1.contents) λ _. uninit)
+                ≡ done bytes = rw (is_aligned, not_empty, accessed) at loaded in
+            let byte_is : bytes i ≡ result.1.contents (pointer.address + i) =
+              sym (ap (λ b. b i) (done_injective gives)) ∙ grind_qf (below) in
+            rw (byte_is, sym at.1)
+              (matched.bytes at.0.id at.0.block (pointer.address + i) at.0.at (found_has at.0 i below))
+        by_access undefined accessed = absurd (undefined_not_done bytes (rw (is_aligned, not_empty, accessed) at loaded))
+        by_access impossible accessed = absurd (impossible_not_done bytes (rw (is_aligned, not_empty, accessed) at loaded))
+
+pub load_le_lt : (size : ℕ) (mem : Memory) (address : ℕ) → load_le size mem address < 256 ^ size
+load_le_lt zero mem address = omega
+load_le_lt (suc size) mem address =
+    let low : load_byte mem address < 256 = native.Nat.mod-lt (mem.read address) (omega) in
+    let high = load_le_lt size mem (address + 1) in
+    omega (native.Nat.pow-suc 256 size, high, low)
+
+-- The byte width of an integer type of at most 64 bits is one that wasm loads, and its bytes
+-- hold exactly its bits.
+pub narrow_width : (ty : IntTy) → leb (width ty) 64 ≡ true
+    → (valid_width (width ty / 8) ≡ true) × (256 ^ (width ty / 8) ≡ 2 ^ width ty)
+narrow_width u8 _ = (refl, refl)
+narrow_width u16 _ = (refl, refl)
+narrow_width u32 _ = (refl, refl)
+narrow_width u64 _ = (refl, refl)
+narrow_width u128 narrow = absurd (false≢true narrow)
+narrow_width i8 _ = (refl, refl)
+narrow_width i16 _ = (refl, refl)
+narrow_width i32 _ = (refl, refl)
+narrow_width i64 _ = (refl, refl)
+narrow_width i128 narrow = absurd (false≢true narrow)
+
+-- The last byte of a defined access is in linear memory, so the whole access is.
+pub access_in_bounds : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory} {s : State}
+    (pointer : Pointer) (size : ℕ) (found : Found memory pointer size)
+    → Matches homes frame_local locals memory s
+    → 0 < size
+    → in_bounds s.mem pointer.address size ≡ true
+access_in_bounds pointer size found matched some_bytes =
+    let last = size - 1 in
+    let has = found_has found last (omega) in
+    let inside = matched.in_memory found.id found.block (pointer.address + last) found.at has in
+    grind_qf (inside, some_bytes)
+
+-- A defined load of at least one byte found its block.
+pub access_after_load : (memory : MirMemory) (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+    → 0 < size
+    → load_bytes memory pointer size align ≡ done bytes
+    → Found memory pointer size
+access_after_load memory pointer size align bytes some_bytes loaded =
+    by_size (eqb (pointer.address % align) 0) (eqb size 0) refl refl
+  where
+    by_size : (aligned empty : Bool) → eqb (pointer.address % align) 0 ≡ aligned → eqb size 0 ≡ empty
+        → Found memory pointer size
+    by_size false _ is_aligned _ = absurd (undefined_not_done bytes (rw is_aligned at loaded))
+    by_size true true _ is_empty =
+        let none_left : size ≡ 0 = grind_qf (is_empty) in
+        absurd (omega (none_left, some_bytes))
+    by_size true false is_aligned not_empty = by_access (access memory pointer size) refl
+      where
+        by_access : (found : Result (BlockId × Block)) → access memory pointer size ≡ found
+            → Found memory pointer size
+        by_access (done result) accessed = (access_found memory pointer size result accessed).0
+        by_access undefined accessed = absurd (undefined_not_done bytes (rw (is_aligned, not_empty, accessed) at loaded))
+        by_access impossible accessed = absurd (impossible_not_done bytes (rw (is_aligned, not_empty, accessed) at loaded))
+
+-- A scalar integer load through a pointer: with the pointer's address on the stack, wasm's load
+-- pushes the i64 that the integer MIR's load decodes lives in.
+pub load_int : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (ty : IntTy) (pointer : Pointer) (align : ℕ) (bytes : Bytes) (bits : ℕ)
+    (below : List Val)
+    → Matches homes frame_local locals memory s
+    → leb (width ty) 64 ≡ true
+    → s.stack ≡ vi64 pointer.address ∷ below
+    → load_bytes memory pointer (width ty / 8) align ≡ done bytes
+    → read_number little_endian (width ty / 8) bytes ≡ some bits
+    → Executes m [ load_i64 (width ty / 8) (is_signed ty) 0 ] s
+        (record s { stack = vi64 (word_of (int ty (from_bits ty bits))) ∷ below })
+load_int {memory = memory} m s ty pointer align bytes bits below matched narrow top loaded read =
+    let size = width ty / 8 in
+    let sized = narrow_width ty narrow in
+    let held = loaded_holds pointer size align bytes matched loaded in
+    let value : load_le size s.mem pointer.address ≡ bits = load_reads size bytes s.mem pointer.address bits held read in
+    let some_bytes : 0 < size = grind_qf (sized.0) in
+    let found = access_after_load memory pointer size align bytes some_bytes loaded in
+    let fits : in_bounds s.mem pointer.address size ≡ true = access_in_bounds pointer size found matched some_bytes in
+    let small : bits < 2 ^ width ty = rw (sym value, sym sized.1) (load_le_lt size s.mem pointer.address) in
+    let at_zero : pointer.address + 0 ≡ pointer.address = omega in
+    let ran = exec_load_i64 m s size (is_signed ty) 0 pointer.address below top (rw (at_zero, sized.0, fits) refl) in
+    rw (at_zero, value, loads_int ty bits small narrow) at ran
+
+-- ## Stores through a pointer
+
+-- Byte `i` of a little-endian number.
+abbrev pub digit : (n i : ℕ) → ℕ
+digit n zero = n % 256
+digit n (suc i) = digit (n / 256) i
+
+pub digits_are : (n : ℕ) (provenance : Provenance) (i : ℕ) → digits n provenance i ≡ byte (digit n i) provenance
+digits_are n provenance zero = refl
+digits_are n provenance (suc i) = digits_are (n / 256) provenance i
+
+pub mod_mul_div : (n k : ℕ) → n % (256 * k) / 256 ≡ n / 256 % k
+mod_mul_div n k = grind
+
+-- Only the low `k` bytes of a number decide its first `k` digits.
+pub digit_low : (n k i : ℕ) → i < k → digit (n % 256 ^ k) i ≡ digit n i
+digit_low n zero i below = absurd (omega (below))
+digit_low n (suc k) zero below =
+    let split : n % (256 * 256 ^ k) % 256 ≡ n % 256 =
+      native.Nat.mod-mod_of_dvd 256 n (native.Nat.dvd-mul_right 256 (256 ^ k)) in
+    rw (native.Nat.pow-succ' 256 k) split
+digit_low n (suc k) (suc i) below =
+    let quotient : n % (256 * 256 ^ k) / 256 ≡ n / 256 % 256 ^ k = mod_mul_div n (256 ^ k) in
+    rw (native.Nat.pow-succ' 256 k, quotient) (digit_low (n / 256) k i (omega (below)))
+
+-- A store writes byte `i` of its number at `start + i`.
+pub store_le_digit : (size value : ℕ) (mem : Memory) (start i : ℕ) → i < size
+    → load_byte (store_le size value mem start) (start + i) ≡ digit value i
+store_le_digit zero value mem start i below = absurd (omega (below))
+store_le_digit (suc size) value mem start zero below =
+    let kept = store_le_keeps_below size (value / 256) (store_byte mem start (value % 256)) (start + 1)
+        start (omega) in
+    let at_zero : start + 0 ≡ start = omega in
+    let twice : value % 256 % 256 ≡ value % 256 = native.Nat.mod-mod value 256 in
+    rw (at_zero, kept) (store_byte_load_byte mem start (value % 256) ∙ twice)
+store_le_digit (suc size) value mem start (suc i) below =
+    let shift : start + 1 + i ≡ start + suc i = omega in
+    rw shift at (store_le_digit size (value / 256) (store_byte mem start (value % 256)) (start + 1) i (omega (below)))
+
+set_reads : (memory : MirMemory) (id other : BlockId) (old new : Block)
+    → get_elem? memory id ≡ some old
+    → get_elem? (set memory id new) other ≡ cond (eqb other id) (some new) (get_elem? memory other)
+set_reads [] _ _ old _ found = absurd (none-ne-some old found)
+set_reads (_ ∷ _) zero zero _ _ _ = refl
+set_reads (_ ∷ rest) (suc id) (suc other) old new found =
+    grind_qf only (set_reads rest id other old new found)
+set_reads (_ ∷ _) _ _ _ _ _ = grind_qf
+
+abbrev pub written : (pointer : Pointer) (size a : ℕ) → Bool
+written pointer size a = not (ltb a pointer.address) && ltb a (pointer.address + size)
+
+mod _ (memory : MirMemory) (pointer : Pointer) (size n : ℕ) (provenance : Provenance)
+    (found : Found memory pointer size) where
+  abbrev pub stored_block : Block
+  stored_block = record found.block {
+      contents = overwrite (range pointer.address size) (digits n provenance) found.block.contents }
+
+  pub written_has : (a : ℕ) → written pointer size a ≡ true → has_address found.block a ≡ true
+  written_has a inside =
+      let back : pointer.address + (a - pointer.address) ≡ a = grind_qf (inside) in
+      rw back at (found_has found (a - pointer.address) (grind_qf (inside)))
+
+  -- Every block after the store is a block before it with the same addresses, and only the
+  -- found block's contents changed.
+  pub before_store : (id : BlockId) (block : Block)
+      → get_elem? (set memory found.id stored_block) id ≡ some block
+      → (old : Block) × (get_elem? memory id ≡ some old) × ((a : ℕ) → has_address block a ≡ has_address old a)
+        × (eqb id found.id ≡ false → block ≡ old)
+  before_store id block at = by_id (eqb id found.id) refl
+    where
+      by_id : (same : Bool) → eqb id found.id ≡ same
+          → (old : Block) × (get_elem? memory id ≡ some old) × ((a : ℕ) → has_address block a ≡ has_address old a)
+            × (eqb id found.id ≡ false → block ≡ old)
+      by_id true is_found =
+          let same_id : id ≡ found.id = (native.Bool.eqb-eq-true_iff id found.id).0 is_found in
+          let is_new : some stored_block ≡ some block =
+            sym (rw is_found at (set_reads memory found.id id found.block stored_block found.at)) ∙ at in
+          let same_block : stored_block ≡ block = some-injective _ _ is_new in
+          (found.block, ap (get_elem? memory) same_id ∙ found.at,
+            λ a. rw (sym same_block) refl, λ no. absurd (false≢true (sym no ∙ is_found)))
+      by_id false not_found =
+          let kept : get_elem? memory id ≡ some block =
+            sym (rw not_found at (set_reads memory found.id id found.block stored_block found.at)) ∙ at in
+          (block, kept, λ a. refl, λ _. refl)
+
+  -- A byte that the store wrote belongs to the found block alone.
+  pub written_only_found : Disjoint memory → (id : BlockId) (old : Block) (a : ℕ)
+      → get_elem? memory id ≡ some old → has_address old a ≡ true → written pointer size a ≡ true
+      → id ≡ found.id
+  written_only_found disjoint id old a at has inside =
+      disjoint id found.id a (rw at has) (rw found.at (written_has a inside))
+
+  -- A home's byte is not one the store wrote: the found block has every written byte and no home
+  -- byte.
+  pub home_unwritten : {homes : Homes} {frame_local : ℕ} {locals : Locals} {s : State}
+      (matched : Matches homes frame_local locals memory s) (local : Local) (home : Home) (a : ℕ)
+      → homes local ≡ some home → in_home matched.frame home a ≡ true → written pointer size a ≡ false
+  home_unwritten matched local home a at in_it = by_written (written pointer size a) refl
+    where
+      by_written : (w : Bool) → written pointer size a ≡ w → w ≡ false
+      by_written false _ = refl
+      by_written true inside =
+          absurd (false≢true (sym (matched.private found.id found.block a local home found.at at
+            (written_has a inside)) ∙ in_it))
+
+  -- The block at the found id after the store is the stored block.
+  pub block_after : (id : BlockId) (block : Block)
+      → (before : (old : Block) × (get_elem? memory id ≡ some old)
+          × ((a : ℕ) → has_address block a ≡ has_address old a) × (eqb id found.id ≡ false → block ≡ old))
+      → eqb id found.id ≡ true → get_elem? (set memory found.id stored_block) id ≡ some block
+      → block ≡ stored_block
+  block_after id block before is_found at =
+      some-injective _ _ (sym at ∙ rw is_found at (set_reads memory found.id id found.block stored_block found.at))
+
+  -- What linear memory holds at a byte of a block after the store.
+  pub stored_byte : {homes : Homes} {frame_local : ℕ} {locals : Locals} {s : State}
+      → Matches homes frame_local locals memory s → Disjoint memory → n < 256 ^ size
+      → (id : BlockId) (block : Block) (a : ℕ)
+      → get_elem? (set memory found.id stored_block) id ≡ some block
+      → (before : (old : Block) × (get_elem? memory id ≡ some old)
+          × ((a : ℕ) → has_address block a ≡ has_address old a) × (eqb id found.id ≡ false → block ≡ old))
+      → has_address before.0 a ≡ true
+      → Encodes (block.contents a) (load_byte (store_le size n s.mem pointer.address) a)
+  stored_byte {s = s} matched disjoint small id block a at before had = by_written (written pointer size a) refl
+    where
+      by_written : (w : Bool) → written pointer size a ≡ w
+          → Encodes (block.contents a) (load_byte (store_le size n s.mem pointer.address) a)
+      by_written false outside = by_id (eqb id found.id) refl
+        where
+          by_id : (same : Bool) → eqb id found.id ≡ same
+              → Encodes (block.contents a) (load_byte (store_le size n s.mem pointer.address) a)
+          by_id false not_found =
+              rw (before.3 not_found, store_le_outside size n s.mem pointer.address a outside)
+                (matched.bytes id before.0 a before.1 had)
+          by_id true is_found =
+              let same_id : id ≡ found.id = (native.Bool.eqb-eq-true_iff id found.id).0 is_found in
+              let same_old : before.0 ≡ found.block =
+                some-injective _ _ (sym before.1 ∙ ap (get_elem? memory) same_id ∙ found.at) in
+              let block_is : block ≡ stored_block = block_after id block before is_found at in
+              let unchanged : overwrite (range pointer.address size) (digits n provenance) found.block.contents a
+                  ≡ found.block.contents a = grind_qf (outside) in
+              rw (block_is, unchanged, store_le_outside size n s.mem pointer.address a outside)
+                (matched.bytes found.id found.block a found.at (rw same_old at had))
+      by_written true inside =
+          let same_id : id ≡ found.id = written_only_found disjoint id before.0 a before.1 had inside in
+          let is_found : eqb id found.id ≡ true = (native.Bool.eqb-eq-true_iff id found.id).1 same_id in
+          let block_is : block ≡ stored_block = block_after id block before is_found at in
+          let i = a - pointer.address in
+          let back : pointer.address + i ≡ a = grind_qf (inside) in
+          let below : i < size = grind_qf (inside) in
+          let wrote : overwrite (range pointer.address size) (digits n provenance) found.block.contents a
+              ≡ byte (digit n i) provenance = grind_qf (inside) ∙ digits_are n provenance i in
+          let loaded : load_byte (store_le size n s.mem pointer.address) a ≡ digit n i =
+            rw back at (store_le_digit size n s.mem pointer.address i below) in
+          rw (block_is, wrote, loaded) refl
+
+  -- After a scalar store of `n` in `size` bytes at a MIR pointer, and the same store in linear
+  -- memory, the match holds again. `Disjoint` is MIR's own invariant: the found block is the only
+  -- one with the written addresses.
+  pub matches_store_through : {homes : Homes} {frame_local : ℕ} {locals : Locals} {s : State}
+      → Matches homes frame_local locals memory s
+      → Disjoint memory
+      → n < 256 ^ size
+      → Matches homes frame_local locals (set memory found.id stored_block)
+          (record s { mem = store_le size n s.mem pointer.address })
+  matches_store_through {homes} {frame_local} {locals} {s} matched disjoint small =
+    let new_mem = store_le size n s.mem pointer.address in
+    let pages : new_mem.pages ≡ s.mem.pages = store_le_pages size n s.mem pointer.address in
+    record {
+      frame = matched.frame;
+      frame_is = matched.frame_is;
+      stack_pointer = matched.stack_pointer;
+      apart = matched.apart;
+      lives = λ local home at. let old = matched.lives local home at in (old.0, rw pages old.1, old.2);
+      holds = λ local home value at has.
+        let old = matched.holds local home value at has in
+        (old.0, load_le_same home.width s.mem new_mem (matched.frame + home.offset)
+          (λ i low high. store_le_outside size n s.mem pointer.address i
+            (home_unwritten matched local home i at (grind_qf (low, high)))) ∙ old.1);
+      bytes = λ id block a at has.
+        let before = before_store id block at in
+        let had : has_address before.0 a ≡ true = sym (before.2 a) ∙ has in
+        stored_byte matched disjoint small id block a at before had;
+      in_memory = λ id block a at has.
+        let before = before_store id block at in
+        rw pages (matched.in_memory id before.0 a before.1 (sym (before.2 a) ∙ has));
+      private = λ id block a local home at home_at has.
+        let before = before_store id block at in
+        matched.private id before.0 a local home before.1 home_at (sym (before.2 a) ∙ has);
+    }
+
+-- A defined MIR store of `size` bytes found its block and wrote it as `stored_block` does.
+pub store_found : (memory after : MirMemory) (pointer : Pointer) (size align n : ℕ) (provenance : Provenance)
+    → 0 < size
+    → store_bytes memory pointer size align (digits n provenance) ≡ done after
+    → (found : Found memory pointer size) × (after ≡ set memory found.id (stored_block memory pointer size n provenance found))
+store_found memory after pointer size align n provenance some_bytes stored =
+    by_size (eqb (pointer.address % align) 0) (eqb size 0) refl refl
+  where
+    by_size : (aligned empty : Bool) → eqb (pointer.address % align) 0 ≡ aligned → eqb size 0 ≡ empty
+        → (found : Found memory pointer size) × (after ≡ set memory found.id (stored_block memory pointer size n provenance found))
+    by_size false _ is_aligned _ = absurd (undefined_not_done after (rw is_aligned at stored))
+    by_size true true _ is_empty =
+        let none_left : size ≡ 0 = grind_qf (is_empty) in
+        absurd (omega (none_left, some_bytes))
+    by_size true false is_aligned not_empty = by_access (access memory pointer size) refl
+      where
+        by_access : (result : Result (BlockId × Block)) → access memory pointer size ≡ result
+            → (found : Found memory pointer size) × (after ≡ set memory found.id (stored_block memory pointer size n provenance found))
+        by_access (done result) accessed =
+            by_writable (access_found memory pointer size result accessed) result.1.writable refl
+          where
+            by_writable : (at : (found : Found memory pointer size) × (found.block ≡ result.1) × (found.id ≡ result.0))
+                → (w : Bool) → result.1.writable ≡ w
+                → (found : Found memory pointer size) × (after ≡ set memory found.id (stored_block memory pointer size n provenance found))
+            by_writable _ false locked = absurd (undefined_not_done after (rw (is_aligned, not_empty, accessed, locked) at stored))
+            by_writable at true writable =
+                let gives = done_injective (rw (is_aligned, not_empty, accessed, writable) at stored) in
+                let c = overwrite (range pointer.address size) (digits n provenance) result.1.contents in
+                let flag : record result.1 { contents = c; writable = true } ≡ record result.1 { contents = c } =
+                  ap (λ b. record result.1 { contents = c; writable = b }) (sym writable) in
+                (at.0, sym gives ∙ ap (set memory result.0) flag
+                  ∙ rw (at.1, at.2) refl)
+        by_access undefined accessed = absurd (undefined_not_done after (rw (is_aligned, not_empty, accessed) at stored))
+        by_access impossible accessed = absurd (impossible_not_done after (rw (is_aligned, not_empty, accessed) at stored))
+
+-- Two's complement modulo `c * d` keeps two's complement modulo `c` in its low part.
+pub modulo_mod_dvd : (a : ℤ) (c d : ℕ) → 0 < c → 0 < d → modulo a (c * d) % c ≡ modulo a c
+modulo_mod_dvd a c d c_positive d_positive =
+    let split = floor_div-modulo (c * d) (omega (native.Nat.mul-pos c_positive d_positive)) a in
+    let up = positive_part (floor_div a (c * d)) in
+    let down = negative_part (floor_div a (c * d)) in
+    let regroup : (x : ℕ) → x * (c * d) ≡ x * d * c = λ x. grind in
+    sym (modulo_of_congruent c c_positive a (modulo a (c * d)) (up * d) (down * d)
+      (rw (regroup up, regroup down) at split))
+
+-- Two's complement in fewer bits is the low bits of two's complement in 64.
+pub modulo_narrow : (ty : IntTy) (k : ℤ) → leb (width ty) 64 ≡ true
+    → to_bits ty k ≡ modulo k two64 % 2 ^ width ty
+modulo_narrow u8 k _ = sym (modulo_mod_dvd k (2 ^ 8) (2 ^ 56) (omega) (omega))
+modulo_narrow u16 k _ = sym (modulo_mod_dvd k (2 ^ 16) (2 ^ 48) (omega) (omega))
+modulo_narrow u32 k _ = sym (modulo_mod_dvd k (2 ^ 32) (2 ^ 32) (omega) (omega))
+modulo_narrow u64 k _ = sym (modulo_mod_dvd k (2 ^ 64) 1 (omega) (omega))
+modulo_narrow u128 k narrow = absurd (false≢true narrow)
+modulo_narrow i8 k _ = sym (modulo_mod_dvd k (2 ^ 8) (2 ^ 56) (omega) (omega))
+modulo_narrow i16 k _ = sym (modulo_mod_dvd k (2 ^ 16) (2 ^ 48) (omega) (omega))
+modulo_narrow i32 k _ = sym (modulo_mod_dvd k (2 ^ 32) (2 ^ 32) (omega) (omega))
+modulo_narrow i64 k _ = sym (modulo_mod_dvd k (2 ^ 64) 1 (omega) (omega))
+modulo_narrow i128 k narrow = absurd (false≢true narrow)
+
+-- A store of `size` bytes writes only the number's low bytes.
+pub store_le_low : (size value : ℕ) (mem : Memory) (start : ℕ)
+    → store_le size value mem start ≡ store_le size (value % 256 ^ size) mem start
+store_le_low zero value mem start = refl
+store_le_low (suc size) value mem start =
+    let low : value % (256 * 256 ^ size) % 256 ≡ value % 256 =
+      native.Nat.mod-mod_of_dvd 256 value (native.Nat.dvd-mul_right 256 (256 ^ size)) in
+    let high : value % (256 * 256 ^ size) / 256 ≡ value / 256 % 256 ^ size = mod_mul_div value (256 ^ size) in
+    rw (native.Nat.pow-succ' 256 size, low, high) (store_le_low size (value / 256) (store_byte mem start (value % 256)) (start + 1))
+
+-- An integer's i64 keeps its bits in the low bytes that a store of its width writes.
+pub word_low_bits : (ty : IntTy) (k : ℤ) → leb (width ty) 64 ≡ true
+    → word_of (int ty k) % 2 ^ width ty ≡ to_bits ty k
+word_low_bits ty k narrow = sym (modulo_narrow ty k narrow)
+
+-- A scalar integer store through a pointer: with the pointer's address and the value's i64 on
+-- the stack, wasm's store leaves linear memory matching MIR's memory after MIR's store of the
+-- integer's bytes.
+pub store_int : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory after : MirMemory}
+    (m : Module) (s : State) (ty : IntTy) (k : ℤ) (pointer : Pointer) (align : ℕ) (below : List Val)
+    → Matches homes frame_local locals memory s
+    → Disjoint memory
+    → leb (width ty) 64 ≡ true
+    → s.stack ≡ vi64 (word_of (int ty k)) ∷ vi64 pointer.address ∷ below
+    → store_bytes memory pointer (width ty / 8) align
+        (number_bytes little_endian (width ty / 8) (to_bits ty k) no_provenance) ≡ done after
+    → (t : State) × Executes m [ store_i64 (width ty / 8) 0 ] s t × (t.stack ≡ below)
+        × Matches homes frame_local locals after t
+store_int {memory = memory} {after = after} m s ty k pointer align below matched disjoint narrow top stored =
+    let size = width ty / 8 in
+    let sized = narrow_width ty narrow in
+    let some_bytes : 0 < size = grind_qf (sized.0) in
+    let at = store_found memory after pointer size align (to_bits ty k) no_provenance some_bytes stored in
+    let fits : in_bounds s.mem pointer.address size ≡ true = access_in_bounds pointer size at.0 matched some_bytes in
+    let at_zero : pointer.address + 0 ≡ pointer.address = omega in
+    let ran = exec_store_i64 m s size 0 pointer.address (word_of (int ty k)) below top (rw (at_zero, sized.0, fits) refl) in
+    let low : word_of (int ty k) % 256 ^ size ≡ to_bits ty k = rw sized.1 (word_low_bits ty k narrow) in
+    let small : to_bits ty k < 256 ^ size = rw sized.1 (to_bits-lt ty k) in
+    let same_mem : store_le size (word_of (int ty k)) s.mem pointer.address ≡ store_le size (to_bits ty k) s.mem pointer.address =
+      store_le_low size (word_of (int ty k)) s.mem pointer.address ∙ ap (λ v. store_le size v s.mem pointer.address) low in
+    let matched_after = matches_store_through memory pointer size (to_bits ty k) no_provenance at.0 matched disjoint small in
+    (record s { stack = below; mem = store_le size (word_of (int ty k)) s.mem pointer.address },
+      rw at_zero at ran, refl,
+      rw (at.1, same_mem) (matches_keep {s = record s { mem = store_le size (to_bits ty k) s.mem pointer.address }}
+        {t = record s { stack = below; mem = store_le size (to_bits ty k) s.mem pointer.address }}
+        matched_after refl refl refl))
+
+-- ## Projections
+
+-- A field projection at a nonzero offset adds the offset to the address on the stack: MIR's
+-- `offset_by`. The backend writes nothing for offset 0, which is the same address.
+pub field_address : (m : Module) (s : State) (pointer : Pointer) (offset : ℕ) (below : List Val)
+    → s.stack ≡ vi64 pointer.address ∷ below
+    → pointer.address + offset < two64
+    → Executes m [ const (vi64 offset), i64_binop b_add ] s
+        (record s { stack = vi64 (offset_by pointer offset).address ∷ below })
+field_address m s pointer offset below top small =
+    let fits : (pointer.address + offset) % two64 ≡ pointer.address + offset = grind_qf (small) in
+    executes_cons (exec_const m s (vi64 offset))
+      (executes_to (ap (λ n. record s { stack = vi64 n ∷ below; code = cnil; outcome = none }) fits)
+        (exec_i64_binop m _ b_add pointer.address offset _ below (rw top refl) refl refl))
+
+-- An element or `further` projection multiplies the index by the stride and adds it: MIR's
+-- `offset_by` of `index * stride`.
+pub element_address : (m : Module) (s : State) (pointer : Pointer) (index stride : ℕ) (below : List Val)
+    → s.stack ≡ vi64 index ∷ vi64 pointer.address ∷ below
+    → pointer.address + index * stride < two64
+    → Executes m [ const (vi64 stride), i64_binop b_mul, i64_binop b_add ] s
+        (record s { stack = vi64 (offset_by pointer (index * stride)).address ∷ below })
+element_address m s pointer index stride below top small =
+    let product : index * stride % two64 ≡ index * stride = grind_qf (small) in
+    let sum : (pointer.address + index * stride) % two64 ≡ pointer.address + index * stride = grind_qf (small) in
+    executes_cons (exec_const m s (vi64 stride))
+      (executes_cons
+        (executes_to {t = record s { stack = vi64 (index * stride % two64) ∷ vi64 pointer.address ∷ below }}
+          (ap (λ n. record s { stack = vi64 n ∷ vi64 pointer.address ∷ below; code = cnil; outcome = none }) product)
+          (exec_i64_binop m _ b_mul index stride _ (vi64 pointer.address ∷ below) (rw top refl) refl refl))
+        (executes_to {t = record s { stack = vi64 ((pointer.address + index * stride) % two64) ∷ below }}
+          (ap (λ n. record s { stack = vi64 n ∷ below; code = cnil; outcome = none }) sum)
+          (exec_i64_binop m (record s { stack = vi64 (index * stride) ∷ vi64 pointer.address ∷ below })
+            b_add pointer.address (index * stride) _ below refl refl refl)))
