@@ -14,13 +14,20 @@ from Rattle.wasm64_backend.crate.given use
     codegen-wide-impl-Codegen-a-load_halves-given, codegen-wide-impl-Codegen-a-store_halves-given, codegen-wide-impl-Codegen-a-store_wide_constant-given,
     encode-impl-Emit-i64_bits-given, encode-impl-Emit-u32-given, encode-impl-Emit-u64-given,
     abi-encode_func_type-given, module-encode_elements-given, module-encode_functions-given,
-    module-encode_types-given
+    module-encode_types-given, module-encode_imports-given, module-encode_exports-given,
+    module-encode_code-given, module-local_runs-given, module-assemble_module_with_data-given
 from Rattle.wasm64_backend.specs use Grows
-from RattleWasm.Binary use elements_bytes, functype_bytes, valtype_code, vec
+from RattleWasm.Binary use
+    body_bytes, elements_bytes, export_bytes, functype_bytes, import_bytes, valtype_code, vec
 use Rattle.wasm64_backend.specs as specs
 from RattleWasm.Encoding use sleb, uleb
-from std.List use [], flatten, map, ◌++◌, ◌∷◌
+from std.Bool use cond
+from RattleWasm.Values use ValType
+from Prim.Native.Nat use ℕ, ◌-◌
+from std.List use List, [], flatten, map, zip_with, ◌++◌, ◌∷◌
+from std.Option use none
 from std.Path use ◌≡◌
+from native.List use length
 
 -- Each LEB128 loop keeps: what is written so far, then the encoding of what is left, is the
 -- encoding of the whole.
@@ -129,4 +136,65 @@ abi-encode_func_type = record {
   loop-result = λ now.
       now.out.old ++ flatten (map (λ t. [ valtype_code t ]) (map specs.valtype now.result-iterator))
         ≡ now.args.out.old ++ functype_bytes (specs.functype (now.args.params.now, now.args.results.now));
+}
+
+-- The import loop keeps: the bytes so far, then the bytes of the pairs left and of the shared
+-- memory import, are what the whole section writes. A zip with one side empty gives no pairs, so
+-- the loop needs no fact on the two lengths.
+abbrev pub module-encode_imports {𝓁} : module-encode_imports-given {𝓁, _}
+module-encode_imports = record {
+  loop-import = λ now.
+      now.out.old ++ flatten (map import_bytes
+          (zip_with (λ i t. specs.import_of i.module.now i.name.now t)
+              now.import-iterator.left now.import-iterator.right
+            ++ cond now.args.options.import_shared_memory
+              [ specs.shared_memory now.args.options.min_pages (specs.page_max now.args.options.max_pages) ] []))
+        ≡ now.args.out.old ++ vec import_bytes
+          (zip_with (λ i t. specs.import_of i.module.now i.name.now t)
+              now.args.imports.now now.args.type_indices.now
+            ++ cond now.args.options.import_shared_memory
+              [ specs.shared_memory now.args.options.min_pages (specs.page_max now.args.options.max_pages) ] []);
+}
+
+-- The name checks write nothing.
+abbrev pub module-encode_exports {𝓁} : module-encode_exports-given {𝓁, _}
+module-encode_exports = record {
+  loop-i = λ _. Unit;
+  loop-j = λ _. Unit;
+  loop-export = λ now.
+      now.out.old ++ flatten (map export_bytes
+          (map (λ e. specs.export_of e.name.now e.function) now.export-iterator
+            ++ cond now.args.options.export_memory [ specs.memory_export ] []))
+        ≡ now.args.out.old ++ vec export_bytes
+          (map (λ e. specs.export_of e.name.now e.function) now.args.exports.now
+            ++ cond now.args.options.export_memory [ specs.memory_export ] []);
+}
+
+abbrev pub run_bytes : ℕ × ValType → List ℕ
+run_bytes run = uleb run.0 ++ [ valtype_code run.1 ]
+
+-- The run loop of one body writes into its own entry, which starts with the run count.
+abbrev pub module-encode_code {𝓁} : module-encode_code-given {𝓁, _}
+module-encode_code = record {
+  loop-body = λ now.
+      now.out.old ++ flatten (map body_bytes (map (λ f. specs.body_of f.locals f.code) now.body-iterator))
+        ≡ now.args.out.old ++ vec body_bytes (map (λ f. specs.body_of f.locals f.code) now.args.functions.now);
+  loop-group = λ now.
+      now.entry ++ flatten (map run_bytes (map specs.run_of now.group-iterator))
+        ≡ vec run_bytes (map specs.run_of now.groups);
+}
+
+-- The runs closed so far, then the open run's and the rest's, are the runs of all the locals.
+abbrev pub module-local_runs {𝓁} : module-local_runs-given {𝓁, _}
+module-local_runs = record {
+  loop-ty = λ now. now.groups ++ specs.runs now.run now.ty-iterator ≡ specs.runs none now.args.locals.now;
+}
+
+-- The import loop adds one type index for each import.
+abbrev pub module-assemble_module_with_data {𝓁} : module-assemble_module_with_data-given {𝓁, _}
+module-assemble_module_with_data = record {
+  loop-i = λ now. length now.import_types ≡ now.i - now.i-initial;
+  loop-t = λ _. Unit;
+  loop-i-2 = λ _. Unit;
+  loop-t-2 = λ _. Unit;
 }

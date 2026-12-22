@@ -38,12 +38,16 @@ library to the front end's logic.
   `number` ghost member of `WasmLocal`, which `index` returns. `load_scalar_at` and
   `store_scalar_at` add the scalar's load or store: an extending `i64` one for a boolean or an
   integer up to 64 bits, and `f32` or `f64` for a float. A 128-bit integer has none.
-- The section writers in `src/module.rt` (`section`, `encode_types`, `encode_functions`,
-  `encode_memory`, `encode_global`, `encode_table`, `encode_elements` and `encode_data`) and
-  `abi::encode_func_type` append the bytes that `RattleWasm.Binary` gives for their section.
-  `specs/Lib.antt` maps the backend's `ValType` to RattleWasm's. `encode_imports`,
-  `encode_exports`, `encode_code`, the assembler and `link.rt` have no byte contract yet.
-- `proofs/` holds the loop invariants of the LEB128 and section writers and their proofs.
+- The section writers in `src/module.rt` (`section`, `encode_types`, `encode_imports`,
+  `encode_functions`, `encode_memory`, `encode_global`, `encode_table`, `encode_exports`,
+  `encode_elements`, `encode_code` and `encode_data`) and `abi::encode_func_type` append the
+  bytes that `RattleWasm.Binary` gives for their section. `specs/Lib.antt` maps the backend's
+  `ValType` to RattleWasm's and its imports, exports and code entries to `Binary`'s.
+- The assemblers in `src/module.rt` give, when they succeed, the `binary_bytes` of a `Binary`
+  whose bodies are their functions' code entries. `link`, `link_with_host`, `link_with_data` and
+  `program::compile_program` give the `binary_bytes` of a `Binary` too.
+- `proofs/` holds the loop invariants of the LEB128 and section writers and their proofs;
+  `proofs/Sections.antt` proves the import, export and code writers and the assembler.
 
 ## Module
 
