@@ -12,9 +12,9 @@ from RattleLanguage.Value use fits, int, is_signed, max_value, min_value, width
 from RattleLanguage.Operators use clamp, wrap
 from RattleWasm.Machine use eval_i64
 from RattleWasm.Matching use word_of
-from RattleWasm.Values use i64_ne, shr_s_in, i32_or, i64_xor, i64_add, i64_mul, i64_sub, div_s_overflows, i32_and, i64_eq, i64_and, sign_extend_low, below_s, div_s_in, i64_div_u, i64_rem_u, rem_s_in, two64
+from RattleWasm.Values use i64_ne, magnitude_in, shr_s_in, i32_or, i64_xor, i64_add, i64_mul, i64_sub, div_s_overflows, i32_and, i64_eq, i64_and, sign_extend_low, below_s, div_s_in, i64_div_u, i64_rem_u, rem_s_in, two64
 from native.Bool use eqb, leb, ltb
-from native.Nat use lt_irrefl, mod-lt, mul-div-le, mul-div_cancel, mul-le-mul
+from native.Nat use div-le_self, lt_irrefl, mod-lt, mul_comm, mul-div-le, mul-div_cancel, mul-le-mul
 from RattleLanguage.Proofs.Value use from_bits-to_bits
 from native.Bits use bit_and-two-pow-sub-one, test_bit, test_bit-bit_and, test_bit-bit_xor, test_bit-mod-two-pow, test_bit_def, two-pow-pos
 from std.Bool use Bool, beq, cond, false, false≢true, not, true, ◌&&◌
@@ -852,6 +852,61 @@ mul_back_s_word x y fx fy f nz =
     (div_s_word i64 (x *ℤ y) y refl refl f fy ∙ rw back refl,
      div_s_safe_word i64 (x *ℤ y) y refl refl f fy nz q)
 
+-- 1 where an `i64` product is `MIN * -1` or `-1 * MIN`, else 0.
+abbrev pub min_minus_one : (wa wb : ℕ) → ℕ
+min_minus_one wa wb =
+    i32_or (i32_and (i64_eq wa 9223372036854775808) (i64_eq wb 0xffff_ffff_ffff_ffff))
+      (i32_and (i64_eq wb 9223372036854775808) (i64_eq wa 0xffff_ffff_ffff_ffff))
+
+-- An `i64` product that does not fit, but for `MIN * -1`, divided back by its second factor does
+-- not give the first: the i64 it wraps to is too small, or has the wrong sign.
+pub mul_over_s_word : (x y : ℤ) → fits i64 x ≡ true → fits i64 y ≡ true → fits i64 (x *ℤ y) ≡ false
+    → eqb (min_minus_one (modulo x two64) (modulo y two64)) 0 ≡ true
+    → eqb (div_s_in 64 (modulo (x *ℤ y) two64) (modulo y two64)) (modulo x two64) ≡ false
+mul_over_s_word (pos a) (pos b) fx fy over clear =
+    let wr : ℕ = modulo (pos a *ℤ pos b) two64 in
+    let mr : ℕ = magnitude_in 64 wr in
+    grind_qf (fx, fy, over, clear, mul-div-le mr b, div-le_self mr b, mod-lt (a * b) {m = two64} omega, mul_comm a b)
+mul_over_s_word (pos a) (negsuc b) fx fy over clear =
+    let wr : ℕ = modulo (pos a *ℤ negsuc b) two64 in
+    let mr : ℕ = magnitude_in 64 wr in
+    grind_qf (fx, fy, over, clear, mul-div-le mr (suc b), div-le_self mr (suc b), mod-lt (a * suc b) {m = two64} omega, mul_comm a (suc b))
+mul_over_s_word (negsuc a) (pos b) fx fy over clear =
+    let wr : ℕ = modulo (negsuc a *ℤ pos b) two64 in
+    let mr : ℕ = magnitude_in 64 wr in
+    grind_qf (fx, fy, over, clear, mul-div-le mr b, div-le_self mr b, mod-lt (suc a * b) {m = two64} omega, mul_comm (suc a) b)
+mul_over_s_word (negsuc a) (negsuc b) fx fy over clear =
+    let wr : ℕ = modulo (negsuc a *ℤ negsuc b) two64 in
+    let mr : ℕ = magnitude_in 64 wr in
+    grind_qf (fx, fy, over, clear, mul-div-le mr (suc b), div-le_self mr (suc b), mod-lt (suc a * suc b) {m = two64} omega, mul_comm (suc a) (suc b))
+
+-- With `MIN * -1` and `-1 * MIN` ruled out, dividing an `i64` product's word by the second
+-- factor's word does not trap.
+pub product_div_safe_word : (x y : ℤ) → fits i64 x ≡ true → fits i64 y ≡ true
+    → eqb (min_minus_one (modulo x two64) (modulo y two64)) 0 ≡ true
+    → div_s_overflows 64 (modulo (x *ℤ y) two64) (modulo y two64) ≡ false
+product_div_safe_word (pos a) (pos b) fx fy clear = grind_qf (fx, fy, clear, mod-lt (a * b) {m = two64} omega)
+product_div_safe_word (pos a) (negsuc b) fx fy clear = grind_qf (fx, fy, clear, mod-lt (a * suc b) {m = two64} omega)
+product_div_safe_word (negsuc a) (pos b) fx fy clear = grind_qf (fx, fy, clear, mod-lt (suc a * b) {m = two64} omega)
+product_div_safe_word (negsuc a) (negsuc b) fx fy clear =
+    grind_qf (fx, fy, clear, mod-lt (suc a * suc b) {m = two64} omega)
+
+-- An `i64` product with a zero factor is 0, which fits.
+pub zero_product_s : (x y : ℤ) → eqb_ℤ y (pos 0) ≡ true → fits i64 (x *ℤ y) ≡ true
+zero_product_s (pos a) (pos b) z = grind_qf (z)
+zero_product_s (pos a) (negsuc b) z = grind_qf (z)
+zero_product_s (negsuc a) (pos b) z = grind_qf (z)
+zero_product_s (negsuc a) (negsuc b) z = grind_qf (z)
+
+-- An `i64` product that does not fit saturates toward the sign its factors give it.
+pub over_clamp_s : (x y : ℤ) → fits i64 (x *ℤ y) ≡ false
+    → cond (not (beq (ltb_ℤ x (pos 0)) (ltb_ℤ y (pos 0)))) 9223372036854775808 9223372036854775807
+      ≡ modulo (clamp i64 (x *ℤ y)) two64
+over_clamp_s (pos a) (pos b) over = grind_qf (over)
+over_clamp_s (pos a) (negsuc b) over = grind_qf (over)
+over_clamp_s (negsuc a) (pos b) over = grind_qf (over)
+over_clamp_s (negsuc a) (negsuc b) over = grind_qf (over)
+
 pub zero_s_word : (y : ℤ) → fits i64 y ≡ true → eqb_ℤ y (pos 0) ≡ true → eqb (modulo y two64) 0 ≡ true
 zero_s_word (pos b) fy z = grind_qf (fy, z)
 zero_s_word (negsuc b) fy z = grind_qf (fy, z)
@@ -875,6 +930,23 @@ pub sign_bound_word : (x : ℤ) → fits i64 x ≡ true
       ≡ cond (ltb_ℤ x (pos 0)) 9223372036854775808 9223372036854775807
 sign_bound_word x f = bound_of_sign (modulo x two64) (ltb_ℤ x (pos 0)) (sign_cases x f)
 
+-- An arithmetic shift right by 63 of an i64 gives all ones for a negative one, else 0.
+shift_sign : (v : ℕ) → v < two64 → shr_s_in 64 v 63 ≡ cond (below_s 64 v 0) 18446744073709551615 0
+shift_sign v small = grind_qf (small)
+
+-- `max ^ ((a ^ b) >> 63)` is the bound a saturating `i64` product goes to: `MIN` where the
+-- factors' signs differ, else `MAX`.
+pub product_bound_word : (x y : ℤ) → fits i64 x ≡ true → fits i64 y ≡ true
+    → i64_xor 9223372036854775807 (shr_s_in 64 (i64_xor (modulo x two64) (modulo y two64)) 63)
+      ≡ cond (not (beq (ltb_ℤ x (pos 0)) (ltb_ℤ y (pos 0)))) 9223372036854775808 9223372036854775807
+product_bound_word x y fx fy =
+    let n : ℕ = Prim.Native.Nat.bit_xor (modulo x two64) (modulo y two64) in
+    let small : n % two64 < two64 = grind_qf in
+    let digit : below_s 64 (n % two64) 0 ≡ not (beq (ltb_ℤ x (pos 0)) (ltb_ℤ y (pos 0))) =
+      sign_bit (n % two64) small ∙ test_bit-mod-two-pow 64 n 63
+        ∙ rw (test_bit-bit_xor (modulo x two64) (modulo y two64) 63, sign_word x fx, sign_word y fy) refl in
+    bound_of_sign (n % two64) _ (shift_sign (n % two64) small ∙ rw digit refl)
+
 clamp_out : (x z : ℤ) → fits i64 z ≡ false → ltb_ℤ z (pos 0) ≡ ltb_ℤ x (pos 0)
     → cond (ltb_ℤ x (pos 0)) 9223372036854775808 9223372036854775807 ≡ modulo (clamp i64 z) two64
 clamp_out x (pos c) out same = grind_qf (out, same)
@@ -894,6 +966,48 @@ saturate_s_word x z true fx over under =
 saturate_s_word x z false fx over under = rw (under refl) refl
 
 
+
+-- The flag of a saturating `i64` product: 1 for `MIN * -1` or `-1 * MIN`, else 0 for a zero
+-- second factor, else whether dividing the product's i64 back fails.
+abbrev pub overflow_flag_s : (wa wb wr : ℕ) → ℕ
+overflow_flag_s wa wb wr =
+    cond (eqb (min_minus_one wa wb) 0) (cond (eqb wb 0) 0 (i64_ne (div_s_in 64 wr wb) wa)) 1
+
+-- The `select` of a saturating `i64` product gives the i64 of MIR's saturated product.
+pub saturating_product_s_word : (x y : ℤ) → fits i64 x ≡ true → fits i64 y ≡ true
+    → cond (eqb (overflow_flag_s (modulo x two64) (modulo y two64) (modulo (x *ℤ y) two64)) 0)
+        (modulo (x *ℤ y) two64)
+        (i64_xor 9223372036854775807 (shr_s_in 64 (i64_xor (modulo x two64) (modulo y two64)) 63))
+      ≡ modulo (clamp i64 (x *ℤ y)) two64
+saturating_product_s_word x y fx fy =
+    rw (product_bound_word x y fx fy) (by_fit (fits i64 (x *ℤ y)) refl)
+  where
+    wa : ℕ
+    wa = modulo x two64
+    wb : ℕ
+    wb = modulo y two64
+    wr : ℕ
+    wr = modulo (x *ℤ y) two64
+    bound : ℕ
+    bound = cond (not (beq (ltb_ℤ x (pos 0)) (ltb_ℤ y (pos 0)))) 9223372036854775808 9223372036854775807
+    goal : Type 0
+    goal = cond (eqb (overflow_flag_s wa wb wr) 0) wr bound ≡ modulo (clamp i64 (x *ℤ y)) two64
+    fitting : fits i64 (x *ℤ y) ≡ true → (zero : Bool) → eqb_ℤ y (pos 0) ≡ zero → goal
+    fitting f true z = rw (mul_min_word x y fx fy f, zero_s_word y fy z, f) refl
+    fitting f false z =
+        let back = mul_back_s_word x y fx fy f z in
+        rw (mul_min_word x y fx fy f, nonzero_word i64 y refl fy z, back.0, f) grind_qf
+    flagged : fits i64 (x *ℤ y) ≡ false → (clear : Bool) → eqb (min_minus_one wa wb) 0 ≡ clear → goal
+    flagged over false c = rw c (over_clamp_s x y over)
+    flagged over true c = by_zero (eqb_ℤ y (pos 0)) refl
+      where
+        by_zero : (zero : Bool) → eqb_ℤ y (pos 0) ≡ zero → goal
+        by_zero true z = absurd (false≢true (sym over ∙ zero_product_s x y z))
+        by_zero false z =
+            rw (c, nonzero_word i64 y refl fy z, mul_over_s_word x y fx fy over c) (over_clamp_s x y over)
+    by_fit : (fit : Bool) → fits i64 (x *ℤ y) ≡ fit → goal
+    by_fit true f = fitting f (eqb_ℤ y (pos 0)) refl
+    by_fit false f = flagged f (eqb (min_minus_one wa wb) 0) refl
 
 -- `(a ^ b) & (c ^ d) < 0` on four i64s reads their digit 63.
 both_differ_bits : (a b c d : ℕ)
