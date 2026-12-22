@@ -10,11 +10,25 @@ from RattleWasm.Binary use
     Binary, Body, Export, FuncType, Import, ImportDesc, export_func, export_memory, import_func,
     import_shared_memory, magic
 from RattleWasm.Proofs.Encoding use spread
-from RattleWasm.Values use ValType, t_f32, t_f64, t_i32, t_i64, two64
+from RattleWasm.Encoding use i32_binop_code, i64_binop_code
+from RattleWasm.Syntax use
+    BinOp, Code, Instr, b_add, b_and, b_div_u, b_eq, b_ge_u, b_gt_u, b_le_u, b_lt_u, b_mul, b_ne,
+    b_or, b_rem_u, b_shl, b_shr_u, b_sub, b_xor, block, br, br_if, ccons, cnil, const, drop as ins_drop,
+    global_get, global_set, i32_binop, i32_eqz, i32_wrap_i64, i64_binop, i64_clz, i64_ctz,
+    i64_eqz, i64_extend_i32_s, i64_extend_i32_u, i64_popcnt, if_else, load_i32, load_i64,
+    local_get, local_set, local_tee, loop, memory_copy, memory_fill, memory_grow, memory_size,
+    nop, return, select, store_i32, store_i64, unreachable
+from RattleWasm.Memory use zeroed
+from RattleWasm.Syntax use
+    Func, HostCall, Module, args_get, args_sizes_get, call, clock_time_get, environ_get,
+    environ_sizes_get, fd_write, host, poll_oneoff, proc_exit, random_get, thread_spawn
+from RattleWasm.Values use ValType, t_f32, t_f64, t_i32, t_i64, two32, two64, vf32, vf64, vi32, vi64
 from native.Bool use eqb, leb, ltb
-from native.List use drop, length, take
-from std.Bool use Bool, cond, false, true, ◌&&◌
-from std.List use List, [], ◌++◌, ◌∷◌
+from native.List use drop, get_elem?, length, replicate, take
+from Prim.Native.Char use code
+from Prim.Native.String use String, [] as []ˢ, ◌∷◌ as ◌∷ˢ◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
@@ -237,3 +251,252 @@ read_binary bytes =
       }))
       none
 
+
+-- ## Instructions
+
+abbrev pub read_memarg : Reader ℕ
+read_memarg bytes = read_uleb bytes >>= λ align. read_uleb align.1
+
+abbrev pub binops : List BinOp
+binops = [ b_add, b_sub, b_mul, b_div_u, b_rem_u, b_and, b_or, b_xor, b_shl, b_shr_u, b_eq, b_ne,
+  b_lt_u, b_le_u, b_gt_u, b_ge_u ]
+
+abbrev pub find_binop_in : ℕ → List BinOp → Option Instr
+find_binop_in op [] = none
+find_binop_in op (b ∷ rest) =
+    cond (eqb op (i32_binop_code b)) (some (i32_binop b))
+      (cond (eqb op (i64_binop_code b)) (some (i64_binop b)) (find_binop_in op rest))
+
+abbrev pub find_binop : ℕ → Option Instr
+find_binop op = find_binop_in op binops
+
+-- What an opcode alone stands for, if it takes no immediate.
+abbrev pub plain_of : ℕ → Option Instr
+plain_of op =
+    cond (eqb op 0x00) (some unreachable) (cond (eqb op 0x01) (some nop)
+    (cond (eqb op 0x0f) (some return) (cond (eqb op 0x1a) (some ins_drop)
+    (cond (eqb op 0x1b) (some select) (cond (eqb op 0x45) (some i32_eqz)
+    (cond (eqb op 0x50) (some i64_eqz) (cond (eqb op 0xa7) (some i32_wrap_i64)
+    (cond (eqb op 0xac) (some i64_extend_i32_s) (cond (eqb op 0xad) (some i64_extend_i32_u)
+    (cond (eqb op 0x79) (some i64_clz) (cond (eqb op 0x7a) (some i64_ctz)
+    (cond (eqb op 0x7b) (some i64_popcnt)
+      (find_binop op)))))))))))))
+
+-- The width and sign of a load opcode, as `load_i32_code` and `load_i64_code` give them.
+abbrev pub load_of : ℕ → Option (Bool × ℕ × Bool)
+load_of op =
+    cond (eqb op 0x28) (some (false, 4, false)) (cond (eqb op 0x29) (some (true, 8, false))
+    (cond (eqb op 0x2c) (some (false, 1, true)) (cond (eqb op 0x2d) (some (false, 1, false))
+    (cond (eqb op 0x2e) (some (false, 2, true)) (cond (eqb op 0x2f) (some (false, 2, false))
+    (cond (eqb op 0x30) (some (true, 1, true)) (cond (eqb op 0x31) (some (true, 1, false))
+    (cond (eqb op 0x32) (some (true, 2, true)) (cond (eqb op 0x33) (some (true, 2, false))
+    (cond (eqb op 0x34) (some (true, 4, true)) (cond (eqb op 0x35) (some (true, 4, false))
+      none)))))))))))
+
+abbrev pub store_of : ℕ → Option (Bool × ℕ)
+store_of op =
+    cond (eqb op 0x36) (some (false, 4)) (cond (eqb op 0x37) (some (true, 8))
+    (cond (eqb op 0x3a) (some (false, 1)) (cond (eqb op 0x3b) (some (false, 2))
+    (cond (eqb op 0x3c) (some (true, 1)) (cond (eqb op 0x3d) (some (true, 2))
+    (cond (eqb op 0x3e) (some (true, 4)) none))))))
+
+abbrev pub expect_zero : List ℕ → Option (List ℕ)
+expect_zero bytes = read_uleb bytes >>= λ z. cond (eqb z.0 0) (some z.1) none
+
+-- Little-endian bytes to their value, as `little` writes them.
+abbrev pub from_little : List ℕ → ℕ
+from_little [] = 0
+from_little (b ∷ rest) = b + 256 * from_little rest
+
+abbrev pub read_load : Option (Bool × ℕ × Bool) → Reader Instr
+read_load none rest = none
+read_load (some l) rest =
+    read_memarg rest >>= λ offset.
+    some (cond l.0 (load_i64 l.1 l.2 offset.0) (load_i32 l.1 l.2 offset.0), offset.1)
+
+abbrev pub read_store : Option (Bool × ℕ) → Reader Instr
+read_store none rest = none
+read_store (some st) rest =
+    read_memarg rest >>= λ offset.
+    some (cond st.0 (store_i64 st.1 offset.0) (store_i32 st.1 offset.0), offset.1)
+
+-- An opcode with a LEB128 index after it.
+abbrev pub indexed_of : ℕ → Option (ℕ → Instr)
+indexed_of op =
+    cond (eqb op 0x20) (some local_get) (cond (eqb op 0x21) (some local_set)
+    (cond (eqb op 0x22) (some local_tee) (cond (eqb op 0x23) (some global_get)
+    (cond (eqb op 0x24) (some global_set) (cond (eqb op 0x0c) (some br)
+    (cond (eqb op 0x0d) (some br_if) none))))))
+
+abbrev pub read_misc : ℕ → Reader Instr
+read_misc op rest =
+    cond (eqb op 0x41) (read_sleb rest >>= λ v. some (const (vi32 (v.0 % two32)), v.1))
+    (cond (eqb op 0x42) (read_sleb rest >>= λ v. some (const (vi64 v.0), v.1))
+    (cond (eqb op 0x43) (read_bytes 4 rest >>= λ v. some (const (vf32 (from_little v.0)), v.1))
+    (cond (eqb op 0x44) (read_bytes 8 rest >>= λ v. some (const (vf64 (from_little v.0)), v.1))
+    (cond (eqb op 0x3f) (expect 0x00 rest >>= λ r. some (memory_size, r))
+    (cond (eqb op 0x40) (expect 0x00 rest >>= λ r. some (memory_grow, r))
+    (cond (eqb op 0xfc)
+      (read_uleb rest >>= λ sub.
+        cond (eqb sub.0 0x0b) (expect_zero sub.1 >>= λ r. some (memory_fill, r))
+          (cond (eqb sub.0 0x0a)
+            (expect_zero sub.1 >>= λ a. expect_zero a >>= λ r. some (memory_copy, r)) none))
+      none))))))
+
+-- The instruction after an opcode with no nested code. `callee` says what a `call` stands for.
+abbrev pub read_flat : (callee : ℕ → Option Instr) → (op : ℕ) → Reader Instr
+read_flat callee op rest =
+    elim (plain_of op) [
+      | some instr ↦ some (instr, rest)
+      | none ↦ elim (indexed_of op) [
+          | some make ↦ read_uleb rest >>= λ i. some (make i.0, i.1)
+          | none ↦
+              cond (eqb op 0x10) (read_uleb rest >>= λ i. callee i.0 >>= λ c. some (c, i.1))
+                (elim (load_of op) [
+                  | some l ↦ read_load (some l) rest
+                  | none ↦ elim (store_of op) [
+                      | some st ↦ read_store (some st) rest
+                      | none ↦ read_misc op rest
+                    ]
+                ])
+        ]
+    ]
+
+-- `call index` stands for a function or a host call, as `callee` says. Each call of the three
+-- takes one unit of fuel, so the length of the bytes times two is enough fuel for them.
+abbrev mutual
+  pub read_instr : (callee : ℕ → Option Instr) → (fuel : ℕ) → Reader Instr
+  read_instr callee zero bytes = none
+  read_instr callee (suc fuel) [] = none
+  read_instr callee (suc fuel) (op ∷ rest) =
+    cond (eqb op 0x02 || eqb op 0x03 || eqb op 0x04) (read_nested callee fuel op rest)
+      (read_flat callee op rest)
+
+  -- A block, loop or if/else after its opcode: the empty block type, then its code to `end`.
+  pub read_nested : (callee : ℕ → Option Instr) → (fuel : ℕ) → (op : ℕ) → Reader Instr
+  read_nested callee zero op rest = none
+  read_nested callee (suc fuel) op rest =
+    expect 0x40 rest >>= λ body.
+    read_code callee fuel body >>= λ first.
+    cond (eqb first.0.1 0x0b)
+      (cond (eqb op 0x02) (some (block first.0.0, first.1))
+        (cond (eqb op 0x03) (some (loop first.0.0, first.1))
+          (some (if_else first.0.0 cnil, first.1))))
+      (cond (eqb op 0x04)
+        (read_code callee fuel first.1 >>= λ second.
+          cond (eqb second.0.1 0x0b) (some (if_else first.0.0 second.0.0, second.1)) none)
+        none)
+
+  -- Instructions up to an `end` (0x0b) or `else` (0x05) byte, which it reads and gives.
+  pub read_code : (callee : ℕ → Option Instr) → (fuel : ℕ) → Reader (Code × ℕ)
+  read_code callee zero bytes = none
+  read_code callee (suc fuel) [] = none
+  read_code callee (suc fuel) (b ∷ rest) =
+    cond (eqb b 0x0b || eqb b 0x05) (some ((cnil, b), rest))
+      (read_instr callee fuel (b ∷ rest) >>= λ first.
+        read_code callee fuel first.1 >>= λ others.
+        some ((ccons first.0 others.0.0, others.0.1), others.1))
+
+-- ## The module
+
+-- The bytes of a text, one per character, for the ASCII names of imports and exports.
+abbrev pub ascii : String → List ℕ
+ascii []ˢ = []
+ascii (c ∷ˢ rest) = code c ∷ ascii rest
+
+-- The modeled host call that an import stands for: `wasi_snapshot_preview1`'s calls, and
+-- `thread-spawn` of `wasi`.
+abbrev pub host_of : (from name : List ℕ) → Option HostCall
+host_of from name =
+    cond (same_bytes from (ascii "wasi_snapshot_preview1"))
+      (cond (same_bytes name (ascii "proc_exit")) (some proc_exit)
+      (cond (same_bytes name (ascii "args_sizes_get")) (some args_sizes_get)
+      (cond (same_bytes name (ascii "args_get")) (some args_get)
+      (cond (same_bytes name (ascii "environ_sizes_get")) (some environ_sizes_get)
+      (cond (same_bytes name (ascii "environ_get")) (some environ_get)
+      (cond (same_bytes name (ascii "fd_write")) (some fd_write)
+      (cond (same_bytes name (ascii "clock_time_get")) (some clock_time_get)
+      (cond (same_bytes name (ascii "random_get")) (some random_get)
+      (cond (same_bytes name (ascii "poll_oneoff")) (some poll_oneoff) none)))))))))
+      (cond (same_bytes from (ascii "wasi") && same_bytes name (ascii "thread-spawn"))
+        (some thread_spawn) none)
+
+-- The function imports in order. A memory import has no function index.
+abbrev pub func_imports : List Import → List Import
+func_imports [] = []
+func_imports (i ∷ rest) =
+    elim i.desc [ import_func _ ↦ i ∷ func_imports rest | import_shared_memory _ _ ↦ func_imports rest ]
+
+-- What `call index` stands for: a host call for an import's index, and otherwise the call of
+-- the defined function with the index after the imports.
+abbrev pub callee_of : List Import → ℕ → Option Instr
+callee_of [] index = some (call index)
+callee_of (i ∷ rest) zero = host_of i.host_module i.name >>= λ h. some (host h)
+callee_of (i ∷ rest) (suc index) = callee_of rest index
+
+abbrev pub imports_of : Option (List Import) → List Import
+imports_of none = []
+imports_of (some is) = func_imports is
+
+-- Runs of locals expanded to one type per local.
+abbrev pub expand : List (ℕ × ValType) → List ValType
+expand [] = []
+expand (run ∷ rest) = replicate run.0 run.1 ++ expand rest
+
+-- One defined function: its type, its locals and its code, which has to end with `end`.
+abbrev pub func_of : (callee : ℕ → Option Instr) → List FuncType → ℕ → Body → Option Func
+func_of callee types type body =
+    get_elem? types type >>= λ t.
+    read_code callee (2 * length body.code + 2) body.code >>= λ code.
+    cond (eqb code.0.1 0x0b && is_empty code.1)
+      (some (record { params = t.0; results = t.1; locals = expand body.locals; body = code.0.0 }))
+      none
+
+abbrev pub funcs_of : (callee : ℕ → Option Instr) → List FuncType → List ℕ → List Body
+    → Option (List Func)
+funcs_of callee types [] [] = some []
+funcs_of callee types (t ∷ ts) (b ∷ bs) =
+    func_of callee types t b >>= λ f. funcs_of callee types ts bs >>= λ fs. some (f ∷ fs)
+funcs_of callee types _ _ = none
+
+-- The index of the defined function that the export `name` names.
+abbrev pub export_index : List ℕ → List Export → Option ℕ
+export_index name [] = none
+export_index name (e ∷ rest) =
+    elim e.desc [
+      | export_func index ↦ cond (same_bytes e.name name) (some index) (export_index name rest)
+      | export_memory _ ↦ export_index name rest
+    ]
+
+abbrev pub shared_min : List Import → ℕ
+shared_min [] = 0
+shared_min (i ∷ rest) =
+    elim i.desc [ import_shared_memory min _ ↦ min | import_func _ ↦ shared_min rest ]
+
+-- The pages a module starts with: its own memory's minimum, or the imported memory's.
+abbrev pub memory_pages : Binary → ℕ
+memory_pages b =
+    elim b.memory [
+      | some limits ↦ limits.0
+      | none ↦ elim b.imports [ some is ↦ shared_min is | none ↦ 0 ]
+    ]
+
+-- The globals start at their initial i64 values.
+abbrev pub module_of : Binary → Option Module
+module_of b =
+    let callee = callee_of (imports_of b.imports) in
+    let imported = length (imports_of b.imports) in
+    funcs_of callee b.types b.funcs b.bodies >>= λ funcs.
+    export_index (ascii "_start") b.exports >>= λ start.
+    cond (leb imported start)
+      (some (record {
+        funcs = funcs;
+        globals = map vi64 b.globals;
+        memory = zeroed (memory_pages b);
+        start = start - imported;
+      }))
+      none
+
+-- Module bytes as the machine model sees them.
+abbrev pub decode : List ℕ → Option Module
+decode bytes = read_binary bytes >>= module_of

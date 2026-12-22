@@ -4,6 +4,7 @@
 -- Executable tests of the WebAssembly machine model: concrete modules step to their expected
 -- outcomes and visible events.
 
+from RattleWasm.Decoding use ascii, decode
 from RattleWasm.Encoding use Encodes, const_bytes, sleb, uleb
 from RattleWasm.Machine use run_for, starting, trace_of
 from RattleWasm.Memory use Memory, empty, write_bytes, zeroed
@@ -16,8 +17,9 @@ from RattleWasm.Syntax use
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌
 from RattleWasm.Values use t_i32, t_i64, vi32, vi64
 from std.Bool use false, true
-from std.List use [], ◌∷◌
-from std.Option use some
+from Prim.Native.String use String
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
 from std.Path use refl, ◌≡◌
 
 -- ## Arithmetic: 40 + 2, return it as the exit status
@@ -718,3 +720,57 @@ encodes_block =
     ([ 0x20, 0x03, 0x0d, 0x00 ],
       ([ 0x20, 0x03 ], [ 0x0d, 0x00 ], refl, ([ 0x0d, 0x00 ], [], refl, refl, refl), refl),
       refl)
+
+-- ## Decoding: module bytes as the backend writes them
+
+-- One function `_start` that calls an import with four i32 zeros, drops the errno and returns;
+-- a memory of one page and one global, the stack pointer at 65536. The import's name has to be
+-- 8 bytes long, as `fd_write` is.
+abbrev pub module_calling : String → List ℕ
+module_calling name =
+    [ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 ]
+    -- types: (i32 i32 i32 i32) → (i32), then () → ()
+    ++ [ 0x01, 0x0c, 0x02, 0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x00 ]
+    -- imports: wasi_snapshot_preview1 fd_write, of type 0
+    ++ [ 0x02, 0x23, 0x01, 22 ] ++ ascii "wasi_snapshot_preview1" ++ [ 8 ] ++ ascii name
+    ++ [ 0x00, 0x00 ]
+    -- functions: one, of type 1
+    ++ [ 0x03, 0x02, 0x01, 0x01 ]
+    -- memory: one, memory64 with a minimum of 1 page
+    ++ [ 0x05, 0x03, 0x01, 0x04, 0x01 ]
+    -- globals: the mutable i64 stack pointer, 65536
+    ++ [ 0x06, 0x08, 0x01, 0x7e, 0x01, 0x42, 0x80, 0x80, 0x04, 0x0b ]
+    -- exports: `_start`, function 1
+    ++ [ 0x07, 0x0a, 0x01, 6 ] ++ ascii "_start" ++ [ 0x00, 0x01 ]
+    -- code: no locals; four i32.const 0, call 0, drop, end
+    ++ [ 0x0a, 0x0f, 0x01, 0x0d, 0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0x10, 0x00,
+      0x1a, 0x0b ]
+
+pub decode_small_module :
+    decode (module_calling "fd_write") ≡ some (record {
+      funcs = [
+        record {
+          params = [];
+          results = [];
+          locals = [];
+          body = code_of [ const (vi32 0), const (vi32 0), const (vi32 0), const (vi32 0),
+            host fd_write, drop ];
+        }
+      ];
+      globals = [ vi64 65536 ];
+      memory = zeroed 1;
+      start = 0;
+    })
+decode_small_module = refl
+
+-- The decoded module runs: fd_write of no iovecs at address 0 writes nothing, and it returns.
+pub run_small_module :
+    elim (decode (module_calling "fd_write")) [ some m ↦ (run_for 20 m (starting m)).outcome | none ↦ none ]
+      ≡ some returned
+run_small_module = refl
+
+-- A call to an import that the model has no host call for is not decoded.
+pub decode_unknown_import : decode (module_calling "fd_close") ≡ none
+decode_unknown_import = refl
+
+
