@@ -9,17 +9,19 @@ from RattleWasm.Encoding use Encodes, const_bytes, sleb, uleb
 from RattleWasm.Machine use run_for, starting, trace_of
 from RattleWasm.Memory use Memory, empty, write_bytes, zeroed
 from RattleWasm.Syntax use
-    Module, args_sizes_get, b_add, b_div_u, b_sub, block, br, br_if, call, clock_time_get, code_of,
-    const, drop, exited, fd_write, host, i32_binop, i32_wrap_i64, i64_binop, if_else, load_i32,
-    load_i64, local_get, local_set, local_tee, loop, memory_copy, memory_fill, proc_exit,
-    proc_exit_event, returned, store_i64, thread_spawn, trapped,
+    Code, Module, args_sizes_get, b_add, b_and, b_div_u, b_lt_u, b_sub, block, br, br_if, call,
+    clock_time_get, code_of, const, drop, exited, fd_write, global_get, global_set, host,
+    i32_binop, i32_reinterpret_f32, i32_wrap_i64, i64_binop, i64_reinterpret_f64, if_else, load_f,
+    load_i32, load_i64, local_get, local_set, local_tee, loop, memory_copy, memory_fill, proc_exit,
+    proc_exit_event, return, returned, store_f, store_i64, thread_spawn, trapped, unreachable,
     trap_div_zero, trap_out_of_bounds, trap_stack_underflow, trap_type, wrote
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌
-from RattleWasm.Values use t_i32, t_i64, vi32, vi64
+from RattleIeee.Float use binary32, binary64
+from RattleWasm.Values use t_i32, t_i64, vf32, vf64, vi32, vi64
 from std.Bool use false, true
 from Prim.Native.String use String
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use none, some
+from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
 -- ## Arithmetic: 40 + 2, return it as the exit status
@@ -107,6 +109,88 @@ memory_module = record {
 pub memory_loads_back :
     (run_for 7 memory_module (starting memory_module)).outcome ≡ some (exited 4660)
 memory_loads_back = refl
+
+-- ## Floats in memory: an f64 and an f32 store their whole bit pattern and load it back
+
+abbrev pub float_memory_module : Module
+float_memory_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        const (vi64 8),
+        const (vf64 0x4045000000000000),
+        store_f binary64 0,
+        const (vi64 0),
+        const (vf32 0x40490fdb),
+        store_f binary32 4,
+        const (vi64 0),
+        load_f binary64 8,
+        i64_reinterpret_f64,
+        const (vi64 0x4045000000000000),
+        i64_binop b_sub,
+        i32_wrap_i64,
+        const (vi64 4),
+        load_f binary32 0,
+        i32_reinterpret_f32,
+        i32_binop b_add,
+        host proc_exit,
+      ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub float_memory_loads_back :
+    (run_for 17 float_memory_module (starting float_memory_module)).outcome
+      ≡ some (exited 0x40490fdb)
+float_memory_loads_back = refl
+
+-- An f64 load whose last byte lies past the end of memory traps.
+abbrev pub float_bounds_module : Module
+float_bounds_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [ const (vi64 (65536 - 4)), load_f binary64 0 ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub float_load_out_of_bounds :
+    (run_for 2 float_bounds_module (starting float_bounds_module)).outcome
+      ≡ some (trapped trap_out_of_bounds)
+float_load_out_of_bounds = refl
+
+-- An f32 store of an f64 value is a type error.
+abbrev pub float_store_type_module : Module
+float_store_type_module = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [ const (vi64 0), const (vf64 0), store_f binary32 0 ];
+    },
+  ];
+  globals = [];
+  memory = empty;
+  start = 0;
+}
+
+pub float_store_wrong_format :
+    (run_for 3 float_store_type_module (starting float_store_type_module)).outcome
+      ≡ some (trapped trap_type)
+float_store_wrong_format = refl
 
 -- ## A block with a branch out of it
 
@@ -714,6 +798,12 @@ i32_const_minus_one = refl
 pub encodes_add : Encodes [ 0x7c ] (i64_binop b_add)
 encodes_add = refl
 
+pub encodes_f64_load : Encodes [ 0x2b, 0x03, 0x10 ] (load_f binary64 16)
+encodes_f64_load = (3, omega, refl)
+
+pub encodes_f32_store : Encodes [ 0x38, 0x02, 0x00 ] (store_f binary32 0)
+encodes_f32_store = (2, omega, refl)
+
 pub encodes_block :
     Encodes [ 0x02, 0x40, 0x20, 0x03, 0x0d, 0x00, 0x0b ] (block (code_of [ local_get 3, br_if 0 ]))
 encodes_block =
@@ -774,3 +864,43 @@ pub decode_unknown_import : decode (module_calling "fd_close") ≡ none
 decode_unknown_import = refl
 
 
+
+-- The module that the backend's test `a_repeated_float_fills_an_array` writes for f64, with its one
+-- export `fill` renamed `_start`. Its body stores and loads f64s, as the f32 test's does f32s.
+abbrev pub fill_f64_module : List ℕ
+fill_f64_module =
+    [ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 ]
+    -- types: (f64) → (f64)
+    ++ [ 0x01, 0x06, 0x01, 0x60, 0x01, 0x7c, 0x01, 0x7c ]
+    ++ [ 0x03, 0x02, 0x01, 0x00 ]
+    ++ [ 0x05, 0x03, 0x01, 0x04, 0x01 ]
+    ++ [ 0x06, 0x08, 0x01, 0x7e, 0x01, 0x42, 0x80, 0x80, 0x04, 0x0b ]
+    ++ [ 0x07, 0x0a, 0x01, 6 ] ++ ascii "_start" ++ [ 0x00, 0x00 ]
+    ++ [ 0x0a, 0x51, 0x01, 0x4f, 0x03, 0x06, 0x7e, 0x01, 0x7d, 0x01, 0x7c, 0x23, 0x00, 0x22, 0x06,
+      0x42, 0x20, 0x7d, 0x42, 0x70, 0x83, 0x22, 0x01, 0x24, 0x00, 0x20, 0x01, 0x20, 0x00, 0x39, 0x03,
+      0x00, 0x20, 0x01, 0x2b, 0x03, 0x00, 0x21, 0x08, 0x42, 0x00, 0x21, 0x03, 0x03, 0x40, 0x20, 0x01,
+      0x42, 0x08, 0x7c, 0x20, 0x03, 0x7c, 0x20, 0x08, 0x39, 0x03, 0x00, 0x20, 0x03, 0x42, 0x08, 0x7c,
+      0x22, 0x03, 0x42, 0x18, 0x54, 0x0d, 0x00, 0x0b, 0x20, 0x06, 0x24, 0x00, 0x20, 0x01, 0x2b, 0x03,
+      0x00, 0x0f, 0x00, 0x0b ]
+
+abbrev pub first_body : Option Module → Option Code
+first_body none = none
+first_body (some m) = elim m.funcs [ [] ↦ none | f ∷ _ ↦ some f.body ]
+
+-- The body's first stores and loads: the f64 parameter goes to the frame, and comes back.
+pub decode_fill_f64 :
+    first_body (decode fill_f64_module) ≡ some (code_of [
+      global_get 0, local_tee 6, const (vi64 32), i64_binop b_sub, const (vi64 (2 ^ 64 - 16)),
+      i64_binop b_and, local_tee 1, global_set 0,
+      local_get 1, local_get 0, store_f binary64 0,
+      local_get 1, load_f binary64 0, local_set 8,
+      const (vi64 0), local_set 3,
+      loop (code_of [
+        local_get 1, const (vi64 8), i64_binop b_add, local_get 3, i64_binop b_add, local_get 8,
+        store_f binary64 0,
+        local_get 3, const (vi64 8), i64_binop b_add, local_tee 3, const (vi64 24), i64_binop b_lt_u,
+        br_if 0 ]),
+      local_get 6, global_set 0,
+      local_get 1, load_f binary64 0,
+      return, unreachable ])
+decode_fill_f64 = refl

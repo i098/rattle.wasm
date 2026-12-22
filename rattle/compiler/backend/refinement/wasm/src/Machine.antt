@@ -8,6 +8,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
 from RattleIeee.Bits use of_bits
 from RattleIeee.Float use Format, binary32, binary64, is_nan
+from RattleWasm.Encoding use float_bytes
 from RattleWasm.Floats use
     f32_demote_bits, f64_promote_bits, f_binop_bits, f_compare_bits, f_convert_i64_bits,
     f_unop_bits, i64_trunc_bits, i64_trunc_sat_bits
@@ -23,9 +24,10 @@ from RattleWasm.Syntax use
     trap_int_overflow, block, br, br_if, call, ccons, clock_time_get,
     cnil, const, drop, environ_get, environ_sizes_get, exited, fd_write, global_get, global_set,
     host, i32_binop, i32_eqz as ins_i32_eqz, i32_wrap_i64, i64_binop, i64_clz as ins_i64_clz, i64_ctz as ins_i64_ctz, i64_eqz as ins_i64_eqz, i64_extend_i32_s,
-    i64_extend_i32_u, i64_popcnt as ins_i64_popcnt, if_else, load_i32, load_i64, local_get, local_set, local_tee, loop,
+    i64_extend_i32_u, i64_popcnt as ins_i64_popcnt, if_else, load_f, load_i32, load_i64, local_get, local_set, local_tee, loop,
     memory_copy, memory_fill, memory_grow, memory_size, nop, poll_oneoff, proc_exit,
-    proc_exit_event, random_get, return, returned, select, store_i32, store_i64, thread_spawn,
+    proc_exit_event, random_get, return, returned, select, store_f, store_i32, store_i64,
+    thread_spawn,
     trap_call_stack, trap_div_zero, trap_out_of_bounds, trap_stack_underflow, trap_type,
     trap_unreachable, trapped, unreachable, wrote
 from RattleWasm.Values use
@@ -473,6 +475,50 @@ step_store_i64 s width offset =
       | none ↦ trap_state s trap_stack_underflow
     ]
 
+-- A float load or store moves the format's whole bit pattern, with no extension.
+abbrev pub step_load_f : State → Format → (offset : ℕ) → State
+step_load_f s f offset =
+    elim (pop_one s.stack) [
+      | some popped ↦
+          elim (as_i64 popped.0) [
+            | some address ↦
+                let effective : ℕ = address + offset in
+                cond (in_bounds s.mem effective (float_bytes f))
+                  (record s {
+                    stack = vfloat f (load_le (float_bytes f) s.mem effective) ∷ popped.1;
+                  })
+                  (trap_state s trap_out_of_bounds)
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+abbrev pub step_store_f : State → Format → (offset : ℕ) → State
+step_store_f s f offset =
+    elim (pop_one s.stack) [
+      | some stored ↦
+          elim (pop_one stored.1) [
+            | some located ↦
+                elim (as_i64 located.0) [
+                  | some address ↦
+                      elim (as_float f stored.0) [
+                        | some value ↦
+                            let effective : ℕ = address + offset in
+                            cond (in_bounds s.mem effective (float_bytes f))
+                              (record s {
+                                stack = located.1;
+                                mem = store_le (float_bytes f) value s.mem effective;
+                              })
+                              (trap_state s trap_out_of_bounds)
+                        | none ↦ trap_state s trap_type
+                      ]
+                  | none ↦ trap_state s trap_type
+                ]
+            | none ↦ trap_state s trap_stack_underflow
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
 abbrev pub step_store_i32 : State → (width : ℕ) → (offset : ℕ) → State
 step_store_i32 s width offset =
     elim (pop_one s.stack) [
@@ -855,6 +901,8 @@ exec_ins m s (load_i32 width signed offset) = step_load_i32 s width signed offse
 exec_ins m s (load_i64 width signed offset) = step_load_i64 s width signed offset
 exec_ins m s (store_i32 width offset) = step_store_i32 s width offset
 exec_ins m s (store_i64 width offset) = step_store_i64 s width offset
+exec_ins m s (load_f f offset) = step_load_f s f offset
+exec_ins m s (store_f f offset) = step_store_f s f offset
 exec_ins m s memory_size = record s { stack = vi64 s.mem.pages ∷ s.stack }
 exec_ins m s memory_grow = step_memory_grow s
 exec_ins m s memory_fill = step_memory_fill s
