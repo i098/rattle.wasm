@@ -33,5 +33,6 @@ check_case pass pass 0 $'ok      pass\n1 passed, 0 failed'
 check_case panic panic 1 $'FAILED  panic: panicked\n0 passed, 1 failed'
 check_case overflow overflow 1 $'FAILED  overflow: ran out of room\n0 passed, 1 failed'
 check_case divide divide 1 $'FAILED  divide: ran out of room\n0 passed, 1 failed'
+check_case wrapping_division wrapping_division 0 $'ok      wrapping_division\n1 passed, 0 failed'
 check_case stack stack 1 $'FAILED  stack: ran out of room\n0 passed, 1 failed'
 echo "the wasm test runner maps traps to 132 and 133"

@@ -78,9 +78,9 @@ and the x86-64 and Linux layers.
 - `Lowerings`: the code that the backend's integer lowerings emit, from operands in wasm locals,
   pushes the i64 of MIR's value and does not trap wherever MIR defines it: the six comparisons,
   canonicalizing an i64 to a narrow or signed type, strict `/` and `%` with their zero and
-  `MIN / -1` checks, wrapping `/` and `%`, strict `+`, `-` and `*` with their range, carry, sign
-  and product checks at every width up to 64 bits, and saturating `+` and `-` at every width up to
-  64 bits and `*` below 64 bits.
+  `MIN / -1` checks, wrapping `/` and `%` with `MIN / -1` giving `MIN`, strict `+`, `-` and `*`
+  with their range, carry, sign and product checks at every width up to 64 bits, and saturating
+  `+` and `-` at every width up to 64 bits and `*` below 64 bits.
 - `FloatSimulation`: strict float lowerings on `binary32` and `binary64` locals: a float local's
   load and store, add, subtract, multiply, divide, the six comparisons, square root and the four
   roundings to a whole number, and the whole statement `target = left op right`.
@@ -122,8 +122,6 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   the caller's homes and blocks (which `caller_matches` takes as premises) are not proved. No
   lemma yet joins the per-terminator steps into one step of a whole MIR block. `Lowerings` states its own
   instruction lists, which follow `codegen/arith.rt`; no proof yet ties them to that file.
-- Wrapping `i64::MIN / -1` traps in the code the backend emits, while MIR defines it, so the
-  lemma for wrapping division holds only where the quotient fits an i64.
 - Floats: a value that may be a NaN (`any_nan`, `maybe_nan`) has no home, so its lowerings have
   no lemma. `min`, `max`, `copysign`, negation, absolute value, rounding with ties away from
   zero, and the casts between floats and integers or between the two float formats have no

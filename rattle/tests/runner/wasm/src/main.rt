@@ -11,13 +11,19 @@ use backend::Program;
 use base::ItemId;
 use codegen::{Named, Unit};
 use file_header::{Header, split_versions};
+use layout::{ItemMap, Layouts};
 use limits::CompilationConfig;
+use mir::{
+    BinaryOp, BodyBuf, Entry as MirEntry, Function, Generics, IntTy, List, Mode, Operand, Rvalue,
+    Statement, TermBuf, Ty,
+};
 use mir_library::Bodies;
 use pool::Pool;
 use wasm64_backend::runtime;
 use wasm64_backend::wasi;
 use wasm64_backend::{
-    link_with_host, CallSite, Export, FunctionObject, Import, Object, Options, ValType,
+    compile_object, link_with_host, CallSite, Entry, Export, FunctionObject, Import, Object,
+    Options, ValType,
 };
 use wasm_build::Level;
 
@@ -169,6 +175,71 @@ fn dividing() -> Object {
         imports: Vec::new(),
         definitions: vec![main_function(main, code, Vec::new())],
     }
+}
+
+/// A `main`, compiled from MIR by the backend, that returns 50 exactly where wrapping `/` and `%`
+/// on `i64` give MIR's results: `i64::MIN / -1` is `i64::MIN` and `i64::MIN % -1` is 0, where
+/// `i64.div_s` and `i64.rem_s` alone trap or not. Source code has no wrapping division; only MIR
+/// that the compiler makes, such as a lowered `Wrapping<i64>`, reaches this lowering.
+fn wrapping_division() -> Object {
+    let i64_ty = Ty::Int(IntTy::I64);
+    let min = 0x8000_0000_0000_0000u64;
+    let minus_one = 0xffff_ffff_ffff_ffffu64;
+    let minus_seven = 0xffff_ffff_ffff_fff9u64;
+    // Each case is a dividend, a divisor, the operator and the i64 MIR gives.
+    let cases = [
+        (min, minus_one, BinaryOp::Div(Mode::Wrapping), min),
+        (min, minus_one, BinaryOp::Rem(Mode::Wrapping), 0),
+        (minus_seven, minus_one, BinaryOp::Div(Mode::Wrapping), 7),
+        (minus_seven, 2, BinaryOp::Div(Mode::Wrapping), 0xffff_ffff_ffff_fffd),
+        (min, 2, BinaryOp::Div(Mode::Wrapping), 0xc000_0000_0000_0000),
+        (minus_seven, 2, BinaryOp::Rem(Mode::Wrapping), minus_one),
+    ];
+    // Local 0 gathers the XOR of each result with what MIR gives, which is 0 where all agree.
+    let mut body = BodyBuf::new();
+    body.push(&Statement::Assign(0, Rvalue::Operand(Operand::Constant(i64_ty, 0))));
+    for (x, y, op, expected) in cases {
+        body.push(&Statement::Assign(1, Rvalue::Operand(Operand::Constant(i64_ty, x))));
+        body.push(&Statement::Assign(2, Rvalue::Operand(Operand::Constant(i64_ty, y))));
+        body.push(&Statement::Assign(3, Rvalue::Binary(op, i64_ty, Operand::Copy(1), Operand::Copy(2))));
+        body.push(&Statement::Assign(
+            3,
+            Rvalue::Binary(BinaryOp::BitXor, i64_ty, Operand::Copy(3), Operand::Constant(i64_ty, expected)),
+        ));
+        body.push(&Statement::Assign(
+            0,
+            Rvalue::Binary(BinaryOp::BitOr, i64_ty, Operand::Copy(0), Operand::Copy(3)),
+        ));
+    }
+    body.push(&Statement::Assign(
+        0,
+        Rvalue::Binary(BinaryOp::Add(Mode::Wrapping), i64_ty, Operand::Copy(0), Operand::Constant(i64_ty, 50)),
+    ));
+    body.push(&Statement::Return(Operand::Copy(0)));
+    let terms = TermBuf::new();
+    let variables = [i64_ty, i64_ty, i64_ty, i64_ty];
+    let function = Function {
+        generics: Generics {
+            parameter_count: 0,
+            terms: terms.as_list(),
+        },
+        parameters: List::empty(),
+        result: i64_ty,
+        variables: List::new(&variables),
+        entry: MirEntry::Start,
+        body: body.as_body(),
+    };
+    let items = ItemMap::new(CompilationConfig::default());
+    let mut reader = &items;
+    let Ok(layouts) = Layouts::new(&function.generics, &mut reader) else {
+        panic!("the function's layouts are known");
+    };
+    let entries = [Entry {
+        id: main_id(),
+        function: &function,
+        layouts: &layouts,
+    }];
+    compile_object(&entries, &[]).expect("the backend compiles wrapping division")
 }
 
 fn recursive() -> Object {
@@ -332,6 +403,7 @@ fn main() {
     write(&folder, "panic", trapping(runtime::panic_id()));
     write(&folder, "overflow", trapping(runtime::overflow_id()));
     write(&folder, "divide", dividing());
+    write(&folder, "wrapping_division", wrapping_division());
     write(&folder, "stack", recursive());
     write_threaded(&folder, "threads", threaded());
     let rest: Vec<String> = std::env::args().skip(2).collect();
