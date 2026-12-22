@@ -8,7 +8,9 @@ from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
 from RattleWasm.Binary use
     Body, Export, FuncType, Import, export_func, export_memory, import_func, import_shared_memory,
     valtype_code
-from Rattle.mir.types use operator-BinaryOp as BinaryOp, ty-Format as MirFormat, ty-IntTy as IntTy
+from Rattle.mir.types use
+    operator-BinaryOp as BinaryOp, operator-Mode as Mode, operator-Rounding as Rounding,
+    operator-UnaryOp as UnaryOp, ty-Format as MirFormat, ty-IntTy as IntTy
 from Rattle.wasm64_backend.types use F32, F64, I32, I64, abi-Scalar as Scalar, abi-ValType
 from Rattle.mir.specs.Meaning use int_ty_of
 from RattleLanguage.Value use width
@@ -19,7 +21,9 @@ from RattleWasm.Syntax use
     b_ne, b_or, b_shl, b_shr_u, cnil, code_of, BinOp, FRel, f_compare, fr_eq, fr_ge, fr_gt, fr_le,
     fr_lt, fr_ne, const, i64_binop, i64_extend_s, if_else, load_f, load_i64, local_get, local_tee, store_f,
     store_i64, b_div_s, b_div_u, b_rem_s, b_rem_u, drop, i32_binop, local_set, b_mul, b_sub, b_xor, b_shr_s,
-    i64_eqz, if_i32, select
+    i64_eqz, if_i32, select, FUnOp, f_unop, f_binop, fu_abs, fu_neg, fu_ceil, fu_floor, fu_trunc,
+    fu_nearest, fu_sqrt, fb_sub, fb_add, fb_copysign, i64_clz, i64_ctz, i64_popcnt, i64_extend_i32_u,
+    f64_promote_f32, f32_demote_f64, b_rotl
 from RattleWasm.Values use ValType, t_f32, t_f64, t_i32, t_i64, vf32, vf64, vi32, vi64
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
@@ -591,3 +595,158 @@ strict_shift scalar op a b =
     [ piece_operand, piece_code [ local_set a ], piece_operand,
       piece_code ([ local_set b, local_get b, const (vi64 (scalar_bits scalar)), i64_binop b_ge_u ]
         ++ trap_code ++ (local_get a ∷ local_get b ∷ i64_binop op ∷ canonical_code scalar)) ]
+
+-- ## Unary lowerings
+
+-- A float operand, then one float instruction on it.
+abbrev pub float_unop : MirFormat → FUnOp → List Piece
+float_unop format op = [ piece_operand, piece_code [ f_unop (format_of format) op ] ]
+
+-- `emit_neg_int` with temporary `a`: it traps on a value it cannot negate (a signed minimum, or
+-- an unsigned value other than zero), then subtracts it from zero.
+abbrev pub neg_int : Scalar → (a : ℕ) → List Piece
+neg_int scalar a = [ piece_operand, piece_code ([ local_set a ]
+    ++ (cond (signed_scalar scalar)
+          [ local_get a, const (vi64 (min_value (scalar_bits scalar))), i64_binop b_eq ]
+          [ local_get a, const (vi64 0), i64_binop b_ne ]
+      ++ (trap_code ++ ([ const (vi64 0), local_get a, i64_binop b_sub ] ++ canonical_code scalar)))) ]
+
+abbrev pub neg_code : Scalar → (a : ℕ) → Option (List Piece)
+neg_code (Scalar.Float format) _ = some (float_unop format fu_neg)
+neg_code Scalar.Bool _ = none
+neg_code (Scalar.Signed int) a = some (neg_int (Scalar.Signed int) a)
+neg_code (Scalar.Unsigned int) a = some (neg_int (Scalar.Unsigned int) a)
+
+-- An integer has all its bits flipped.
+abbrev pub not_int : Scalar → List Piece
+not_int scalar = [ piece_operand,
+    piece_code ([ const (vi64 0xffff_ffff_ffff_ffff), i64_binop b_xor ] ++ canonical_code scalar) ]
+
+abbrev pub not_code : Scalar → Option (List Piece)
+not_code Scalar.Bool = some [ piece_operand, piece_code [ i64_eqz, i64_extend_i32_u ] ]
+not_code (Scalar.Float _) = none
+not_code (Scalar.Signed int) = some (not_int (Scalar.Signed int))
+not_code (Scalar.Unsigned int) = some (not_int (Scalar.Unsigned int))
+
+-- `emit_abs_int` with temporary `a`. A signed value picks `0 - a` or `a` by its sign; its minimum
+-- has no positive twin, so first it traps on it (`trap`) or takes the maximum in its place
+-- (`saturate`). An unsigned value is its own absolute value.
+abbrev pub abs_int : (trap saturate : Bool) → Scalar → (a : ℕ) → List Piece
+abs_int trap saturate scalar a = [ piece_operand, piece_code ([ local_set a ] ++ cond (signed_scalar scalar)
+    (cond trap ([ local_get a, const (vi64 (min_value (scalar_bits scalar))), i64_binop b_eq ] ++ trap_code) []
+      ++ (cond saturate
+            [ const (vi64 (max_value (signed_scalar scalar) (scalar_bits scalar))), local_get a, local_get a,
+              const (vi64 (min_value (scalar_bits scalar))), i64_binop b_eq, select, local_set a ]
+            []
+        ++ ([ const (vi64 0), local_get a, i64_binop b_sub, local_get a, local_get a, const (vi64 0),
+              i64_binop b_lt_s, select ] ++ canonical_code scalar)))
+    (local_get a ∷ canonical_code scalar)) ]
+
+abbrev pub abs_mode : Mode → Scalar → (a : ℕ) → Option (List Piece)
+abs_mode Mode.Strict scalar a = some (abs_int true false scalar a)
+abs_mode Mode.Saturating scalar a = some (abs_int false true scalar a)
+abs_mode Mode.Wrapping scalar a = some (abs_int false false scalar a)
+abs_mode Mode.AnyNan _ _ = none
+
+abbrev pub abs_code : Mode → Scalar → (a : ℕ) → Option (List Piece)
+abs_code _ (Scalar.Float format) _ = some (float_unop format fu_abs)
+abs_code _ Scalar.Bool _ = none
+abs_code mode (Scalar.Signed int) a = abs_mode mode (Scalar.Signed int) a
+abs_code mode (Scalar.Unsigned int) a = abs_mode mode (Scalar.Unsigned int) a
+
+-- The counting instructions on the masked value in `a`. A count of leading zeros skips the
+-- unused high bits; a count of trailing zeros of zero is the width.
+abbrev pub count_tail : UnaryOp → (width a : ℕ) → Option (List Instr)
+count_tail UnaryOp.CountOnes _ a = some [ local_get a, i64_popcnt ]
+count_tail UnaryOp.LeadingZeros width a =
+    some (local_get a ∷ i64_clz ∷ cond (ltb width 64) [ const (vi64 (64 - width)), i64_binop b_sub ] [])
+count_tail UnaryOp.TrailingZeros width a = some (cond (eqb width 64) [ local_get a, i64_ctz ]
+    [ const (vi64 width), local_get a, i64_ctz, local_get a, i64_eqz, select ])
+count_tail _ _ _ = none
+
+-- `emit_count_int` with temporary `a`: the operand keeps only its low `width` bits first.
+abbrev pub count_int : UnaryOp → Scalar → (a : ℕ) → Option (List Piece)
+count_int op scalar a = option_map (λ tail. [ piece_operand, piece_code
+    (cond (ltb (scalar_bits scalar) 64) [ const (vi64 (max_value false (scalar_bits scalar))), i64_binop b_and ] []
+      ++ (local_set a ∷ tail)) ]) (count_tail op (scalar_bits scalar) a)
+
+abbrev pub count_code : UnaryOp → Scalar → (a : ℕ) → Option (List Piece)
+count_code _ (Scalar.Float _) _ = none
+count_code op Scalar.Bool a = count_int op Scalar.Bool a
+count_code op (Scalar.Signed int) a = count_int op (Scalar.Signed int) a
+count_code op (Scalar.Unsigned int) a = count_int op (Scalar.Unsigned int) a
+
+-- `emit_reverse`'s code with scratch local `scratch`, reversing the bits of each byte too when
+-- `bits` holds.
+abbrev pub reverse_code : (scratch : ℕ) (bits : Bool) → List Instr
+reverse_code scratch bits =
+    cond bits
+      (swap_step scratch 1 0x5555_5555_5555_5555
+        ++ (swap_step scratch 2 0x3333_3333_3333_3333 ++ swap_step scratch 4 0x0f0f_0f0f_0f0f_0f0f))
+      []
+    ++ (swap_step scratch 8 0x00ff_00ff_00ff_00ff
+      ++ (swap_step scratch 16 0x0000_ffff_0000_ffff ++ [ const (vi64 32), i64_binop b_rotl ]))
+
+-- `emit_swap_int` with scratch local `a`: the value moves to the top of the word first, so that
+-- its reversal lands in the low bits.
+abbrev pub swap_int : (bits : Bool) → Scalar → (a : ℕ) → List Piece
+swap_int bits scalar a = [ piece_operand, piece_code
+    (cond (ltb (scalar_bits scalar) 64) [ const (vi64 (64 - scalar_bits scalar)), i64_binop b_shl ] []
+      ++ (reverse_code a bits ++ canonical_code scalar)) ]
+
+abbrev pub swap_code : (bits : Bool) → Scalar → (a : ℕ) → Option (List Piece)
+swap_code _ (Scalar.Float _) _ = none
+swap_code _ Scalar.Bool _ = none
+swap_code bits (Scalar.Signed int) a = some (swap_int bits (Scalar.Signed int) a)
+swap_code bits (Scalar.Unsigned int) a = some (swap_int bits (Scalar.Unsigned int) a)
+
+-- A float is NaN exactly when it is not equal to itself.
+abbrev pub is_nan_code : Scalar → Option (List Piece)
+is_nan_code (Scalar.Float format) =
+    some [ piece_operand, piece_operand, piece_code [ f_compare (format_of format) fr_ne, i64_extend_i32_u ] ]
+is_nan_code _ = none
+
+abbrev pub sqrt_code : Scalar → Option (List Piece)
+sqrt_code (Scalar.Float format) = some (float_unop format fu_sqrt)
+sqrt_code _ = none
+
+-- `emit_round_ties_away` with scratch local `x`: `trunc(x) + copysign(|x - trunc(x)| >= 0.5 ? 1 : 0, x)`.
+abbrev pub ties_away_code : (x : ℕ) → List Instr
+ties_away_code x =
+    [ local_tee x, f_unop binary64 fu_trunc, const (vf64 0x3ff0_0000_0000_0000), const (vf64 0),
+      local_get x, local_get x, f_unop binary64 fu_trunc, f_binop binary64 fb_sub, f_unop binary64 fu_abs,
+      const (vf64 0x3fe0_0000_0000_0000), f_compare binary64 fr_ge, select, local_get x,
+      f_binop binary64 fb_copysign, f_binop binary64 fb_add ]
+
+-- The float instruction that rounds to a whole number this way; wasm has none for ties away.
+abbrev pub rounding_unop : Rounding → FUnOp
+rounding_unop Rounding.TowardPositive = fu_ceil
+rounding_unop Rounding.TowardNegative = fu_floor
+rounding_unop Rounding.TowardZero = fu_trunc
+rounding_unop Rounding.TiesEven = fu_nearest
+rounding_unop Rounding.TiesAway = fu_nearest
+
+-- `emit_to_whole` with scratch f64 local `x`: ties away from zero round in an f64, which holds
+-- every whole number near an f32 exactly.
+abbrev pub to_whole_code : Rounding → Scalar → (x : ℕ) → Option (List Piece)
+to_whole_code Rounding.TiesAway (Scalar.Float MirFormat.Binary32) x =
+    some [ piece_operand, piece_code (f64_promote_f32 ∷ (ties_away_code x ++ [ f32_demote_f64 ])) ]
+to_whole_code Rounding.TiesAway (Scalar.Float MirFormat.Binary64) x =
+    some [ piece_operand, piece_code (ties_away_code x) ]
+to_whole_code rounding (Scalar.Float format) _ = some (float_unop format (rounding_unop rounding))
+to_whole_code _ _ _ = none
+
+-- `emit_unary` with temporary `a` and scratch f64 local `x`.
+abbrev pub unary_code : UnaryOp → Scalar → (a x : ℕ) → Option (List Piece)
+unary_code UnaryOp.Neg scalar a _ = neg_code scalar a
+unary_code UnaryOp.Not scalar _ _ = not_code scalar
+unary_code (UnaryOp.Abs mode) scalar a _ = abs_code mode scalar a
+unary_code UnaryOp.LeadingZeros scalar a _ = count_code UnaryOp.LeadingZeros scalar a
+unary_code UnaryOp.TrailingZeros scalar a _ = count_code UnaryOp.TrailingZeros scalar a
+unary_code UnaryOp.CountOnes scalar a _ = count_code UnaryOp.CountOnes scalar a
+unary_code UnaryOp.SwapBytes scalar a _ = swap_code false scalar a
+unary_code UnaryOp.ReverseBits scalar a _ = swap_code true scalar a
+unary_code UnaryOp.IsNan scalar _ _ = is_nan_code scalar
+unary_code (UnaryOp.Sqrt _) scalar _ _ = sqrt_code scalar
+unary_code (UnaryOp.ToWhole _ rounding) scalar _ x = to_whole_code rounding scalar x
+unary_code UnaryOp.Canonical _ _ _ = none

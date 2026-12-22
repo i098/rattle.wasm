@@ -11,10 +11,11 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 from Rattle.goal_lemmas.specs.Bridge use usual
 from Prim.Native.Nat use ℕ, ◌^◌, ◌<◌, ◌≤◌
 from Rattle.mir.types use ty-Format as MirFormat, ty-IntTy as IntTy
-from Rattle.wasm64_backend.specs use Adds, AddsAll, AddsSome, Appends, Grows, is_prefix, PushesConstant, PushesOperand, frame_address, load_code, scalar_bytes, scalar_load, scalar_store, store_code
+from Rattle.wasm64_backend.specs use Adds, AddsAll, AddsSome, Appends, Emits, Grows, is_prefix, PushesConstant, PushesOperand, frame_address, load_code, scalar_bytes, scalar_load, scalar_store, store_code
 from Rattle.wasm64_backend.types use abi-Scalar as Scalar
 from Rattle.wasm64_backend.crate.needs use
     codegen-impl-Codegen-a-align_exp-returns-goal,
+    codegen-impl-Codegen-a-f64_const-returns-clause-out-goal,
     codegen-impl-Codegen-a-load_scalar_at-returns-clause-out-goal,
     codegen-impl-Codegen-a-local_address-returns-clause-out-goal,
     codegen-impl-Codegen-a-store_scalar_at-returns-clause-out-goal,
@@ -51,6 +52,10 @@ from Rattle.wasm64_backend.crate.needs use
     codegen-impl-Codegen-a-canonicalize-returns-clause-out-goal,
     codegen-arith-impl-Codegen-a-emit_strict_div_rem-returns-in_default-clause-grows-goal,
     codegen-arith-impl-Codegen-a-emit_strict_div_rem-returns-clause-grows-goal,
+    codegen-arith-impl-Codegen-a-emit_neg_int-returns-clause-grows-goal,
+    codegen-arith-impl-Codegen-a-emit_abs_int-returns-clause-grows-goal,
+    codegen-arith-impl-Codegen-a-emit_count_int-returns-clause-grows-goal,
+    codegen-arith-impl-Codegen-a-emit_swap_int-returns-clause-grows-goal,
     codegen-arith-impl-Codegen-a-emit_strict_add_sub_mul-returns-clause-grows-goal,
     codegen-arith-impl-Codegen-a-emit_saturating_add_sub_mul-returns-clause-grows-goal,
     codegen-arith-impl-Codegen-a-emit_strict_shift-returns-clause-grows-goal,
@@ -163,6 +168,10 @@ grows-from-appends {old = old} {bytes = bytes} is = subst (λ it. Grows old it) 
 
 pub grows-from-adds : {old new : List ℕ} (instr : Instr) → Adds old new instr → Grows old new
 grows-from-adds _ (_, _, is) = grows-from-appends is
+
+pub grows-from-emits : {old new : List ℕ} (code : List Instr) → Emits old new code → Grows old new
+unfolding Emits
+grows-from-emits _ (_, _, is) = grows-from-appends is
 
 pub grows-from-adds-some : {old new : List ℕ} (instr : Option Instr) → AddsSome old new instr → Grows old new
 grows-from-adds-some (some _) (_, _, is) = grows-from-appends is
@@ -1146,24 +1155,26 @@ codegen-impl-Codegen-a-emit_scalar_constant-returns-clause-out known =
     | inr (inl way) ↦ rw (way.in-Unsigned.is) (way.mask_bits-value.result, way.i64_const-in-Unsigned.ensures.out)
     | inr (inr (inl way)) ↦ rw (way.in-Signed.is) (way.sign_extend_bits-value.result, way.i64_const-in-Signed.ensures.out)
     | inr (inr (inr way)) ↦
-        let out = ap (λ it. it.out) way.end-self in
         elim way.match-scalar-in-Float.branch [
           inl x ↦
             let v = x.value.result in
             let appends : known.args.self.new.out ≡ known.args.self.old.out ++ (0x43 ∷ little 4 v) =
-              grind (little4 v, out, ap (λ it. it.out) x.self-is, x.op.ensures.out, x.byte.ensures.value,
+              grind (little4 v, ap (λ it. it.out) x.end-self, x.op.ensures.out, x.byte.ensures.value,
                 x.byte-in-Binary32.ensures.value, x.byte-in-Binary32-2.ensures.value,
                 x.byte-in-Binary32-3.ensures.value, append_assoc) in
             rw (way.in-Float.is, x.in-Binary32.is) (v, (_, refl, appends))
         | inr x ↦
-            let b = known.args.bits in
-            let appends : known.args.self.new.out ≡ known.args.self.old.out ++ (0x44 ∷ little 8 b) =
-              grind (little8 b, out, ap (λ it. it.out) x.self-is, x.op-in-Binary64.ensures.out,
-                x.byte-in-Binary64.ensures.value, x.byte-in-Binary64-2.ensures.value,
-                x.byte-in-Binary64-3.ensures.value, x.byte-in-Binary64-4.ensures.value,
-                x.byte-in-Binary64-5.ensures.value, x.byte-in-Binary64-6.ensures.value,
-                x.byte-in-Binary64-7.ensures.value, x.byte-in-Binary64-8.ensures.value, append_assoc) in
-            rw (way.in-Float.is, x.in-Binary64.is) (b, (_, refl, appends)) ] ]
+            rw (way.in-Float.is, x.in-Binary64.is) (known.args.bits, x.f64_const.ensures.out) ] ]
+
+pub codegen-impl-Codegen-a-f64_const-returns-clause-out {𝓁} : codegen-impl-Codegen-a-f64_const-returns-clause-out-goal {𝓁}
+codegen-impl-Codegen-a-f64_const-returns-clause-out known =
+    let b = known.args.bits in
+    let appends : known.args.self.new.out ≡ known.args.self.old.out ++ (0x44 ∷ little 8 b) =
+      grind (little8 b, ap (λ it. it.out) known.end-self, known.op.ensures.out,
+        known.byte.ensures.value, known.byte-2.ensures.value, known.byte-3.ensures.value,
+        known.byte-4.ensures.value, known.byte-5.ensures.value, known.byte-6.ensures.value,
+        known.byte-7.ensures.value, known.byte-8.ensures.value, append_assoc) in
+    (_, refl, appends)
 
 -- The operands and their temporaries, which both ways out of `emit_strict_div_rem` share.
 pub codegen-arith-impl-Codegen-a-emit_strict_div_rem-returns-in_default-clause-grows {𝓁} :
@@ -1291,3 +1302,82 @@ codegen-arith-impl-Codegen-a-emit_strict_shift-returns-clause-grows known =
             | inl w ↦ grows-then-eq _ _ _ (head ⨾ w.op-then-is_signed.ensures.grows) (ap (λ it. it.out) (way.self-is ∙ w.self-is))
             | inr w ↦ grows-then-eq _ _ _ (head ⨾ w.op-else-is_signed.ensures.grows) (ap (λ it. it.out) (way.self-is ∙ w.self-is)) ] ] in
     shifted ⨾ known.canonicalize.ensures.grows
+
+pub codegen-arith-impl-Codegen-a-emit_neg_int-returns-clause-grows {𝓁} :
+    codegen-arith-impl-Codegen-a-emit_neg_int-returns-clause-grows-goal {𝓁}
+codegen-arith-impl-Codegen-a-emit_neg_int-returns-clause-grows known =
+    let head = known.emit_operand_scalar.ensures.grows ⨾ known.local_set.ensures.grows in
+    let check : Grows known.args.self.old.out known.if-is_signed.self.out =
+      elim known.if-is_signed.branch [
+        | inl way ↦ grows-then-eq _ _ _
+            (head ⨾ way.local_get.ensures.grows ⨾ way.i64_const.ensures.grows ⨾ way.op.ensures.grows)
+            (ap (λ it. it.out) way.self-is)
+        | inr way ↦ grows-then-eq _ _ _
+            (head ⨾ way.local_get-else-is_signed.ensures.grows ⨾ way.i64_const-else-is_signed.ensures.grows
+              ⨾ way.op-else-is_signed.ensures.grows)
+            (ap (λ it. it.out) way.self-is) ] in
+    check ⨾ known.trap_if.ensures.grows ⨾ known.i64_const-2.ensures.grows ⨾ known.local_get-2.ensures.grows
+      ⨾ known.op-2.ensures.grows ⨾ known.canonicalize.ensures.grows
+
+pub codegen-arith-impl-Codegen-a-emit_abs_int-returns-clause-grows {𝓁} :
+    codegen-arith-impl-Codegen-a-emit_abs_int-returns-clause-grows-goal {𝓁}
+codegen-arith-impl-Codegen-a-emit_abs_int-returns-clause-grows known =
+    let head = known.emit_operand_scalar.ensures.grows ⨾ known.local_set.ensures.grows in
+    elim known.if-is_signed.branch [
+      | inl way ↦
+          let trap : Grows known.args.self.old.out way.if-trap.self.out =
+            elim way.if-trap.branch [
+              | inl t ↦ grows-then-eq _ _ _
+                  (head ⨾ t.local_get.ensures.grows ⨾ t.i64_const.ensures.grows ⨾ t.op.ensures.grows
+                    ⨾ t.trap_if.ensures.grows)
+                  (ap (λ it. it.out) t.self-is)
+              | inr t ↦ grows-then-eq _ _ _ head (ap (λ it. it.out) t.self-is) ] in
+          let saturate : Grows known.args.self.old.out way.if-saturate.self.out =
+            elim way.if-saturate.branch [
+              | inl t ↦ grows-then-eq _ _ _
+                  (trap ⨾ t.i64_const-then-saturate.ensures.grows ⨾ t.local_get-then-saturate.ensures.grows
+                    ⨾ t.local_get-then-saturate-2.ensures.grows ⨾ t.i64_const-then-saturate-2.ensures.grows
+                    ⨾ t.op-then-saturate.ensures.grows ⨾ t.op-then-saturate-2.ensures.grows
+                    ⨾ t.local_set-then-saturate.ensures.grows)
+                  (ap (λ it. it.out) t.self-is)
+              | inr t ↦ grows-then-eq _ _ _ trap (ap (λ it. it.out) t.self-is) ] in
+          saturate ⨾ way.i64_const-then-is_signed.ensures.grows ⨾ way.local_get-then-is_signed.ensures.grows
+            ⨾ way.op-then-is_signed.ensures.grows ⨾ way.local_get-then-is_signed-2.ensures.grows
+            ⨾ way.local_get-then-is_signed-3.ensures.grows ⨾ way.i64_const-then-is_signed-2.ensures.grows
+            ⨾ way.op-then-is_signed-2.ensures.grows ⨾ way.op-then-is_signed-3.ensures.grows
+            ⨾ way.canonicalize.ensures.grows
+      | inr way ↦ head ⨾ way.local_get-else-is_signed.ensures.grows ⨾ way.canonicalize-else-is_signed.ensures.grows ]
+
+pub codegen-arith-impl-Codegen-a-emit_count_int-returns-clause-grows {𝓁} :
+    codegen-arith-impl-Codegen-a-emit_count_int-returns-clause-grows-goal {𝓁}
+codegen-arith-impl-Codegen-a-emit_count_int-returns-clause-grows known =
+    let mask : Grows known.args.self.old.out known.if-width-lt64.self.out =
+      elim known.if-width-lt64.branch [
+        | inl way ↦ grows-then-eq _ _ _
+            (known.emit_operand_scalar.ensures.grows ⨾ way.i64_const.ensures.grows ⨾ way.op.ensures.grows)
+            (ap (λ it. it.out) way.self-is)
+        | inr way ↦ grows-then-eq _ _ _ known.emit_operand_scalar.ensures.grows (ap (λ it. it.out) way.self-is) ] in
+    let head = mask ⨾ known.local_set.ensures.grows in
+    elim known.match-op.branch [
+      | inl way ↦ head ⨾ way.local_get.ensures.grows ⨾ way.op-in-CountOnes.ensures.grows
+      | inr (inl way) ↦
+          let clz = head ⨾ way.local_get-in-LeadingZeros.ensures.grows ⨾ way.op-in-LeadingZeros.ensures.grows in
+          elim way.if-width-lt64-in-LeadingZeros.branch [
+            | inl v ↦ clz ⨾ v.i64_const-then-width-lt64.ensures.grows ⨾ v.op-then-width-lt64.ensures.grows
+            | inr v ↦ grows-then-eq _ _ _ clz (ap (λ it. it.out) v.end-self) ]
+      | inr (inr way) ↦ elim way.if-width-eq64.branch [
+          | inl v ↦ head ⨾ v.local_get-then-width-eq64.ensures.grows ⨾ v.op-then-width-eq64.ensures.grows
+          | inr v ↦ head ⨾ v.i64_const-else-width-eq64.ensures.grows ⨾ v.local_get-else-width-eq64.ensures.grows
+              ⨾ v.op-else-width-eq64.ensures.grows ⨾ v.local_get-else-width-eq64-2.ensures.grows
+              ⨾ v.op-else-width-eq64-2.ensures.grows ⨾ v.op-else-width-eq64-3.ensures.grows ] ]
+
+pub codegen-arith-impl-Codegen-a-emit_swap_int-returns-clause-grows {𝓁} :
+    codegen-arith-impl-Codegen-a-emit_swap_int-returns-clause-grows-goal {𝓁}
+codegen-arith-impl-Codegen-a-emit_swap_int-returns-clause-grows known =
+    let shift : Grows known.args.self.old.out known.if-width-lt64.self.out =
+      elim known.if-width-lt64.branch [
+        | inl way ↦ grows-then-eq _ _ _
+            (known.emit_operand_scalar.ensures.grows ⨾ way.i64_const.ensures.grows ⨾ way.op.ensures.grows)
+            (ap (λ it. it.out) way.self-is)
+        | inr way ↦ grows-then-eq _ _ _ known.emit_operand_scalar.ensures.grows (ap (λ it. it.out) way.self-is) ] in
+    shift ⨾ grows-from-emits _ known.emit_reverse.ensures.out ⨾ known.canonicalize.ensures.grows
