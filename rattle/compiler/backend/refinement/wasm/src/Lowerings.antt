@@ -10,14 +10,14 @@ from RattleLanguage.Operators use binary_value, clamp, comparison, wrap
 from RattleLanguage.Proofs.Value use eqb_IntTy_refl
 from RattleLanguage.Syntax use BinaryOp, IntTy, add, mul, sub, div, rem, strict, saturating, eq, ge, gt, le, lt, ne, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128
 from RattleLanguage.Value use Value, bool, fits, int, is_signed, max_value, min_value, width
-from RattleWasm.Execution use Executes, vi64_cond, length_set_inside, exec_select, exec_local_set, get_elem?-set_same, executes_append, exec_i32_binop, exec_if_skip, exec_const, exec_local_get, exec_i64_extend_s, executes_nil, exec_i64_binop, exec_i64_extend_i32_u, executes_cons, executes_to
+from RattleWasm.Execution use Executes, get_elem?-set_other, vi64_cond, length_set_inside, exec_select, exec_local_set, get_elem?-set_same, executes_append, exec_i32_binop, exec_if_skip, exec_const, exec_local_get, exec_i64_extend_s, executes_nil, exec_i64_binop, exec_i64_extend_i32_u, executes_cons, executes_to
 from RattleWasm.Machine use State, eval_i64, overflows
 from RattleWasm.Matching use word_of
 from RattleWasm.Syntax use
     BinOp, Module, b_add, b_mul, b_sub, b_or, b_div_s, b_div_u, b_rem_s, b_rem_u, b_eq, b_ge_s, b_ge_u, b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u, b_ne, cnil,
     b_and, code_of, const, drop, i32_binop, i64_binop, i64_extend_i32_u, i64_extend_s, if_else, Instr, load_i64, local_get, local_set, select
 from RattleWasm.Values use Val, below_s, i64_eq, two64, vi32, vi64
-from RattleWasm.Words use clamp_fits, difference_fits_s, product_fits_s, product_fits_u, sum_fits_s, sum_fits_u, clamp_s_word, clamp_u_word, add_word, mul_word, sub_word, in_range_s_word, in_range_u_word, rem_fits, min_by_minus_one_word, div_s_safe_word, div_s_word, div_u_word, nonzero_word, rem_s_word, rem_u_word, below_s_word, below_u_word, equal_word, extend_word, mask_word, wide_word, wrap_fits
+from RattleWasm.Words use no_borrow_word, no_carry_word, clamp_fits, difference_fits_s, product_fits_s, product_fits_u, sum_fits_s, sum_fits_u, clamp_s_word, clamp_u_word, add_word, mul_word, sub_word, in_range_s_word, in_range_u_word, rem_fits, min_by_minus_one_word, div_s_safe_word, div_s_word, div_u_word, nonzero_word, rem_s_word, rem_u_word, below_s_word, below_u_word, equal_word, extend_word, mask_word, wide_word, wrap_fits
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length, set, set-set
 from std.Bool use Bool, cond, false, false≢true, not, true
@@ -655,3 +655,83 @@ saturating_narrow_lowering m s signed op code ty a b r x y v sign narrow keep pi
           (executes_to
             (ap (λ u. record clamped { stack = vi64 (word_of u) ∷ s.stack; code = cnil; outcome = none }) stays)
             (canonical_lowering m _ ty c s.stack w refl))))
+
+-- ## Strict `u64` addition and subtraction
+
+-- The carry or borrow check `emit_strict_add_sub_mul` emits for a `u64` sum or difference.
+abbrev pub wraps_u64 : (subtracts : Bool) (a b r : ℕ) → List Instr
+wraps_u64 true a b r = [ local_get a, local_get b, i64_binop b_lt_u ]
+wraps_u64 false a b r = [ local_get r, local_get a, i64_binop b_lt_u ]
+
+abbrev pub is_mul : BinaryOp → Bool
+is_mul (mul _) = true
+is_mul _ = false
+
+abbrev pub strict_u64 : BinaryOp → (code : BinOp) (a b r : ℕ) → List Instr
+strict_u64 op code a b r =
+    [ local_get a, local_get b, i64_binop code, local_set r ] ++ ((wraps_u64 (is_sub op) a b r ++ trap_code) ++ [ local_get r ])
+
+wraps_flag : (op : BinaryOp) (code : BinOp) (x y : ℤ) → add_sub_mul_op op ≡ some code
+    → is_mul op ≡ false → fits u64 x ≡ true → fits u64 y ≡ true → fits u64 (exact_result op x y) ≡ true
+    → cond (is_sub op) (ltb (modulo x two64) (modulo y two64))
+        (ltb (modulo (exact_result op x y) two64) (modulo x two64)) ≡ false
+wraps_flag (add strict) code x y picks not_mul fx fy f = no_carry_word x y fx fy f
+wraps_flag (sub strict) code x y picks not_mul fx fy f = no_borrow_word x y fx fy f
+wraps_flag (mul strict) code x y picks not_mul fx fy f = absurd (false≢true (sym not_mul))
+wraps_flag op code x y picks not_mul fx fy f = absurd (none-ne-some code picks)
+
+-- With `a`, `b` and `r` set, the check pushes the flag above and, where it is 0, traps not.
+wraps_lowering : (m : Module) (s : State) (subtracts : Bool) (a b r wa wb wr : ℕ)
+    → get_elem? s.locals a ≡ some (vi64 wa) → get_elem? s.locals b ≡ some (vi64 wb)
+    → get_elem? s.locals r ≡ some (vi64 wr)
+    → cond subtracts (ltb wa wb) (ltb wr wa) ≡ false
+    → Executes m (wraps_u64 subtracts a b r ++ trap_code) s s
+wraps_lowering m s true a b r wa wb wr at_a at_b at_r clear =
+    executes_cons (exec_local_get m s a _ at_a)
+      (executes_cons (exec_local_get m _ b _ at_b)
+        (executes_cons (exec_i64_binop m _ b_lt_u wa wb (vi32 0) s.stack refl (rw clear refl) refl)
+          (exec_if_skip m _ _ s.stack refl)))
+wraps_lowering m s false a b r wa wb wr at_a at_b at_r clear =
+    executes_cons (exec_local_get m s r _ at_r)
+      (executes_cons (exec_local_get m _ a _ at_a)
+        (executes_cons (exec_i64_binop m _ b_lt_u wr wa (vi32 0) s.stack refl (rw clear refl) refl)
+          (exec_if_skip m _ _ s.stack refl)))
+
+-- MIR's strict `+` or `-` on two `u64`s, as `emit_strict_add_sub_mul` lowers it: where MIR defines
+-- the result, the code pushes its i64 and does not trap.
+pub strict_u64_lowering : (m : Module) (s : State) (op : BinaryOp) (code : BinOp) (a b r : ℕ) (x y : ℤ)
+    (v : Value)
+    → add_sub_mul_op op ≡ some code → is_mul op ≡ false
+    → binary_value op (int u64 x) (int u64 y) ≡ some v
+    → fits u64 x ≡ true → fits u64 y ≡ true
+    → get_elem? s.locals a ≡ some (vi64 (word_of (int u64 x)))
+    → get_elem? s.locals b ≡ some (vi64 (word_of (int u64 y)))
+    → eqb r a ≡ false → eqb r b ≡ false
+    → ltb r (length s.locals) ≡ true
+    → Executes m (strict_u64 op code a b r) s
+        (record s {
+          locals = set s.locals r (vi64 (modulo (exact_result op x y) two64));
+          stack = vi64 (word_of v) ∷ s.stack })
+strict_u64_lowering m s op code a b r x y v picks not_mul gives fx fy at_a at_b ar br inside =
+    let z : ℤ = exact_result op x y in
+    let defined = strict_arith_value op code u64 x y v picks gives in
+    let set_r = record s { locals = set s.locals r (vi64 (modulo z two64)) } in
+    let at_r : get_elem? set_r.locals r ≡ some (vi64 (modulo z two64)) =
+      get_elem?-set_same s.locals r _ inside in
+    let still_a : get_elem? set_r.locals a ≡ some (vi64 (modulo x two64)) =
+      get_elem?-set_other s.locals r a _ ar ∙ at_a in
+    let still_b : get_elem? set_r.locals b ≡ some (vi64 (modulo y two64)) =
+      get_elem?-set_other s.locals r b _ br ∙ at_b in
+    let stays : vi64 (modulo z two64) ≡ vi64 (word_of v) = ap (λ u. vi64 (word_of u)) defined.1 in
+    executes_append
+      (executes_cons (exec_local_get m s a _ at_a)
+        (executes_cons (exec_local_get m _ b _ at_b)
+          (executes_cons (exec_i64_binop m _ code _ _ _ s.stack refl (arith_word op code x y picks)
+              (arith_safe op code _ _ picks))
+            (exec_local_set m _ r _ s.stack refl inside))))
+      (executes_append
+        (wraps_lowering m set_r (is_sub op) a b r _ _ _ still_a still_b at_r
+          (wraps_flag op code x y picks not_mul fx fy defined.0))
+        (executes_to
+          (ap (λ u. record set_r { stack = u ∷ s.stack; code = cnil; outcome = none }) stays)
+          (exec_local_get m set_r r _ at_r)))
