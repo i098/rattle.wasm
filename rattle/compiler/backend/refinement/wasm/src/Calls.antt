@@ -8,20 +8,23 @@
 -- the caller's frame pointer again, and the caller's locals are back, so the caller's match
 -- holds for every home that the callee's frame did not touch.
 
-from Prim.Native.Nat use zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from RattleWasm.Execution use prepend, with_code
+from Prim.Native.Nat use bit_and, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use bit_not, bit_and-bit_not-two-pow-sub-one
+from RattleWasm.Execution use Executes, exec_const, exec_global_set, exec_local_get, exec_memory_copy, executes_append, executes_cons, executes_to, prepend, with_code
+from RattleWasm.Simulation use address_code, push_address
 from RattleWasm.Machine use pop_args, Frame, State, do_return, frame_block, frame_function, frame_loop, run_for, zeroes
 from RattleDenotation.Expressions use Locals
 from RattleLanguage.Syntax use Local
 from RattleMemory.Memory use Block, Memory as MirMemory, has_address
 from RattleWasm.Control use inner_frames
 from RattleWasm.Matching use Encodes, Home, Homes, Matches
-from RattleWasm.Memory use load_byte, load_le
-from RattleWasm.Syntax use b_sub, global_get, i64_binop, local_tee, const, Code, Func, Module, call, ccons, cnil, global_set, local_get, return
+from RattleWasm.Memory use copy, in_bounds, load_byte, load_le
+from RattleWasm.Proofs.Memory use load_le_same
+from RattleWasm.Syntax use b_and, b_sub, memory_copy, global_get, i64_binop, local_tee, const, Code, Func, Module, call, ccons, cnil, global_set, local_get, return
 from RattleWasm.Values use Val, two64, vi64
 from native.Bool use ltb
 from native.List use get_elem?, length, set, take
-from std.Bool use Bool, false, false≢true, true
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
@@ -163,3 +166,106 @@ prologue m s sp_local frame_local pointer size found fits small sp_in frame_in e
       rw (native.List.length-set s.locals sp_local (vi64 pointer)) frame_in in
     let has_global : ltb 0 (length s.globals) ≡ true = grind_qf (found) in
     rw (found, sp_in, still, empty, difference, has_global) refl
+
+-- The backend's prologue: it saves the stack pointer in `sp_local`, moves it down by the frame
+-- size, rounds it down to the frame alignment `2 ^ k` with `i64.and` of the mask `!(2 ^ k - 1)`,
+-- and makes that both the frame pointer in `frame_local` and the new stack pointer. The rounding
+-- may take more than the frame size from the stack pointer, which is why `return` puts back the
+-- saved stack pointer and not the frame pointer plus the size.
+pub aligned_prologue : (m : Module) (s : State) (sp_local frame_local pointer size k : ℕ)
+    → get_elem? s.globals 0 ≡ some (vi64 pointer)
+    → size ≤ pointer
+    → pointer < two64
+    → ltb sp_local (length s.locals) ≡ true
+    → ltb frame_local (length s.locals) ≡ true
+    → s.stack ≡ []
+    → run_for 8 m
+        (with_code s (prepend
+          [ global_get 0, local_tee sp_local, const (vi64 size), i64_binop b_sub,
+            const (vi64 (bit_not 64 (2 ^ k - 1))), i64_binop b_and, local_tee frame_local, global_set 0 ] cnil))
+        ≡ record s {
+            locals = set (set s.locals sp_local (vi64 pointer)) frame_local (vi64 ((pointer - size) / 2 ^ k * 2 ^ k));
+            globals = set s.globals 0 (vi64 ((pointer - size) / 2 ^ k * 2 ^ k)); code = cnil; outcome = none }
+aligned_prologue m s sp_local frame_local pointer size k found fits small sp_in frame_in empty =
+    let difference : (pointer + two64 - size) % two64 ≡ pointer - size = grind_qf (fits, small) in
+    let below : pointer - size < 2 ^ 64 = omega (small) in
+    let rounded : bit_and (pointer - size) (bit_not 64 (2 ^ k - 1)) ≡ (pointer - size) / 2 ^ k * 2 ^ k =
+      bit_and-bit_not-two-pow-sub-one 64 k (pointer - size) below in
+    let wrapped : ((pointer - size) / 2 ^ k * 2 ^ k) % two64 ≡ (pointer - size) / 2 ^ k * 2 ^ k =
+      native.Nat.mod-eq_of_lt (omega (native.Nat.div-mul-le_self (pointer - size) (2 ^ k), below)) in
+    let still : ltb frame_local (length (set s.locals sp_local (vi64 pointer))) ≡ true =
+      rw (native.List.length-set s.locals sp_local (vi64 pointer)) frame_in in
+    let has_global : ltb 0 (length s.globals) ≡ true = grind_qf (found) in
+    rw (found, sp_in, still, empty, difference, rounded, wrapped, has_global) refl
+
+-- The rounded frame pointer is aligned and at most the moved stack pointer.
+pub aligned_frame : (pointer size k : ℕ)
+    → ((pointer - size) / 2 ^ k * 2 ^ k ≤ pointer - size) × ((pointer - size) / 2 ^ k * 2 ^ k % 2 ^ k ≡ 0)
+aligned_frame pointer size k =
+    (native.Nat.div-mul-le_self (pointer - size) (2 ^ k), native.Nat.mul-mod_left ((pointer - size) / 2 ^ k) (2 ^ k))
+
+-- ## A result through a hidden address
+
+-- The backend's return of an aggregate result, before its `return`: `local.get sp; global.set 0`
+-- puts back the saved stack pointer, then `memory.copy` moves the result's `size` bytes from its
+-- home, `offset` bytes past the frame pointer, to the hidden address that the caller passed in
+-- `hidden_local`. `copy_reads` gives the result's bytes at the hidden address.
+pub copy_result : (m : Module) (s : State) (sp_local hidden_local frame_local saved hidden frame offset size : ℕ)
+    → get_elem? s.locals sp_local ≡ some (vi64 saved)
+    → get_elem? s.locals hidden_local ≡ some (vi64 hidden)
+    → get_elem? s.locals frame_local ≡ some (vi64 frame)
+    → ltb 0 (length s.globals) ≡ true
+    → frame + offset < two64
+    → (in_bounds s.mem hidden size && in_bounds s.mem (frame + offset) size) ≡ true
+    → Executes m
+        ([ local_get sp_local, global_set 0, local_get hidden_local ] ++ address_code frame_local offset
+          ++ [ const (vi64 size), memory_copy ])
+        s
+        (record s { globals = set s.globals 0 (vi64 saved); mem = copy s.mem hidden (frame + offset) size })
+copy_result m s sp_local hidden_local frame_local saved hidden frame offset size found_sp found_hidden found_frame
+    has_global small fits =
+    let restored = record s { globals = set s.globals 0 (vi64 saved) } in
+    let pushed = record restored { stack = vi64 hidden ∷ s.stack } in
+    executes_cons (exec_local_get m s sp_local (vi64 saved) found_sp)
+      (executes_cons (exec_global_set m _ 0 (vi64 saved) s.stack refl has_global)
+        (executes_cons (exec_local_get m restored hidden_local (vi64 hidden) found_hidden)
+          (executes_append (push_address m pushed frame_local frame offset found_frame small)
+            (executes_cons (exec_const m _ (vi64 size))
+              (executes_to refl (exec_memory_copy m _ hidden (frame + offset) size s.stack refl fits))))))
+
+-- Then `return` gives the caller no word: an aggregate result has no word on the stack.
+pub return_nothing : (m : Module) (s : State) (inner : List Frame) (caller_locals caller_stack : List Val)
+    (caller_code rest : Code) (outer : List Frame)
+    → s.frames ≡ inner ++ frame_function 0 caller_locals caller_stack caller_code ∷ outer
+    → inner_frames inner ≡ true
+    → run_for 1 m (with_code s (ccons return rest))
+        ≡ record s { locals = caller_locals; stack = caller_stack; code = caller_code; frames = outer; outcome = none }
+return_nothing m s inner caller_locals caller_stack caller_code rest outer framed inside =
+    rw framed
+      (return_through
+        (record s { code = rest; frames = inner ++ frame_function 0 caller_locals caller_stack caller_code ∷ outer;
+          outcome = none })
+        inner 0 caller_locals caller_stack caller_code outer inside)
+
+-- ## The callee keeps the caller's frame
+
+-- A callee that writes linear memory only inside its own frame, below the caller's frame pointer
+-- and from `low` up, keeps the caller's match: the caller's homes lie at or above its frame
+-- pointer, and no MIR block of the caller has a byte in `[low, frame)`. MIR's memory is the same
+-- after the call, as for a callee that stores through no pointer it was given.
+pub callee_keeps : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (s t : State) (low : ℕ)
+    → (matched : Matches homes frame_local locals memory s)
+    → get_elem? t.locals frame_local ≡ get_elem? s.locals frame_local
+    → get_elem? t.globals 0 ≡ some (vi64 matched.frame)
+    → t.mem.pages ≡ s.mem.pages
+    → ((a : ℕ) → (not (ltb a low) && ltb a matched.frame) ≡ false → t.mem.read a ≡ s.mem.read a)
+    → ((id : ℕ) (block : Block) (a : ℕ) → get_elem? memory id ≡ some block → has_address block a ≡ true
+        → (not (ltb a low) && ltb a matched.frame) ≡ false)
+    → Matches homes frame_local locals memory t
+callee_keeps s t low matched same_frame pointer pages kept outside_frame =
+    caller_matches s t matched same_frame pointer pages
+      (λ local home at. load_le_same home.width s.mem t.mem (matched.frame + home.offset)
+        λ i above _. kept i (grind_qf (above)))
+      (λ id block a at has. rw (kept a (outside_frame id block a at has)) (matched.bytes id block a at has))
+      (λ id block a at has. (block, at, has))
