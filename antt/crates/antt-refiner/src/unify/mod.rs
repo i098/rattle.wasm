@@ -517,7 +517,7 @@ impl Spine {
     clippy::disallowed_methods,
     reason = "bindings are in the key of the session"
 )]
-fn at_blank(c: &mut C, j: Judgment) -> Said {
+fn at_blank<'c, 'a, 'h>(c: &mut C<'c, 'a, 'h>, j: Judgment) -> Said {
     let (now, spines) = ([j.a, j.b], [j.a, j.b].map(|v| Spine::of(c, v)));
     let role = spines
         .each_ref()
@@ -558,7 +558,7 @@ fn at_blank(c: &mut C, j: Judgment) -> Said {
         let hole = role[1 - k] == Some(Role::Hole) && spines[1 - k].as_ref().is_some_and(bare);
         let free = matches!(role[k], Some(Role::Free | Role::Instance)) && !hole;
         // (another blank that repeats a variable has no head to give, and what is read later may say more)
-        let headless = |c: &mut C, s: &Spine| {
+        let headless = |c: &mut C<'c, 'a, 'h>, s: &Spine| {
             role[1 - k] == Some(Role::Free)
                 && s.next(c).is_none()
                 && solve::repeats(c, s, j.cx.depth)
@@ -614,8 +614,8 @@ fn at_blank(c: &mut C, j: Judgment) -> Said {
 }
 
 /// No side is solved as the pair stands.
-fn not_solved(
-    c: &mut C,
+fn not_solved<'c, 'a, 'h>(
+    c: &mut C<'c, 'a, 'h>,
     j: Judgment,
     spines: &[Option<Spine>; 2],
     on: [Option<BlankId>; 2],
@@ -628,18 +628,18 @@ fn not_solved(
         };
         // (against the same field of another value, what is read later may solve it whole)
         let (last, shown) = (*spine.frames.last().expect("a field"), c.a_few_steps(other));
-        let field = |c: &C, v: Val| c.is_frame(v) && c.header(v) == c.header(last);
+        let field = |c: &C<'c, 'a, 'h>, v: Val| c.is_frame(v) && c.header(v) == c.header(last);
         let alike = shown.waits() || field(c, other) || field(c, shown);
         // (against a hole no field is solved, but in an entry)
         let a_hole = |&b: &_| c.host.role(b) == Role::Hole && !c.host.ends_before(spine.id, b);
         let a_hole = on.iter().flatten().any(a_hole);
         // (at a type with one element the pair would hold, and tell nothing)
-        let one = |c: &mut C| {
+        let one = |c: &mut C<'c, 'a, 'h>| {
             let ty = c.type_of_pair(j);
             ty.is_some_and(|ty| matches!(c.is_read(j.cx.depth, ty), One | AtMostOne))
         };
         // (where it stands at a term, its fields would stand there too, so that it helps other pairs at most)
-        let at_a_term = |c: &mut C| {
+        let at_a_term = |c: &mut C<'c, 'a, 'h>| {
             let found = solve::invert(c, spine, j.cx.depth, stage);
             stage < Stage::Last && found.is_err_and(|why| why == word(Blocked::NotAPattern))
         };
@@ -650,11 +650,11 @@ fn not_solved(
     }
     let in_a_look = !j.cx.late && stage > Stage::Walk;
     let cases = (stage >= Stage::Invert || !c.host.is_trying()) && on.contains(&None) && !in_a_look;
-    let eliminated = |c: &C, v: Val| cases::under_cases(c, v).is_some();
+    let eliminated = |c: &C<'c, 'a, 'h>, v: Val| cases::under_cases(c, v).is_some();
     if let Some(k) = now.iter().position(|v| v.waits()) {
         // (what names no blank comes to no blank; its head form is wanted only to be held against what the other is stuck in)
         // (beside a hole it matters only whether it comes to that hole)
-        let names = |c: &mut C, hole: BlankId| {
+        let names = |c: &mut C<'c, 'a, 'h>, hole: BlankId| {
             let mut open = Vec::new();
             c.every_open(now[k], &mut Default::default(), &mut open);
             open.contains(&Ok(hole))

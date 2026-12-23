@@ -86,9 +86,26 @@ pub enum Position {
 /// arguments at such a position have one type have one value here, up to computation (argued, not proved).
 ///
 /// A bit for each of the next 64 positions. Packed: a loaded library has one for each position.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///
+/// `Debug` and `PartialEq` are written out: blaze's expansion of their derives on a packed struct reads the private field
+/// from outside the struct and is refused (E0616).
+#[derive(Clone, Copy, Default)]
 #[repr(Rust, packed)]
 pub struct Told(u64);
+
+impl PartialEq for Told {
+    fn eq(&self, other: &Told) -> bool {
+        self.bits() == other.bits()
+    }
+}
+
+impl Eq for Told {}
+
+impl std::fmt::Debug for Told {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Told").field(&self.bits()).finish()
+    }
+}
 
 impl Told {
     pub const BY_NONE: Told = Told(0);

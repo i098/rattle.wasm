@@ -2908,7 +2908,7 @@ impl<'a, 'h, H: Host<'h>> Conv<'a, 'h, H> {
     /// A comparison as a trial.
     fn aside(&mut self, work: u64, comparison: impl FnOnce(&mut Self) -> bool) -> Option<bool> {
         let (goals, types) = (self.conv.goals.len(), self.conv.types_to_make.len());
-        let answer = crate::view::within(self, |c| c.host.machine_mut(), work, comparison);
+        let answer = crate::view::within(self, Self::deref_mut, work, comparison);
         self.conv.goals.truncate(goals);
         self.conv.types_to_make.truncate(types);
         self.conv.fewer_goals();

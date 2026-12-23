@@ -5251,19 +5251,30 @@ impl Goal {
     }
 
     /// The texts that [`Self::metavariables_shown`] reads.
+    ///
+    /// Gathered in lists, not one chain of iterators: blaze stops on the chain's nested closure types (rule 15, a
+    /// query that reads past its bound).
     pub(crate) fn prints(&self) -> impl Iterator<Item = &str> {
-        let lines =
-            (self.context.iter().chain(&self.opened)).flat_map(|e| e.ty.iter().chain(&e.value));
-        let fields = self.records.iter().flat_map(|r| &r.fields).map(|f| &f.ty);
-        let faces = self.boundary.iter().flat_map(|f| &f.term);
-        let probe = (self.probe.iter()).flat_map(|p| p.error.iter().chain(&p.unchecked));
-        let forms = lines.chain(fields).chain(&self.goal).chain(faces);
-        (forms.flat_map(Shown::forms).chain(&self.cofibration))
-            .chain(self.context.iter().filter_map(stated_if_it_fits))
-            .chain(&self.computed)
-            .chain(&self.normal_note)
-            .chain(probe)
-            .map(String::as_str)
+        let mut forms: Vec<&Shown> = Vec::new();
+        for e in self.context.iter().chain(&self.opened) {
+            forms.extend(e.ty.iter().chain(&e.value));
+        }
+        for r in &self.records {
+            forms.extend(r.fields.iter().map(|f| &f.ty));
+        }
+        forms.extend(&self.goal);
+        for f in &self.boundary {
+            forms.extend(&f.term);
+        }
+        let mut texts: Vec<&String> = forms.into_iter().flat_map(Shown::forms).collect();
+        texts.extend(&self.cofibration);
+        texts.extend(self.context.iter().filter_map(stated_if_it_fits));
+        texts.extend(&self.computed);
+        texts.extend(&self.normal_note);
+        if let Some(p) = &self.probe {
+            texts.extend(p.error.iter().chain(&p.unchecked));
+        }
+        texts.into_iter().map(String::as_str)
     }
 }
 
