@@ -1441,3 +1441,202 @@ wide_div_rem_code divides strict signed al ah bl bh rl rh base =
               ++ wide_negate_if_code sign_b low high spare)
             (wide_negate_if_code sign_a low high spare)) []
       ++ [ local_get low, local_set rl, local_get high, local_set rh ]
+
+-- ## Top-level `assign_wide_*` lowerings
+
+abbrev pub wide_bitop_code : (opcode : Instr) (al ah bl bh rl rh : ℕ) → List Instr
+wide_bitop_code instr al ah bl bh rl rh =
+    [ local_get al, local_get bl, instr, local_set rl,
+      local_get ah, local_get bh, instr, local_set rh ]
+
+abbrev pub wide_bitop_instr : BinaryOp → Option Instr
+wide_bitop_instr BinaryOp.BitAnd = some (i64_binop b_and)
+wide_bitop_instr BinaryOp.BitOr = some (i64_binop b_or)
+wide_bitop_instr BinaryOp.BitXor = some (i64_binop b_xor)
+wide_bitop_instr _ = none
+
+abbrev pub wide_add_sub_128_tail : Mode → List Instr → List Instr → List Instr → Option (List Instr)
+wide_add_sub_128_tail Mode.Wrapping c _ _ = some c
+wide_add_sub_128_tail Mode.Strict c chk _ = some (c ++ chk ++ trap_code)
+wide_add_sub_128_tail Mode.Saturating c chk sat = some (c ++ chk ++ sat)
+wide_add_sub_128_tail Mode.AnyNan _ _ _ = none
+
+abbrev pub wide_add_sub_128_code : (add : Bool) → Mode → (signed : Bool) (al ah bl bh rl rh base : ℕ) → Option (List Instr)
+wide_add_sub_128_code add mode signed al ah bl bh rl rh base =
+    let op = cond add b_add b_sub in
+    let core =
+        [ local_get al, local_get bl, i64_binop op, local_set rl,
+          local_get ah, local_get bh, i64_binop op,
+          local_get (cond add rl al), local_get (cond add al bl),
+          i64_binop b_lt_u, i64_extend_i32_u, i64_binop op, local_set rh ] in
+    let check =
+        cond signed
+          [ local_get ah, local_get (cond add rh bh), i64_binop b_xor,
+            local_get (cond add bh ah), local_get rh, i64_binop b_xor,
+            i64_binop b_and, const (vi64 0), i64_binop b_lt_s ]
+          (cond add (wide_less_code false rl rh al ah) (wide_less_code false al ah bl bh)) in
+    let sat_body =
+        cond signed
+          [ local_get ah, const (vi64 0), i64_binop b_lt_s,
+            if_else
+              (code_of [ const (vi64 (wide_low true true)), local_set rl,
+                         const (vi64 (wide_high true true)), local_set rh ])
+              (code_of [ const (vi64 (wide_low true false)), local_set rl,
+                         const (vi64 (wide_high true false)), local_set rh ]) ]
+          (cond add
+            [ const (vi64 (wide_low false false)), local_set rl,
+              const (vi64 (wide_high false false)), local_set rh ]
+            [ const (vi64 0), local_set rl, const (vi64 0), local_set rh ]) in
+    let sat_tail =
+        let overflow = extra_at base 20 in
+        [ i64_extend_i32_u, local_set overflow,
+          local_get overflow, const (vi64 0), i64_binop b_ne,
+          if_else (code_of sat_body) cnil ] in
+    wide_add_sub_128_tail mode core check sat_tail
+
+abbrev pub wide_mul_wrapping_code : (al ah bl bh rl rh base : ℕ) → List Instr
+wide_mul_wrapping_code al ah bl bh rl rh base =
+    widening_mul_head_code false al bl rl rh (extra_at base 0) (extra_at base 1) (extra_at base 2) (extra_at base 3)
+      ++ [ local_get rh, local_get al, local_get bh, i64_binop b_mul, i64_binop b_add, local_set rh,
+           local_get rh, local_get ah, local_get bl, i64_binop b_mul, i64_binop b_add, local_set rh ]
+
+abbrev pub wide_mul_saturating_code : (signed : Bool) (al ah bl bh rl rh base : ℕ) → List Instr
+wide_mul_saturating_code signed al ah bl bh rl rh base =
+    let sat_low = extra_at base 23 in
+    let sat_high = extra_at base 24 in
+    let overflow = extra_at base 22 in
+    let sat_body =
+        cond signed
+          [ local_get ah, local_get bh, i64_binop b_xor, const (vi64 0), i64_binop b_lt_s,
+            if_else
+              (code_of [ const (vi64 (wide_low true true)), local_set sat_low,
+                         const (vi64 (wide_high true true)), local_set sat_high ])
+              (code_of [ const (vi64 (wide_low true false)), local_set sat_low,
+                         const (vi64 (wide_high true false)), local_set sat_high ]) ]
+          [ const (vi64 (wide_low false false)), local_set sat_low,
+            const (vi64 (wide_high false false)), local_set sat_high ] in
+    wide_mul_128_code signed al ah bl bh sat_low sat_high overflow base
+      ++ [ local_get overflow, const (vi64 0), i64_binop b_ne, if_else (code_of sat_body) cnil,
+           local_get sat_low, local_set rl, local_get sat_high, local_set rh ]
+
+abbrev pub wide_binary_tail : BinaryOp → (signed : Bool) (al ah bl bh rl rh base : ℕ) → Option (List Instr)
+wide_binary_tail BinaryOp.BitAnd _ al ah bl bh rl rh _ = some (wide_bitop_code (i64_binop b_and) al ah bl bh rl rh)
+wide_binary_tail BinaryOp.BitOr _ al ah bl bh rl rh _ = some (wide_bitop_code (i64_binop b_or) al ah bl bh rl rh)
+wide_binary_tail BinaryOp.BitXor _ al ah bl bh rl rh _ = some (wide_bitop_code (i64_binop b_xor) al ah bl bh rl rh)
+wide_binary_tail (BinaryOp.Add mode) signed al ah bl bh rl rh base = wide_add_sub_128_code true mode signed al ah bl bh rl rh base
+wide_binary_tail (BinaryOp.Sub mode) signed al ah bl bh rl rh base = wide_add_sub_128_code false mode signed al ah bl bh rl rh base
+wide_binary_tail (BinaryOp.Mul Mode.Wrapping) _ al ah bl bh rl rh base = some (wide_mul_wrapping_code al ah bl bh rl rh base)
+wide_binary_tail (BinaryOp.Mul Mode.Strict) signed al ah bl bh rl rh base = some (strict_wide_mul_code signed al ah bl bh rl rh base)
+wide_binary_tail (BinaryOp.Mul Mode.Saturating) signed al ah bl bh rl rh base = some (wide_mul_saturating_code signed al ah bl bh rl rh base)
+wide_binary_tail (BinaryOp.Div Mode.Wrapping) signed al ah bl bh rl rh base = some (wide_div_rem_code true false signed al ah bl bh rl rh base)
+wide_binary_tail (BinaryOp.Div Mode.Strict) signed al ah bl bh rl rh base = some (wide_div_rem_code true true signed al ah bl bh rl rh base)
+wide_binary_tail (BinaryOp.Rem Mode.Wrapping) signed al ah bl bh rl rh base = some (wide_div_rem_code false false signed al ah bl bh rl rh base)
+wide_binary_tail (BinaryOp.Rem Mode.Strict) signed al ah bl bh rl rh base = some (wide_div_rem_code false true signed al ah bl bh rl rh base)
+wide_binary_tail _ _ _ _ _ _ _ _ _ = none
+
+abbrev pub wide_binary_code : BinaryOp → (signed : Bool) (al ah bl bh rl rh base : ℕ) → Option (List Piece)
+wide_binary_code op signed al ah bl bh rl rh base =
+    option_map (λ tail. [ piece_halves al ah, piece_halves bl bh, piece_code tail, piece_store rl rh ])
+      (wide_binary_tail op signed al ah bl bh rl rh base)
+
+-- A 128-bit binary assignment: either a shift (with its scalar or 128-bit shift amount) or any
+-- other 128-bit binary operation.
+abbrev pub AssignsWideBinary : BinaryOp → (signed : Bool) (frame al ah bl bh rl rh base : ℕ) → (old new : List ℕ) → Type 0
+AssignsWideBinary op signed frame al ah bl bh rl rh base old new =
+    ((pieces : List Piece) × (wide_binary_code op signed al ah bl bh rl rh base ≡ some pieces) × EmitsPieces frame old new pieces)
+    ⊎ ((left : Bool) × (mode : Mode) × (code : List Instr)
+        × (((op ≡ BinaryOp.Shl mode) × (left ≡ true)) ⊎ ((op ≡ BinaryOp.Shr mode) × (left ≡ false)))
+        × (wide_shift_code left signed mode al ah bl rl rh ≡ some code)
+        × (mid1 mid2 : List ℕ) × LoadsHalves frame al ah old mid1
+        × LoadsShiftAmount frame bl (extra_at base 2) (is_strict_mode mode) mid1 mid2
+        × EmitsPieces frame mid2 new [ piece_code code, piece_store rl rh ])
+
+-- 128-bit overflowing add/sub with optional carry/borrow operand.
+abbrev pub wide_128_overflowing_pieces : (add signed has_carry : Bool) (al ah bl bh rl rh overflow base : ℕ) → List Piece
+wide_128_overflowing_pieces add signed has_carry al ah bl bh rl rh overflow base =
+    let carry = extra_at base 26 in
+    let before = extra_at base 27 in
+    let low_carry = extra_at base 28 in
+    let op = cond add b_add b_sub in
+    let tail =
+        [ local_set carry,
+          local_get al, local_get bl, i64_binop op, local_set rl,
+          local_get (cond add rl al), local_get (cond add al bl), i64_binop b_lt_u, i64_extend_i32_u, local_set low_carry,
+          local_get rl, local_set before,
+          local_get before, local_get carry, i64_binop op, local_set rl,
+          local_get (cond add rl before), local_get (cond add before carry), i64_binop b_lt_u, i64_extend_i32_u,
+          local_get low_carry, i64_binop b_or, local_set low_carry,
+          local_get ah, local_get bh, i64_binop op, local_set rh,
+          local_get (cond add rh ah), local_get (cond add ah bh), i64_binop b_lt_u, i64_extend_i32_u, local_set overflow,
+          local_get rh, local_set before,
+          local_get before, local_get low_carry, i64_binop op, local_set rh,
+          local_get (cond add rh before), local_get (cond add before low_carry), i64_binop b_lt_u, i64_extend_i32_u,
+          local_get overflow, i64_binop b_or ]
+        ++ cond signed
+            (cond add
+              [ local_get ah, local_get rh, i64_binop b_xor, local_get bh, local_get rh, i64_binop b_xor ]
+              [ local_get ah, local_get bh, i64_binop b_xor, local_get ah, local_get rh, i64_binop b_xor ]
+              ++ [ i64_binop b_and, const (vi64 63), i64_binop b_shr_s, const (vi64 1), i64_binop b_and ]) []
+        ++ [ local_set overflow ] in
+    cond has_carry
+      [ piece_operand, piece_code tail ]
+      [ piece_code (const (vi64 0) ∷ tail) ]
+
+-- A 128-bit `assign_wide_128` result stored into two struct fields.
+abbrev pub AssignsWide128 : WideOp → (frame al ah bl bh rl rh overflow base : ℕ) → (old new : List ℕ) → Type 0
+AssignsWide128 op frame al ah bl bh rl rh overflow base old new =
+    (signed : Bool) × (first_offset second_offset : ℕ) × (second : Scalar)
+      × (mid1 mid2 mid3 mid4 : List ℕ)
+      × LoadsHalves frame al ah old mid1
+      × LoadsHalves frame bl bh mid1 mid2
+      × (((op ≡ WideOp.OverflowingMul) × Emits mid2 mid3 (wide_mul_128_code signed al ah bl bh rl rh overflow base))
+        ⊎ ((add : Bool) × (has_carry : Bool)
+            × (((op ≡ WideOp.OverflowingAdd) × (add ≡ true)) ⊎ ((op ≡ WideOp.OverflowingSub) × (add ≡ false)))
+            × EmitsPieces frame mid2 mid3 (wide_128_overflowing_pieces add signed has_carry al ah bl bh rl rh overflow base)))
+      × StoresHalvesField frame first_offset rl rh mid3 mid4
+      × StoresField frame second_offset second overflow mid4 new
+
+-- Narrow (<64 bit) `assign_wide` body.
+abbrev pub narrow_wide_op : WideOp → BinOp
+narrow_wide_op WideOp.OverflowingAdd = b_add
+narrow_wide_op WideOp.OverflowingSub = b_sub
+narrow_wide_op _ = b_mul
+
+abbrev pub is_overflowing_sub : WideOp → Bool
+is_overflowing_sub WideOp.OverflowingSub = true
+is_overflowing_sub _ = false
+
+abbrev pub is_widening_mul : WideOp → Bool
+is_widening_mul WideOp.WideningMul = true
+is_widening_mul _ = false
+
+abbrev pub narrow_wide_pieces : WideOp → Scalar → (has_third has_fourth : Bool) (a b low high : ℕ) → List Piece
+narrow_wide_pieces op scalar has_third has_fourth a b low high =
+    let is_sub = is_overflowing_sub op in
+    let is_wmul = is_widening_mul op in
+    piece_code [ local_get a, local_get b, i64_binop (narrow_wide_op op) ]
+      ∷ (cond has_third [ piece_operand, piece_code [ i64_binop (cond is_sub b_sub b_add) ] ] []
+        ++ cond has_fourth [ piece_operand, piece_code [ i64_binop b_add ] ] []
+        ++ [ piece_code (local_tee low
+              ∷ cond is_wmul
+                  [ const (vi64 (scalar_bits scalar)), i64_binop (cond (signed_scalar scalar) b_shr_s b_shr_u) ]
+                  (drop ∷ out_of_range scalar low ++ [ i64_extend_i32_u ])
+              ++ [ local_set high ]) ])
+
+-- Any `assign_wide` lowering: either 128-bit (`AssignsWide128`) or <=64-bit scalars stored to two fields.
+abbrev pub AssignsWide : WideOp → (frame al ah bl bh rl rh overflow base : ℕ) → (old new : List ℕ) → Type 0
+AssignsWide op frame al ah bl bh rl rh overflow base old new =
+    AssignsWide128 op frame al ah bl bh rl rh overflow base old new
+    ⊎ ((scalar first second : Scalar) × (first_offset second_offset : ℕ)
+        × (mid1 mid2 mid3 : List ℕ)
+        × EmitsPieces frame old mid1 [ piece_operand, piece_code [ local_set al ], piece_operand, piece_code [ local_set ah ] ]
+        × (((has_third has_fourth : Bool) × EmitsPieces frame mid1 mid2 (narrow_wide_pieces op scalar has_third has_fourth al ah bl bh))
+          ⊎ ((add has_carry : Bool)
+              × (((op ≡ WideOp.OverflowingAdd) × (add ≡ true)) ⊎ ((op ≡ WideOp.OverflowingSub) × (add ≡ false)))
+              × EmitsPieces frame mid1 mid2 (wide_add_sub_pieces add (signed_scalar scalar) has_carry al ah bl bh (extra_at base 0) (extra_at base 1)))
+          ⊎ ((op ≡ WideOp.OverflowingMul)
+              × Emits mid1 mid2 (local_get al ∷ local_get ah ∷ i64_binop b_mul ∷ local_set bl ∷ mul_overflows_code (signed_scalar scalar) al ah bl ++ [ i64_extend_i32_u, local_set bh ]))
+          ⊎ ((has_third has_fourth : Bool) × (op ≡ WideOp.WideningMul)
+              × EmitsPieces frame mid1 mid2 (widening_mul_pieces (signed_scalar scalar) has_third has_fourth al ah bl bh base)))
+        × StoresField frame first_offset first bl mid2 mid3
+        × StoresField frame second_offset second bh mid3 new)
