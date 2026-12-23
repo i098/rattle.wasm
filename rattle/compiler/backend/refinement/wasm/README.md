@@ -143,8 +143,7 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   come from the wasm stack. A call's aggregate arguments, which the prologue copies into the
   callee's frame, have no lemma yet. The block lemmas take the body's run as a premise for every
   outer frame list; no lemma yet builds that run from a whole MIR body by induction, nor joins a
-  `Cond`, a `switch` or a `return` inside the body. `Lowerings` states its own
-  instruction lists, which follow `codegen/arith.rt`; no proof yet ties them to that file.
+  `Cond`, a `switch` or a `return` inside the body.
 - Floats: a value that may be a NaN (`any_nan`, `maybe_nan`) has no home, so its lowerings have
   no lemma. `min`, `max`, `copysign`, negation, absolute value, rounding with ties away from
   zero, and the casts between floats and integers or between the two float formats have no
@@ -152,9 +151,15 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 - 128-bit integers: strict and saturating add and subtract (the overflow test), multiply,
   division, shifts, comparisons, casts and the constant loads have no lemma yet. The whole
   bitwise statement is not stated; its parts (`run_bitwise`, `bitwise_halves`, `wide_bitwise`)
-  are. Like `Lowerings`, `FloatSimulation` and `WideSimulation` state their own instruction
-  lists, which follow `codegen/wide.rt` and the float lowerings; no proof yet ties them to those
-  files.
+  are.
+- `Lowerings`, `FloatSimulation` and `WideSimulation` state their own instruction lists. The
+  backend's `proofs/Ties.antt` proves each list equal to the code that the backend's specs say
+  `emit_binary`, `emit_unary` and `assign_wide_binary` emit, through `int_ty_of`,
+  `binary_op_of` and `unary_op_of`: one lemma for each lowering above, and the halves loads and
+  stores of `LoadsHalves` and `StoresHalves` where both halves name one home's offset. The specs
+  push each operand where the integer lemmas read it from a wasm local, so no lemma yet joins an
+  operand piece to the local that holds its value, and no lemma yet joins these lowerings into
+  the run of a whole statement from `EmitsPieces`.
 - There is no proof of `RunsAs` or `IsCompiledFrom` for the code generator in
   `compiler/backend/codegen/wasm64`. The generator states the bytes its byte writer, its
   small instruction helpers and its module section writers emit, but not yet what each MIR

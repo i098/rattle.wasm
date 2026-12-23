@@ -52,6 +52,8 @@ library to the front end's logic.
   numbers in them are `u32`s and `u64`s, and a local run's count stops at the largest u64.
 - `proofs/` holds the loop invariants of the LEB128 and section writers and their proofs;
   `proofs/Sections.antt` proves the import, export and code writers and the assembler.
+  `proofs/Ties.antt` proves the instruction lists of `RattleWasm.Lowerings`, `FloatSimulation`
+  and `WideSimulation` equal to the code the specs say the arith, float and wide lowerings emit.
 
 ## Module
 
