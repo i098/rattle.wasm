@@ -13,6 +13,7 @@ impl<'a> Codegen<'a> {
     };
     ghost { from std.List use ◌++◌, ◌∷◌ };
     ghost { from std.Bool use cond };
+    ghost { from RattleLemmas.Results use OnOk };
     ghost { from RattleWasm.Values use vi64 };
     /// Whether a 128-bit integer of this type is signed, or `None` for any other type. A term
     /// names one when its shape's kind is that integer.
@@ -57,9 +58,30 @@ impl<'a> Codegen<'a> {
         )
     }
 
+    /// Sets `into` to the 8 bytes `offset` bytes into the home of `src`.
+    pub(super) fn load_half(&mut self, src: Local, into: I64Local, offset: u64)
+        ensures out {
+            (slot : ℕ) × specs.Emits self.old.out self.new.out
+              (specs.load_half self.old.frame_local.field-0 slot offset into.field-0)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.local_address(src);
+        self.op(0x29);
+        self.uleb32(3);
+        self.uleb64(offset);
+        self.local_set(into);
+    }
+
     /// Sets `low` and `high` to the halves of a 128-bit operand.
     pub(super) fn load_halves(&mut self, operand: Operand, low: I64Local, high: I64Local) -> Result<(), Refusal>
-        ensures out { specs.Grows self.old.out self.new.out }
+        ensures out {
+            OnOk result (specs.LoadsHalves self.old.frame_local.field-0 low.field-0 high.field-0
+              self.old.out self.new.out)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
     {
         match operand {
             Operand::Copy(src) => {
@@ -67,28 +89,29 @@ impl<'a> Codegen<'a> {
                 if !matches!(info.kind, ValueKind::Fixed) || info.size != 16 {
                     return Err(Refusal::IllTyped);
                 }
-                for (into, offset) in [(low, 0u64), (high, 8u64)] {
-                    self.local_address(src);
-                    self.op(0x29);
-                    self.out.u32(3);
-                    self.out.u64(offset);
-                    self.local_set(into);
-                }
+                self.load_half(src, low, 0);
+                self.load_half(src, high, 8);
             }
-            Operand::Constant(_, bits) => {
-                self.i64_const(bits);
-                self.local_set(low);
-                self.i64_const(0);
-                self.local_set(high);
-            }
+            Operand::Constant(_, bits) => self.set_halves(bits, 0, low, high),
             Operand::WideConstant(_, bits) => {
-                self.i64_const((bits & u64::MAX as u128) as u64);
-                self.local_set(low);
-                self.i64_const((bits >> 64) as u64);
-                self.local_set(high);
+                self.set_halves((bits & u64::MAX as u128) as u64, (bits >> 64) as u64, low, high)
             }
         }
         Ok(())
+    }
+
+    pub(super) fn set_halves(&mut self, lo: u64, hi: u64, low: I64Local, high: I64Local)
+        ensures out {
+            specs.Emits self.old.out self.new.out
+              [ const (vi64 lo), local_set low.field-0, const (vi64 hi), local_set high.field-0 ]
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.i64_const(lo);
+        self.local_set(low);
+        self.i64_const(hi);
+        self.local_set(high);
     }
 
     /// Stores a constant with no scalar form at the address on the stack: a 128-bit integer, or
@@ -116,16 +139,31 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
-    pub(super) fn store_halves(&mut self, local: Local, low: I64Local, high: I64Local)
-        ensures out { specs.Grows self.old.out self.new.out }
-    {
-        for (from, offset) in [(low, 0u64), (high, 8u64)] {
-            self.local_address(local);
-            self.local_get(from);
-            self.op(0x37);
-            self.out.u32(3);
-            self.out.u64(offset);
+    /// Stores `from` to the 8 bytes `offset` bytes into the home of `local`.
+    pub(super) fn store_half(&mut self, local: Local, from: I64Local, offset: u64)
+        ensures out {
+            (slot : ℕ) × specs.Emits self.old.out self.new.out
+              (specs.store_half self.old.frame_local.field-0 slot offset from.field-0)
         }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.local_address(local);
+        self.local_get(from);
+        self.op(0x37);
+        self.uleb32(3);
+        self.uleb64(offset);
+    }
+
+    pub(super) fn store_halves(&mut self, local: Local, low: I64Local, high: I64Local)
+        ensures out {
+            specs.StoresHalves self.old.frame_local.field-0 low.field-0 high.field-0 self.old.out self.new.out
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.store_half(local, low, 0);
+        self.store_half(local, high, 8);
     }
 
     /// Sets `low` and `high` to a scalar operand of type `ty`, widened by its sign.

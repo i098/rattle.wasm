@@ -338,6 +338,30 @@ PushesOperand frame old new =
       × AddsAll old middle (frame_address frame offset) × AddsSome middle new (scalar_load scalar at))
     ⊎ ((scalar : Scalar) × PushesConstant scalar old new)
 
+-- The code that sets `into` to the 8 bytes `at` bytes into the frame slot at `offset`.
+abbrev pub load_half : (frame offset at into : ℕ) → List Instr
+load_half frame offset at into = frame_address frame offset ++ [ load_i64 8 false at, local_set into ]
+
+-- The code that stores `from` to the 8 bytes `at` bytes into the frame slot at `offset`.
+abbrev pub store_half : (frame offset at from : ℕ) → List Instr
+store_half frame offset at from = frame_address frame offset ++ [ local_get from, store_i64 8 at ]
+
+-- A 128-bit operand's halves set into `low` and `high`: loaded from its home in the frame, or
+-- constants. The two loads name their own frame offsets, as `local_address` does.
+abbrev pub LoadsHalves : (frame low high : ℕ) → (old new : List ℕ) → Type 0
+LoadsHalves frame low high old new =
+    ((first second : ℕ) × Emits old new (load_half frame first 0 low ++ load_half frame second 8 high))
+    ⊎ ((lo hi : ℕ) × Emits old new [ const (vi64 lo), local_set low, const (vi64 hi), local_set high ])
+
+-- `low` and `high` stored as the halves of a 128-bit value in the frame.
+abbrev pub StoresHalves : (frame low high : ℕ) → (old new : List ℕ) → Type 0
+StoresHalves frame low high old new =
+    (first second : ℕ) × Emits old new (store_half frame first 0 low ++ store_half frame second 8 high)
+
+pub emits_of_adds_all : (code : List Instr) {old new : List ℕ} → AddsAll old new code → Emits old new code
+emits_of_adds_all [] {old} is = subst (λ n. Emits old n []) (sym is) (emits_nil old)
+emits_of_adds_all (first ∷ rest) (_, head, tail) = emits_cons head (emits_of_adds_all rest tail)
+
 -- ## Module sections
 
 -- The RattleWasm value type of the backend's `ValType`.
@@ -405,6 +429,10 @@ body_of locals code = record {
 pub data Piece : Type 0 where
   piece_code : List Instr → Piece
   piece_operand : Piece
+  -- A 128-bit operand's halves, set into the two locals.
+  piece_halves : (low high : ℕ) → Piece
+  -- Two locals stored as the halves of the 128-bit destination.
+  piece_store : (low high : ℕ) → Piece
 
 -- The bytes added stand for `pieces`, one after another; `frame` is the frame pointer's local.
 abbrev pub EmitsPieces : (frame : ℕ) → (old new : List ℕ) → List Piece → Type 0
@@ -413,6 +441,10 @@ EmitsPieces frame old new (piece_code instrs ∷ rest) =
     (middle : List ℕ) × Emits old middle instrs × EmitsPieces frame middle new rest
 EmitsPieces frame old new (piece_operand ∷ rest) =
     (middle : List ℕ) × PushesOperand frame old middle × EmitsPieces frame middle new rest
+EmitsPieces frame old new (piece_halves low high ∷ rest) =
+    (middle : List ℕ) × LoadsHalves frame low high old middle × EmitsPieces frame middle new rest
+EmitsPieces frame old new (piece_store low high ∷ rest) =
+    (middle : List ℕ) × StoresHalves frame low high old middle × EmitsPieces frame middle new rest
 
 -- The `i64` temporary `index` places after `base`, as `tmp` numbers it.
 abbrev pub tmp_at : (base index : ℕ) → ℕ
