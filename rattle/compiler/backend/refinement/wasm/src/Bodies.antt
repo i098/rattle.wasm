@@ -9,17 +9,18 @@
 -- put a frame of its own outside the body and still use the body's run.
 
 from Prim.Native.Nat use suc, ℕ, ◌+◌
-from RattleWasm.Control use cond_enters, switch_key_test, exec_block_exit, exec_block_run, inner_frames
+from RattleWasm.Calls use return_word
+from RattleWasm.Control use cond_enters, exec_block_exit, exec_block_run, inner_frames, switch_key_test
 from RattleWasm.Execution use Executes, executes_append, prepend, prepend_nil, prepend_append, run_for_add, with_code
-from RattleWasm.Machine use Frame, State, frame_block, run_for, step
+from RattleWasm.Machine use Frame, State, frame_block, frame_function, frame_loop, run_for, step
 from RattleWasm.Syntax use
-    Code, Instr, Module, b_eq, b_ne, block, br, ccons, cnil, code_of, const, i64_binop, if_else, local_get
+    Code, Instr, Module, b_eq, b_ne, block, br, ccons, cnil, code_of, const, global_set, i64_binop, if_else, local_get, return
 from RattleWasm.Values use Val, vi64
-from native.Bool use eqb
-from native.List use get_elem?, length
-from std.Bool use Bool, cond, false, true
-from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use some
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- `code` takes `s` to `t` under any outer frames `fs`, and leaves `inner` open inside them: `[]`
@@ -187,3 +188,47 @@ switch_hits {m} scratch bits key {pre} {body} {after} {s} {t} misses found same 
   counts = λ fs gs. ap (λ n. suc (n + (4 + ((arm.run fs).steps + 1)))) (misses.counts fs gs)
       ∙ ap (λ n. suc ((misses.run gs).steps + (4 + (n + 1)))) (arm.counts fs gs);
 }
+
+-- ## Return
+
+-- The frames between a `return` and its function frame are the body's own frames inside the
+-- frames that its enclosing statements have open.
+pub inner_frames-append : (xs ys : List Frame)
+    → inner_frames xs ≡ true → inner_frames ys ≡ true → inner_frames (xs ++ ys) ≡ true
+inner_frames-append [] ys _ inner = inner
+inner_frames-append (frame_block _ _ _ ∷ rest) ys outer inner = inner_frames-append rest ys outer inner
+inner_frames-append (frame_loop _ _ _ ∷ rest) ys outer inner = inner_frames-append rest ys outer inner
+inner_frames-append (frame_function _ _ _ _ ∷ _) ys outer _ = absurd (false≢true outer)
+
+-- A body that ends by returning a word: its code up to the return reaches `t` with `inner` open,
+-- and the backend's return code (`local.get sp`, `global.set 0`, the word, `return`) puts back the
+-- caller's stack pointer and leaves through the function frame to the caller's code, however many
+-- blocks, loops and `if`s the enclosing statements have open (`around`).
+pub body_returns_word : {m : Module} {pre : List Instr} {s t : State} {inner : List Frame}
+    (sp_local saved word : ℕ) (caller_locals caller_stack : List Val) (caller_code rest : Code)
+    (around outer : List Frame)
+    → (run : RunsUnder m pre s t inner)
+    → get_elem? t.locals sp_local ≡ some (vi64 saved)
+    → ltb 0 (length t.globals) ≡ true
+    → t.stack ≡ []
+    → inner_frames (inner ++ around) ≡ true
+    → let fs : List Frame = around ++ frame_function 1 caller_locals caller_stack caller_code ∷ outer in
+      run_for ((run.run fs).steps + 4) m
+        (with_code (record s { frames = fs })
+          (prepend pre (ccons (local_get sp_local) (ccons (global_set 0) (ccons (const (vi64 word))
+            (ccons return rest))))))
+        ≡ record t {
+            locals = caller_locals; stack = vi64 word ∷ caller_stack; code = caller_code;
+            frames = outer; globals = set t.globals 0 (vi64 saved); outcome = none }
+body_returns_word {m} {pre} {s} {t} {inner} sp_local saved word caller_locals caller_stack caller_code
+    rest around outer run found has_global empty inside =
+    let fs : List Frame = around ++ frame_function 1 caller_locals caller_stack caller_code ∷ outer in
+    let tail : Code =
+      ccons (local_get sp_local) (ccons (global_set 0) (ccons (const (vi64 word)) (ccons return rest))) in
+    let reached : State = record t { frames = inner ++ fs } in
+    run_for_add (run.run fs).steps 4 m _
+      ∙ ap (run_for 4 m) ((run.run fs).lands tail)
+      ∙ return_word m reached sp_local saved word (inner ++ around) caller_locals caller_stack
+          caller_code rest outer found has_global empty
+          (sym (append_assoc inner around (frame_function 1 caller_locals caller_stack caller_code ∷ outer)))
+          inside
