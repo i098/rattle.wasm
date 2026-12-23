@@ -1251,3 +1251,193 @@ wide_shift_code left signed mode al ah n rl rh =
                       ++ cond (not left && signed) [ local_get from, const (vi64 63), i64_binop b_shr_s ] [ const (vi64 0) ]
                       ++ [ local_set r_from ])) ] in
     wide_shift_guard mode n body
+
+-- ## 128-bit multiplication and division
+
+abbrev pub half_product_code : (a : ℕ) (a_upper : Bool) (b : ℕ) (b_upper : Bool) (into : ℕ) → List Instr
+half_product_code a a_upper b b_upper into =
+    local_get a ∷ half_of a_upper ++ (local_get b ∷ half_of b_upper ++ [ i64_binop b_mul, local_set into ])
+
+abbrev pub wide_negate_if_code : (sign low high spare : ℕ) → List Instr
+wide_negate_if_code sign low high spare =
+    [ local_get low, local_get sign, i64_binop b_xor, local_tee spare,
+      local_get sign, i64_binop b_sub, local_set low,
+      local_get high, local_get sign, i64_binop b_xor,
+      local_get low, local_get spare, i64_binop b_lt_u, i64_extend_i32_u,
+      i64_binop b_add, local_set high ]
+
+abbrev pub negate_if_negative_code : (low high sign spare : ℕ) → List Instr
+negate_if_negative_code low high sign spare =
+    [ local_get high, const (vi64 63), i64_binop b_shr_s, local_set sign ]
+      ++ wide_negate_if_code sign low high spare
+
+abbrev pub add_shifted_high_code : (part : ℕ) → List Instr
+add_shifted_high_code part = [ local_get part, const (vi64 32), i64_binop b_shr_u, i64_binop b_add ]
+
+abbrev pub sub_sign_term_code : (sign other : ℕ) → List Instr
+sub_sign_term_code sign other =
+    [ local_get sign, const (vi64 63), i64_binop b_shr_s, local_get other, i64_binop b_and, i64_binop b_sub ]
+
+abbrev pub widening_mul_head_code : (signed : Bool) (a b low high ll lh hl mid : ℕ) → List Instr
+widening_mul_head_code signed a b low high ll lh hl mid =
+    half_product_code a false b false ll
+      ++ half_product_code a false b true lh
+      ++ half_product_code a true b false hl
+      ++ half_product_code a true b true high
+      ++ [ local_get ll, const (vi64 32), i64_binop b_shr_u,
+           local_get lh, const (vi64 0xffff_ffff), i64_binop b_and, i64_binop b_add,
+           local_get hl, const (vi64 0xffff_ffff), i64_binop b_and, i64_binop b_add,
+           local_set mid,
+           local_get ll, const (vi64 0xffff_ffff), i64_binop b_and,
+           local_get mid, const (vi64 32), i64_binop b_shl, i64_binop b_or,
+           local_set low,
+           local_get high ]
+      ++ add_shifted_high_code lh ++ add_shifted_high_code hl ++ add_shifted_high_code mid
+      ++ cond signed (sub_sign_term_code a b ++ sub_sign_term_code b a) []
+      ++ [ local_set high ]
+
+abbrev pub mul_addend_code : (signed : Bool) (c low high mid : ℕ) → List Instr
+mul_addend_code signed c low high mid =
+    [ local_set c, local_get low, local_get c, i64_binop b_add, local_tee mid,
+      local_get low, i64_binop b_lt_u, i64_extend_i32_u, local_get high, i64_binop b_add ]
+      ++ cond signed [ local_get c, const (vi64 63), i64_binop b_shr_s, i64_binop b_add ] []
+      ++ [ local_set high, local_get mid, local_set low ]
+
+abbrev pub widening_mul_pieces : (signed has_third has_fourth : Bool) (a b low high base : ℕ) → List Piece
+widening_mul_pieces signed has_third has_fourth a b low high base =
+    let ll = extra_at base 0 in
+    let lh = extra_at base 1 in
+    let hl = extra_at base 2 in
+    let mid = extra_at base 3 in
+    let addend = [ piece_operand, piece_code (mul_addend_code signed ll low high mid) ] in
+    piece_code (widening_mul_head_code signed a b low high ll lh hl mid)
+      ∷ (cond has_third addend [] ++ cond has_fourth addend [])
+
+abbrev pub strict_mul_cross_code : (a b rh overflow cl ch base : ℕ) → List Instr
+strict_mul_cross_code a b rh overflow cl ch base =
+    widening_mul_head_code false a b cl ch (extra_at base 0) (extra_at base 1) (extra_at base 2) (extra_at base 3)
+      ++ [ local_get overflow, local_get ch, i64_binop b_or,
+           local_get rh, local_get cl, i64_binop b_add, local_tee ch,
+           local_get rh, i64_binop b_lt_u, i64_extend_i32_u, i64_binop b_or,
+           local_set overflow, local_get ch, local_set rh ]
+
+abbrev pub strict_wide_mul_code : (signed : Bool) (al ah bl bh rl rh base : ℕ) → List Instr
+strict_wide_mul_code signed al ah bl bh rl rh base =
+    let cl = extra_at base 6 in
+    let ch = extra_at base 7 in
+    let overflow = extra_at base 8 in
+    let negative = extra_at base 9 in
+    cond signed
+      ([ local_get ah, local_get bh, i64_binop b_xor, const (vi64 63), i64_binop b_shr_s, local_set negative ]
+        ++ negate_if_negative_code al ah cl ch
+        ++ negate_if_negative_code bl bh cl ch) []
+      ++ [ local_get ah, i64_eqz, local_get bh, i64_eqz, i32_binop b_or, i32_eqz, i64_extend_i32_u, local_set overflow ]
+      ++ widening_mul_head_code false al bl rl rh (extra_at base 0) (extra_at base 1) (extra_at base 2) (extra_at base 3)
+      ++ strict_mul_cross_code al bh rh overflow cl ch base
+      ++ strict_mul_cross_code ah bl rh overflow cl ch base
+      ++ cond signed
+          [ local_get overflow, local_get rh, const (vi64 63), i64_binop b_shr_u,
+            local_get rh, const (vi64 0x8000_0000_0000_0000), i64_binop b_eq,
+            local_get rl, i64_eqz, i32_binop b_and,
+            local_get negative, i32_wrap_i64, i32_binop b_and,
+            i32_eqz, i64_extend_i32_u, i64_binop b_and, i64_binop b_or, local_set overflow ] []
+      ++ [ local_get overflow, const (vi64 0), i64_binop b_ne ]
+      ++ trap_code
+      ++ cond signed (wide_negate_if_code negative rl rh ch) []
+
+abbrev pub wide_mul_cross_code : (x y rh overflow cross_low cross_high new_high base : ℕ) → List Instr
+wide_mul_cross_code x y rh overflow cross_low cross_high new_high base =
+    widening_mul_head_code false x y cross_low cross_high (extra_at base 0) (extra_at base 1) (extra_at base 2) (extra_at base 3)
+      ++ [ local_get rh, local_get cross_low, i64_binop b_add, local_set new_high,
+           local_get overflow, local_get new_high, local_get rh, i64_binop b_lt_u, i64_extend_i32_u,
+           local_get cross_high, const (vi64 0), i64_binop b_ne, i64_extend_i32_u,
+           i64_binop b_or, i64_binop b_or, local_set overflow, local_get new_high, local_set rh ]
+
+abbrev pub wide_mul_128_code : (signed : Bool) (al ah bl bh rl rh overflow base : ℕ) → List Instr
+wide_mul_128_code signed al ah bl bh rl rh overflow base =
+    let cross_low = extra_at base 4 in
+    let cross_high = extra_at base 5 in
+    let new_high = extra_at base 6 in
+    let a_low = extra_at base 7 in
+    let a_high = extra_at base 8 in
+    let b_low = extra_at base 9 in
+    let b_high = extra_at base 10 in
+    let neg = extra_at base 11 in
+    let spare = extra_at base 12 in
+    let sign_a = extra_at base 13 in
+    let sign_b = extra_at base 14 in
+    let fits = extra_at base 15 in
+    cond signed
+      [ local_get ah, const (vi64 63), i64_binop b_shr_s, local_set sign_a,
+        local_get bh, const (vi64 63), i64_binop b_shr_s, local_set sign_b,
+        local_get sign_a, local_get sign_b, i64_binop b_xor, local_set neg ] []
+      ++ [ local_get al, local_set a_low, local_get ah, local_set a_high,
+           local_get bl, local_set b_low, local_get bh, local_set b_high ]
+      ++ cond signed (wide_negate_if_code sign_a a_low a_high spare ++ wide_negate_if_code sign_b b_low b_high spare) []
+      ++ [ const (vi64 0), local_set overflow ]
+      ++ widening_mul_head_code false a_low b_low rl rh (extra_at base 0) (extra_at base 1) (extra_at base 2) (extra_at base 3)
+      ++ wide_mul_cross_code a_low b_high rh overflow cross_low cross_high new_high base
+      ++ wide_mul_cross_code a_high b_low rh overflow cross_low cross_high new_high base
+      ++ [ local_get overflow, local_get a_high, const (vi64 0), i64_binop b_ne,
+           local_get b_high, const (vi64 0), i64_binop b_ne, i32_binop b_and,
+           i64_extend_i32_u, i64_binop b_or, local_set overflow ]
+      ++ cond signed
+          ([ local_get rh, i64_eqz, local_get rl, const (vi64 0x8000_0000_0000_0000), i64_binop b_and, i64_eqz,
+             local_get neg, const (vi64 0), i64_binop b_ne,
+             local_get rl, const (vi64 0x8000_0000_0000_0000), i64_binop b_eq,
+             i32_binop b_and, i32_binop b_or, i32_binop b_and, i64_extend_i32_u, local_set fits,
+             local_get overflow, const (vi64 0), i64_binop b_ne, i64_extend_i32_u,
+             local_get fits, i64_eqz, i64_extend_i32_u, i64_binop b_or, local_set overflow ]
+            ++ wide_negate_if_code neg rl rh spare) []
+
+abbrev pub shift_bit_in_code : (into from : ℕ) → List Instr
+shift_bit_in_code into from =
+    [ local_get into, const (vi64 1), i64_binop b_shl,
+      local_get from, const (vi64 63), i64_binop b_shr_u, i64_binop b_or, local_set into ]
+
+abbrev pub natural_div_rem_code : (al ah bl bh r0 r1 count : ℕ) → List Instr
+natural_div_rem_code al ah bl bh r0 r1 count =
+    let step =
+      shift_bit_in_code r1 r0 ++ shift_bit_in_code r0 ah ++ shift_bit_in_code ah al
+        ++ [ local_get al, const (vi64 1), i64_binop b_shl, local_set al ]
+        ++ wide_less_code false r0 r1 bl bh
+        ++ [ i32_eqz,
+             if_else
+               (code_of [ local_get r1, local_get bh, i64_binop b_sub,
+                          local_get r0, local_get bl, i64_binop b_lt_u, i64_extend_i32_u, i64_binop b_sub, local_set r1,
+                          local_get r0, local_get bl, i64_binop b_sub, local_set r0,
+                          local_get al, const (vi64 1), i64_binop b_or, local_set al ])
+               cnil,
+             local_get count, const (vi64 1), i64_binop b_add, local_tee count,
+             const (vi64 128), i64_binop b_lt_u, br_if 0 ] in
+    [ const (vi64 0), local_set r1, local_get ah, local_get bh, i64_binop b_or, i64_eqz,
+      if_else
+        (code_of [ local_get al, local_get bl, i64_binop b_rem_u, local_set r0,
+                   local_get al, local_get bl, i64_binop b_div_u, local_set al ])
+        (code_of [ const (vi64 0), local_set r0, const (vi64 0), local_set count, loop (code_of step) ]) ]
+
+abbrev pub wide_div_rem_code : (divides strict signed : Bool) (al ah bl bh rl rh base : ℕ) → List Instr
+wide_div_rem_code divides strict signed al ah bl bh rl rh base =
+    let r0 = extra_at base 6 in
+    let r1 = extra_at base 7 in
+    let count = extra_at base 8 in
+    let spare = extra_at base 9 in
+    let sign_a = extra_at base 10 in
+    let sign_b = extra_at base 11 in
+    let low = cond divides al r0 in
+    let high = cond divides ah r1 in
+    [ local_get bl, local_get bh, i64_binop b_or, i64_eqz ] ++ trap_code
+      ++ cond signed
+          (cond strict
+            ([ local_get al, i64_eqz, local_get ah, const (vi64 0x8000_0000_0000_0000), i64_binop b_eq, i32_binop b_and,
+               local_get bl, local_get bh, i64_binop b_and, const (vi64 0xffff_ffff_ffff_ffff), i64_binop b_eq, i32_binop b_and ]
+              ++ trap_code) []
+            ++ negate_if_negative_code al ah sign_a spare
+            ++ negate_if_negative_code bl bh sign_b spare) []
+      ++ natural_div_rem_code al ah bl bh r0 r1 count
+      ++ cond signed
+          (cond divides
+            ([ local_get sign_a, local_get sign_b, i64_binop b_xor, local_set sign_b ]
+              ++ wide_negate_if_code sign_b low high spare)
+            (wide_negate_if_code sign_a low high spare)) []
+      ++ [ local_get low, local_set rl, local_get high, local_set rh ]
