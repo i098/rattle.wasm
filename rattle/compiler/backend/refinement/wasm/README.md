@@ -131,7 +131,8 @@ and the x86-64 and Linux layers.
 - `WideArith`: 128-bit shifts, multiplication and division. Left and right shifts, signed and
   unsigned, wrapping (the count masked by 127) and strict (a trap for a count of 128 or more);
   wrapping multiplication from 64 by 64 to 128-bit products, strict multiplication where the
-  product fits, and saturating `u128` multiplication; a 128-pass long division on 64-bit halves
+  product fits, saturating `u128` and `i128` multiplication, and signed `emit_wide_mul_128`'s
+  wrapped product and overflow flag, the two fields of `i128` `OverflowingMul`; a 128-pass long division on 64-bit halves
   that gives the quotient and remainder, with the zero-divisor and `MIN / -1` checks, for
   wrapping and strict `/` and `%`. `Execution` gains `exec_loop`, a loop whose body ends in
   `br_if 0`, and step counts for the instruction lemmas that an `if` or a loop body needs.
@@ -215,8 +216,9 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `bool`, so these have no code to prove.
 - 128-bit integers: the backend refuses casts between 128-bit integers and floats, saturating
   casts to 128 bits, `any_nan`-mode add and subtract, saturating shifts and saturating division
-  and remainder, so these have no lemma. Signed saturating and overflowing `i128`
-  multiplication have no lemma yet. Strict add, subtract and
+  and remainder, so these have no lemma. For `OverflowingMul`, as for `OverflowingAdd` and
+  `OverflowingSub`, a lemma gives the two field values; no lemma stores them into the
+  aggregate's fields. Strict add, subtract and
   multiply are proved where MIR defines the result, and the trap tests separately; no lemma
   joins an overflowing input to its trap. The scalar operand of a 128-bit shift count and of a
   cast to 128 bits is a premise, not joined to `emit_operand_scalar`, and the result locals'

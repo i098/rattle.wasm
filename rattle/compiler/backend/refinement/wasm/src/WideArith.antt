@@ -25,13 +25,13 @@ from native.Nat use mod-add-div, mul-le-mul, div-add-mod, mod-lt, mul-mod-mod, d
 from RattleIntegers.Integer use eqb_ℤ, floor_div, ltb_ℤ, magnitude, modulo, negative, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌/ℤ◌
 from RattleLanguage.Proofs.Value use fits-from_bits, fits_iff, to_bits-from_bits, to_bits-lt
 from RattleIntegers.Proofs.Modulo use modulo-lt, modulo-mul, modulo-neg
-from RattleLanguage.Operators use clamp, int_binary, shift, wrap
+from RattleLanguage.Operators use clamp, int_binary, int_wide, shift, wrap
 from RattleWasm.WideMore use sat_low as bound_low, sat_high as bound_high, clamp_suits, high_sign, sat_signed_arms, sat_signed_arms_steps, set_constant_code, xor_differ
 from RattleWasm.WideSimulation use
     WideMatches, wide_word-lt, joined, load_halves_code, load_wide_local, store_halves_code, store_wide_local,
     wide_matches_keep, wide_matches_store, wide_suits, wide_word
-from RattleLanguage.Syntax use div, mul, rem, Local, IntTy, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, saturating, shl, shr, strict, wrapping
-from RattleLanguage.Value use Value, fits, int, is_signed, max_value, min_value, to_bits, width
+from RattleLanguage.Syntax use div, mul, overflowing_mul, rem, Local, IntTy, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, saturating, shl, shr, strict, wrapping
+from RattleLanguage.Value use Value, bool, fits, int, is_signed, max_value, min_value, to_bits, width
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length, length-set, set
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -5430,7 +5430,7 @@ wide_mul_strict_assign {frame_local = fl} m s ty a b result target left right ho
     same_frame mr.6 mr.7 mr.8 value suited
 
 -- ## Unsigned saturating 128-bit multiply (`emit_wide_mul_128` with `signed = false`)
--- The signed case, saturating `i128` multiply and signed `OverflowingMul`, has no lemma yet.
+-- The signed case, saturating `i128` multiply and `i128` `OverflowingMul` follow at the end of the file.
 
 abbrev pub mul_128_u_cross_code : (x y ll lh hl mid cross_low cross_high new_high rh overflow : ℕ) → List Instr
 mul_128_u_cross_code x y ll lh hl mid cross_low cross_high new_high rh overflow =
@@ -7108,3 +7108,70 @@ wide_mul_saturating_i128_assign {homes = homes} {wide = wide} {frame_local = fl}
             (bound_low_small d) (sat_i128_bound a b fa fb fp)
       ] ez in
   go (eqb ovv 0) refl
+
+-- ## Overflowing `i128` multiply (`OverflowingMul`)
+
+abbrev first_word : Option (List Value) → ℕ
+first_word (some (v ∷ _)) = wide_word v
+first_word _ = 0
+
+abbrev second_flag : Option (List Value) → ℕ
+second_flag (some (_ ∷ bool f ∷ _)) = cond f 1 0
+second_flag _ = 0
+
+ovf_flag_is : (ov : ℕ) (f : Bool) → ov < 2 → eqb ov 0 ≡ f → ov ≡ cond (not f) 1 0
+ovf_flag_is ov true lt e = grind_qf only (e)
+ovf_flag_is ov false lt e = grind_qf only (lt, e)
+
+-- Signed `emit_wide_mul_128` gives both fields of MIR's `overflowing_mul` on two `i128`s: its
+-- `(rl, rh)` hold the wrapped product, and `overflow` is 1 exactly when the product leaves `i128`.
+-- `assign_wide_128` then stores the halves to the first field and the flag to the second.
+pub wide_overflowing_mul_i128 : (m : Module) (s : State) (a b r : ℤ) (f : Bool)
+    (al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high
+     a_low a_high b_low b_high neg spare sign_a sign_b fit : ℕ)
+    → fits i128 a ≡ true → fits i128 b ≡ true
+    → int_wide overflowing_mul i128 a b [] ≡ some [ int i128 r, bool f ]
+    → distinct [ al, ah, bl, bh, rl, rh, overflow, ll, lh, hl, mid, cross_low, cross_high, new_high,
+        a_low, a_high, b_low, b_high, neg, spare, sign_a, sign_b, fit ] ≡ true
+    → all_lt [ al, ah, bl, bh, rl, rh, overflow, ll, lh, hl, mid, cross_low, cross_high, new_high,
+        a_low, a_high, b_low, b_high, neg, spare, sign_a, sign_b, fit ] (length s.locals) ≡ true
+    → get_elem? s.locals al ≡ some (vi64 (wide_word (int i128 a) % two64))
+    → get_elem? s.locals ah ≡ some (vi64 (wide_word (int i128 a) / two64))
+    → get_elem? s.locals bl ≡ some (vi64 (wide_word (int i128 b) % two64))
+    → get_elem? s.locals bh ≡ some (vi64 (wide_word (int i128 b) / two64))
+    → (l_out : List Val) × (lv hv ov : ℕ)
+      × Executes m (mul_128_s_code al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high
+          a_low a_high b_low b_high neg spare sign_a sign_b fit) s (record s { locals = l_out })
+      × (length l_out ≡ length s.locals)
+      × ((j : ℕ) → eqb rl j ≡ false → eqb rh j ≡ false → eqb overflow j ≡ false
+          → eqb ll j ≡ false → eqb lh j ≡ false → eqb hl j ≡ false → eqb mid j ≡ false
+          → eqb cross_low j ≡ false → eqb cross_high j ≡ false → eqb new_high j ≡ false
+          → eqb a_low j ≡ false → eqb a_high j ≡ false → eqb b_low j ≡ false → eqb b_high j ≡ false
+          → eqb neg j ≡ false → eqb spare j ≡ false → eqb sign_a j ≡ false → eqb sign_b j ≡ false
+          → eqb fit j ≡ false
+          → get_elem? l_out j ≡ get_elem? s.locals j)
+      × (get_elem? l_out rl ≡ some (vi64 lv))
+      × (get_elem? l_out rh ≡ some (vi64 hv))
+      × (get_elem? l_out overflow ≡ some (vi64 ov))
+      × (lv < two64)
+      × (joined lv hv ≡ wide_word (int i128 r))
+      × (ov ≡ cond f 1 0)
+wide_overflowing_mul_i128 m s a b r f al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high
+    a_low a_high b_low b_high neg spare sign_a sign_b fit fa fb mir apart inb g_al g_ah g_bl g_bh =
+  let x = wide_word (int i128 a) in
+  let y = wide_word (int i128 b) in
+  let mr = mul_128_s_run m s al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high
+    a_low a_high b_low b_high neg spare sign_a sign_b fit x y apart inb g_al g_ah g_bl g_bh
+    (wide_word-lt (int i128 a)) (wide_word-lt (int i128 b)) in
+  let ws = mul_s_word a b fa fb in
+  let opened : int_wide overflowing_mul i128 a b []
+      ≡ some [ int i128 (wrap i128 (a *ℤ b)), bool (not (fits i128 (a *ℤ b))) ] = refl in
+  let wrapped : modulo (a *ℤ b) (two64 * two64) ≡ wide_word (int i128 (wrap i128 (a *ℤ b))) =
+    sym (to_bits-from_bits i128 (to_bits i128 (a *ℤ b)) (to_bits-lt i128 (a *ℤ b))) in
+  let word_r : wide_word (int i128 (wrap i128 (a *ℤ b))) ≡ wide_word (int i128 r) =
+    ap first_word (sym opened ∙ mir) in
+  let flag_r : cond (not (fits i128 (a *ℤ b))) 1 0 ≡ cond f 1 0 =
+    ap second_flag (sym opened ∙ mir) in
+  ( mr.0, mr.1, mr.2, mr.3, mr.4, mr.5, mr.6, mr.7, mr.8, mr.9, mr.10,
+    mr.13 ∙ ws.0 ∙ wrapped ∙ word_r,
+    ovf_flag_is mr.3 (fits i128 (a *ℤ b)) mr.11 (mr.12 ∙ sym ws.1) ∙ flag_r )
