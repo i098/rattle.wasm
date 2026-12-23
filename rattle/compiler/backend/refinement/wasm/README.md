@@ -174,9 +174,8 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `bool`, so these have no code to prove.
 - 128-bit integers: the backend refuses casts between 128-bit integers and floats, saturating
   casts to 128 bits, `any_nan`-mode add and subtract, saturating shifts and saturating division
-  and remainder, so these have no lemma. The signed 128-bit overflow test of the backend's
-  multiplication checks the 64-bit signed range instead of the 128-bit one, so signed
-  saturating and overflowing `i128` multiplication are not proved. Strict add, subtract and
+  and remainder, so these have no lemma. Signed saturating and overflowing `i128`
+  multiplication have no lemma yet. Strict add, subtract and
   multiply are proved where MIR defines the result, and the trap tests separately; no lemma
   joins an overflowing input to its trap. The scalar operand of a 128-bit shift count and of a
   cast to 128 bits is a premise, not joined to `emit_operand_scalar`, and the result locals'
