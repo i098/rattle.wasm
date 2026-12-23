@@ -27,8 +27,24 @@ pub data FBinOp : Type 0 where
 pub data FRel : Type 0 where
   fr_eq fr_ne fr_lt fr_gt fr_le fr_ge : FRel
 
+-- `other_call` is any other WASI preview 1 call that the backend imports, by the types of its
+-- parameters. The model gives it no host behavior but its signature.
 pub data HostCall : Type 0 where
   proc_exit args_sizes_get args_get environ_sizes_get environ_get fd_write clock_time_get random_get poll_oneoff thread_spawn : HostCall
+  other_call : (params : List ValType) → HostCall
+
+-- The read-modify-write operations of the threads proposal's 0xfe opcodes.
+pub data RmwOp : Type 0 where
+  rmw_add rmw_sub rmw_and rmw_or rmw_xor rmw_xchg : RmwOp
+
+pub data AtomicOp : Type 0 where
+  a_load a_store a_cmpxchg : AtomicOp
+  a_rmw : RmwOp → AtomicOp
+
+-- The value type and width of an atomic access, in the order of the opcodes in each group: the
+-- full i32 and i64 forms, then the narrow forms, whose results are zero-extended.
+pub data Lane : Type 0 where
+  at_i32 at_i64 at_i32_8 at_i32_16 at_i64_8 at_i64_16 at_i64_32 : Lane
 
 mutual
   pub data Instr : Type 0 where
@@ -84,6 +100,13 @@ mutual
     -- `memory.init` of a data segment into memory 0, and `data.drop` of a segment.
     memory_init : (segment : ℕ) → Instr
     data_drop : (segment : ℕ) → Instr
+    -- An atomic access. It traps on an address that is not a multiple of its width.
+    atomic : AtomicOp → Lane → (offset : ℕ) → Instr
+    -- `memory.atomic.notify` and `memory.atomic.wait32`, both on a 4-byte word, and
+    -- `atomic.fence`.
+    atomic_notify : (offset : ℕ) → Instr
+    atomic_wait32 : (offset : ℕ) → Instr
+    atomic_fence : Instr
     host : HostCall → Instr
     call : ℕ → Instr
     -- `call_indirect` through table 0, with the module's type at this index.
@@ -135,6 +158,8 @@ pub data Trap : Type 0 where
   trap_call_stack : Trap
   -- `call_indirect` of an empty slot, a slot past the table's end, or a function of another type.
   trap_indirect_call : Trap
+  -- An atomic access at an address that is not a multiple of its width.
+  trap_unaligned_atomic : Trap
 
 pub data Outcome : Type 0 where
   returned : Outcome
