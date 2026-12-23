@@ -5517,11 +5517,11 @@ mul_128_u_cross_run m s x y ll lh hl mid cross_low cross_high new_high rh overfl
       (exec_local_set m _ rh _ st refl (len_in l2 overflow rh _ (len_in l1 new_high rh _ (rw len1 i_rh)))))))))))))))))))) in
   executes_append w tail
 
-abbrev pub mul_128_u_code : (al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high : ℕ) → List Instr
-mul_128_u_code al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high =
-    [ local_get al, local_set a_low, local_get ah, local_set a_high,
-      local_get bl, local_set b_low, local_get bh, local_set b_high,
-      const (vi64 0), local_set overflow ]
+-- The part of `emit_wide_mul_128` after the operands are copied into `a_low .. b_high`: the
+-- product of the copies mod `2 ^ 128` in `(rl, rh)` and whether it overflows 128 bits in `overflow`.
+abbrev pub mul_128_core_code : (rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high : ℕ) → List Instr
+mul_128_core_code rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high =
+    [ const (vi64 0), local_set overflow ]
       ++ (widening_code a_low b_low ll lh hl mid rl rh
         ++ (mul_128_u_cross_code a_low b_high ll lh hl mid cross_low cross_high new_high rh overflow
           ++ (mul_128_u_cross_code a_high b_low ll lh hl mid cross_low cross_high new_high rh overflow
@@ -5529,6 +5529,16 @@ mul_128_u_code al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_
                  local_get a_high, const (vi64 0), i64_binop b_ne,
                  local_get b_high, const (vi64 0), i64_binop b_ne,
                  i32_binop b_and, i64_extend_i32_u, i64_binop b_or, local_set overflow ])))
+
+abbrev pub mul_128_copy_code : (al ah bl bh a_low a_high b_low b_high : ℕ) → List Instr
+mul_128_copy_code al ah bl bh a_low a_high b_low b_high =
+    [ local_get al, local_set a_low, local_get ah, local_set a_high,
+      local_get bl, local_set b_low, local_get bh, local_set b_high ]
+
+abbrev pub mul_128_u_code : (al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high : ℕ) → List Instr
+mul_128_u_code al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high =
+    mul_128_copy_code al ah bl bh a_low a_high b_low b_high
+      ++ mul_128_core_code rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high
 
 abbrev pub sat_u128_clamp_code : (sat_low sat_high overflow rl rh : ℕ) → List Instr
 sat_u128_clamp_code sat_low sat_high overflow rl rh =
@@ -5763,17 +5773,17 @@ distinct_append (x ∷ xs) ys hx hy hall =
     (fresh_app_intro x xs ys (distinct_l x xs hx) (hall x (rw self refl)))
     (distinct_append xs ys (distinct_r x xs hx) hy (λ z hz. hall z (mem_cons_r z x xs hz)))
 
-distinct_c_pair : (al ah bl bh rl rh ov ll lh hl mid cl ch nh a_low a_high b_low b_high x y : ℕ)
-    → distinct [ al, ah, bl, bh, rl, rh, ov, ll, lh, hl, mid, cl, ch, nh, a_low, a_high, b_low, b_high ] ≡ true
+distinct_c_pair : (rl rh ov ll lh hl mid cl ch nh a_low a_high b_low b_high x y : ℕ)
+    → distinct [ rl, rh, ov, ll, lh, hl, mid, cl, ch, nh, a_low, a_high, b_low, b_high ] ≡ true
     → mem_nat x [ a_low, a_high, b_low, b_high ] ≡ true
     → mem_nat y [ a_low, a_high, b_low, b_high ] ≡ true
     → not (eqb x y) ≡ true
     → distinct [ x, y, ll, lh, hl, mid, cl, ch, nh, rh, ov ] ≡ true
-distinct_c_pair al ah bl bh rl rh ov ll lh hl mid cl ch nh a_low a_high b_low b_high x y d hx hy hxy =
+distinct_c_pair rl rh ov ll lh hl mid cl ch nh a_low a_high b_low b_high x y d hx hy hxy =
   let ps = [ rh, ov ] in
   let qs = [ ll, lh, hl, mid, cl, ch, nh ] in
   let rs = [ a_low, a_high, b_low, b_high ] in
-  let d1 : distinct (ps ++ (qs ++ rs)) ≡ true = distinct_app_r [ al, ah, bl, bh, rl ] (ps ++ (qs ++ rs)) d in
+  let d1 : distinct (ps ++ (qs ++ rs)) ≡ true = distinct_app_r [ rl ] (ps ++ (qs ++ rs)) d in
   let d_ps : distinct ps ≡ true = distinct_app_l ps (qs ++ rs) d1 in
   let d_qr : distinct (qs ++ rs) ≡ true = distinct_app_r ps (qs ++ rs) d1 in
   let d_qs : distinct qs ≡ true = distinct_app_l qs rs d_qr in
@@ -5785,12 +5795,12 @@ distinct_c_pair al ah bl bh rl rh ov ll lh hl mid cl ch nh a_low a_high b_low b_
   let fy_qp : fresh y (qs ++ ps) ≡ true = fresh_app_intro y qs ps (fresh_app_r y ps qs fy_pq) (fresh_app_l y ps qs fy_pq) in
   d_cons x (y ∷ (qs ++ ps)) (f_cons x y (qs ++ ps) hxy fx_qp) (d_cons y (qs ++ ps) fy_qp d_qp)
 
-mul_128_sub_c1 : (al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high : ℕ)
-    → distinct [ al, ah, bl, bh, rl, rh, overflow, ll, lh, hl, mid, cross_low, cross_high, new_high, a_low, a_high, b_low, b_high ] ≡ true
+mul_128_sub_c1 : (rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high : ℕ)
+    → distinct [ rl, rh, overflow, ll, lh, hl, mid, cross_low, cross_high, new_high, a_low, a_high, b_low, b_high ] ≡ true
     → distinct [ a_low, b_high, ll, lh, hl, mid, cross_low, cross_high, new_high, rh, overflow ] ≡ true
-mul_128_sub_c1 al ah bl bh rl rh overflow ll lh hl mid cl ch nh a_low a_high b_low b_high d =
+mul_128_sub_c1 rl rh overflow ll lh hl mid cl ch nh a_low a_high b_low b_high d =
   let d_rs : distinct [ a_low, a_high, b_low, b_high ] ≡ true =
-    distinct_app_r [ al, ah, bl, bh, rl, rh, overflow, ll, lh, hl, mid, cl, ch, nh ] [ a_low, a_high, b_low, b_high ] d in
+    distinct_app_r [ rl, rh, overflow, ll, lh, hl, mid, cl, ch, nh ] [ a_low, a_high, b_low, b_high ] d in
   let hxy : not (eqb a_low b_high) ≡ true =
     fresh_cons_l a_low b_high [] (fresh_cons_r a_low b_low [ b_high ] (fresh_cons_r a_low a_high [ b_low, b_high ] (distinct_l a_low [ a_high, b_low, b_high ] d_rs))) in
   let sa : eqb a_low a_low ≡ true = grind_qf in
@@ -5798,14 +5808,14 @@ mul_128_sub_c1 al ah bl bh rl rh overflow ll lh hl mid cl ch nh a_low a_high b_l
   let hx : mem_nat a_low [ a_low, a_high, b_low, b_high ] ≡ true = rw sa refl in
   let hy : mem_nat b_high [ a_low, a_high, b_low, b_high ] ≡ true =
     mem_cons_r b_high a_low [ a_high, b_low, b_high ] (mem_cons_r b_high a_high [ b_low, b_high ] (mem_cons_r b_high b_low [ b_high ] (rw sb refl))) in
-  distinct_c_pair al ah bl bh rl rh overflow ll lh hl mid cl ch nh a_low a_high b_low b_high a_low b_high d hx hy hxy
+  distinct_c_pair rl rh overflow ll lh hl mid cl ch nh a_low a_high b_low b_high a_low b_high d hx hy hxy
 
-mul_128_sub_c2 : (al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high : ℕ)
-    → distinct [ al, ah, bl, bh, rl, rh, overflow, ll, lh, hl, mid, cross_low, cross_high, new_high, a_low, a_high, b_low, b_high ] ≡ true
+mul_128_sub_c2 : (rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high : ℕ)
+    → distinct [ rl, rh, overflow, ll, lh, hl, mid, cross_low, cross_high, new_high, a_low, a_high, b_low, b_high ] ≡ true
     → distinct [ a_high, b_low, ll, lh, hl, mid, cross_low, cross_high, new_high, rh, overflow ] ≡ true
-mul_128_sub_c2 al ah bl bh rl rh overflow ll lh hl mid cl ch nh a_low a_high b_low b_high d =
+mul_128_sub_c2 rl rh overflow ll lh hl mid cl ch nh a_low a_high b_low b_high d =
   let d_rs : distinct [ a_low, a_high, b_low, b_high ] ≡ true =
-    distinct_app_r [ al, ah, bl, bh, rl, rh, overflow, ll, lh, hl, mid, cl, ch, nh ] [ a_low, a_high, b_low, b_high ] d in
+    distinct_app_r [ rl, rh, overflow, ll, lh, hl, mid, cl, ch, nh ] [ a_low, a_high, b_low, b_high ] d in
   let hxy : not (eqb a_high b_low) ≡ true =
     fresh_cons_l a_high b_low [ b_high ] (distinct_l a_high [ b_low, b_high ] (distinct_r a_low [ a_high, b_low, b_high ] d_rs)) in
   let sa : eqb a_high a_high ≡ true = grind_qf in
@@ -5813,73 +5823,46 @@ mul_128_sub_c2 al ah bl bh rl rh overflow ll lh hl mid cl ch nh a_low a_high b_l
   let hx : mem_nat a_high [ a_low, a_high, b_low, b_high ] ≡ true = mem_cons_r a_high a_low [ a_high, b_low, b_high ] (rw sa refl) in
   let hy : mem_nat b_low [ a_low, a_high, b_low, b_high ] ≡ true =
     mem_cons_r b_low a_low [ a_high, b_low, b_high ] (mem_cons_r b_low a_high [ b_low, b_high ] (rw sb refl)) in
-  distinct_c_pair al ah bl bh rl rh overflow ll lh hl mid cl ch nh a_low a_high b_low b_high a_high b_low d hx hy hxy
+  distinct_c_pair rl rh overflow ll lh hl mid cl ch nh a_low a_high b_low b_high a_high b_low d hx hy hxy
 
--- Execution of unsigned `emit_wide_mul_128`.
-mul_128_u_run : (m : Module) (s : State)
-    (al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high : ℕ)
+-- Execution of `mul_128_core_code` on the copies' values.
+mul_128_core_run : (m : Module) (s : State)
+    (rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high : ℕ)
     (alv ahv blv bhv : ℕ)
-    → distinct [ al, ah, bl, bh, rl, rh, overflow, ll, lh, hl, mid, cross_low, cross_high, new_high, a_low, a_high, b_low, b_high ] ≡ true
-    → get_elem? s.locals al ≡ some (vi64 alv) → get_elem? s.locals ah ≡ some (vi64 ahv)
-    → get_elem? s.locals bl ≡ some (vi64 blv) → get_elem? s.locals bh ≡ some (vi64 bhv)
+    → distinct [ rl, rh, overflow, ll, lh, hl, mid, cross_low, cross_high, new_high, a_low, a_high, b_low, b_high ] ≡ true
+    → get_elem? s.locals a_low ≡ some (vi64 alv) → get_elem? s.locals a_high ≡ some (vi64 ahv)
+    → get_elem? s.locals b_low ≡ some (vi64 blv) → get_elem? s.locals b_high ≡ some (vi64 bhv)
     → ltb rl (length s.locals) ≡ true → ltb rh (length s.locals) ≡ true
     → ltb overflow (length s.locals) ≡ true
     → ltb ll (length s.locals) ≡ true → ltb lh (length s.locals) ≡ true
     → ltb hl (length s.locals) ≡ true → ltb mid (length s.locals) ≡ true
     → ltb cross_low (length s.locals) ≡ true → ltb cross_high (length s.locals) ≡ true
     → ltb new_high (length s.locals) ≡ true
-    → ltb a_low (length s.locals) ≡ true → ltb a_high (length s.locals) ≡ true
-    → ltb b_low (length s.locals) ≡ true → ltb b_high (length s.locals) ≡ true
     → (l_out : List Val)
-      × Executes m (mul_128_u_code al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high)
+      × Executes m (mul_128_core_code rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high)
           s (record s { locals = l_out })
       × (length l_out ≡ length s.locals)
       × ((j : ℕ) → eqb rl j ≡ false → eqb rh j ≡ false → eqb overflow j ≡ false
           → eqb ll j ≡ false → eqb lh j ≡ false → eqb hl j ≡ false → eqb mid j ≡ false
           → eqb cross_low j ≡ false → eqb cross_high j ≡ false → eqb new_high j ≡ false
-          → eqb a_low j ≡ false → eqb a_high j ≡ false → eqb b_low j ≡ false → eqb b_high j ≡ false
           → get_elem? l_out j ≡ get_elem? s.locals j)
       × (get_elem? l_out rl ≡ some (vi64 (wm_low alv blv)))
       × (get_elem? l_out rh ≡ some (vi64 (mul_u_rh alv ahv blv bhv)))
       × (get_elem? l_out overflow ≡ some (vi64 (mul_128_u_ovf alv ahv blv bhv)))
-mul_128_u_run m s al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high
-    alv ahv blv bhv apart g_al g_ah g_bl g_bh
-    i_rl i_rh i_ovf i_ll i_lh i_hl i_mid i_cl i_ch i_nh i_al' i_ah' i_bl' i_bh' =
+mul_128_core_run m s rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high
+    alv ahv blv bhv apart g_al5' g_ah5' g_bl5' g_bh5'
+    i_rl i_rh i_ovf i_ll i_lh i_hl i_mid i_cl i_ch i_nh =
   let st = s.stack in
-  let l1 = set s.locals a_low (vi64 alv) in
-  let l2 = set l1 a_high (vi64 ahv) in
-  let l3 = set l2 b_low (vi64 blv) in
-  let l4 = set l3 b_high (vi64 bhv) in
-  let l5 = set l4 overflow (vi64 0) in
-  let len5 : length l5 ≡ length s.locals =
-    length-set l4 overflow _ ∙ length-set l3 b_high _ ∙ length-set l2 b_low _ ∙ length-set l1 a_high _ ∙ length-set s.locals a_low _ in
+  let l5 = set s.locals overflow (vi64 0) in
+  let len5 : length l5 ≡ length s.locals = length-set s.locals overflow _ in
   let pre =
-    executes_cons (exec_local_get m s al _ g_al)
-    (executes_cons (exec_local_set m _ a_low _ st refl i_al')
-    (executes_cons (exec_local_get m _ ah _ (skip a_low ah _ _ (grind_qf only (apart)) g_ah))
-    (executes_cons (exec_local_set m _ a_high _ st refl (len_in s.locals a_low a_high _ i_ah'))
-    (executes_cons (exec_local_get m _ bl _ (skip a_high bl _ _ (grind_qf only (apart)) (skip a_low bl _ _ (grind_qf only (apart)) g_bl)))
-    (executes_cons (exec_local_set m _ b_low _ st refl (len_in l1 a_high b_low _ (len_in s.locals a_low b_low _ i_bl')))
-    (executes_cons (exec_local_get m _ bh _ (skip b_low bh _ _ (grind_qf only (apart)) (skip a_high bh _ _ (grind_qf only (apart)) (skip a_low bh _ _ (grind_qf only (apart)) g_bh))))
-    (executes_cons (exec_local_set m _ b_high _ st refl (len_in l2 b_low b_high _ (len_in l1 a_high b_high _ (len_in s.locals a_low b_high _ i_bh'))))
-    (executes_cons (exec_const m _ (vi64 0))
-      (exec_local_set m _ overflow _ st refl (len_in l3 b_high overflow _ (len_in l2 b_low overflow _ (len_in l1 a_high overflow _ (len_in s.locals a_low overflow _ i_ovf))))))))))))) in
-  let g_al5 : get_elem? l5 a_low ≡ some (vi64 alv) =
-    skip overflow a_low _ _ (grind_qf only (apart)) (skip b_high a_low _ _ (grind_qf only (apart))
-      (skip b_low a_low _ _ (grind_qf only (apart)) (skip a_high a_low _ _ (grind_qf only (apart))
-        (get_elem?-set_same s.locals a_low _ i_al')))) in
-  let g_ah5 : get_elem? l5 a_high ≡ some (vi64 ahv) =
-    skip overflow a_high _ _ (grind_qf only (apart)) (skip b_high a_high _ _ (grind_qf only (apart))
-      (skip b_low a_high _ _ (grind_qf only (apart))
-        (get_elem?-set_same l1 a_high _ (len_in s.locals a_low a_high _ i_ah')))) in
-  let g_bl5 : get_elem? l5 b_low ≡ some (vi64 blv) =
-    skip overflow b_low _ _ (grind_qf only (apart)) (skip b_high b_low _ _ (grind_qf only (apart))
-      (get_elem?-set_same l2 b_low _ (len_in l1 a_high b_low _ (len_in s.locals a_low b_low _ i_bl')))) in
-  let g_bh5 : get_elem? l5 b_high ≡ some (vi64 bhv) =
-    skip overflow b_high _ _ (grind_qf only (apart))
-      (get_elem?-set_same l3 b_high _ (len_in l2 b_low b_high _ (len_in l1 a_high b_high _ (len_in s.locals a_low b_high _ i_bh')))) in
-  let g_ovf5 : get_elem? l5 overflow ≡ some (vi64 0) =
-    get_elem?-set_same l4 overflow _ (len_in l3 b_high overflow _ (len_in l2 b_low overflow _ (len_in l1 a_high overflow _ (len_in s.locals a_low overflow _ i_ovf)))) in
+    executes_cons (exec_const m s (vi64 0))
+      (exec_local_set m _ overflow _ st refl i_ovf) in
+  let g_al5 = skip overflow a_low _ _ (grind_qf only (apart)) g_al5' in
+  let g_ah5 = skip overflow a_high _ _ (grind_qf only (apart)) g_ah5' in
+  let g_bl5 = skip overflow b_low _ _ (grind_qf only (apart)) g_bl5' in
+  let g_bh5 = skip overflow b_high _ _ (grind_qf only (apart)) g_bh5' in
+  let g_ovf5 : get_elem? l5 overflow ≡ some (vi64 0) = get_elem?-set_same s.locals overflow _ i_ovf in
   let l6 = widening_locals l5 a_low b_low ll lh hl mid rl rh alv blv in
   let len6 : length l6 ≡ length s.locals = widening_length l5 a_low b_low ll lh hl mid rl rh alv blv ∙ len5 in
   let rw0 = widening_run m (record s { locals = l5 }) a_low b_low ll lh hl mid rl rh alv blv
@@ -5897,7 +5880,7 @@ mul_128_u_run m s al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high n
   let l7 = mul_128_u_cross_locals l6 a_low b_high ll lh hl mid cross_low cross_high new_high rh overflow alv bhv rh0 0 in
   let len7 : length l7 ≡ length s.locals = mul_128_u_cross_len l6 a_low b_high ll lh hl mid cross_low cross_high new_high rh overflow alv bhv rh0 0 ∙ len6 in
   let d_c1 : distinct [ a_low, b_high, ll, lh, hl, mid, cross_low, cross_high, new_high, rh, overflow ] ≡ true =
-    mul_128_sub_c1 al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high apart in
+    mul_128_sub_c1 rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high apart in
   let rc1 = mul_128_u_cross_run m (record s { locals = l6 }) a_low b_high ll lh hl mid cross_low cross_high new_high rh overflow alv bhv rh0 0
     d_c1
     (k6 a_low _ (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) g_al5)
@@ -5919,7 +5902,7 @@ mul_128_u_run m s al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high n
   let l8 = mul_128_u_cross_locals l7 a_high b_low ll lh hl mid cross_low cross_high new_high rh overflow ahv blv rh1 o1 in
   let len8 : length l8 ≡ length s.locals = mul_128_u_cross_len l7 a_high b_low ll lh hl mid cross_low cross_high new_high rh overflow ahv blv rh1 o1 ∙ len7 in
   let d_c2 : distinct [ a_high, b_low, ll, lh, hl, mid, cross_low, cross_high, new_high, rh, overflow ] ≡ true =
-    mul_128_sub_c2 al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high apart in
+    mul_128_sub_c2 rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high apart in
   let rc2 = mul_128_u_cross_run m (record s { locals = l7 }) a_high b_low ll lh hl mid cross_low cross_high new_high rh overflow ahv blv rh1 o1
     d_c2
     (k7 a_high (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart))
@@ -5970,16 +5953,12 @@ mul_128_u_run m s al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high n
   ( l9,
     executes_append pre (executes_append rw0 (executes_append rc1 (executes_append rc2 tail))),
     length-set l8 overflow _ ∙ len8,
-    λ j drl drh dov dll dlh dhl dmid dcl dch dnh dal' dah' dbl' dbh'.
+    λ j drl drh dov dll dlh dhl dmid dcl dch dnh.
       get_elem?-set_other l8 overflow j _ dov
         ∙ k8 j dll dlh dhl dmid dcl dch dnh drh dov
         ∙ k7 j dll dlh dhl dmid dcl dch dnh drh dov
         ∙ widening_keeps_eq l5 a_low b_low ll lh hl mid rl rh alv blv j dll dlh dhl dmid drl drh
-        ∙ get_elem?-set_other l4 overflow j _ dov
-        ∙ get_elem?-set_other l3 b_high j _ dbh'
-        ∙ get_elem?-set_other l2 b_low j _ dbl'
-        ∙ get_elem?-set_other l1 a_high j _ dah'
-        ∙ get_elem?-set_other s.locals a_low j _ dal',
+        ∙ get_elem?-set_other s.locals overflow j _ dov,
     skip overflow rl _ _ (grind_qf only (apart))
       (k8 rl (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart))
         ∙ k7 rl (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart)) (grind_qf only (apart))
@@ -5999,6 +5978,98 @@ mul_128_u_run m s al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high n
         ∙ get_elem?-set_other _ hl' j _ d3
         ∙ get_elem?-set_other _ lh' j _ d2
         ∙ get_elem?-set_other l ll' j _ d1
+
+abbrev pub mul_128_copy_locals : (l : List Val) (a_low a_high b_low b_high alv ahv blv bhv : ℕ) → List Val
+mul_128_copy_locals l a_low a_high b_low b_high alv ahv blv bhv =
+    set (set (set (set l a_low (vi64 alv)) a_high (vi64 ahv)) b_low (vi64 blv)) b_high (vi64 bhv)
+
+mul_128_copy_len : (l : List Val) (a_low a_high b_low b_high alv ahv blv bhv : ℕ)
+    → length (mul_128_copy_locals l a_low a_high b_low b_high alv ahv blv bhv) ≡ length l
+mul_128_copy_len l a_low a_high b_low b_high alv ahv blv bhv =
+  length-set _ b_high _ ∙ length-set _ b_low _ ∙ length-set _ a_high _ ∙ length-set l a_low _
+
+-- `emit_wide_mul_128`'s copy of the operands' halves into `a_low .. b_high`.
+mul_128_copy_run : (m : Module) (s : State) (al ah bl bh a_low a_high b_low b_high alv ahv blv bhv : ℕ)
+    → distinct [ al, ah, bl, bh, a_low, a_high, b_low, b_high ] ≡ true
+    → get_elem? s.locals al ≡ some (vi64 alv) → get_elem? s.locals ah ≡ some (vi64 ahv)
+    → get_elem? s.locals bl ≡ some (vi64 blv) → get_elem? s.locals bh ≡ some (vi64 bhv)
+    → ltb a_low (length s.locals) ≡ true → ltb a_high (length s.locals) ≡ true
+    → ltb b_low (length s.locals) ≡ true → ltb b_high (length s.locals) ≡ true
+    → let l4 = mul_128_copy_locals s.locals a_low a_high b_low b_high alv ahv blv bhv in
+      Executes m (mul_128_copy_code al ah bl bh a_low a_high b_low b_high) s (record s { locals = l4 })
+      × (get_elem? l4 a_low ≡ some (vi64 alv)) × (get_elem? l4 a_high ≡ some (vi64 ahv))
+      × (get_elem? l4 b_low ≡ some (vi64 blv)) × (get_elem? l4 b_high ≡ some (vi64 bhv))
+      × ((j : ℕ) → eqb a_low j ≡ false → eqb a_high j ≡ false → eqb b_low j ≡ false → eqb b_high j ≡ false
+          → get_elem? l4 j ≡ get_elem? s.locals j)
+mul_128_copy_run m s al ah bl bh a_low a_high b_low b_high alv ahv blv bhv apart g_al g_ah g_bl g_bh
+    i_al' i_ah' i_bl' i_bh' =
+  let st = s.stack in
+  let l1 = set s.locals a_low (vi64 alv) in
+  let l2 = set l1 a_high (vi64 ahv) in
+  let l3 = set l2 b_low (vi64 blv) in
+  ( executes_cons (exec_local_get m s al _ g_al)
+    (executes_cons (exec_local_set m _ a_low _ st refl i_al')
+    (executes_cons (exec_local_get m _ ah _ (skip a_low ah _ _ (grind_qf only (apart)) g_ah))
+    (executes_cons (exec_local_set m _ a_high _ st refl (len_in s.locals a_low a_high _ i_ah'))
+    (executes_cons (exec_local_get m _ bl _ (skip a_high bl _ _ (grind_qf only (apart)) (skip a_low bl _ _ (grind_qf only (apart)) g_bl)))
+    (executes_cons (exec_local_set m _ b_low _ st refl (len_in l1 a_high b_low _ (len_in s.locals a_low b_low _ i_bl')))
+    (executes_cons (exec_local_get m _ bh _ (skip b_low bh _ _ (grind_qf only (apart)) (skip a_high bh _ _ (grind_qf only (apart)) (skip a_low bh _ _ (grind_qf only (apart)) g_bh))))
+      (exec_local_set m _ b_high _ st refl (len_in l2 b_low b_high _ (len_in l1 a_high b_high _ (len_in s.locals a_low b_high _ i_bh')))))))))),
+    skip b_high a_low _ _ (grind_qf only (apart)) (skip b_low a_low _ _ (grind_qf only (apart))
+      (skip a_high a_low _ _ (grind_qf only (apart)) (get_elem?-set_same s.locals a_low _ i_al'))),
+    skip b_high a_high _ _ (grind_qf only (apart)) (skip b_low a_high _ _ (grind_qf only (apart))
+      (get_elem?-set_same l1 a_high _ (len_in s.locals a_low a_high _ i_ah'))),
+    skip b_high b_low _ _ (grind_qf only (apart))
+      (get_elem?-set_same l2 b_low _ (len_in l1 a_high b_low _ (len_in s.locals a_low b_low _ i_bl'))),
+    get_elem?-set_same l3 b_high _ (len_in l2 b_low b_high _ (len_in l1 a_high b_high _ (len_in s.locals a_low b_high _ i_bh'))),
+    λ j d1 d2 d3 d4.
+      get_elem?-set_other l3 b_high j _ d4 ∙ get_elem?-set_other l2 b_low j _ d3
+        ∙ get_elem?-set_other l1 a_high j _ d2 ∙ get_elem?-set_other s.locals a_low j _ d1 )
+
+-- Execution of unsigned `emit_wide_mul_128`.
+mul_128_u_run : (m : Module) (s : State)
+    (al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high : ℕ)
+    (alv ahv blv bhv : ℕ)
+    → distinct [ al, ah, bl, bh, rl, rh, overflow, ll, lh, hl, mid, cross_low, cross_high, new_high, a_low, a_high, b_low, b_high ] ≡ true
+    → get_elem? s.locals al ≡ some (vi64 alv) → get_elem? s.locals ah ≡ some (vi64 ahv)
+    → get_elem? s.locals bl ≡ some (vi64 blv) → get_elem? s.locals bh ≡ some (vi64 bhv)
+    → ltb rl (length s.locals) ≡ true → ltb rh (length s.locals) ≡ true
+    → ltb overflow (length s.locals) ≡ true
+    → ltb ll (length s.locals) ≡ true → ltb lh (length s.locals) ≡ true
+    → ltb hl (length s.locals) ≡ true → ltb mid (length s.locals) ≡ true
+    → ltb cross_low (length s.locals) ≡ true → ltb cross_high (length s.locals) ≡ true
+    → ltb new_high (length s.locals) ≡ true
+    → ltb a_low (length s.locals) ≡ true → ltb a_high (length s.locals) ≡ true
+    → ltb b_low (length s.locals) ≡ true → ltb b_high (length s.locals) ≡ true
+    → (l_out : List Val)
+      × Executes m (mul_128_u_code al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high)
+          s (record s { locals = l_out })
+      × (length l_out ≡ length s.locals)
+      × ((j : ℕ) → eqb rl j ≡ false → eqb rh j ≡ false → eqb overflow j ≡ false
+          → eqb ll j ≡ false → eqb lh j ≡ false → eqb hl j ≡ false → eqb mid j ≡ false
+          → eqb cross_low j ≡ false → eqb cross_high j ≡ false → eqb new_high j ≡ false
+          → eqb a_low j ≡ false → eqb a_high j ≡ false → eqb b_low j ≡ false → eqb b_high j ≡ false
+          → get_elem? l_out j ≡ get_elem? s.locals j)
+      × (get_elem? l_out rl ≡ some (vi64 (wm_low alv blv)))
+      × (get_elem? l_out rh ≡ some (vi64 (mul_u_rh alv ahv blv bhv)))
+      × (get_elem? l_out overflow ≡ some (vi64 (mul_128_u_ovf alv ahv blv bhv)))
+mul_128_u_run m s al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high
+    alv ahv blv bhv apart g_al g_ah g_bl g_bh
+    i_rl i_rh i_ovf i_ll i_lh i_hl i_mid i_cl i_ch i_nh i_al' i_ah' i_bl' i_bh' =
+  let cp = mul_128_copy_run m s al ah bl bh a_low a_high b_low b_high alv ahv blv bhv
+    (grind_qf only (apart)) g_al g_ah g_bl g_bh i_al' i_ah' i_bl' i_bh' in
+  let l4 = mul_128_copy_locals s.locals a_low a_high b_low b_high alv ahv blv bhv in
+  let len4 : length l4 ≡ length s.locals = mul_128_copy_len s.locals a_low a_high b_low b_high alv ahv blv bhv in
+  let d14 : distinct [ rl, rh, overflow, ll, lh, hl, mid, cross_low, cross_high, new_high, a_low, a_high, b_low, b_high ] ≡ true =
+    distinct_app_r [ al, ah, bl, bh ] [ rl, rh, overflow, ll, lh, hl, mid, cross_low, cross_high, new_high, a_low, a_high, b_low, b_high ] apart in
+  let core = mul_128_core_run m (record s { locals = l4 }) rl rh overflow ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high
+    alv ahv blv bhv d14 cp.1 cp.2 cp.3 cp.4
+    (rw len4 i_rl) (rw len4 i_rh) (rw len4 i_ovf) (rw len4 i_ll) (rw len4 i_lh) (rw len4 i_hl) (rw len4 i_mid)
+    (rw len4 i_cl) (rw len4 i_ch) (rw len4 i_nh) in
+  ( core.0, executes_append cp.0 core.1, core.2 ∙ len4,
+    λ j drl drh dov dll dlh dhl dmid dcl dch dnh dal dah dbl dbh.
+      core.3 j drl drh dov dll dlh dhl dmid dcl dch dnh ∙ cp.5 j dal dah dbl dbh,
+    core.4, core.5, core.6 )
 
 -- Helpers for `wide_mul_saturating_u128_assign`.
 sat_u128_suits : (u v : ℤ) → fits u128 u ≡ true → fits u128 v ≡ true
