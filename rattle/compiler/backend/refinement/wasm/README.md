@@ -98,6 +98,26 @@ and the x86-64 and Linux layers.
   `store_halves`, the code `assign_wide_binary` emits for wrapping add and subtract (with the
   carry or borrow) and for `&`, `|` and `^`, that these give MIR's 128-bit results, and the whole
   statement `target = left + right` or `left - right` with wrapping on 128-bit locals.
+- `FloatOps`: more float lowerings. Negation, absolute value and `copysign` give MIR's bits, and
+  their statements step a matching state to a matching state. The casts from a float to an
+  integer (truncating, and saturating with its clamps), from an integer to a float, and between
+  `binary32` and `binary64` push or store MIR's value. `NanMatches` gives a home to a value that
+  may be a NaN (`maybe_nan`): a known value lives as its bits, an unknown one as any NaN pattern.
+  On such homes, `any_nan` add, subtract, multiply, divide, square root and the four roundings to
+  a whole number simulate MIR.
+- `WideMore`: more 128-bit lowerings on `WideMatches` homes. A 128-bit constant's four
+  instructions store its 16 bytes; the whole bitwise statement; the six comparisons, signed and
+  unsigned; strict add and subtract, which do not trap where MIR defines the result, and
+  saturating add and subtract with their overflow tests and bounds; and the casts from a 128-bit
+  integer to one of at most 64 bits, between two 128-bit types, and to 128 bits from a narrower
+  integer.
+- `WideArith`: 128-bit shifts, multiplication and division. Left and right shifts, signed and
+  unsigned, wrapping (the count masked by 127) and strict (a trap for a count of 128 or more);
+  wrapping multiplication from 64 by 64 to 128-bit products, strict multiplication where the
+  product fits, and saturating `u128` multiplication; a 128-pass long division on 64-bit halves
+  that gives the quotient and remainder, with the zero-divisor and `MIN / -1` checks, for
+  wrapping and strict `/` and `%`. `Execution` gains `exec_loop`, a loop whose body ends in
+  `br_if 0`, and step counts for the instruction lemmas that an `if` or a loop body needs.
 - `Control`: terminators. `unreachable` and the overflow trap (a load from the last address)
   give the exit status of a user abort and of each other abort kind; entering and leaving
   blocks and loops; `br` to a block's end or a loop's start through frames that hold no
@@ -144,14 +164,24 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   callee's frame, have no lemma yet. The block lemmas take the body's run as a premise for every
   outer frame list; no lemma yet builds that run from a whole MIR body by induction, nor joins a
   `Cond`, a `switch` or a `return` inside the body.
-- Floats: a value that may be a NaN (`any_nan`, `maybe_nan`) has no home, so its lowerings have
-  no lemma. `min`, `max`, `copysign`, negation, absolute value, rounding with ties away from
-  zero, and the casts between floats and integers or between the two float formats have no
-  lemma yet.
-- 128-bit integers: strict and saturating add and subtract (the overflow test), multiply,
-  division, shifts, comparisons, casts and the constant loads have no lemma yet. The whole
-  bitwise statement is not stated; its parts (`run_bitwise`, `bitwise_halves`, `wide_bitwise`)
-  are.
+- Floats: `min` and `max` have no lowering (the backend refuses them), and no lemma relates
+  `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero, a
+  strict rounding cast from a `maybe_nan` value to a float with its trap on NaN, and rounding
+  casts to `maybe_nan` have no lemma. A cast within one float format emits no code and has no
+  lemma. `NanMatches` covers only `any_nan` operations: strict float lowerings on `maybe_nan`
+  operands and `any_nan` rounding with ties away from zero have no lemma. The backend refuses a
+  cast to or from a 128-bit integer and a saturating cast between integers or to a float or
+  `bool`, so these have no code to prove.
+- 128-bit integers: the backend refuses casts between 128-bit integers and floats, saturating
+  casts to 128 bits, `any_nan`-mode add and subtract, saturating shifts and saturating division
+  and remainder, so these have no lemma. The signed 128-bit overflow test of the backend's
+  multiplication checks the 64-bit signed range instead of the 128-bit one, so signed
+  saturating and overflowing `i128` multiplication are not proved. Strict add, subtract and
+  multiply are proved where MIR defines the result, and the trap tests separately; no lemma
+  joins an overflowing input to its trap. The scalar operand of a 128-bit shift count and of a
+  cast to 128 bits is a premise, not joined to `emit_operand_scalar`, and the result locals'
+  disjointness from the operand temporaries is a premise. `WideArith` states its instruction
+  lists following the backend's `wide.rt`; no proof ties them to what `wide.rt` emits.
 - `Lowerings`, `FloatSimulation` and `WideSimulation` state their own instruction lists. The
   backend's `proofs/Ties.antt` proves each list equal to the code that the backend's specs say
   `emit_binary`, `emit_unary` and `assign_wide_binary` emit, through `int_ty_of`,
