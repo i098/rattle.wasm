@@ -9,19 +9,22 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
 from RattleIeee.Float use Format, binary32, binary64
 from RattleWasm.Encoding use float_bytes
-from RattleWasm.Floats use f_binop_bits, f_compare_bits, f_unop_bits
+from RattleWasm.Floats use
+    f32_demote_bits, f64_promote_bits, f_binop_bits, f_compare_bits, f_convert_i64_bits, f_unop_bits,
+    i64_trunc_bits, i64_trunc_sat_bits
 from RattleWasm.Machine use Frame, State, frame_block, eval_i32, eval_i64, overflows, run_for, sign_extend64, step, valid_width, vfloat
 from RattleWasm.Memory use copy, fill, in_bounds, load_le, store_le
 from RattleWasm.Syntax use
     BinOp, Code, FBinOp, FRel, FUnOp, Instr, Module, ccons, cnil, code_of, const, drop, f_binop, f_compare, f_unop, global_get, global_set,
     i32_binop, i32_wrap_i64, i64_binop, i64_eqz, i64_extend_i32_u, i64_extend_s, if_else, if_i32, load_f, load_i64, local_get, local_set,
-    local_tee, memory_copy, memory_fill, select, store_f, store_i64
-from RattleWasm.Values use Val, i64_eqz as i64_eqz_value, sign_extend_low, vi32, vi64, wrap32, wrap64
+    local_tee, memory_copy, memory_fill, select, store_f, store_i64, f32_demote_f64, f64_promote_f32, f_convert_i64,
+    i64_trunc_f, i64_trunc_sat_f
+from RattleWasm.Values use Val, i64_eqz as i64_eqz_value, sign_extend_low, vf32, vf64, vi32, vi64, wrap32, wrap64
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length, length-set, set
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use none, some
+from std.Option use Option, none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- `instrs` run before `rest`.
@@ -329,3 +332,40 @@ exec_if_i32 m s t taken other body flag result below top picks run counts =
     ap (run_for (n + 1) m) entered ∙ run_for_add n 1 m start
       ∙ ap (run_for 1 m) (ap (λ k. run_for k m start) (sym (counts fs)) ∙ (run fs).lands cnil);
 }
+
+pub exec_f32_demote_f64 : (m : Module) (s : State) (a : ℕ) (below : List Val)
+    → s.stack ≡ vf64 a ∷ below
+    → Executes m [ f32_demote_f64 ] s (record s { stack = vf32 (f32_demote_bits a) ∷ below })
+exec_f32_demote_f64 m s a below top = record { steps = 1; lands = λ rest. rw top refl }
+
+pub exec_f64_promote_f32 : (m : Module) (s : State) (a : ℕ) (below : List Val)
+    → s.stack ≡ vf32 a ∷ below
+    → Executes m [ f64_promote_f32 ] s (record s { stack = vf64 (f64_promote_bits a) ∷ below })
+exec_f64_promote_f32 m s a below top = record { steps = 1; lands = λ rest. rw top refl }
+
+pub exec_f_convert_i64 : (m : Module) (s : State) (f : Format) (signed : Bool) (a : ℕ)
+    (below : List Val)
+    → s.stack ≡ vi64 a ∷ below
+    → Executes m [ f_convert_i64 f signed ] s
+        (record s { stack = vfloat f (f_convert_i64_bits f signed a) ∷ below })
+exec_f_convert_i64 m s binary32 signed a below top = record { steps = 1; lands = λ rest. rw top refl }
+exec_f_convert_i64 m s binary64 signed a below top = record { steps = 1; lands = λ rest. rw top refl }
+
+pub exec_i64_trunc_sat_f : (m : Module) (s : State) (f : Format) (signed : Bool) (a : ℕ)
+    (below : List Val)
+    → s.stack ≡ vfloat f a ∷ below
+    → Executes m [ i64_trunc_sat_f f signed ] s
+        (record s { stack = vi64 (i64_trunc_sat_bits f signed a) ∷ below })
+exec_i64_trunc_sat_f m s binary32 signed a below top = record { steps = 1; lands = λ rest. rw top refl }
+exec_i64_trunc_sat_f m s binary64 signed a below top = record { steps = 1; lands = λ rest. rw top refl }
+
+-- A `trunc` whose float fits the integer range pushes the i64 `i64_trunc_bits` gives.
+pub exec_i64_trunc_f : (m : Module) (s : State) (f : Format) (signed : Bool) (a n : ℕ)
+    (below : List Val)
+    → s.stack ≡ vfloat f a ∷ below
+    → i64_trunc_bits f signed a ≡ some n
+    → Executes m [ i64_trunc_f f signed ] s (record s { stack = vi64 n ∷ below })
+exec_i64_trunc_f m s binary32 signed a n below top gives =
+    record { steps = 1; lands = λ rest. rw (top, gives) refl }
+exec_i64_trunc_f m s binary64 signed a n below top gives =
+    record { steps = 1; lands = λ rest. rw (top, gives) refl }

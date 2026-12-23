@@ -1,0 +1,1967 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Simulation for the float operations that change only a sign, for casts between floats and
+-- integers, and for the NaNs of `maybe_nan` values: the code that `emit_unary`, `emit_binary`,
+-- `emit_cast`, `emit_rounding_cast` and `emit_saturating_cast` emit steps a matching state to a
+-- matching state, as the MIR operation steps the MIR state.
+--
+-- RattleWasm does not mount RattleSep, so the facts about patterns that this needs are proved
+-- again here, from RattleSep's `Proofs.Ieee` files.
+
+from Prim.Native.Nat use compare, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIeee.Bits use hid, nan_bits, of_bits, of_fields, ones, quiet, to_bits, top
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, down, emax, fin, inf, is_nan, is_sign_negative, low, nan,
+    canonical_nan, canonicalize, neg, prec, up, with_sign
+from RattleIeee.Arithmetic use Rounding, add, div, mul, sqrt, sub, sum, ties_away, ties_even, to_whole, toward_negative, toward_positive, toward_zero
+from RattleIeee.Convert use in_float, of_int, rounded, to_signed, whole
+from RattleIeee.Round use nearest, round, units, climb, count_trailing_zeros, minus, odd, size, span, under
+from RattleDenotation.Expressions use Locals, update
+from RattleIntegers.Integer use modulo, neg_ℤ, negative, negsuc, pos, ℤ
+from RattleLanguage.Syntax use Ty, IntTy, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128
+from RattleLanguage.Value use fits, is_signed, width
+from RattleWasm.Values use two64
+from RattleMemory.Memory use Memory as MirMemory
+from RattleLanguage.Syntax use Local
+from RattleWasm.Execution use Executes, exec_f_binop, exec_f_unop, exec_load_f, exec_store_f, exec_f32_demote_f64, exec_f64_promote_f32, exec_f_convert_i64, executes_nil, exec_i64_trunc_f, exec_i64_trunc_sat_f, exec_const, exec_local_get, exec_local_set, exec_i64_binop, exec_select, executes_append, executes_cons, executes_to, get_elem?-set_other, get_elem?-set_same, length_set_inside, vi64_cond
+from RattleWasm.FloatSimulation use assign_float, float_binary_locals, float_unary_local, load_float_local
+from RattleWasm.Lowerings use canonical, canonical_lowering
+from RattleWasm.Words use clamp_fits, clamp_s_word, wrap_fits
+from RattleLanguage.Operators use wrap
+from RattleWasm.Machine use State, eval_i64, overflows, vfloat
+from RattleWasm.Memory use in_bounds, load_le, store_le
+from RattleWasm.Proofs.Memory use load_le_store_apart, store_le_outside, store_le_pages, store_le_read_back
+from RattleWasm.Encoding use float_bytes
+from RattleMemory.Memory use Block, has_address
+from RattleWasm.Matching use Home, Homes, Matches, in_home, matches_keep, matches_store, suits, word_of
+from RattleWasm.Simulation use address_code, assign_scalar, load_local, push_address, store_local
+from RattleWasm.Syntax use BinOp, b_gt_s, b_lt_s, const, i64_binop, i64_trunc_sat_f, local_get, local_set, select, Instr, Module, cnil, f32_demote_f64, f64_promote_f32, f_binop, f_convert_i64, load_i64, f_unop, i64_trunc_f, load_f, store_f, store_i64
+from RattleWasm.Values use Val, below_s, vi32, vi64
+from std.List use List, [], ◌++◌, ◌∷◌
+from native.List use get_elem?, length, set, set-set
+from RattleLanguage.Operators use binary_value, cast_value, clamp, saturated_value, rounded_value, exact, truncated_value, unary_value
+from RattleLanguage.Syntax use BinaryOp, UnaryOp, any_nan, copy_sign, strict
+from RattleLanguage.Syntax use add as op_add, div as op_div, mul as op_mul, sqrt as op_sqrt, sub as op_sub, to_whole as op_to_whole
+from RattleLanguage.Options use only_if
+from RattleLanguage.Syntax use abs as op_abs, neg as op_neg
+from RattleLanguage.Value use Value, aggregate, any_bytes, bool, eqb_Format, max_value, maybe_nan, min_value, float, int, ptr, unit
+from RattleWasm.Floats use i64_of_ℤ, i64_trunc_sat_bits, f32_demote_bits, f64_promote_bits, f_binop_bits, f_convert_i64_bits, f_unop_bits, fits_i64, i64_trunc_bits
+from RattleWasm.Syntax use
+    FBinOp, FUnOp, fb_add, fb_div, fb_mul, fb_sub, fb_copysign, fu_abs, fu_ceil, fu_floor, fu_nearest, fu_neg, fu_sqrt, fu_trunc
+from std.Option use Option, none, none-ne-some, some, some-injective
+from native.Bits use lt-two-pow_self, mul-two-pow-lt-two-pow, two-pow-le-two-pow, two-pow-pos
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
+from native.Nat use
+    div-eq_of_eq-mul_left, div-lt_iff_lt-mul, div-mul-le_self, eq-or-lt_of_le, mul-div_cancel,
+    lt_irrefl, min-le_left, min-le_right, mul-le-mul_right, pow-add
+from std.Bool use Bool, beq, cond, false, false≢true, not, true, true≢false, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Patterns and values, from RattleSep's `Proofs.Ieee`
+
+pow_pos : (k : ℕ) → 0 < 2 ^ k
+pow_pos = two-pow-pos
+
+pow_mono : {i j : ℕ} → i ≤ j → 2 ^ i ≤ 2 ^ j
+pow_mono {i} {j} = two-pow-le-two-pow i j
+
+lt_of_pow-lt : (i j : ℕ) → 2 ^ i < 2 ^ j → i < j
+lt_of_pow-lt i j below = grind_qf λ (above : j ≤ i). pow_mono above
+
+shl_lt : {a : ℕ} (j k : ℕ) → a < 2 ^ j → a * 2 ^ k < 2 ^ (j + k)
+shl_lt {a} j k below = mul-two-pow-lt-two-pow j k (j + k) a below omega
+
+shr_lt : {n : ℕ} (j k : ℕ) → n < 2 ^ (j + k) → n / 2 ^ k < 2 ^ j
+shr_lt j k below = (div-lt_iff_lt-mul (pow_pos k)).1 (rw (← pow-add 2 j k) below)
+
+down_pos : (e : ℤ) → 0 < down e
+down_pos (pos _) = omega
+down_pos (negsuc k) = pow_pos (suc k)
+
+-- n has z digits: it needs no more, and the leading one is set.
+abbrev HasSize : ℕ → ℕ → Type 0
+HasSize n z = (n < 2 ^ z) × (0 < z → 2 ^ z ≤ 2 * n)
+
+size_above : (n s z : ℕ) → (0 < s → 2 ^ s ≤ n) → HasSize (n / 2 ^ s) z → HasSize n (s + z)
+size_above n s z reaches (enough, leading) =
+    (omega only ((div-lt_iff_lt-mul (pow_pos s)).0 enough, pow-add 2 s z),
+      λ any. grind_qf only (any, reaches, pow-add 2 s z, div-mul-le_self n (2 ^ s),
+        λ (some : 0 < z). mul-le-mul_right (2 ^ s) (leading some)))
+
+span-HasSize : (k n : ℕ) → n < 2 ^ (2 ^ k) → HasSize n (span k n)
+span-HasSize zero zero _ = omega
+span-HasSize zero (suc zero) _ = omega
+span-HasSize zero (suc (suc _)) never = absurd omega
+span-HasSize (suc k) n within =
+    size_above n _ _ grind_qf (span-HasSize k _ (shr_lt (2 ^ k) _ grind_qf))
+
+climb_holds : (d : ℕ) (b : Bool) (j n : ℕ)
+    → (b ≡ true → n < 2 ^ (2 ^ j))
+    → n < 2 ^ (2 ^ (j + d))
+    → n < 2 ^ (2 ^ climb d b j n)
+climb_holds zero _ j n _ last = grind_qf
+climb_holds (suc d) true _ _ here _ = here refl
+climb_holds (suc d) false j n _ last = climb_holds d _ (suc j) n (λ passes. grind_qf (passes)) grind_qf
+
+size-HasSize : (n : ℕ) → HasSize n (size n)
+size-HasSize n =
+    span-HasSize _ n
+      (climb_holds n _ 0 n (λ passes. grind_qf (passes))
+        (grind_qf (lt-two-pow_self n, lt-two-pow_self (2 ^ n))))
+
+size-lt : (n : ℕ) → n < 2 ^ size n
+size-lt n = (size-HasSize n).0
+
+size_reaches : (n j : ℕ) → j < size n → 2 ^ j ≤ n
+size_reaches n j below = omega only (pow_mono below, (size-HasSize n).1 (omega only below))
+
+size-le : (n j : ℕ) → n < 2 ^ j → size n ≤ j
+size-le n j within = grind_qf only (within, size_reaches n j)
+
+size-gt : (n j : ℕ) → 2 ^ j ≤ n → j < size n
+size-gt n j reaches = lt_of_pow-lt j (size n) (omega only (reaches, size-lt n))
+
+size_exact : (n j : ℕ) → 2 ^ j ≤ n → n < 2 ^ suc j → size n ≡ suc j
+size_exact n j reaches within = omega only (size-gt n j reaches, size-le n (suc j) within)
+
+zeros-even :
+    (d n : ℕ) → n % 2 ≡ 0 → count_trailing_zeros (suc d) n ≡ suc (count_trailing_zeros d (n / 2))
+zeros-even d n = ap λ r. under r (count_trailing_zeros d (n / 2))
+
+zeros-odd : (d n : ℕ) → n % 2 ≡ 1 → count_trailing_zeros (suc d) n ≡ 0
+zeros-odd d n = ap λ r. under r (count_trailing_zeros d (n / 2))
+
+-- n is m followed by t zeros.
+abbrev Splits : ℕ → ℕ → ℕ → Type 0
+Splits d n t = (m : ℕ) × (n ≡ m * 2 ^ t)
+
+parity : (n : ℕ) → (n % 2 ≡ 0) ⊎ (n % 2 ≡ 1)
+parity _ = omega
+
+zeros-Splits : (d n : ℕ) → Splits d n (count_trailing_zeros d n)
+zeros-Splits zero n = (n, omega)
+zeros-Splits (suc d) n = elim (parity n) [
+  | inl even ↦
+      let half = zeros-Splits d (n / 2) in
+      rw (zeros-even d n even) (half.0, omega only (even, half.1))
+  | inr odd ↦ rw (zeros-odd d n odd) (n, omega)
+]
+
+zeros_divide : (d n : ℕ) → n / 2 ^ count_trailing_zeros d n * 2 ^ count_trailing_zeros d n ≡ n
+zeros_divide d n =
+    rw (div-eq_of_eq-mul_left (pow_pos _) (zeros-Splits d n).1) (sym (zeros-Splits d n).1)
+
+minus_val : (m a l : ℕ) → m * up (minus a l) * 2 ^ l ≡ m * 2 ^ a * down (minus a l)
+minus_val m a l = grind_qf (pow-add 2 (a - l) l, pow-add 2 a (suc (l - suc a)))
+
+-- x is finite, has the sign s, and its magnitude is a / c.
+abbrev HasValue : Float → Bool → ℕ → ℕ → Type 0
+HasValue (nan _ _ _) _ _ _ = ⊥
+HasValue (inf _) _ _ _ = ⊥
+HasValue (fin sign m e) s a c = (sign ≡ s) × (m * up e * c ≡ a * down e)
+
+odd_sign : (d : ℕ) (s : Bool) (q k l : ℕ) → HasValue (odd d s q k l) s (q * 2 ^ k) (2 ^ l)
+odd_sign _ _ zero _ _ = (refl, omega only)
+odd_sign d _ (suc q) k l =
+    let zeros = count_trailing_zeros d (suc q) in
+    let below = down (minus (k + zeros) l) in
+    (refl,
+      omega only (minus_val (suc q / 2 ^ zeros) (k + zeros) l,
+        ap (λ (power : ℕ). suc q / 2 ^ zeros * power * below) (pow-add 2 k zeros),
+        ap (λ (whole : ℕ). whole * 2 ^ k * below) (zeros_divide d (suc q))))
+
+two-le-prec : (f : Format) → 2 ≤ prec f
+two-le-prec binary32 = omega
+two-le-prec binary64 = omega
+
+-- The pattern with sign s, exponent's field x and digits' field t.
+abbrev pattern_of : Format → Bool → ℕ → ℕ → ℕ
+pattern_of f s x t = cond s (top f) 0 + (x * hid f + t)
+
+abbrev InFields : Format → ℕ → ℕ → Type 0
+InFields f x t = (x ≤ ones f) × (t < hid f)
+
+-- What the digits t mean under an exponent's field of all ones.
+abbrev special : Format → Bool → ℕ → Float
+special f s t = cond (eqb t 0) (inf s) (nan s (leb (quiet f) t) (t % quiet f))
+
+pow-prec : (f : Format) → 2 ^ prec f ≡ 2 * hid f
+pow-prec binary32 = refl
+pow-prec binary64 = refl
+
+of_fields-ones : (f : Format) (s : Bool) (x t : ℕ) → x ≡ ones f → of_fields f s x t ≡ special f s t
+of_fields-ones binary32 _ _ _ same = rw same refl
+of_fields-ones binary64 _ _ _ same = rw same refl
+
+of_fields-normal : (f : Format) (s : Bool) (x t : ℕ)
+    → suc x < ones f
+    → of_fields f s (suc x) t ≡ odd (prec f) s (hid f + t) x (low f)
+of_fields-normal f _ x _ below = grind_qf (below)
+
+-- An exponent's field is 0, all ones, or between.
+by_range : (f : Format) (s : Bool) (t : ℕ) (P : ℕ → Float → Type 0)
+    → P 0 (odd (prec f) s t 0 (low f))
+    → ((x : ℕ) → suc x < ones f → P (suc x) (odd (prec f) s (hid f + t) x (low f)))
+    → P (ones f) (special f s t)
+    → (x : ℕ) → x ≤ ones f
+    → P x (of_fields f s x t)
+by_range _ _ _ _ subnormal _ _ zero _ = subnormal
+by_range f s t _ _ normal all_ones (suc x) within = elim (eq-or-lt_of_le within) [
+  | inl same ↦ rw (of_fields-ones f s (suc x) t same, same) all_ones
+  | inr below ↦ rw (of_fields-normal f s x t below) (normal x below)
+]
+
+to_bits-scaled : (f : Format) (v : Float) (s : Bool) (q k : ℕ)
+    → HasValue v s (q * 2 ^ k) (2 ^ low f)
+    → size (q * 2 ^ k) - prec f ≡ k
+    → to_bits f v ≡ pattern_of f s k q
+to_bits-scaled _ (nan _ _ _) _ _ _ never _ = absurd never
+to_bits-scaled _ (inf _) _ _ _ never _ = absurd never
+to_bits-scaled f (fin _ _ e) _ q k value dropped =
+    rw (div-eq_of_eq-mul_left (down_pos e) value.1, dropped, mul-div_cancel q (pow_pos k), value.0)
+      (omega only)
+
+to_bits-special : (f : Format) (s : Bool) (t : ℕ)
+    → t < hid f
+    → to_bits f (special f s t) ≡ pattern_of f s (ones f) t
+to_bits-special _ _ zero _ = omega only
+to_bits-special binary32 _ (suc _) below = grind_qf
+to_bits-special binary64 _ (suc _) below = grind_qf
+
+shl_le : {n : ℕ} (j k : ℕ) → 2 ^ j ≤ n → 2 ^ (j + k) ≤ n * 2 ^ k
+shl_le j k reaches = rw (pow-add 2 j k) (mul-le-mul_right (2 ^ k) reaches)
+
+size_normal : (f : Format) (t k : ℕ) → t < hid f → size ((hid f + t) * 2 ^ k) - prec f ≡ k
+size_normal f t k below =
+    let past : prec f + k ≡ suc (prec f - 1 + k) = omega only (two-le-prec f) in
+    let lead : hid f + t < 2 ^ prec f = omega only (below, pow-prec f) in
+    omega only (two-le-prec f,
+      size_exact ((hid f + t) * 2 ^ k) (prec f - 1 + k) (shl_le (prec f - 1) k (omega only))
+        (rw (← past) (shl_lt (prec f) k lead)))
+
+to_bits-of_fields : (f : Format) (s : Bool) (x t : ℕ) → InFields f x t
+    → to_bits f (of_fields f s x t) ≡ pattern_of f s x t
+to_bits-of_fields f s x t within =
+    by_range f s t (λ y v. to_bits f v ≡ pattern_of f s y t)
+      (to_bits-scaled f _ s t 0 (odd_sign (prec f) s t 0 (low f))
+        (omega only (size-le (t * 2 ^ 0) (prec f - 1) (omega only within.1))))
+      (λ k _. omega only (
+        to_bits-scaled f _ s (hid f + t) k (odd_sign (prec f) s (hid f + t) k (low f))
+          (size_normal f t k within.1)))
+      (to_bits-special f s t within.1) x within.0
+
+two_fields : (f : Format) (b : ℕ) → b % top f / hid f * hid f + b % hid f ≡ b % top f
+two_fields binary32 _ = omega
+two_fields binary64 _ = omega
+
+pattern-InFields : (f : Format) (b : ℕ) → InFields f (b % top f / hid f) (b % hid f)
+pattern-InFields binary32 _ = omega
+pattern-InFields binary64 _ = omega
+
+-- ## Changing only the sign
+
+with_sign-odd : (d : ℕ) (s t : Bool) (q k l : ℕ) → with_sign t (odd d s q k l) ≡ odd d t q k l
+with_sign-odd _ _ _ zero _ _ = refl
+with_sign-odd _ _ _ (suc _) _ _ = refl
+
+with_sign-of_fields : (f : Format) (s t : Bool) (x d : ℕ)
+    → with_sign t (of_fields f s x d) ≡ of_fields f t x d
+with_sign-of_fields f s t zero d = with_sign-odd (prec f) s t d 0 (low f)
+with_sign-of_fields f s t (suc x) d = by_top (eqb (suc x) (ones f)) refl
+  where
+    by_top : (b : Bool) → eqb (suc x) (ones f) ≡ b
+        → with_sign t (of_fields f s (suc x) d) ≡ of_fields f t (suc x) d
+    by_top true same = grind_qf (same)
+    by_top false same = grind_qf (same, with_sign-odd (prec f) s t (hid f + d) x (low f))
+
+sign-odd : (d : ℕ) (s : Bool) (q k l : ℕ) → is_sign_negative (odd d s q k l) ≡ s
+sign-odd _ _ zero _ _ = refl
+sign-odd _ _ (suc _) _ _ = refl
+
+sign-of_fields : (f : Format) (s : Bool) (x d : ℕ) → is_sign_negative (of_fields f s x d) ≡ s
+sign-of_fields f s zero d = sign-odd (prec f) s d 0 (low f)
+sign-of_fields f s (suc x) d = by_top (eqb (suc x) (ones f)) refl
+  where
+    by_top : (b : Bool) → eqb (suc x) (ones f) ≡ b → is_sign_negative (of_fields f s (suc x) d) ≡ s
+    by_top true same = grind_qf (same)
+    by_top false same = grind_qf (same, sign-odd (prec f) s (hid f + d) x (low f))
+
+-- A float read from a pattern, given another sign, has the pattern with that sign bit.
+pub to_bits-with_sign : (f : Format) (t : Bool) (b : ℕ)
+    → to_bits f (with_sign t (of_bits f b)) ≡ cond t (top f) 0 + b % top f
+to_bits-with_sign f t b =
+    rw (with_sign-of_fields f _ t _ _, to_bits-of_fields f t _ _ (pattern-InFields f b))
+      (ap (λ n. cond t (top f) 0 + n) (two_fields f b))
+
+pub sign-of_bits : (f : Format) (b : ℕ) → is_sign_negative (of_bits f b) ≡ leb (top f) b
+sign-of_bits f b = sign-of_fields f _ _ _
+
+neg-with_sign : (x : Float) → neg x ≡ with_sign (not (is_sign_negative x)) x
+neg-with_sign (nan _ _ _) = refl
+neg-with_sign (inf _) = refl
+neg-with_sign (fin _ _ _) = refl
+
+-- ## What MIR computes for neg, abs and copy_sign
+
+-- The MIR operation that `emit_unary` lowers to `f32.neg`, `f64.neg`, `f32.abs` or `f64.abs`.
+abbrev pub mir_sign_unary : FUnOp → Option UnaryOp
+mir_sign_unary fu_neg = some op_neg
+mir_sign_unary fu_abs = some (op_abs strict)
+mir_sign_unary _ = none
+
+-- MIR's `-x` and `abs x` of a float give the pattern that wasm's `neg` and `abs` give: only the
+-- sign bit changes, NaNs included.
+pub sign_unary_value : (f : Format) (op : FUnOp) (mir : UnaryOp) (a : ℕ)
+    → mir_sign_unary op ≡ some mir
+    → unary_value mir (float f a) ≡ some (float f (f_unop_bits f op a))
+sign_unary_value f fu_neg mir a named =
+    rw (sym (some-injective _ _ named), neg-with_sign (of_bits f a),
+        to_bits-with_sign f _ a, sign-of_bits f a) refl
+sign_unary_value f fu_abs mir a named =
+    rw (sym (some-injective _ _ named), to_bits-with_sign f false a) refl
+sign_unary_value f fu_ceil mir a named = absurd (none-ne-some _ named)
+sign_unary_value f fu_floor mir a named = absurd (none-ne-some _ named)
+sign_unary_value f fu_trunc mir a named = absurd (none-ne-some _ named)
+sign_unary_value f fu_nearest mir a named = absurd (none-ne-some _ named)
+sign_unary_value f fu_sqrt mir a named = absurd (none-ne-some _ named)
+
+-- MIR's `copy_sign` of two floats of one format gives the pattern that wasm's `copysign` gives:
+-- the first operand's pattern with the second one's sign bit.
+pub copy_sign_value : (f : Format) (a b : ℕ)
+    → binary_value copy_sign (float f a) (float f b) ≡ some (float f (f_binop_bits f fb_copysign a b))
+copy_sign_value binary32 a b =
+    rw (to_bits-with_sign binary32 _ a, sign-of_bits binary32 b) refl
+copy_sign_value binary64 a b =
+    rw (to_bits-with_sign binary64 _ a, sign-of_bits binary64 b) refl
+
+-- ## Whole statements for neg, abs and copy_sign
+
+-- `target = -source` or `target = abs source` on a float local, as `emit_unary` lowers it with
+-- `f32.neg`, `f64.neg`, `f32.abs` or `f64.abs`: the code runs to a state that matches the MIR
+-- state where `target` holds MIR's result. A NaN keeps its payload and only its sign changes.
+pub sign_unary_assign : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (f : Format) (op : FUnOp) (mir : UnaryOp)
+    (target source : Local) (home source_home : Home) (a : ℕ)
+    → (matched : Matches homes frame_local locals memory s)
+    → mir_sign_unary op ≡ some mir
+    → homes target ≡ some home
+    → homes source ≡ some source_home → locals source ≡ some (float f a)
+    → suits home (float f (f_unop_bits f op a)) ≡ true
+    → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ (((address_code frame_local source_home.offset ++ [ load_f f 0 ]) ++ [ f_unop f op ])
+              ++ [ store_f f 0 ]))
+          s t
+      × Matches homes frame_local (update locals target (float f (f_unop_bits f op a))) memory t
+      × (unary_value mir (float f a) ≡ some (float f (f_unop_bits f op a)))
+sign_unary_assign {frame_local = frame_local} m s f op mir target source home source_home a
+    matched named at sh sa suited =
+  let pushed = record s { stack = vi64 (matched.frame + home.offset) ∷ s.stack } in
+  let still : Matches _ frame_local _ _ pushed = matches_keep matched refl refl refl in
+  let done = assign_float m s target home f (f_unop_bits f op a) _ matched at suited
+    (float_unary_local m pushed f op source source_home a still sh sa) in
+  (done.0, done.1, done.2, sign_unary_value f op mir a named)
+
+-- `target = copy_sign(left, right)` on two float locals of one format, as `emit_binary` lowers
+-- it with `f32.copysign` or `f64.copysign`: the code runs to a state that matches the MIR state
+-- where `target` holds MIR's result.
+pub copy_sign_assign : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (f : Format)
+    (target left right : Local) (home left_home right_home : Home) (a b : ℕ)
+    → (matched : Matches homes frame_local locals memory s)
+    → homes target ≡ some home
+    → homes left ≡ some left_home → locals left ≡ some (float f a)
+    → homes right ≡ some right_home → locals right ≡ some (float f b)
+    → suits home (float f (f_binop_bits f fb_copysign a b)) ≡ true
+    → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ (((address_code frame_local left_home.offset ++ [ load_f f 0 ])
+                ++ ((address_code frame_local right_home.offset ++ [ load_f f 0 ])
+                  ++ [ f_binop f fb_copysign ]))
+              ++ [ store_f f 0 ]))
+          s t
+      × Matches homes frame_local (update locals target (float f (f_binop_bits f fb_copysign a b)))
+          memory t
+      × (binary_value copy_sign (float f a) (float f b)
+          ≡ some (float f (f_binop_bits f fb_copysign a b)))
+copy_sign_assign {frame_local = frame_local} m s f target left right home left_home right_home a b
+    matched at la lh ra rh suited =
+  let pushed = record s { stack = vi64 (matched.frame + home.offset) ∷ s.stack } in
+  let still : Matches _ frame_local _ _ pushed = matches_keep matched refl refl refl in
+  let done = assign_float m s target home f (f_binop_bits f fb_copysign a b) _ matched at suited
+    (float_binary_locals m pushed f fb_copysign left right left_home right_home a b still la lh ra rh) in
+  (done.0, done.1, done.2, copy_sign_value f a b)
+
+-- ## Float to integer
+
+-- The integer of sign s and magnitude q.
+abbrev signed_of : Bool → ℕ → ℤ
+signed_of s q = cond s (negative q) (pos q)
+
+-- When the integer that a float rounds to toward zero fits `ty`, wasm's `trunc` of the float
+-- does not trap, and gives that integer's i64.
+trunc_fits : (ty : IntTy) (s : Bool) (q : ℕ) → width ty ≤ 64
+    → fits ty (signed_of s q) ≡ true
+    → (cond (is_signed ty) (cond s (leb q (2 ^ 63)) (ltb q (2 ^ 63)))
+          (cond s (ltb q 1) (ltb q two64)) ≡ true)
+      × (cond s ((two64 - q) % two64) q ≡ modulo (signed_of s q) two64)
+trunc_fits u8 false q w f = grind_qf (f)
+trunc_fits u8 true q w f = grind_qf (f)
+trunc_fits u16 false q w f = grind_qf (f)
+trunc_fits u16 true q w f = grind_qf (f)
+trunc_fits u32 false q w f = grind_qf (f)
+trunc_fits u32 true q w f = grind_qf (f)
+trunc_fits u64 false q w f = grind_qf (f)
+trunc_fits u64 true q w f = grind_qf (f)
+trunc_fits i8 false q w f = grind_qf (f)
+trunc_fits i8 true q w f = grind_qf (f)
+trunc_fits i16 false q w f = grind_qf (f)
+trunc_fits i16 true q w f = grind_qf (f)
+trunc_fits i32 false q w f = grind_qf (f)
+trunc_fits i32 true q w f = grind_qf (f)
+trunc_fits i64 false q w f = grind_qf (f)
+trunc_fits i64 true q w f = grind_qf (f)
+trunc_fits u128 s q w f = absurd (omega only w)
+trunc_fits i128 s q w f = absurd (omega only w)
+
+-- A whole part q, saturated at -2 ^ h and 2 ^ h - 1 as `to_signed h` does, is q itself when the
+-- saturated integer fits `ty`, if `ty` is narrower than h bits or q is below 2 ^ h - 1.
+saturated_whole : (ty : IntTy) (h : ℕ) (s : Bool) (q : ℕ) → width ty ≤ h
+    → (width ty < h) ⊎ (q < 2 ^ h - 1)
+    → fits ty (cond s (neg_ℤ (pos (min q (2 ^ h)))) (pos (min q (2 ^ h - 1)))) ≡ true
+    → cond s (neg_ℤ (pos (min q (2 ^ h)))) (pos (min q (2 ^ h - 1))) ≡ signed_of s q
+saturated_whole ty h true q above room f =
+    grind_qf (f, pow_mono above, pow_pos (width ty - 1), min-le_left q (2 ^ h), min-le_right q (2 ^ h))
+saturated_whole ty h false q above (inl narrow) f =
+    grind_qf (f, pow_mono narrow, min-le_left q (2 ^ h - 1), min-le_right q (2 ^ h - 1))
+saturated_whole ty h false q above (inr small) f =
+    grind_qf (min-le_left q (2 ^ h - 1), min-le_right q (2 ^ h - 1))
+
+fits_i64-fin : (signed s : Bool) (m : ℕ) (e : ℤ)
+    → fits_i64 signed (fin s m e)
+      ≡ cond signed (cond s (leb (m * up e / down e) (2 ^ 63)) (ltb (m * up e / down e) (2 ^ 63)))
+          (cond s (ltb (m * up e / down e) 1) (ltb (m * up e / down e) two64))
+fits_i64-fin true true m e = refl
+fits_i64-fin true false m e = refl
+fits_i64-fin false true m e = refl
+fits_i64-fin false false m e = refl
+
+-- A finite float whose whole part, saturated by `to_signed h`, fits `ty`: wasm's `trunc` does not
+-- trap and gives the i64 of that integer.
+trunc_finite : (f : Format) (ty : IntTy) (h : ℕ) (s : Bool) (m : ℕ) (e : ℤ) (b : ℕ)
+    → of_bits f b ≡ fin s m e
+    → width ty ≤ 64 → width ty ≤ h
+    → (width ty < h) ⊎ (m * up e / down e < 2 ^ h - 1)
+    → fits ty (to_signed h (fin s m e)) ≡ true
+    → i64_trunc_bits f (is_signed ty) b ≡ some (modulo (to_signed h (fin s m e)) two64)
+trunc_finite f ty h s m e b read narrow above room fit =
+    let q : ℕ = m * up e / down e in
+    let same = saturated_whole ty h s q above room fit in
+    let parts = trunc_fits ty s q narrow (rw (← same) fit) in
+    rw (read, fits_i64-fin (is_signed ty) s m e, parts.0, parts.1, same) refl
+
+-- A truncating cast too large for its type has no value: an infinity saturates past every type
+-- of at most 64 bits.
+inf_unfit : (ty : IntTy) (s : Bool) → width ty ≤ 64
+    → fits ty (to_signed (width ty + 1) (inf s)) ≡ false
+inf_unfit u8 s w = grind_qf
+inf_unfit u16 s w = grind_qf
+inf_unfit u32 s w = grind_qf
+inf_unfit u64 s w = grind_qf
+inf_unfit i8 s w = grind_qf
+inf_unfit i16 s w = grind_qf
+inf_unfit i32 s w = grind_qf
+inf_unfit i64 s w = grind_qf
+inf_unfit u128 s w = absurd (omega only w)
+inf_unfit i128 s w = absurd (omega only w)
+
+-- MIR's truncating cast from a float to an integer of at most 64 bits, when it has a value,
+-- is the integer whose i64 wasm's `i64.trunc_f*` gives, with no trap. The cast drops the
+-- fraction and needs the rest to fit; the backend emits the signed `trunc` for a signed target
+-- and the unsigned one otherwise.
+pub truncated_trunc : (f : Format) (ty : IntTy) (b : ℕ) (v : Value)
+    → width ty ≤ 64
+    → truncated_value (Ty.int ty) (float f b) ≡ some v
+    → (z : ℤ) × (v ≡ int ty z) × (fits ty z ≡ true)
+      × (i64_trunc_bits f (is_signed ty) b ≡ some (modulo z two64))
+truncated_trunc f ty b v narrow gives = by_float (of_bits f b) refl gives
+  where
+    by_float : (x : Float) → of_bits f b ≡ x
+        → cond (is_nan x) none (exact ty (to_signed (width ty + 1) x)) ≡ some v
+        → (z : ℤ) × (v ≡ int ty z) × (fits ty z ≡ true)
+          × (i64_trunc_bits f (is_signed ty) b ≡ some (modulo z two64))
+    by_float (nan _ _ _) read never = absurd (none-ne-some v never)
+    by_float (inf s) read never =
+        absurd (none-ne-some v (rw (inf_unfit ty s narrow) at never))
+    by_float (fin s m e) read held =
+        let z : ℤ = to_signed (width ty + 1) (fin s m e) in
+        let fit : fits ty z ≡ true = grind_qf (held) in
+        let is : int ty z ≡ v = some-injective _ _ (rw fit at held) in
+        (z, sym is, fit, trunc_finite f ty (width ty + 1) s m e b read narrow omega (inl omega) fit)
+
+-- A whole float has magnitude at most 2 ^ prec, far below 2 ^ 64.
+small_whole : (f : Format) (s : Bool) (m : ℕ) (e : ℤ) → whole f (fin s m e) ≡ true
+    → m * up e / down e < 2 ^ 64 - 1
+small_whole binary32 s m e w = grind_qf (w)
+small_whole binary64 s m e w = grind_qf (w)
+
+-- MIR's exact cast from a float to an integer of at most 64 bits, when it has a value, is the
+-- integer whose i64 wasm's `i64.trunc_f*` gives, with no trap: the float is whole, of magnitude
+-- at most 2 ^ 53, and fits the type.
+pub cast_trunc : (f : Format) (ty : IntTy) (b : ℕ) (v : Value)
+    → width ty ≤ 64
+    → cast_value (Ty.int ty) (float f b) ≡ some v
+    → (z : ℤ) × (v ≡ int ty z) × (fits ty z ≡ true)
+      × (i64_trunc_bits f (is_signed ty) b ≡ some (modulo z two64))
+cast_trunc f ty b v narrow gives = by_float (of_bits f b) refl gives
+  where
+    by_float : (x : Float) → of_bits f b ≡ x
+        → cond (whole f x) (exact ty (to_signed 64 x)) none ≡ some v
+        → (z : ℤ) × (v ≡ int ty z) × (fits ty z ≡ true)
+          × (i64_trunc_bits f (is_signed ty) b ≡ some (modulo z two64))
+    by_float (nan _ _ _) read never = absurd (none-ne-some v never)
+    by_float (inf s) read never = absurd (none-ne-some v never)
+    by_float (fin s m e) read held =
+        let is_whole : whole f (fin s m e) ≡ true = grind_qf (held) in
+        let small : m * up e / down e < 2 ^ 64 - 1 = small_whole f s m e is_whole in
+        let z : ℤ = to_signed 64 (fin s m e) in
+        let exact_held : exact ty z ≡ some v = rw is_whole at held in
+        let fit : fits ty z ≡ true = grind_qf (exact_held) in
+        let is : int ty z ≡ v = some-injective _ _ (rw fit at exact_held) in
+        (z, sym is, fit, trunc_finite f ty 64 s m e b read narrow narrow (inr small) fit)
+
+-- `target = source as ty` from a float local to an integer local of at most 64 bits, as
+-- `emit_cast` lowers it: the float, `i64.trunc_f*` signed by the target, and `canonicalize`.
+-- When `trunc` gives the i64 of an integer that fits `ty`, the code runs to a state that matches
+-- the MIR state where `target` holds that integer.
+float_to_int_assign : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (f : Format) (ty : IntTy)
+    (target source : Local) (home source_home : Home) (b : ℕ) (z : ℤ)
+    → (matched : Matches homes frame_local locals memory s)
+    → width ty ≤ 64
+    → homes target ≡ some home
+    → homes source ≡ some source_home → locals source ≡ some (float f b)
+    → i64_trunc_bits f (is_signed ty) b ≡ some (modulo z two64)
+    → fits ty z ≡ true
+    → suits home (int ty z) ≡ true
+    → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ ((((address_code frame_local source_home.offset ++ [ load_f f 0 ])
+                ++ [ i64_trunc_f f (is_signed ty) ]) ++ canonical ty)
+              ++ [ store_i64 home.width 0 ]))
+          s t
+      × Matches homes frame_local (update locals target (int ty z)) memory t
+float_to_int_assign {frame_local = frame_local} m s f ty target source home source_home b z
+    matched narrow at sh sa truncs fit suited =
+  let pushed = record s { stack = vi64 (matched.frame + home.offset) ∷ s.stack } in
+  let still : Matches _ frame_local _ _ pushed = matches_keep matched refl refl refl in
+  let below = vi64 (matched.frame + home.offset) ∷ s.stack in
+  let stays : int ty (wrap ty z) ≡ int ty z = ap (int ty) (wrap_fits ty z fit) in
+  assign_scalar m s target home (int ty z) _ matched at suited
+    (executes_append
+      (executes_append (load_float_local m pushed source source_home f b still sh sa)
+        (exec_i64_trunc_f m _ f (is_signed ty) b (modulo z two64) below refl truncs))
+      (executes_to
+        (ap (λ v. record pushed { stack = vi64 (word_of v) ∷ below; code = cnil; outcome = none }) stays)
+        (canonical_lowering m _ ty z below (grind_qf (narrow)) refl)))
+
+-- The statement `target = source as ty` from a float local, for MIR's exact cast (`Cast`) and its
+-- truncating cast (`TruncatingCast`), which `emit_cast` lowers alike: when MIR's cast gives a
+-- value, the code runs, with no trap, to a state that matches the MIR state where `target` holds it.
+pub data FloatToInt : Type 0 where
+  exact_cast truncating_cast : FloatToInt
+
+abbrev pub float_to_int_value : FloatToInt → IntTy → Value → Option Value
+float_to_int_value exact_cast ty value = cast_value (Ty.int ty) value
+float_to_int_value truncating_cast ty value = truncated_value (Ty.int ty) value
+
+float_to_int_parts : (cast : FloatToInt) (f : Format) (ty : IntTy) (b : ℕ) (v : Value)
+    → width ty ≤ 64
+    → float_to_int_value cast ty (float f b) ≡ some v
+    → (z : ℤ) × (v ≡ int ty z) × (fits ty z ≡ true)
+      × (i64_trunc_bits f (is_signed ty) b ≡ some (modulo z two64))
+float_to_int_parts exact_cast = cast_trunc
+float_to_int_parts truncating_cast = truncated_trunc
+
+pub float_to_int_cast : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (cast : FloatToInt) (f : Format) (ty : IntTy)
+    (target source : Local) (home source_home : Home) (b : ℕ) (result : Value)
+    → (matched : Matches homes frame_local locals memory s)
+    → width ty ≤ 64
+    → homes target ≡ some home
+    → homes source ≡ some source_home → locals source ≡ some (float f b)
+    → float_to_int_value cast ty (float f b) ≡ some result
+    → suits home result ≡ true
+    → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ ((((address_code frame_local source_home.offset ++ [ load_f f 0 ])
+                ++ [ i64_trunc_f f (is_signed ty) ]) ++ canonical ty)
+              ++ [ store_i64 home.width 0 ]))
+          s t
+      × Matches homes frame_local (update locals target result) memory t
+float_to_int_cast {frame_local = frame_local} {locals = locals} {memory = memory} m s cast f ty
+    target source home source_home b result matched narrow at sh sa gives suited =
+  let parts = float_to_int_parts cast f ty b result narrow gives in
+  subst (λ v. suits home v ≡ true → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ ((((address_code frame_local source_home.offset ++ [ load_f f 0 ])
+                ++ [ i64_trunc_f f (is_signed ty) ]) ++ canonical ty)
+              ++ [ store_i64 home.width 0 ]))
+          s t
+      × Matches _ frame_local (update locals target v) memory t)
+    (sym parts.1)
+    (λ fits_home. float_to_int_assign m s f ty target source home source_home b parts.0 matched
+      narrow at sh sa parts.3 parts.2 fits_home)
+    suited
+
+-- ## Rounding gives no NaN
+
+-- x is not a NaN, and has the sign s.
+abbrev Signed : Bool → Float → Type 0
+Signed s (nan _ _ _) = ⊥
+Signed s (inf t) = t ≡ s
+Signed s (fin t _ _) = t ≡ s
+
+odd-Signed : (d : ℕ) (s : Bool) (q k l : ℕ) → Signed s (odd d s q k l)
+odd-Signed _ _ zero _ _ = refl
+odd-Signed _ _ (suc _) _ _ = refl
+
+cond-Signed : (s c : Bool) (x y : Float) → Signed s x → Signed s y → Signed s (cond c x y)
+cond-Signed s true x y first second = first
+cond-Signed s false x y first second = second
+
+round-Signed : (f : Format) (s : Bool) (n d : ℕ) → Signed s (round f s n d)
+round-Signed f s n d =
+    let num : ℕ = n * 2 ^ low f in
+    let k : ℕ = size (num / d) - prec f in
+    let u : ℕ = d * 2 ^ k in
+    let q : ℕ = nearest (num / u) (compare (num % u * 2) u) in
+    cond-Signed s (ltb (q * 2 ^ k) (2 ^ (low f + suc (emax f))))
+      (odd (suc (prec f)) s q k (low f)) (inf s) (odd-Signed (suc (prec f)) s q k (low f)) refl
+
+Signed-not_nan : (s : Bool) (x : Float) → Signed s x → is_nan x ≡ false
+Signed-not_nan s (nan _ _ _) never = absurd never
+Signed-not_nan s (inf _) _ = refl
+Signed-not_nan s (fin _ _ _) _ = refl
+
+Signed-sign : (s : Bool) (x : Float) → Signed s x → is_sign_negative x ≡ s
+Signed-sign s (nan _ _ _) never = absurd never
+Signed-sign s (inf _) held = held
+Signed-sign s (fin _ _ _) held = held
+
+pub of_int-not_nan : (f : Format) (z : ℤ) → is_nan (of_int f z) ≡ false
+of_int-not_nan f (pos n) = Signed-not_nan false _ (round-Signed f false n 1)
+of_int-not_nan f (negsuc n) = Signed-not_nan true _ (round-Signed f true (suc n) 1)
+
+-- ## Integer to float
+
+-- The integer `f*.convert_i64_s` or `_u` reads from an i64 is the one it holds, for a type of at
+-- most 64 bits whose sign picks the instruction.
+convert_reads : (ty : IntTy) (a : ℤ) → width ty ≤ 64 → fits ty a ≡ true
+    → cond (is_signed ty && leb (2 ^ 63) (modulo a two64))
+        (negsuc (two64 - modulo a two64 - 1)) (pos (modulo a two64)) ≡ a
+convert_reads u8 (pos n) w f = grind_qf (f)
+convert_reads u16 (pos n) w f = grind_qf (f)
+convert_reads u32 (pos n) w f = grind_qf (f)
+convert_reads u64 (pos n) w f = grind_qf (f)
+convert_reads i8 (pos n) w f = grind_qf (f)
+convert_reads i16 (pos n) w f = grind_qf (f)
+convert_reads i32 (pos n) w f = grind_qf (f)
+convert_reads i64 (pos n) w f = grind_qf (f)
+convert_reads i8 (negsuc n) w f = grind_qf (f)
+convert_reads i16 (negsuc n) w f = grind_qf (f)
+convert_reads i32 (negsuc n) w f = grind_qf (f)
+convert_reads i64 (negsuc n) w f = grind_qf (f)
+convert_reads u8 (negsuc n) w f = absurd (grind_qf (f))
+convert_reads u16 (negsuc n) w f = absurd (grind_qf (f))
+convert_reads u32 (negsuc n) w f = absurd (grind_qf (f))
+convert_reads u64 (negsuc n) w f = absurd (grind_qf (f))
+convert_reads u128 a w f = absurd (omega only w)
+convert_reads i128 a w f = absurd (omega only w)
+
+pub convert_word : (f : Format) (ty : IntTy) (a : ℤ) → width ty ≤ 64 → fits ty a ≡ true
+    → f_convert_i64_bits f (is_signed ty) (modulo a two64) ≡ to_bits f (of_int f a)
+convert_word f ty a w fit = ap (λ z. to_bits f (of_int f z)) (convert_reads ty a w fit)
+
+-- The integer-to-float casts `emit_cast` lowers with `f*.convert_i64_*`: MIR's exact cast, and its
+-- strict rounding cast, to a `float`.
+pub data IntToFloat : Type 0 where
+  exact_convert rounding_convert : IntToFloat
+
+abbrev pub int_to_float_value : IntToFloat → Format → Value → Option Value
+int_to_float_value exact_convert f value = cast_value (Ty.float f) value
+int_to_float_value rounding_convert f value = rounded_value strict (Ty.float f) value
+
+-- Both casts, when they give a value, give the pattern that `f*.convert_i64_*` gives on the
+-- integer's i64; wasm rounds to nearest with ties to even as MIR does.
+pub int_to_float_word : (cast : IntToFloat) (f : Format) (ty : IntTy) (a : ℤ) (v : Value)
+    → width ty ≤ 64 → fits ty a ≡ true
+    → int_to_float_value cast f (int ty a) ≡ some v
+    → v ≡ float f (f_convert_i64_bits f (is_signed ty) (modulo a two64))
+int_to_float_word exact_convert f ty a v narrow fit gives =
+    rw (convert_word f ty a narrow fit)
+      (some-injective _ _ (sym gives ∙ by_range (in_float f a) refl))
+  where
+    by_range : (b : Bool) → in_float f a ≡ b
+        → cast_value (Ty.float f) (int ty a) ≡ some (float f (to_bits f (of_int f a)))
+    by_range true inside = rw (inside, of_int-not_nan f a) refl
+    by_range false outside = absurd (none-ne-some v (rw outside at gives))
+int_to_float_word rounding_convert f ty a v narrow fit gives =
+    rw (convert_word f ty a narrow fit)
+      (sym (some-injective _ _ (rw (of_int-not_nan f a) at gives)))
+
+-- The statement `target = source as f` from an integer local of at most 64 bits to a float local,
+-- as `emit_cast` lowers it: when MIR's cast gives a value, the code runs to a state that matches
+-- the MIR state where `target` holds it.
+pub int_to_float_cast : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (cast : IntToFloat) (f : Format) (ty : IntTy)
+    (target source : Local) (home source_home : Home) (a : ℤ) (result : Value)
+    → (matched : Matches homes frame_local locals memory s)
+    → width ty ≤ 64 → fits ty a ≡ true
+    → homes target ≡ some home
+    → homes source ≡ some source_home → locals source ≡ some (int ty a)
+    → int_to_float_value cast f (int ty a) ≡ some result
+    → suits home result ≡ true
+    → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ (((address_code frame_local source_home.offset
+                  ++ [ load_i64 source_home.width source_home.signed 0 ])
+                ++ [ f_convert_i64 f (is_signed ty) ])
+              ++ [ store_f f 0 ]))
+          s t
+      × Matches homes frame_local (update locals target result) memory t
+int_to_float_cast {frame_local = frame_local} {locals = locals} {memory = memory} m s cast f ty
+    target source home source_home a result matched narrow fit at sh sa gives suited =
+  let bits : ℕ = f_convert_i64_bits f (is_signed ty) (modulo a two64) in
+  let is = int_to_float_word cast f ty a result narrow fit gives in
+  let pushed = record s { stack = vi64 (matched.frame + home.offset) ∷ s.stack } in
+  let still : Matches _ frame_local _ _ pushed = matches_keep matched refl refl refl in
+  subst (λ v. suits home v ≡ true → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ (((address_code frame_local source_home.offset
+                  ++ [ load_i64 source_home.width source_home.signed 0 ])
+                ++ [ f_convert_i64 f (is_signed ty) ])
+              ++ [ store_f f 0 ]))
+          s t
+      × Matches _ frame_local (update locals target v) memory t)
+    (sym is)
+    (λ fits_home. assign_float m s target home f bits _ matched at fits_home
+      (executes_append (load_local m pushed source source_home (int ty a) still sh sa)
+        (exec_f_convert_i64 m _ f (is_signed ty) (modulo a two64) _ refl)))
+    suited
+
+-- ## Float to float
+
+-- The wasm conversion `emit_cast` emits between two formats: `f64.promote_f32`, `f32.demote_f64`,
+-- or nothing within one format.
+abbrev pub convert_code : Format → Format → List Instr
+convert_code binary32 binary64 = [ f64_promote_f32 ]
+convert_code binary64 binary32 = [ f32_demote_f64 ]
+convert_code _ _ = []
+
+-- What that conversion gives on a pattern: the pattern of the value rounded to the new format.
+-- Within one format it changes nothing.
+abbrev pub convert_bits : Format → Format → ℕ → ℕ
+convert_bits binary32 binary64 b = f64_promote_bits b
+convert_bits binary64 binary32 b = f32_demote_bits b
+convert_bits _ _ b = b
+
+exec_convert : (m : Module) (s : State) (from to : Format) (b : ℕ) (below : List Val)
+    → s.stack ≡ vfloat from b ∷ below
+    → Executes m (convert_code from to) s (record s { stack = vfloat to (convert_bits from to b) ∷ below })
+exec_convert m s binary32 binary64 b below top = exec_f64_promote_f32 m s b below top
+exec_convert m s binary64 binary32 b below top = exec_f32_demote_f64 m s b below top
+exec_convert m s binary32 binary32 b below top =
+    executes_to (ap (λ k. record s { stack = k; code = cnil; outcome = none }) top) (executes_nil m s)
+exec_convert m s binary64 binary64 b below top =
+    executes_to (ap (λ k. record s { stack = k; code = cnil; outcome = none }) top) (executes_nil m s)
+
+-- MIR's strict rounding cast between two `float` formats, when it has a value, gives the pattern
+-- that `f64.promote_f32` or `f32.demote_f64` gives: both round to nearest with ties to even.
+pub rounded_float_value : (from to : Format) (b : ℕ) (v : Value)
+    → eqb_Format from to ≡ false
+    → rounded_value strict (Ty.float to) (float from b) ≡ some v
+    → v ≡ float to (convert_bits from to b)
+rounded_float_value binary32 binary64 b v apart gives = grind_qf (gives)
+rounded_float_value binary64 binary32 b v apart gives = grind_qf (gives)
+rounded_float_value binary32 binary32 b v apart gives = absurd (true≢false apart)
+rounded_float_value binary64 binary64 b v apart gives = absurd (true≢false apart)
+
+-- The statement `target = source as to` between float locals of two formats, as
+-- `emit_rounding_cast` lowers MIR's strict rounding cast to a `float`: when MIR's cast gives a
+-- value, the code runs to a state that matches the MIR state where `target` holds it. Its source
+-- is a `float`, so no NaN check follows.
+pub float_to_float_cast : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (from to : Format)
+    (target source : Local) (home source_home : Home) (b : ℕ) (result : Value)
+    → (matched : Matches homes frame_local locals memory s)
+    → eqb_Format from to ≡ false
+    → homes target ≡ some home
+    → homes source ≡ some source_home → locals source ≡ some (float from b)
+    → rounded_value strict (Ty.float to) (float from b) ≡ some result
+    → suits home result ≡ true
+    → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ (((address_code frame_local source_home.offset ++ [ load_f from 0 ])
+                ++ convert_code from to)
+              ++ [ store_f to 0 ]))
+          s t
+      × Matches homes frame_local (update locals target result) memory t
+float_to_float_cast {frame_local = frame_local} {locals = locals} {memory = memory} m s from to
+    target source home source_home b result matched apart at sh sa gives suited =
+  let is = rounded_float_value from to b result apart gives in
+  let pushed = record s { stack = vi64 (matched.frame + home.offset) ∷ s.stack } in
+  let still : Matches _ frame_local _ _ pushed = matches_keep matched refl refl refl in
+  subst (λ v. suits home v ≡ true → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ (((address_code frame_local source_home.offset ++ [ load_f from 0 ])
+                ++ convert_code from to)
+              ++ [ store_f to 0 ]))
+          s t
+      × Matches _ frame_local (update locals target v) memory t)
+    (sym is)
+    (λ fits_home. assign_float m s target home to (convert_bits from to b) _ matched at fits_home
+      (executes_append (load_float_local m pushed source source_home from b still sh sa)
+        (exec_convert m _ from to b _ refl)))
+    suited
+
+-- ## Saturating float to integer
+
+-- Clamping to a type below 64 bits forgets whether the whole part was saturated first at 63 bits,
+-- as `i64.trunc_sat_f*_s` does, or at the type's own width, as MIR does.
+clamp_whole : (ty : IntTy) (s : Bool) (q : ℕ) → width ty < 64
+    → clamp ty (cond s (neg_ℤ (pos (min q (2 ^ 63)))) (pos (min q (2 ^ 63 - 1))))
+      ≡ clamp ty (cond s (neg_ℤ (pos (min q (2 ^ width ty)))) (pos (min q (2 ^ width ty - 1))))
+clamp_whole u8 s q w = grind_qf (min-le_left q (2 ^ 63), min-le_right q (2 ^ 63), min-le_left q (2 ^ 8), min-le_right q (2 ^ 8), min-le_left q (2 ^ 63 - 1), min-le_right q (2 ^ 63 - 1), min-le_left q (2 ^ 8 - 1), min-le_right q (2 ^ 8 - 1))
+clamp_whole u16 s q w = grind_qf (min-le_left q (2 ^ 63), min-le_right q (2 ^ 63), min-le_left q (2 ^ 16), min-le_right q (2 ^ 16), min-le_left q (2 ^ 63 - 1), min-le_right q (2 ^ 63 - 1), min-le_left q (2 ^ 16 - 1), min-le_right q (2 ^ 16 - 1))
+clamp_whole u32 s q w = grind_qf (min-le_left q (2 ^ 63), min-le_right q (2 ^ 63), min-le_left q (2 ^ 32), min-le_right q (2 ^ 32), min-le_left q (2 ^ 63 - 1), min-le_right q (2 ^ 63 - 1), min-le_left q (2 ^ 32 - 1), min-le_right q (2 ^ 32 - 1))
+clamp_whole i8 s q w = grind_qf (min-le_left q (2 ^ 63), min-le_right q (2 ^ 63), min-le_left q (2 ^ 8), min-le_right q (2 ^ 8), min-le_left q (2 ^ 63 - 1), min-le_right q (2 ^ 63 - 1), min-le_left q (2 ^ 8 - 1), min-le_right q (2 ^ 8 - 1))
+clamp_whole i16 s q w = grind_qf (min-le_left q (2 ^ 63), min-le_right q (2 ^ 63), min-le_left q (2 ^ 16), min-le_right q (2 ^ 16), min-le_left q (2 ^ 63 - 1), min-le_right q (2 ^ 63 - 1), min-le_left q (2 ^ 16 - 1), min-le_right q (2 ^ 16 - 1))
+clamp_whole i32 s q w = grind_qf (min-le_left q (2 ^ 63), min-le_right q (2 ^ 63), min-le_left q (2 ^ 32), min-le_right q (2 ^ 32), min-le_left q (2 ^ 63 - 1), min-le_right q (2 ^ 63 - 1), min-le_left q (2 ^ 32 - 1), min-le_right q (2 ^ 32 - 1))
+clamp_whole u64 s q w = absurd (lt_irrefl 64 w)
+clamp_whole i64 s q w = absurd (lt_irrefl 64 w)
+clamp_whole u128 s q w = absurd (omega only w)
+clamp_whole i128 s q w = absurd (omega only w)
+
+-- An unsigned target below 64 bits takes the same two signed `clamp_toward`s as a signed one, with
+-- 0 as its least value; on an i64 they give the i64 of MIR's clamped result.
+clamp_u_signed_word : (ty : IntTy) (z : ℤ) → is_signed ty ≡ false → width ty < 64 → fits i64 z ≡ true
+    → let low : ℕ = cond (eqb (cond (below_s 64 (modulo z two64) (modulo (min_value ty) two64)) 1 0) 0)
+          (modulo z two64) (modulo (min_value ty) two64) in
+      cond (eqb (cond (below_s 64 (modulo (max_value ty) two64) low) 1 0) 0) low (modulo (max_value ty) two64)
+        ≡ modulo (clamp ty z) two64
+clamp_u_signed_word u8 (pos a) s w f = grind_qf (f)
+clamp_u_signed_word u8 (negsuc a) s w f = grind_qf (f)
+clamp_u_signed_word u16 (pos a) s w f = grind_qf (f)
+clamp_u_signed_word u16 (negsuc a) s w f = grind_qf (f)
+clamp_u_signed_word u32 (pos a) s w f = grind_qf (f)
+clamp_u_signed_word u32 (negsuc a) s w f = grind_qf (f)
+clamp_u_signed_word u64 z s w f = absurd (lt_irrefl 64 w)
+clamp_u_signed_word u128 z s w f = absurd (omega only w)
+clamp_u_signed_word i8 z s w f = absurd (true≢false s)
+clamp_u_signed_word i16 z s w f = absurd (true≢false s)
+clamp_u_signed_word i32 z s w f = absurd (true≢false s)
+clamp_u_signed_word i64 z s w f = absurd (true≢false s)
+clamp_u_signed_word i128 z s w f = absurd (true≢false s)
+
+-- `to_signed 63` always fits an i64, and `i64.trunc_sat_f*_s` gives its i64.
+sat_63 : (x : Float) → (fits i64 (to_signed 63 x) ≡ true) × (i64_of_ℤ (to_signed 63 x) ≡ modulo (to_signed 63 x) two64)
+sat_63 (nan _ _ _) = (refl, refl)
+sat_63 (inf true) = (refl, refl)
+sat_63 (inf false) = (refl, refl)
+sat_63 (fin true m e) =
+    (grind_qf (min-le_right (m * up e / down e) (2 ^ 63)), grind_qf (min-le_right (m * up e / down e) (2 ^ 63)))
+sat_63 (fin false m e) =
+    (grind_qf (min-le_right (m * up e / down e) (2 ^ 63 - 1)), grind_qf (min-le_right (m * up e / down e) (2 ^ 63 - 1)))
+
+-- An infinity saturates alike at 63 bits and at the width of a type below 64 bits, once clamped.
+clamp_inf : (ty : IntTy) (s : Bool) → width ty < 64
+    → clamp ty (to_signed 63 (inf s)) ≡ clamp ty (to_signed (width ty) (inf s))
+clamp_inf u8 s w = grind_qf
+clamp_inf u16 s w = grind_qf
+clamp_inf u32 s w = grind_qf
+clamp_inf i8 s w = grind_qf
+clamp_inf i16 s w = grind_qf
+clamp_inf i32 s w = grind_qf
+clamp_inf u64 s w = absurd (lt_irrefl 64 w)
+clamp_inf i64 s w = absurd (lt_irrefl 64 w)
+clamp_inf u128 s w = absurd (omega only w)
+clamp_inf i128 s w = absurd (omega only w)
+
+clamp_63 : (ty : IntTy) (x : Float) → width ty < 64
+    → clamp ty (to_signed 63 x) ≡ clamp ty (to_signed (width ty) x)
+clamp_63 ty (nan _ _ _) w = refl
+clamp_63 ty (inf s) w = clamp_inf ty s w
+clamp_63 ty (fin s m e) w = clamp_whole ty s (m * up e / down e) w
+
+-- At 64 bits, `i64.trunc_sat_f*_s` or `_u`, signed by the type, gives the i64 of MIR's saturated
+-- result.
+sat_wide : (ty : IntTy) (f : Format) (b : ℕ) → width ty ≡ 64
+    → i64_trunc_sat_bits f (is_signed ty) b ≡ modulo (clamp ty (to_signed (width ty) (of_bits f b))) two64
+sat_wide ty f b wide = by_float ty (of_bits f b) refl wide
+  where
+    by_float : (ty : IntTy) (x : Float) → of_bits f b ≡ x → width ty ≡ 64
+        → i64_trunc_sat_bits f (is_signed ty) b ≡ modulo (clamp ty (to_signed (width ty) x)) two64
+    by_float i64 (nan _ _ _) read wide = rw read refl
+    by_float i64 (inf true) read wide = rw read refl
+    by_float i64 (inf false) read wide = rw read refl
+    by_float i64 (fin true m e) read wide =
+        rw read (grind_qf (min-le_left (m * up e / down e) (2 ^ 63), min-le_right (m * up e / down e) (2 ^ 63), min-le_left (m * up e / down e) (2 ^ 64), min-le_right (m * up e / down e) (2 ^ 64)))
+    by_float i64 (fin false m e) read wide =
+        rw read (grind_qf (min-le_left (m * up e / down e) (2 ^ 63 - 1), min-le_right (m * up e / down e) (2 ^ 63 - 1), min-le_left (m * up e / down e) (2 ^ 64 - 1), min-le_right (m * up e / down e) (2 ^ 64 - 1)))
+    by_float u64 (nan _ _ _) read wide = rw read refl
+    by_float u64 (inf true) read wide = rw read refl
+    by_float u64 (inf false) read wide = rw read refl
+    by_float u64 (fin true m e) read wide =
+        rw read (grind_qf (min-le_left (m * up e / down e) (2 ^ 64), min-le_right (m * up e / down e) (2 ^ 64)))
+    by_float u64 (fin false m e) read wide =
+        rw read (grind_qf (min-le_left (m * up e / down e) (2 ^ 64 - 1), min-le_right (m * up e / down e) (2 ^ 64 - 1)))
+    by_float u8 x read wide = absurd (omega only wide)
+    by_float u16 x read wide = absurd (omega only wide)
+    by_float u32 x read wide = absurd (omega only wide)
+    by_float u128 x read wide = absurd (omega only wide)
+    by_float i8 x read wide = absurd (omega only wide)
+    by_float i16 x read wide = absurd (omega only wide)
+    by_float i32 x read wide = absurd (omega only wide)
+    by_float i128 x read wide = absurd (omega only wide)
+
+-- `clamp_toward tmp bound compare`: the i64 on the stack becomes `bound` where `compare` of it and
+-- `bound` holds; `tmp` keeps the i64 it had.
+abbrev pub clamp_toward : (tmp bound : ℕ) → BinOp → List Instr
+clamp_toward tmp bound op =
+    [ local_set tmp, const (vi64 bound), local_get tmp, local_get tmp, const (vi64 bound), i64_binop op, select ]
+
+exec_clamp_toward : (m : Module) (s : State) (tmp bound w flag : ℕ) (op : BinOp) (below : List Val)
+    → s.stack ≡ vi64 w ∷ below
+    → ltb tmp (length s.locals) ≡ true
+    → eval_i64 op w bound ≡ some (vi32 flag) → overflows 64 op w bound ≡ false
+    → Executes m (clamp_toward tmp bound op) s
+        (record s { locals = set s.locals tmp (vi64 w); stack = cond (eqb flag 0) (vi64 w) (vi64 bound) ∷ below })
+exec_clamp_toward m s tmp bound w flag op below top inside gives safe =
+    let stored = record s { locals = set s.locals tmp (vi64 w); stack = below } in
+    let at_tmp : get_elem? stored.locals tmp ≡ some (vi64 w) = get_elem?-set_same s.locals tmp _ inside in
+    executes_cons (exec_local_set m s tmp (vi64 w) below top inside)
+      (executes_cons (exec_const m stored (vi64 bound))
+        (executes_cons (exec_local_get m _ tmp (vi64 w) at_tmp)
+          (executes_cons (exec_local_get m _ tmp (vi64 w) at_tmp)
+            (executes_cons (exec_const m _ (vi64 bound))
+              (executes_cons (exec_i64_binop m _ op w bound (vi32 flag) (vi64 w ∷ vi64 bound ∷ below) refl gives safe)
+                (exec_select m _ (vi64 bound) (vi64 w) flag below refl))))))
+
+-- The code after `i64.trunc_sat_f*` that `emit_saturating_cast` emits: below 64 bits, the two
+-- `clamp_toward`s through `tmp`, up to the type's least value (0 if unsigned) with `i64.lt_s`
+-- and down to its greatest with `i64.gt_s`; then `canonicalize`.
+abbrev pub saturate_code : IntTy → (tmp : ℕ) → List Instr
+saturate_code ty tmp =
+    cond (ltb (width ty) 64)
+      (clamp_toward tmp (modulo (min_value ty) two64) b_lt_s
+        ++ clamp_toward tmp (modulo (max_value ty) two64) b_gt_s)
+      []
+    ++ canonical ty
+
+-- The `i64.trunc_sat_f*` of `emit_saturating_cast`: unsigned only for a 64-bit unsigned target.
+abbrev pub sat_signed : IntTy → Bool
+sat_signed ty = not (eqb (width ty) 64 && not (is_signed ty))
+
+narrow_sat : (ty : IntTy) → width ty < 64 → sat_signed ty ≡ true
+narrow_sat u8 w = refl
+narrow_sat u16 w = refl
+narrow_sat u32 w = refl
+narrow_sat i8 w = refl
+narrow_sat i16 w = refl
+narrow_sat i32 w = refl
+narrow_sat u64 w = absurd (lt_irrefl 64 w)
+narrow_sat i64 w = absurd (lt_irrefl 64 w)
+narrow_sat u128 w = absurd (omega only w)
+narrow_sat i128 w = absurd (omega only w)
+
+wide_sat : (ty : IntTy) → width ty ≡ 64 → sat_signed ty ≡ is_signed ty
+wide_sat u64 w = refl
+wide_sat i64 w = refl
+wide_sat u8 w = absurd (omega only w)
+wide_sat u16 w = absurd (omega only w)
+wide_sat u32 w = absurd (omega only w)
+wide_sat i8 w = absurd (omega only w)
+wide_sat i16 w = absurd (omega only w)
+wide_sat i32 w = absurd (omega only w)
+wide_sat u128 w = absurd (omega only w)
+wide_sat i128 w = absurd (omega only w)
+
+-- The two `clamp_toward`s below 64 bits take the i64 of a saturated whole part to the i64 of the
+-- type's clamp of it.
+clamp_pair : (m : Module) (s : State) (ty : IntTy) (tmp : ℕ) (z : ℤ) (below : List Val)
+    → width ty < 64 → fits i64 z ≡ true
+    → s.stack ≡ vi64 (modulo z two64) ∷ below
+    → ltb tmp (length s.locals) ≡ true
+    → (ls : List Val) × (ls ≡ set (set s.locals tmp (vi64 (modulo z two64))) tmp
+          (vi64 (cond (eqb (cond (below_s 64 (modulo z two64) (modulo (min_value ty) two64)) 1 0) 0)
+            (modulo z two64) (modulo (min_value ty) two64))))
+      × Executes m
+          (clamp_toward tmp (modulo (min_value ty) two64) b_lt_s
+            ++ clamp_toward tmp (modulo (max_value ty) two64) b_gt_s)
+          s (record s { locals = ls; stack = vi64 (modulo (clamp ty z) two64) ∷ below })
+clamp_pair m s ty tmp z below narrow fit top inside =
+    let wz : ℕ = modulo z two64 in
+    let lo : ℕ = modulo (min_value ty) two64 in
+    let hi : ℕ = modulo (max_value ty) two64 in
+    let low : ℕ = cond (eqb (cond (below_s 64 wz lo) 1 0) 0) wz lo in
+    let raised = record s { locals = set s.locals tmp (vi64 wz);
+      stack = cond (eqb (cond (below_s 64 wz lo) 1 0) 0) (vi64 wz) (vi64 lo) ∷ below } in
+    let clamped : cond (eqb (cond (below_s 64 hi low) 1 0) 0) low hi ≡ modulo (clamp ty z) two64 =
+      by_sign (is_signed ty) refl in
+    ( set (set s.locals tmp (vi64 wz)) tmp (vi64 low), refl
+    , executes_to
+        (ap (λ v. record s { locals = set (set s.locals tmp (vi64 wz)) tmp (vi64 low); stack = v ∷ below;
+            code = cnil; outcome = none })
+          (vi64_cond _ low hi ∙ ap vi64 clamped))
+        (executes_append
+          (exec_clamp_toward m s tmp lo wz _ b_lt_s below top inside refl refl)
+          (exec_clamp_toward m raised tmp hi low _ b_gt_s below (ap (λ v. v ∷ below) (vi64_cond _ wz lo))
+            (length_set_inside s.locals tmp _ inside) refl refl)) )
+  where
+    by_sign : (b : Bool) → is_signed ty ≡ b
+        → let low : ℕ = cond (eqb (cond (below_s 64 (modulo z two64) (modulo (min_value ty) two64)) 1 0) 0)
+              (modulo z two64) (modulo (min_value ty) two64) in
+          cond (eqb (cond (below_s 64 (modulo (max_value ty) two64) low) 1 0) 0) low (modulo (max_value ty) two64)
+            ≡ modulo (clamp ty z) two64
+    by_sign true sign = clamp_s_word ty z sign narrow fit
+    by_sign false sign = clamp_u_signed_word ty z sign narrow fit
+
+-- What `emit_saturating_cast` emits after `i64.trunc_sat_f*` takes the i64 it pushed to the i64 of
+-- MIR's saturated result, and changes no wasm local but `tmp`.
+sat_tail : (m : Module) (u : State) (ty : IntTy) (tmp : ℕ) (f : Format) (b : ℕ) (below : List Val)
+    → width ty ≤ 64
+    → u.stack ≡ vi64 (i64_trunc_sat_bits f (sat_signed ty) b) ∷ below
+    → ltb tmp (length u.locals) ≡ true
+    → (ls : List Val) × ((j : ℕ) → eqb tmp j ≡ false → get_elem? ls j ≡ get_elem? u.locals j)
+      × Executes m (saturate_code ty tmp) u
+          (record u { locals = ls; stack = vi64 (modulo (clamp ty (to_signed (width ty) (of_bits f b))) two64) ∷ below })
+sat_tail m u ty tmp f b below narrow top inside = by_width (ltb (width ty) 64) refl
+  where
+    by_width : (n : Bool) → ltb (width ty) 64 ≡ n
+        → (ls : List Val) × ((j : ℕ) → eqb tmp j ≡ false → get_elem? ls j ≡ get_elem? u.locals j)
+          × Executes m (saturate_code ty tmp) u
+              (record u { locals = ls; stack = vi64 (modulo (clamp ty (to_signed (width ty) (of_bits f b))) two64) ∷ below })
+    by_width true lt =
+        let w : width ty < 64 = grind_qf (lt) in
+        let x : Float = of_bits f b in
+        let z : ℤ = to_signed 63 x in
+        let facts = sat_63 x in
+        let bits : i64_trunc_sat_bits f (sat_signed ty) b ≡ modulo z two64 = rw (narrow_sat ty w) facts.1 in
+        let pair = clamp_pair m u ty tmp z below w facts.0 (top ∙ ap (λ k. vi64 k ∷ below) bits) inside in
+        let c : ℤ = clamp ty z in
+        let fix : modulo (wrap ty c) two64 ≡ modulo (clamp ty (to_signed (width ty) x)) two64 =
+          ap (λ k. modulo k two64) (wrap_fits ty c (clamp_fits ty z) ∙ clamp_63 ty x w) in
+        let clamped = record u { locals = pair.0; stack = vi64 (modulo c two64) ∷ below } in
+        ( pair.0
+        , λ j apart. ap (λ l. get_elem? l j) pair.1
+            ∙ get_elem?-set_other (set u.locals tmp (vi64 (modulo z two64))) tmp j _ apart
+            ∙ get_elem?-set_other u.locals tmp j _ apart
+        , rw lt (executes_append pair.2
+            (executes_to
+              (ap (λ k. record u { locals = pair.0; stack = vi64 k ∷ below; code = cnil; outcome = none }) fix)
+              (canonical_lowering m clamped ty c below (grind_qf (narrow)) refl))) )
+    by_width false ge =
+        let wide : width ty ≡ 64 = grind_qf (narrow, ge) in
+        let c : ℤ = clamp ty (to_signed (width ty) (of_bits f b)) in
+        let bits : i64_trunc_sat_bits f (sat_signed ty) b ≡ modulo c two64 =
+          rw (wide_sat ty wide) (sat_wide ty f b wide) in
+        let fix : modulo (wrap ty c) two64 ≡ modulo c two64 =
+          ap (λ k. modulo k two64) (wrap_fits ty c (clamp_fits ty _)) in
+        ( u.locals
+        , λ j apart. refl
+        , rw ge (executes_to
+            (ap (λ k. record u { stack = vi64 k ∷ below; code = cnil; outcome = none }) fix)
+            (canonical_lowering m u ty c below (grind_qf (narrow)) (top ∙ ap (λ k. vi64 k ∷ below) bits))) )
+
+-- The statement `target = source as ty` from a float local to an integer local of at most 64 bits,
+-- for MIR's saturating cast, as `emit_saturating_cast` lowers it with the scratch wasm local `tmp`:
+-- the code runs, with no trap, to a state that matches the MIR state where `target` holds MIR's
+-- value. A NaN gives 0, and a float past either end of the type gives that end.
+pub float_to_int_saturating : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (f : Format) (ty : IntTy)
+    (target source : Local) (home source_home : Home) (b : ℕ) (result : Value) (tmp : ℕ)
+    → (matched : Matches homes frame_local locals memory s)
+    → width ty ≤ 64
+    → homes target ≡ some home
+    → homes source ≡ some source_home → locals source ≡ some (float f b)
+    → saturated_value (Ty.int ty) (float f b) ≡ some result
+    → suits home result ≡ true
+    → ltb tmp (length s.locals) ≡ true → eqb tmp frame_local ≡ false
+    → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ ((((address_code frame_local source_home.offset ++ [ load_f f 0 ])
+                ++ [ i64_trunc_sat_f f (sat_signed ty) ]) ++ saturate_code ty tmp)
+              ++ [ store_i64 home.width 0 ]))
+          s t
+      × Matches homes frame_local (update locals target result) memory t
+float_to_int_saturating {homes = homes} {frame_local = frame_local} {locals = locals} {memory = memory}
+    m s f ty target source home source_home b result tmp matched narrow at sh sa gives suited inside apart =
+  let c : ℤ = clamp ty (to_signed (width ty) (of_bits f b)) in
+  let is : int ty c ≡ result = some-injective _ _ gives in
+  let lives = matched.lives target home at in
+  let address : ℕ = matched.frame + home.offset in
+  let pushed = record s { stack = vi64 address ∷ s.stack } in
+  let still : Matches _ frame_local _ _ pushed = matches_keep matched refl refl refl in
+  let tail = sat_tail m (record pushed { stack = vi64 (i64_trunc_sat_bits f (sat_signed ty) b) ∷ pushed.stack })
+    ty tmp f b pushed.stack narrow refl inside in
+  let after = record s { locals = tail.0 } in
+  let kept : Matches _ frame_local _ _ after = matches_keep matched (tail.1 frame_local apart) refl refl in
+  -- `matches_keep` does not unfold, so the kept frame equals the old one only through `frame_is`.
+  let same_frame : kept.frame ≡ matched.frame =
+    grind_qf (kept.frame_is, matched.frame_is, tail.1 frame_local apart) in
+  let stored = subst (λ fr. Executes m [ store_i64 home.width 0 ]
+        (record after { stack = vi64 (modulo c two64) ∷ vi64 (fr + home.offset) ∷ s.stack })
+        (record after { mem = store_le home.width (modulo c two64) s.mem (fr + home.offset) }))
+      same_frame (store_local m after target home (int ty c) kept at) in
+  let landed = subst (λ fr. Matches homes frame_local (update locals target (int ty c)) memory
+        (record after { mem = store_le home.width (modulo c two64) s.mem (fr + home.offset) }))
+      same_frame
+      (matches_store target home (int ty c) kept at (subst (λ v. suits home v ≡ true) (sym is) suited)) in
+  ( record after { mem = store_le home.width (modulo c two64) s.mem address }
+  , executes_append
+      (push_address m s frame_local matched.frame home.offset matched.frame_is (grind_qf (lives.0, lives.2)))
+      (executes_append
+        (executes_append
+          (executes_append (load_float_local m pushed source source_home f b still sh sa)
+            (exec_i64_trunc_sat_f m _ f (sat_signed ty) b pushed.stack refl))
+          tail.2)
+        stored)
+  , subst (λ v. Matches homes frame_local (update locals target v) memory
+        (record after { mem = store_le home.width (modulo c two64) s.mem address }))
+      is landed )
+
+-- ## NaN-carrying floats
+
+-- Whether a float is not a NaN, or is the canonical NaN. Each IEEE operation gives such a float, so
+-- its pattern, when it is a NaN's, is a NaN's pattern.
+abbrev pub tidy : Float → Bool
+tidy (nan s q p) = not s && q && eqb p 0
+tidy (inf _) = true
+tidy (fin _ _ _) = true
+
+Signed-tidy : (s : Bool) (x : Float) → Signed s x → tidy x ≡ true
+Signed-tidy s (nan _ _ _) never = absurd never
+Signed-tidy s (inf _) _ = refl
+Signed-tidy s (fin _ _ _) _ = refl
+
+round-tidy : (f : Format) (s : Bool) (n d : ℕ) → tidy (round f s n d) ≡ true
+round-tidy f s n d = Signed-tidy s _ (round-Signed f s n d)
+
+cond-tidy : (c : Bool) (x y : Float) → tidy x ≡ true → tidy y ≡ true → tidy (cond c x y) ≡ true
+cond-tidy true x y first second = first
+cond-tidy false x y first second = second
+
+sum-tidy : (f : Format) (s : Bool) (a : ℕ) (t : Bool) (b c : ℕ) → tidy (sum f s a t b c) ≡ true
+sum-tidy f s a t b c =
+    cond-tidy (beq s t) _ _ (round-tidy f s (a + b) c)
+      (cond-tidy (ltb a b) _ _ (round-tidy f t (b - a) c) (round-tidy f (s && ltb b a) (a - b) c))
+
+pub add-tidy : (f : Format) (x y : Float) → tidy (add f x y) ≡ true
+add-tidy f (nan _ _ _) y = refl
+add-tidy f (inf s) (nan _ _ _) = refl
+add-tidy f (inf s) (inf t) = cond-tidy (beq s t) _ _ refl refl
+add-tidy f (inf s) (fin t n d) = refl
+add-tidy f (fin s m e) (nan _ _ _) = refl
+add-tidy f (fin s m e) (inf t) = refl
+add-tidy f (fin s m e) (fin t n d) = sum-tidy f s _ t _ _
+
+pub mul-tidy : (f : Format) (x y : Float) → tidy (mul f x y) ≡ true
+mul-tidy f (nan _ _ _) y = refl
+mul-tidy f (inf s) (nan _ _ _) = refl
+mul-tidy f (inf s) (inf t) = refl
+mul-tidy f (inf s) (fin t n d) = cond-tidy (eqb n 0) _ _ refl refl
+mul-tidy f (fin s m e) (nan _ _ _) = refl
+mul-tidy f (fin s m e) (inf t) = cond-tidy (eqb m 0) _ _ refl refl
+mul-tidy f (fin s m e) (fin t n d) = round-tidy f _ _ _
+
+pub div-tidy : (f : Format) (x y : Float) → tidy (div f x y) ≡ true
+div-tidy f (nan _ _ _) y = refl
+div-tidy f (inf s) (nan _ _ _) = refl
+div-tidy f (inf s) (inf t) = refl
+div-tidy f (inf s) (fin t n d) = refl
+div-tidy f (fin s m e) (nan _ _ _) = refl
+div-tidy f (fin s m e) (inf t) = refl
+div-tidy f (fin s m e) (fin t n d) =
+    cond-tidy (eqb n 0) _ _ (cond-tidy (eqb m 0) _ _ refl refl) (round-tidy f _ _ _)
+
+pub sqrt-tidy : (f : Format) (x : Float) → tidy (sqrt f x) ≡ true
+sqrt-tidy f (nan _ _ _) = refl
+sqrt-tidy f (inf false) = refl
+sqrt-tidy f (inf true) = refl
+sqrt-tidy f (fin s zero e) = refl
+sqrt-tidy f (fin true (suc m) e) = refl
+sqrt-tidy f (fin false (suc m) e) = round-tidy f false _ _
+
+pub to_whole-tidy : (way : Rounding) (f : Format) (x : Float) → tidy (to_whole way f x) ≡ true
+to_whole-tidy way f x = by_way way x
+  where
+    by_way : (way : Rounding) (x : Float) → tidy (to_whole way f x) ≡ true
+    by_way toward_zero (nan _ _ _) = refl
+    by_way toward_zero (inf _) = refl
+    by_way toward_zero (fin false m e) = round-tidy f false _ 1
+    by_way toward_zero (fin true m e) = round-tidy f true _ 1
+    by_way toward_negative (nan _ _ _) = refl
+    by_way toward_negative (inf _) = refl
+    by_way toward_negative (fin false m e) = round-tidy f false _ 1
+    by_way toward_negative (fin true m e) = round-tidy f true _ 1
+    by_way toward_positive (nan _ _ _) = refl
+    by_way toward_positive (inf _) = refl
+    by_way toward_positive (fin false m e) = round-tidy f false _ 1
+    by_way toward_positive (fin true m e) = round-tidy f true _ 1
+    by_way ties_away (nan _ _ _) = refl
+    by_way ties_away (inf _) = refl
+    by_way ties_away (fin false m e) = round-tidy f false _ 1
+    by_way ties_away (fin true m e) = round-tidy f true _ 1
+    by_way ties_even (nan _ _ _) = refl
+    by_way ties_even (inf _) = refl
+    by_way ties_even (fin false m e) = round-tidy f false _ 1
+    by_way ties_even (fin true m e) = round-tidy f true _ 1
+
+-- An IEEE operation gives the canonical NaN for any NaN operand, so it gives the same float for any
+-- two operands that are both NaNs, or the same float.
+pub canonicalize-nan : (x : Float) → is_nan x ≡ true → canonicalize x ≡ canonical_nan
+canonicalize-nan (nan _ _ _) _ = refl
+canonicalize-nan (inf _) never = absurd (false≢true never)
+canonicalize-nan (fin _ _ _) never = absurd (false≢true never)
+
+add-canonicalize : (f : Format) (x y : Float) → add f (canonicalize x) (canonicalize y) ≡ add f x y
+add-canonicalize f (nan _ _ _) y = refl
+add-canonicalize f (inf s) (nan _ _ _) = refl
+add-canonicalize f (inf s) (inf t) = refl
+add-canonicalize f (inf s) (fin t n d) = refl
+add-canonicalize f (fin s m e) (nan _ _ _) = refl
+add-canonicalize f (fin s m e) (inf t) = refl
+add-canonicalize f (fin s m e) (fin t n d) = refl
+
+neg-canonicalize : (y : Float) → canonicalize (neg (canonicalize y)) ≡ canonicalize (neg y)
+neg-canonicalize (nan _ _ _) = refl
+neg-canonicalize (inf _) = refl
+neg-canonicalize (fin _ _ _) = refl
+
+canonicalize-twice : (x : Float) → canonicalize (canonicalize x) ≡ canonicalize x
+canonicalize-twice (nan _ _ _) = refl
+canonicalize-twice (inf _) = refl
+canonicalize-twice (fin _ _ _) = refl
+
+sub-canonicalize : (f : Format) (x y : Float) → sub f (canonicalize x) (canonicalize y) ≡ sub f x y
+sub-canonicalize f x y =
+    sym (add-canonicalize f (canonicalize x) (neg (canonicalize y)))
+    ∙ ap (λ a. add f a (canonicalize (neg (canonicalize y)))) (canonicalize-twice x)
+    ∙ ap (λ b. add f (canonicalize x) b) (neg-canonicalize y)
+    ∙ add-canonicalize f x (neg y)
+
+mul-canonicalize : (f : Format) (x y : Float) → mul f (canonicalize x) (canonicalize y) ≡ mul f x y
+mul-canonicalize f (nan _ _ _) y = refl
+mul-canonicalize f (inf s) (nan _ _ _) = refl
+mul-canonicalize f (inf s) (inf t) = refl
+mul-canonicalize f (inf s) (fin t n d) = refl
+mul-canonicalize f (fin s m e) (nan _ _ _) = refl
+mul-canonicalize f (fin s m e) (inf t) = refl
+mul-canonicalize f (fin s m e) (fin t n d) = refl
+
+div-canonicalize : (f : Format) (x y : Float) → div f (canonicalize x) (canonicalize y) ≡ div f x y
+div-canonicalize f (nan _ _ _) y = refl
+div-canonicalize f (inf s) (nan _ _ _) = refl
+div-canonicalize f (inf s) (inf t) = refl
+div-canonicalize f (inf s) (fin t n d) = refl
+div-canonicalize f (fin s m e) (nan _ _ _) = refl
+div-canonicalize f (fin s m e) (inf t) = refl
+div-canonicalize f (fin s m e) (fin t n d) = refl
+
+sqrt-canonicalize : (f : Format) (x : Float) → sqrt f (canonicalize x) ≡ sqrt f x
+sqrt-canonicalize f (nan _ _ _) = refl
+sqrt-canonicalize f (inf _) = refl
+sqrt-canonicalize f (fin _ _ _) = refl
+
+to_whole-canonicalize : (way : Rounding) (f : Format) (x : Float)
+    → to_whole way f (canonicalize x) ≡ to_whole way f x
+to_whole-canonicalize toward_zero f (nan _ _ _) = refl
+to_whole-canonicalize toward_zero f (inf _) = refl
+to_whole-canonicalize toward_zero f (fin _ _ _) = refl
+to_whole-canonicalize toward_negative f (nan _ _ _) = refl
+to_whole-canonicalize toward_negative f (inf _) = refl
+to_whole-canonicalize toward_negative f (fin _ _ _) = refl
+to_whole-canonicalize toward_positive f (nan _ _ _) = refl
+to_whole-canonicalize toward_positive f (inf _) = refl
+to_whole-canonicalize toward_positive f (fin _ _ _) = refl
+to_whole-canonicalize ties_away f (nan _ _ _) = refl
+to_whole-canonicalize ties_away f (inf _) = refl
+to_whole-canonicalize ties_away f (fin _ _ _) = refl
+to_whole-canonicalize ties_even f (nan _ _ _) = refl
+to_whole-canonicalize ties_even f (inf _) = refl
+to_whole-canonicalize ties_even f (fin _ _ _) = refl
+
+-- ## Which patterns are NaNs', from RattleSep's `Proofs.Ieee.Bits`
+
+odd-not_nan : (d : ℕ) (s : Bool) (q k l : ℕ) → is_nan (odd d s q k l) ≡ false
+odd-not_nan _ _ zero _ _ = refl
+odd-not_nan _ _ (suc _) _ _ = refl
+
+is_nan-of_fields : (f : Format) (s : Bool) (x t : ℕ)
+    → (eqb x (ones f) && not (eqb t 0)) ≡ is_nan (of_fields f s x t)
+is_nan-of_fields f s zero t = grind_qf (odd-not_nan _ s t 0 _)
+is_nan-of_fields f s (suc x) t = grind_qf (odd-not_nan _ s (hid f + t) x _)
+
+pub nan_bits-is_nan : (f : Format) (n : ℕ) → nan_bits f n ≡ is_nan (of_bits f n)
+nan_bits-is_nan f n = is_nan-of_fields f _ _ _
+
+-- ## Where a `maybe_nan` lives
+
+-- The float a `maybe_nan`'s number stands for, as `as_float` reads it.
+abbrev pub nan_float : Format → Option ℕ → Float
+nan_float f (some b) = of_bits f b
+nan_float f none = canonical_nan
+
+-- A `maybe_nan` of the format fits a home of the format's width, and its bits, if any, fit the
+-- home's bytes.
+abbrev pub nan_suits : Home → Value → Bool
+nan_suits home (maybe_nan f (some b)) =
+    eqb home.width (float_bytes f) && not home.signed && ltb b (2 ^ (8 * home.width))
+nan_suits home (maybe_nan f none) = eqb home.width (float_bytes f) && not home.signed
+nan_suits _ _ = false
+
+-- Whether a home's word holds a `maybe_nan`: its bits, or for its NaN any NaN's pattern.
+abbrev pub nan_holds : Value → ℕ → Bool
+nan_holds (maybe_nan f (some b)) w = eqb w b
+nan_holds (maybe_nan f none) w = nan_bits f w
+nan_holds _ _ = false
+
+-- `homes` places the scalar locals, as `Matches` reads them, and `nans` places the `maybe_nan`
+-- locals, each in its format's width at its offset past the frame pointer.
+pub record NanMatches (homes nans : Homes) (frame_local : ℕ) (locals : Locals) (memory : MirMemory)
+    (s : State) : Type 0 where
+  pub matched : Matches homes frame_local locals memory s
+  -- A local has a home of one kind at most.
+  pub one_kind : (local : Local) (home : Home) → nans local ≡ some home → homes local ≡ none
+  pub lives : (local : Local) (home : Home) → nans local ≡ some home
+      → (in_bounds s.mem (matched.frame + home.offset) home.width ≡ true)
+        × (matched.frame + home.offset + home.width ≤ two64)
+  pub holds : (local : Local) (home : Home) (value : Value) → nans local ≡ some home
+      → locals local ≡ some value
+      → (nan_suits home value ≡ true)
+        × (nan_holds value (load_le home.width s.mem (matched.frame + home.offset)) ≡ true)
+  pub apart_scalar : (a b : Local) (first second : Home) → nans a ≡ some first → homes b ≡ some second
+      → (first.offset + first.width ≤ second.offset) ⊎ (second.offset + second.width ≤ first.offset)
+  pub apart_nan : (a b : Local) (first second : Home) → nans a ≡ some first → nans b ≡ some second
+      → eqb a b ≡ false
+      → (first.offset + first.width ≤ second.offset) ⊎ (second.offset + second.width ≤ first.offset)
+  pub private : (id : ℕ) (block : Block) (address : ℕ) (local : Local) (home : Home)
+      → get_elem? memory id ≡ some block → nans local ≡ some home
+      → has_address block address ≡ true
+      → in_home matched.frame home address ≡ false
+
+-- Storing a word in a `maybe_nan` local's home gives a state that matches the MIR state where that
+-- local holds a value, if the bytes the store keeps hold that value.
+pub nan_matches_store : {homes nans : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    {s : State} (target : Local) (home : Home) (value : Value) (word : ℕ)
+    → (w : NanMatches homes nans frame_local locals memory s)
+    → nans target ≡ some home
+    → nan_suits home value ≡ true
+    → nan_holds value (word % 2 ^ (8 * home.width)) ≡ true
+    → NanMatches homes nans frame_local (update locals target value) memory
+        (record s { mem = store_le home.width word s.mem (w.matched.frame + home.offset) })
+nan_matches_store {homes} {nans} {frame_local} {locals} {memory} {s} target home value word w at suited kept =
+  let frame : ℕ = w.matched.frame in
+  let start : ℕ = frame + home.offset in
+  let new_mem = store_le home.width (word) s.mem start in
+  let pages : new_mem.pages ≡ s.mem.pages = store_le_pages home.width (word) s.mem start in
+  let scalar_other : (local : Local) (other : Home) → homes local ≡ some other → eqb local target ≡ false =
+    λ local other found. not_target local other found (eqb local target) refl in
+  let kept_locals : (local : Local) → eqb local target ≡ false
+      → update locals target value local ≡ locals local =
+    λ local apart. rw apart refl in
+  record {
+    matched = record {
+      frame = frame;
+      frame_is = w.matched.frame_is;
+      stack_pointer = w.matched.stack_pointer;
+      apart = w.matched.apart;
+      lives = λ local other found.
+        let old = w.matched.lives local other found in (old.0, rw pages old.1, old.2);
+      holds = λ local other held found has.
+        let has' : locals local ≡ some held =
+          sym (kept_locals local (scalar_other local other found)) ∙ has in
+        let old = w.matched.holds local other held found has' in
+        let apart :
+            (frame + other.offset + other.width ≤ start) ⊎ (start + home.width ≤ frame + other.offset) =
+          elim (w.apart_scalar target local home other at found) [
+          | inl below ↦ inr (omega)
+          | inr above ↦ inl (omega)
+        ] in
+        (old.0, load_le_store_apart other.width home.width (word) s.mem (frame + other.offset)
+          start apart ∙ old.1);
+      bytes = λ id block address in_memory inside.
+        let kept : new_mem.read address ≡ s.mem.read address =
+          store_le_outside home.width (word) s.mem start address
+            (w.private id block address target home in_memory at inside) in
+        rw kept (w.matched.bytes id block address in_memory inside);
+      in_memory = λ id block address found inside. rw pages (w.matched.in_memory id block address found inside);
+      private = w.matched.private;
+    };
+    one_kind = w.one_kind;
+    lives = λ local other found. let old = w.lives local other found in (rw pages old.0, old.1);
+    holds = λ local other held found has. nan_holds_by local other held found has (eqb local target) refl;
+    apart_scalar = w.apart_scalar;
+    apart_nan = w.apart_nan;
+    private = w.private;
+  }
+  where
+    not_target : (local : Local) (other : Home) → homes local ≡ some other → (same : Bool)
+        → eqb local target ≡ same → eqb local target ≡ false
+    not_target local other found false is = is
+    not_target local other found true is =
+      let same : local ≡ target = (eqb-eq-true_iff local target).0 is in
+      absurd (none-ne-some other (sym (w.one_kind target home at) ∙ ap homes (sym same) ∙ found))
+    nan_holds_by : (local : Local) (other : Home) (held : Value) → nans local ≡ some other
+        → update locals target value local ≡ some held → (same : Bool) → eqb local target ≡ same
+        → (nan_suits other held ≡ true)
+          × (nan_holds held (load_le other.width
+              (store_le home.width (word) s.mem (w.matched.frame + home.offset))
+              (w.matched.frame + other.offset)) ≡ true)
+    nan_holds_by local other held found has true is_target =
+      let same_local : local ≡ target = (eqb-eq-true_iff local target).0 is_target in
+      let same_home : other ≡ home = some-injective other home (sym found ∙ ap nans same_local ∙ at) in
+      let has' : some value ≡ some held =
+        subst (λ b. cond b (some value) (locals local) ≡ some held) is_target has in
+      let same_value : held ≡ value = sym (some-injective value held has') in
+      let back = store_le_read_back home.width (word) s.mem (w.matched.frame + home.offset) in
+      rw (same_home, same_value) (suited, rw back kept)
+    nan_holds_by local other held found has false not_target =
+      let has' : locals local ≡ some held =
+        subst (λ b. cond b (some value) (locals local) ≡ some held) not_target has in
+      let old = w.holds local other held found has' in
+      let apart :
+          (w.matched.frame + other.offset + other.width ≤ w.matched.frame + home.offset)
+          ⊎ (w.matched.frame + home.offset + home.width ≤ w.matched.frame + other.offset) =
+        elim (w.apart_nan local target other home found at not_target) [
+          | inl below ↦ inl (omega)
+          | inr above ↦ inr (omega)
+        ] in
+      (old.0, rw (load_le_store_apart other.width home.width (word) s.mem
+        (w.matched.frame + other.offset) (w.matched.frame + home.offset) apart) old.1)
+
+-- A state that agrees on the frame pointer, the stack pointer and linear memory matches alike.
+abbrev pub nan_matches_keep : {homes nans : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    {s t : State}
+    → NanMatches homes nans frame_local locals memory s
+    → get_elem? t.locals frame_local ≡ get_elem? s.locals frame_local
+    → get_elem? t.globals 0 ≡ get_elem? s.globals 0
+    → t.mem ≡ s.mem
+    → NanMatches homes nans frame_local locals memory t
+nan_matches_keep w same_frame same_pointer same_mem = record {
+  matched = record {
+    frame = w.matched.frame;
+    frame_is = same_frame ∙ w.matched.frame_is;
+    stack_pointer = same_pointer ∙ w.matched.stack_pointer;
+    apart = w.matched.apart;
+    lives = λ local home found. rw same_mem (w.matched.lives local home found);
+    holds = λ local home value found has. rw same_mem (w.matched.holds local home value found has);
+    bytes = λ id block address found inside.
+      rw same_mem (w.matched.bytes id block address found inside);
+    in_memory = λ id block address found inside. rw same_mem (w.matched.in_memory id block address found inside);
+    private = w.matched.private;
+  };
+  one_kind = w.one_kind;
+  lives = λ local home found. rw same_mem (w.lives local home found);
+  holds = λ local home value found has. rw same_mem (w.holds local home value found has);
+  apart_scalar = w.apart_scalar;
+  apart_nan = w.apart_nan;
+  private = w.private;
+}
+
+-- ## Operands of an `any_nan` operation
+
+-- A float operand of the format: a `float`'s bits, or a `maybe_nan`'s number.
+pub data Operand : Type 0 where
+  plain : ℕ → Operand
+  maybe : Option ℕ → Operand
+
+abbrev pub operand_value : Format → Operand → Value
+operand_value f (plain b) = float f b
+operand_value f (maybe n) = maybe_nan f n
+
+-- The float an operand stands for, as `as_float` reads it.
+abbrev pub operand_float : Format → Operand → Float
+operand_float f (plain b) = of_bits f b
+operand_float f (maybe n) = nan_float f n
+
+-- Whether a pattern holds an operand: its bits, or for a NaN any NaN's pattern.
+abbrev pub operand_holds : Format → Operand → ℕ → Bool
+operand_holds f (plain b) w = eqb w b
+operand_holds f (maybe n) w = nan_holds (maybe_nan f n) w
+
+-- A pattern that holds an operand reads as its float, up to which NaN it is.
+pub operand_reads : (f : Format) (a : Operand) (w : ℕ) → operand_holds f a w ≡ true
+    → canonicalize (of_bits f w) ≡ canonicalize (operand_float f a)
+operand_reads f (plain b) w held = rw ((eqb-eq-true_iff w b).0 held) refl
+operand_reads f (maybe (some b)) w held = rw ((eqb-eq-true_iff w b).0 held) refl
+operand_reads f (maybe none) w held =
+    canonicalize-nan (of_bits f w) (sym (nan_bits-is_nan f w) ∙ held)
+
+-- The `maybe_nan` that an `any_nan` operation gives for an IEEE result.
+abbrev pub any_nan_result : Format → Float → Value
+any_nan_result f r = maybe_nan f (only_if (not (is_nan r)) (to_bits f r))
+
+-- The bytes a home keeps of a result's pattern hold the result's `maybe_nan`.
+pub any_nan_kept : (f : Format) (r : Float) (home : Home) → tidy r ≡ true
+    → nan_suits home (any_nan_result f r) ≡ true
+    → nan_holds (any_nan_result f r) (to_bits f r % 2 ^ (8 * home.width)) ≡ true
+any_nan_kept binary32 (nan s q p) home neat suited =
+    let parts : (s ≡ false) × (q ≡ true) × (p ≡ 0) = grind_qf (neat) in
+    let wide : home.width ≡ 4 = grind_qf (suited) in
+    rw (parts.0, parts.1, parts.2, wide) refl
+any_nan_kept binary64 (nan s q p) home neat suited =
+    let parts : (s ≡ false) × (q ≡ true) × (p ≡ 0) = grind_qf (neat) in
+    let wide : home.width ≡ 8 = grind_qf (suited) in
+    rw (parts.0, parts.1, parts.2, wide) refl
+any_nan_kept f (inf t) home neat suited = grind_qf (suited)
+any_nan_kept f (fin t m e) home neat suited = grind_qf (suited)
+
+-- A home that suits a `maybe_nan` of a format has the format's width.
+nan_width : (home : Home) (f : Format) (n : Option ℕ) → nan_suits home (maybe_nan f n) ≡ true
+    → home.width ≡ float_bytes f
+nan_width home f (some b) suited = grind_qf (suited)
+nan_width home f none suited = grind_qf (suited)
+
+float_bytes-pos : (f : Format) → 0 < float_bytes f
+float_bytes-pos binary32 = omega
+float_bytes-pos binary64 = omega
+
+-- Copying a `maybe_nan` local pushes the pattern in its home, and keeps the match.
+pub load_nan_local : {homes nans : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (local : Local) (home : Home) (f : Format) (n : Option ℕ)
+    → (w : NanMatches homes nans frame_local locals memory s)
+    → nans local ≡ some home
+    → locals local ≡ some (maybe_nan f n)
+    → Executes m (address_code frame_local home.offset ++ [ load_f f 0 ]) s
+        (record s { stack = vfloat f (load_le home.width s.mem (w.matched.frame + home.offset)) ∷ s.stack })
+load_nan_local {frame_local = frame_local} m s local home f n w at has =
+  let lives = w.lives local home at in
+  let held = w.holds local home (maybe_nan f n) at has in
+  let wide : home.width ≡ float_bytes f = nan_width home f n held.0 in
+  let some_bytes : 0 < float_bytes f = float_bytes-pos f in
+  let address : ℕ = w.matched.frame + home.offset in
+  let pushed = push_address m s frame_local w.matched.frame home.offset w.matched.frame_is
+    (omega only (lives.1, some_bytes, wide)) in
+  let no_offset : address + 0 ≡ address = omega in
+  let fits : in_bounds s.mem (address + 0) (float_bytes f) ≡ true = rw (no_offset, ← wide) lives.0 in
+  let loaded = exec_load_f m (record s { stack = vi64 address ∷ s.stack }) f 0 address s.stack refl fits in
+  let value_is : load_le (float_bytes f) s.mem (address + 0) ≡ load_le home.width s.mem address =
+    rw (no_offset, ← wide) refl in
+  executes_append pushed
+    (executes_to (ap (λ v. record s { stack = vfloat f v ∷ s.stack; code = cnil; outcome = none }) value_is)
+      loaded)
+
+-- Copying an operand local, a `float` in its scalar home or a `maybe_nan` in its home, pushes a
+-- pattern that holds it.
+pub load_operand : {homes nans : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (local : Local) (home : Home) (f : Format) (a : Operand)
+    → (w : NanMatches homes nans frame_local locals memory s)
+    → (homes local ≡ some home) ⊎ (nans local ≡ some home)
+    → locals local ≡ some (operand_value f a)
+    → (word : ℕ)
+      × Executes m (address_code frame_local home.offset ++ [ load_f f 0 ]) s
+          (record s { stack = vfloat f word ∷ s.stack })
+      × (operand_holds f a word ≡ true)
+load_operand m s local home f (plain b) w (inl at) has =
+  (b, load_float_local m s local home f b w.matched at has, (eqb-eq-true_iff b b).1 refl)
+load_operand m s local home f (plain b) w (inr at) has =
+  absurd (false≢true (w.holds local home (float f b) at has).0)
+load_operand m s local home f (maybe n) w (inl at) has =
+  absurd (false≢true (w.matched.holds local home (maybe_nan f n) at has).0)
+load_operand m s local home f (maybe n) w (inr at) has =
+  (_, load_nan_local m s local home f n w at has, (w.holds local home (maybe_nan f n) at has).1)
+
+-- Storing a pattern in a `maybe_nan` local's home writes the home and pops both.
+pub store_nan_local : {homes nans : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (target : Local) (home : Home) (f : Format) (bits : ℕ)
+    → (w : NanMatches homes nans frame_local locals memory s)
+    → nans target ≡ some home
+    → home.width ≡ float_bytes f
+    → Executes m [ store_f f 0 ]
+        (record s { stack = vfloat f bits ∷ vi64 (w.matched.frame + home.offset) ∷ s.stack })
+        (record s { mem = store_le home.width bits s.mem (w.matched.frame + home.offset) })
+store_nan_local m s target home f bits w at wide =
+  let lives = w.lives target home at in
+  let address : ℕ = w.matched.frame + home.offset in
+  let no_offset : address + 0 ≡ address = omega in
+  let fits : in_bounds s.mem (address + 0) (float_bytes f) ≡ true = rw (no_offset, ← wide) lives.0 in
+  executes_to
+    (ap (λ a. record s { mem = store_le (float_bytes f) bits s.mem a; code = cnil; outcome = none })
+      no_offset
+     ∙ ap (λ v. record s { mem = store_le v bits s.mem address; code = cnil; outcome = none })
+      (sym wide))
+    (exec_store_f m
+      (record s { stack = vfloat f bits ∷ vi64 address ∷ s.stack })
+      f 0 address bits s.stack refl fits)
+
+-- ## `any_nan` arithmetic
+
+pub data NanBinOp : Type 0 where
+  nan_add nan_sub nan_mul nan_div : NanBinOp
+
+-- The wasm instruction `emit_binary` emits for each.
+abbrev pub nan_fop : NanBinOp → FBinOp
+nan_fop nan_add = fb_add
+nan_fop nan_sub = fb_sub
+nan_fop nan_mul = fb_mul
+nan_fop nan_div = fb_div
+
+abbrev pub nan_mir : NanBinOp → BinaryOp
+nan_mir nan_add = op_add any_nan
+nan_mir nan_sub = op_sub any_nan
+nan_mir nan_mul = op_mul any_nan
+nan_mir nan_div = op_div any_nan
+
+abbrev pub nan_ieee : NanBinOp → Format → Float → Float → Float
+nan_ieee nan_add = add
+nan_ieee nan_sub = sub
+nan_ieee nan_mul = mul
+nan_ieee nan_div = div
+
+nan_ieee-canonicalize : (op : NanBinOp) (f : Format) (x y : Float)
+    → nan_ieee op f (canonicalize x) (canonicalize y) ≡ nan_ieee op f x y
+nan_ieee-canonicalize nan_add f x y = add-canonicalize f x y
+nan_ieee-canonicalize nan_sub f x y = sub-canonicalize f x y
+nan_ieee-canonicalize nan_mul f x y = mul-canonicalize f x y
+nan_ieee-canonicalize nan_div f x y = div-canonicalize f x y
+
+nan_ieee-tidy : (op : NanBinOp) (f : Format) (x y : Float) → tidy (nan_ieee op f x y) ≡ true
+nan_ieee-tidy nan_add f x y = add-tidy f x y
+nan_ieee-tidy nan_sub f x y = add-tidy f x (neg y)
+nan_ieee-tidy nan_mul f x y = mul-tidy f x y
+nan_ieee-tidy nan_div f x y = div-tidy f x y
+
+nan_fop-bits : (op : NanBinOp) (f : Format) (a b : ℕ)
+    → f_binop_bits f (nan_fop op) a b ≡ to_bits f (nan_ieee op f (of_bits f a) (of_bits f b))
+nan_fop-bits nan_add f a b = refl
+nan_fop-bits nan_sub f a b = refl
+nan_fop-bits nan_mul f a b = refl
+nan_fop-bits nan_div f a b = refl
+
+-- MIR's `any_nan` operation on two operands of a format.
+any_nan_binary_mir : (op : NanBinOp) (f : Format) (a b : Operand)
+    → binary_value (nan_mir op) (operand_value f a) (operand_value f b)
+      ≡ some (any_nan_result f (nan_ieee op f (operand_float f a) (operand_float f b)))
+any_nan_binary_mir nan_add binary32 (plain x) (plain y) = refl
+any_nan_binary_mir nan_add binary32 (plain x) (maybe (some y)) = refl
+any_nan_binary_mir nan_add binary32 (plain x) (maybe none) = refl
+any_nan_binary_mir nan_add binary32 (maybe (some x)) (plain y) = refl
+any_nan_binary_mir nan_add binary32 (maybe (some x)) (maybe (some y)) = refl
+any_nan_binary_mir nan_add binary32 (maybe (some x)) (maybe none) = refl
+any_nan_binary_mir nan_add binary32 (maybe none) (plain y) = refl
+any_nan_binary_mir nan_add binary32 (maybe none) (maybe (some y)) = refl
+any_nan_binary_mir nan_add binary32 (maybe none) (maybe none) = refl
+any_nan_binary_mir nan_add binary64 (plain x) (plain y) = refl
+any_nan_binary_mir nan_add binary64 (plain x) (maybe (some y)) = refl
+any_nan_binary_mir nan_add binary64 (plain x) (maybe none) = refl
+any_nan_binary_mir nan_add binary64 (maybe (some x)) (plain y) = refl
+any_nan_binary_mir nan_add binary64 (maybe (some x)) (maybe (some y)) = refl
+any_nan_binary_mir nan_add binary64 (maybe (some x)) (maybe none) = refl
+any_nan_binary_mir nan_add binary64 (maybe none) (plain y) = refl
+any_nan_binary_mir nan_add binary64 (maybe none) (maybe (some y)) = refl
+any_nan_binary_mir nan_add binary64 (maybe none) (maybe none) = refl
+any_nan_binary_mir nan_sub binary32 (plain x) (plain y) = refl
+any_nan_binary_mir nan_sub binary32 (plain x) (maybe (some y)) = refl
+any_nan_binary_mir nan_sub binary32 (plain x) (maybe none) = refl
+any_nan_binary_mir nan_sub binary32 (maybe (some x)) (plain y) = refl
+any_nan_binary_mir nan_sub binary32 (maybe (some x)) (maybe (some y)) = refl
+any_nan_binary_mir nan_sub binary32 (maybe (some x)) (maybe none) = refl
+any_nan_binary_mir nan_sub binary32 (maybe none) (plain y) = refl
+any_nan_binary_mir nan_sub binary32 (maybe none) (maybe (some y)) = refl
+any_nan_binary_mir nan_sub binary32 (maybe none) (maybe none) = refl
+any_nan_binary_mir nan_sub binary64 (plain x) (plain y) = refl
+any_nan_binary_mir nan_sub binary64 (plain x) (maybe (some y)) = refl
+any_nan_binary_mir nan_sub binary64 (plain x) (maybe none) = refl
+any_nan_binary_mir nan_sub binary64 (maybe (some x)) (plain y) = refl
+any_nan_binary_mir nan_sub binary64 (maybe (some x)) (maybe (some y)) = refl
+any_nan_binary_mir nan_sub binary64 (maybe (some x)) (maybe none) = refl
+any_nan_binary_mir nan_sub binary64 (maybe none) (plain y) = refl
+any_nan_binary_mir nan_sub binary64 (maybe none) (maybe (some y)) = refl
+any_nan_binary_mir nan_sub binary64 (maybe none) (maybe none) = refl
+any_nan_binary_mir nan_mul binary32 (plain x) (plain y) = refl
+any_nan_binary_mir nan_mul binary32 (plain x) (maybe (some y)) = refl
+any_nan_binary_mir nan_mul binary32 (plain x) (maybe none) = refl
+any_nan_binary_mir nan_mul binary32 (maybe (some x)) (plain y) = refl
+any_nan_binary_mir nan_mul binary32 (maybe (some x)) (maybe (some y)) = refl
+any_nan_binary_mir nan_mul binary32 (maybe (some x)) (maybe none) = refl
+any_nan_binary_mir nan_mul binary32 (maybe none) (plain y) = refl
+any_nan_binary_mir nan_mul binary32 (maybe none) (maybe (some y)) = refl
+any_nan_binary_mir nan_mul binary32 (maybe none) (maybe none) = refl
+any_nan_binary_mir nan_mul binary64 (plain x) (plain y) = refl
+any_nan_binary_mir nan_mul binary64 (plain x) (maybe (some y)) = refl
+any_nan_binary_mir nan_mul binary64 (plain x) (maybe none) = refl
+any_nan_binary_mir nan_mul binary64 (maybe (some x)) (plain y) = refl
+any_nan_binary_mir nan_mul binary64 (maybe (some x)) (maybe (some y)) = refl
+any_nan_binary_mir nan_mul binary64 (maybe (some x)) (maybe none) = refl
+any_nan_binary_mir nan_mul binary64 (maybe none) (plain y) = refl
+any_nan_binary_mir nan_mul binary64 (maybe none) (maybe (some y)) = refl
+any_nan_binary_mir nan_mul binary64 (maybe none) (maybe none) = refl
+any_nan_binary_mir nan_div binary32 (plain x) (plain y) = refl
+any_nan_binary_mir nan_div binary32 (plain x) (maybe (some y)) = refl
+any_nan_binary_mir nan_div binary32 (plain x) (maybe none) = refl
+any_nan_binary_mir nan_div binary32 (maybe (some x)) (plain y) = refl
+any_nan_binary_mir nan_div binary32 (maybe (some x)) (maybe (some y)) = refl
+any_nan_binary_mir nan_div binary32 (maybe (some x)) (maybe none) = refl
+any_nan_binary_mir nan_div binary32 (maybe none) (plain y) = refl
+any_nan_binary_mir nan_div binary32 (maybe none) (maybe (some y)) = refl
+any_nan_binary_mir nan_div binary32 (maybe none) (maybe none) = refl
+any_nan_binary_mir nan_div binary64 (plain x) (plain y) = refl
+any_nan_binary_mir nan_div binary64 (plain x) (maybe (some y)) = refl
+any_nan_binary_mir nan_div binary64 (plain x) (maybe none) = refl
+any_nan_binary_mir nan_div binary64 (maybe (some x)) (plain y) = refl
+any_nan_binary_mir nan_div binary64 (maybe (some x)) (maybe (some y)) = refl
+any_nan_binary_mir nan_div binary64 (maybe (some x)) (maybe none) = refl
+any_nan_binary_mir nan_div binary64 (maybe none) (plain y) = refl
+any_nan_binary_mir nan_div binary64 (maybe none) (maybe (some y)) = refl
+any_nan_binary_mir nan_div binary64 (maybe none) (maybe none) = refl
+-- MIR's `any_nan` operation on two operands gives the `maybe_nan` of wasm's result on patterns that
+-- hold them.
+pub any_nan_binary_value : (op : NanBinOp) (f : Format) (a b : Operand) (wa wb : ℕ) (v : Value)
+    → operand_holds f a wa ≡ true → operand_holds f b wb ≡ true
+    → binary_value (nan_mir op) (operand_value f a) (operand_value f b) ≡ some v
+    → v ≡ any_nan_result f (nan_ieee op f (of_bits f wa) (of_bits f wb))
+any_nan_binary_value op f a b wa wb v ha hb gives =
+  let same : nan_ieee op f (operand_float f a) (operand_float f b)
+      ≡ nan_ieee op f (of_bits f wa) (of_bits f wb) =
+    sym (nan_ieee-canonicalize op f (operand_float f a) (operand_float f b))
+    ∙ ap (λ x. nan_ieee op f x (canonicalize (operand_float f b))) (sym (operand_reads f a wa ha))
+    ∙ ap (λ y. nan_ieee op f (canonicalize (of_bits f wa)) y) (sym (operand_reads f b wb hb))
+    ∙ nan_ieee-canonicalize op f (of_bits f wa) (of_bits f wb) in
+  sym (some-injective _ _ (sym (any_nan_binary_mir op f a b) ∙ gives)) ∙ ap (any_nan_result f) same
+
+-- A `maybe_nan` assignment `target = rvalue`: the backend pushes the target's home address, runs the
+-- rvalue's code, and stores the pattern. When the rvalue's code pushes the pattern of an IEEE
+-- result and changes nothing else, the whole runs to a state where `target` holds the result's
+-- `maybe_nan`.
+pub assign_any_nan : {homes nans : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (target : Local) (home : Home) (f : Format) (r : Float)
+    (rvalue : List Instr)
+    → (w : NanMatches homes nans frame_local locals memory s)
+    → nans target ≡ some home
+    → nan_suits home (any_nan_result f r) ≡ true
+    → tidy r ≡ true
+    → Executes m rvalue
+        (record s { stack = vi64 (w.matched.frame + home.offset) ∷ s.stack })
+        (record s { stack = vfloat f (to_bits f r) ∷ vi64 (w.matched.frame + home.offset) ∷ s.stack })
+    → (t : State)
+      × Executes m (address_code frame_local home.offset ++ (rvalue ++ [ store_f f 0 ])) s t
+      × NanMatches homes nans frame_local (update locals target (any_nan_result f r)) memory t
+assign_any_nan {frame_local = frame_local} m s target home f r rvalue w at suited neat computes =
+  let lives = w.lives target home at in
+  let wide : home.width ≡ float_bytes f = nan_width home f _ suited in
+  let some_bytes : 0 < float_bytes f = float_bytes-pos f in
+  let pushed = push_address m s frame_local w.matched.frame home.offset w.matched.frame_is
+    (omega only (lives.1, some_bytes, wide)) in
+  ( record s { mem = store_le home.width (to_bits f r) s.mem (w.matched.frame + home.offset) }
+  , executes_append pushed
+      (executes_append computes (store_nan_local m s target home f (to_bits f r) w at wide))
+  , nan_matches_store target home (any_nan_result f r) (to_bits f r) w at suited
+      (any_nan_kept f r home neat suited) )
+
+-- The statement `target = left op right` with `op` an `any_nan` `+`, `-`, `*` or `/`, on two operand
+-- locals of one format, each a `float` or a `maybe_nan`, as the backend lowers it with
+-- `emit_binary`: the code runs to a state that matches the MIR state where `target` holds MIR's
+-- result.
+pub any_nan_binary_assign : {homes nans : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (f : Format) (op : NanBinOp)
+    (target left right : Local) (home left_home right_home : Home) (a b : Operand) (result : Value)
+    → (w : NanMatches homes nans frame_local locals memory s)
+    → nans target ≡ some home
+    → (homes left ≡ some left_home) ⊎ (nans left ≡ some left_home)
+    → locals left ≡ some (operand_value f a)
+    → (homes right ≡ some right_home) ⊎ (nans right ≡ some right_home)
+    → locals right ≡ some (operand_value f b)
+    → binary_value (nan_mir op) (operand_value f a) (operand_value f b) ≡ some result
+    → nan_suits home result ≡ true
+    → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ (((address_code frame_local left_home.offset ++ [ load_f f 0 ])
+                ++ ((address_code frame_local right_home.offset ++ [ load_f f 0 ])
+                  ++ [ f_binop f (nan_fop op) ]))
+              ++ [ store_f f 0 ]))
+          s t
+      × NanMatches homes nans frame_local (update locals target result) memory t
+any_nan_binary_assign {frame_local = frame_local} {locals = locals} {memory = memory} m s f op
+    target left right home left_home right_home a b result w at la ha ra hb gives suited =
+  let pushed = record s { stack = vi64 (w.matched.frame + home.offset) ∷ s.stack } in
+  let still : NanMatches _ _ frame_local _ _ pushed = nan_matches_keep w refl refl refl in
+  let first = load_operand m pushed left left_home f a still la ha in
+  let loaded = record pushed { stack = vfloat f first.0 ∷ pushed.stack } in
+  let again : NanMatches _ _ frame_local _ _ loaded = nan_matches_keep w refl refl refl in
+  let second = load_operand m loaded right right_home f b again ra hb in
+  let r : Float = nan_ieee op f (of_bits f first.0) (of_bits f second.0) in
+  let is_result : result ≡ any_nan_result f r =
+    any_nan_binary_value op f a b first.0 second.0 result first.2 second.2 gives in
+  let computes = executes_append first.1 (executes_append second.1
+    (executes_to (ap (λ v. record pushed { stack = vfloat f v ∷ pushed.stack; code = cnil; outcome = none })
+        (nan_fop-bits op f first.0 second.0))
+      (exec_f_binop m _ f (nan_fop op) first.0 second.0 pushed.stack refl))) in
+  subst (λ v. nan_suits home v ≡ true → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ (((address_code frame_local left_home.offset ++ [ load_f f 0 ])
+                ++ ((address_code frame_local right_home.offset ++ [ load_f f 0 ])
+                  ++ [ f_binop f (nan_fop op) ]))
+              ++ [ store_f f 0 ]))
+          s t
+      × NanMatches _ _ frame_local (update locals target v) memory t)
+    (sym is_result)
+    (λ fits. assign_any_nan m s target home f r _ w at fits
+      (nan_ieee-tidy op f (of_bits f first.0) (of_bits f second.0)) computes)
+    suited
+
+pub data NanUnOp : Type 0 where
+  nan_sqrt nan_ceil nan_floor nan_trunc nan_nearest : NanUnOp
+
+-- The wasm instruction `emit_unary` emits for each.
+abbrev pub nan_funop : NanUnOp → FUnOp
+nan_funop nan_sqrt = fu_sqrt
+nan_funop nan_ceil = fu_ceil
+nan_funop nan_floor = fu_floor
+nan_funop nan_trunc = fu_trunc
+nan_funop nan_nearest = fu_nearest
+
+abbrev pub nan_unary_mir : NanUnOp → UnaryOp
+nan_unary_mir nan_sqrt = op_sqrt any_nan
+nan_unary_mir nan_ceil = op_to_whole any_nan toward_positive
+nan_unary_mir nan_floor = op_to_whole any_nan toward_negative
+nan_unary_mir nan_trunc = op_to_whole any_nan toward_zero
+nan_unary_mir nan_nearest = op_to_whole any_nan ties_even
+
+abbrev pub nan_unary_ieee : NanUnOp → Format → Float → Float
+nan_unary_ieee nan_sqrt = sqrt
+nan_unary_ieee nan_ceil = to_whole toward_positive
+nan_unary_ieee nan_floor = to_whole toward_negative
+nan_unary_ieee nan_trunc = to_whole toward_zero
+nan_unary_ieee nan_nearest = to_whole ties_even
+
+nan_unary-canonicalize : (op : NanUnOp) (f : Format) (x : Float)
+    → nan_unary_ieee op f (canonicalize x) ≡ nan_unary_ieee op f x
+nan_unary-canonicalize nan_sqrt f x = sqrt-canonicalize f x
+nan_unary-canonicalize nan_ceil f x = to_whole-canonicalize toward_positive f x
+nan_unary-canonicalize nan_floor f x = to_whole-canonicalize toward_negative f x
+nan_unary-canonicalize nan_trunc f x = to_whole-canonicalize toward_zero f x
+nan_unary-canonicalize nan_nearest f x = to_whole-canonicalize ties_even f x
+
+nan_unary-tidy : (op : NanUnOp) (f : Format) (x : Float) → tidy (nan_unary_ieee op f x) ≡ true
+nan_unary-tidy nan_sqrt f x = sqrt-tidy f x
+nan_unary-tidy nan_ceil f x = to_whole-tidy toward_positive f x
+nan_unary-tidy nan_floor f x = to_whole-tidy toward_negative f x
+nan_unary-tidy nan_trunc f x = to_whole-tidy toward_zero f x
+nan_unary-tidy nan_nearest f x = to_whole-tidy ties_even f x
+
+nan_funop-bits : (op : NanUnOp) (f : Format) (a : ℕ)
+    → f_unop_bits f (nan_funop op) a ≡ to_bits f (nan_unary_ieee op f (of_bits f a))
+nan_funop-bits nan_sqrt f a = refl
+nan_funop-bits nan_ceil f a = refl
+nan_funop-bits nan_floor f a = refl
+nan_funop-bits nan_trunc f a = refl
+nan_funop-bits nan_nearest f a = refl
+
+-- MIR's `any_nan` operation on an operand of a format.
+any_nan_unary_mir : (op : NanUnOp) (f : Format) (a : Operand)
+    → unary_value (nan_unary_mir op) (operand_value f a)
+      ≡ some (any_nan_result f (nan_unary_ieee op f (operand_float f a)))
+any_nan_unary_mir nan_sqrt binary32 (plain x) = refl
+any_nan_unary_mir nan_sqrt binary32 (maybe (some x)) = refl
+any_nan_unary_mir nan_sqrt binary32 (maybe none) = refl
+any_nan_unary_mir nan_sqrt binary64 (plain x) = refl
+any_nan_unary_mir nan_sqrt binary64 (maybe (some x)) = refl
+any_nan_unary_mir nan_sqrt binary64 (maybe none) = refl
+any_nan_unary_mir nan_ceil binary32 (plain x) = refl
+any_nan_unary_mir nan_ceil binary32 (maybe (some x)) = refl
+any_nan_unary_mir nan_ceil binary32 (maybe none) = refl
+any_nan_unary_mir nan_ceil binary64 (plain x) = refl
+any_nan_unary_mir nan_ceil binary64 (maybe (some x)) = refl
+any_nan_unary_mir nan_ceil binary64 (maybe none) = refl
+any_nan_unary_mir nan_floor binary32 (plain x) = refl
+any_nan_unary_mir nan_floor binary32 (maybe (some x)) = refl
+any_nan_unary_mir nan_floor binary32 (maybe none) = refl
+any_nan_unary_mir nan_floor binary64 (plain x) = refl
+any_nan_unary_mir nan_floor binary64 (maybe (some x)) = refl
+any_nan_unary_mir nan_floor binary64 (maybe none) = refl
+any_nan_unary_mir nan_trunc binary32 (plain x) = refl
+any_nan_unary_mir nan_trunc binary32 (maybe (some x)) = refl
+any_nan_unary_mir nan_trunc binary32 (maybe none) = refl
+any_nan_unary_mir nan_trunc binary64 (plain x) = refl
+any_nan_unary_mir nan_trunc binary64 (maybe (some x)) = refl
+any_nan_unary_mir nan_trunc binary64 (maybe none) = refl
+any_nan_unary_mir nan_nearest binary32 (plain x) = refl
+any_nan_unary_mir nan_nearest binary32 (maybe (some x)) = refl
+any_nan_unary_mir nan_nearest binary32 (maybe none) = refl
+any_nan_unary_mir nan_nearest binary64 (plain x) = refl
+any_nan_unary_mir nan_nearest binary64 (maybe (some x)) = refl
+any_nan_unary_mir nan_nearest binary64 (maybe none) = refl
+-- MIR's `any_nan` `sqrt` or `to_whole` of an operand gives the `maybe_nan` of wasm's result on a
+-- pattern that holds it.
+pub any_nan_unary_value : (op : NanUnOp) (f : Format) (a : Operand) (wa : ℕ) (v : Value)
+    → operand_holds f a wa ≡ true
+    → unary_value (nan_unary_mir op) (operand_value f a) ≡ some v
+    → v ≡ any_nan_result f (nan_unary_ieee op f (of_bits f wa))
+any_nan_unary_value op f a wa v ha gives =
+  let same : nan_unary_ieee op f (operand_float f a) ≡ nan_unary_ieee op f (of_bits f wa) =
+    sym (nan_unary-canonicalize op f (operand_float f a))
+    ∙ ap (nan_unary_ieee op f) (sym (operand_reads f a wa ha))
+    ∙ nan_unary-canonicalize op f (of_bits f wa) in
+  sym (some-injective _ _ (sym (any_nan_unary_mir op f a) ∙ gives)) ∙ ap (any_nan_result f) same
+
+-- The statement `target = op source` with `op` an `any_nan` `sqrt` or `to_whole` toward +∞, -∞,
+-- zero or to the nearest with ties to even, on an operand local, as the backend lowers it with
+-- `emit_unary`: the code runs to a state that matches the MIR state where `target` holds MIR's
+-- result.
+pub any_nan_unary_assign : {homes nans : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (f : Format) (op : NanUnOp)
+    (target source : Local) (home source_home : Home) (a : Operand) (result : Value)
+    → (w : NanMatches homes nans frame_local locals memory s)
+    → nans target ≡ some home
+    → (homes source ≡ some source_home) ⊎ (nans source ≡ some source_home)
+    → locals source ≡ some (operand_value f a)
+    → unary_value (nan_unary_mir op) (operand_value f a) ≡ some result
+    → nan_suits home result ≡ true
+    → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ (((address_code frame_local source_home.offset ++ [ load_f f 0 ])
+                ++ [ f_unop f (nan_funop op) ])
+              ++ [ store_f f 0 ]))
+          s t
+      × NanMatches homes nans frame_local (update locals target result) memory t
+any_nan_unary_assign {frame_local = frame_local} {locals = locals} {memory = memory} m s f op
+    target source home source_home a result w at sa ha gives suited =
+  let pushed = record s { stack = vi64 (w.matched.frame + home.offset) ∷ s.stack } in
+  let still : NanMatches _ _ frame_local _ _ pushed = nan_matches_keep w refl refl refl in
+  let first = load_operand m pushed source source_home f a still sa ha in
+  let r : Float = nan_unary_ieee op f (of_bits f first.0) in
+  let is_result : result ≡ any_nan_result f r =
+    any_nan_unary_value op f a first.0 result first.2 gives in
+  let computes = executes_append first.1
+    (executes_to (ap (λ v. record pushed { stack = vfloat f v ∷ pushed.stack; code = cnil; outcome = none })
+        (nan_funop-bits op f first.0))
+      (exec_f_unop m _ f (nan_funop op) first.0 pushed.stack refl)) in
+  subst (λ v. nan_suits home v ≡ true → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ (((address_code frame_local source_home.offset ++ [ load_f f 0 ])
+                ++ [ f_unop f (nan_funop op) ])
+              ++ [ store_f f 0 ]))
+          s t
+      × NanMatches _ _ frame_local (update locals target v) memory t)
+    (sym is_result)
+    (λ fits. assign_any_nan m s target home f r _ w at fits (nan_unary-tidy op f (of_bits f first.0))
+      computes)
+    suited
