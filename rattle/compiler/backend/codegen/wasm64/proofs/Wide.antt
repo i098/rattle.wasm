@@ -6,15 +6,17 @@ mod Wide ⦃this_target : ThisTarget⦄ where
 
 use Rattle.wasm64_backend.crate.needs as goal
 from Rattle.wasm64_backend.specs use
-    wide_high, wide_low, appends_then, by_bytes, by_op, emits_append, emits_cons, emits_nil, emits_of_adds_all, frame_address
+    wide_high, wide_low, appends_then, by_bytes, by_op, emits_append, emits_cons, emits_nil, emits_of_adds_all, frame_address,
+    not_half, signed_scalar, wide_neg_code, wide_swap_code, wide_zeros_code, widen_code, reverse_code, trap_code
 from RattleWasm.Syntax use
     b_add, b_and, b_eq, b_lt_s, b_lt_u, b_mul, b_or, b_shr_u, b_sub, b_xor, i32_binop, i64_binop,
-    i64_extend_i32_u, load_i64, store_i64
+    i64_extend_i32_u, load_i64, store_i64, b_ne, b_shr_s, const, drop, i64_clz, i64_ctz, i64_eqz, i64_popcnt, local_get, select
+from RattleWasm.Values use vi64
 from RattleGenerated.Prelude use inl, inr
 from RattleWasm.Encoding use Encodes
-from std.Bool use cond, false
-from std.List use [], ◌∷◌
-from std.Path use ap, refl, ◌≡◌
+from std.Bool use cond, false, true
+from std.List use [], ◌∷◌, ◌++◌
+from std.Path use ap, refl, sym, ◌≡◌
 
 pub codegen-wide-impl-Codegen-a-set_wide_count-returns-clause-out {𝓁}
     : goal.codegen-wide-impl-Codegen-a-set_wide_count-returns-clause-out-goal {𝓁}
@@ -135,3 +137,111 @@ codegen-wide-impl-Codegen-a-load_halves-returns-clause-out known =
             emits_append _ way.load_half.ensures.out.1 (rw frame at way.load_half-in-Copy.ensures.out.1))
       | inr (inl way) ↦ inr (_, _, way.set_halves.ensures.out)
       | inr (inr way) ↦ inr (_, _, way.set_halves-in-WideConstant.ensures.out) ]
+
+pub codegen-wide-impl-Codegen-a-widen-returns-clause-out {𝓁}
+    : goal.codegen-wide-impl-Codegen-a-widen-returns-clause-out-goal {𝓁}
+codegen-wide-impl-Codegen-a-widen-returns-clause-out known =
+    let signed = known.is_signed.ensures.value in
+    emits_cons known.local_tee.ensures.out
+      (emits_append (cond (signed_scalar known.args.scalar) [ const (vi64 63), i64_binop b_shr_s ] [ drop, const (vi64 0) ])
+        (elim known.if-is_signed.branch [
+          | inl way ↦ rw (sym signed, way.if-is_signed.is, ap (λ it. it.out) way.self-is)
+              (emits_cons way.i64_const.ensures.out (by_op (i64_binop b_shr_s) way.op.ensures.out refl (emits_nil _)))
+          | inr way ↦ rw (sym signed, way.if-is_signed.is, ap (λ it. it.out) way.self-is)
+              (by_op drop way.op-else-is_signed.ensures.out refl
+                (emits_cons way.i64_const-else-is_signed.ensures.out (emits_nil _))) ])
+        (emits_cons known.local_set.ensures.out (emits_nil _)))
+
+pub codegen-wide-impl-Codegen-a-not_half-returns-clause-out {𝓁}
+    : goal.codegen-wide-impl-Codegen-a-not_half-returns-clause-out-goal {𝓁}
+codegen-wide-impl-Codegen-a-not_half-returns-clause-out known =
+    emits_cons known.local_get.ensures.out
+      (emits_cons known.i64_const.ensures.out
+        (by_op (i64_binop b_xor) known.op.ensures.out refl (emits_cons known.local_set.ensures.out (emits_nil _))))
+
+pub codegen-wide-impl-Codegen-a-wide_not-returns-clause-out {𝓁}
+    : goal.codegen-wide-impl-Codegen-a-wide_not-returns-clause-out-goal {𝓁}
+codegen-wide-impl-Codegen-a-wide_not-returns-clause-out known =
+    emits_append _ known.not_half.ensures.out known.not_half-2.ensures.out
+
+pub codegen-wide-impl-Codegen-a-wide_count_ones-returns-clause-out {𝓁}
+    : goal.codegen-wide-impl-Codegen-a-wide_count_ones-returns-clause-out-goal {𝓁}
+codegen-wide-impl-Codegen-a-wide_count_ones-returns-clause-out known =
+    emits_cons known.local_get.ensures.out
+      (by_op i64_popcnt known.op.ensures.out refl
+        (emits_cons known.local_get-2.ensures.out
+          (by_op i64_popcnt known.op-2.ensures.out refl
+            (by_op (i64_binop b_add) known.op-3.ensures.out refl known.set_wide_count.ensures.out))))
+
+pub codegen-wide-impl-Codegen-a-wide_neg-returns-clause-out {𝓁}
+    : goal.codegen-wide-impl-Codegen-a-wide_neg-returns-clause-out-goal {𝓁}
+codegen-wide-impl-Codegen-a-wide_neg-returns-clause-out known =
+    let low = known.args.low.field-0 in
+    let high = known.args.high.field-0 in
+    emits_append (cond known.args.signed
+        ([ local_get high, const (vi64 0x8000_0000_0000_0000), i64_binop b_eq, local_get low, i64_eqz,
+           i32_binop b_and ] ++ trap_code) [])
+      (elim known.if-signed.branch [
+        | inl way ↦ rw (way.if-signed.is, ap (λ it. it.out) way.self-is)
+            (emits_append _
+              (emits_cons way.local_get.ensures.out
+                (emits_cons way.i64_const.ensures.out
+                  (by_op (i64_binop b_eq) way.op.ensures.out refl
+                    (emits_cons way.local_get-then-signed.ensures.out
+                      (by_op i64_eqz way.op-then-signed.ensures.out refl
+                        (by_op (i32_binop b_and) way.op-then-signed-2.ensures.out refl (emits_nil _)))))))
+              way.trap_if.ensures.out)
+        | inr way ↦ rw (way.if-signed.is, ap (λ it. it.out) way.self-is) (emits_nil _) ])
+      (emits_cons known.i64_const-2.ensures.out
+        (emits_cons known.local_get-2.ensures.out
+          (by_op (i64_binop b_sub) known.op-2.ensures.out refl
+            (emits_cons known.local_get-3.ensures.out
+              (emits_cons known.i64_const-3.ensures.out
+                (by_op (i64_binop b_ne) known.op-3.ensures.out refl
+                  (by_op i64_extend_i32_u known.op-4.ensures.out refl
+                    (by_op (i64_binop b_sub) known.op-5.ensures.out refl
+                      (emits_cons known.local_set.ensures.out
+                        (emits_cons known.i64_const-4.ensures.out
+                          (emits_cons known.local_get-4.ensures.out
+                            (by_op (i64_binop b_sub) known.op-6.ensures.out refl
+                              (emits_cons known.local_set-2.ensures.out (emits_nil _))))))))))))))
+
+pub codegen-wide-impl-Codegen-a-wide_swap-returns-clause-out {𝓁}
+    : goal.codegen-wide-impl-Codegen-a-wide_swap-returns-clause-out-goal {𝓁}
+codegen-wide-impl-Codegen-a-wide_swap-returns-clause-out known =
+    let scratch = known.tmp.ensures.value in
+    let swapped = known.tmp-2.ensures.value in
+    rw (sym scratch, sym swapped)
+      (emits_cons known.local_get.ensures.out
+        (emits_append _ known.emit_reverse.ensures.out
+          (emits_cons known.local_set.ensures.out
+            (emits_cons known.local_get-2.ensures.out
+              (emits_append _ known.emit_reverse-2.ensures.out
+                (emits_cons known.local_set-2.ensures.out
+                  (emits_cons known.local_get-3.ensures.out
+                    (emits_cons known.local_set-3.ensures.out (emits_nil _)))))))))
+
+pub codegen-wide-impl-Codegen-a-wide_zeros-returns-clause-out {𝓁}
+    : goal.codegen-wide-impl-Codegen-a-wide_zeros-returns-clause-out-goal {𝓁}
+codegen-wide-impl-Codegen-a-wide_zeros-returns-clause-out known =
+    elim known.if-leading.branch [
+      | inl way ↦ rw (way.if-leading.is)
+          (emits_cons (rw way.value-field-0-is at known.local_get.ensures.out)
+            (by_op i64_clz known.op.ensures.out (rw way.value-field-2-is refl)
+              (emits_cons (rw way.value-field-1-is at known.local_get-2.ensures.out)
+                (by_op i64_clz known.op-2.ensures.out (rw way.value-field-2-is refl)
+                  (emits_cons known.i64_const.ensures.out
+                    (emits_cons (rw way.value-field-0-is at known.local_get-3.ensures.out)
+                      (by_op i64_eqz known.op-3.ensures.out refl
+                        (by_op select known.op-4.ensures.out refl
+                          (by_op (i64_binop b_add) known.op-5.ensures.out refl known.set_wide_count.ensures.out)))))))))
+      | inr way ↦ rw (way.if-leading.is)
+          (emits_cons (rw way.value-field-0-is at known.local_get.ensures.out)
+            (by_op i64_ctz known.op.ensures.out (rw way.value-field-2-is refl)
+              (emits_cons (rw way.value-field-1-is at known.local_get-2.ensures.out)
+                (by_op i64_ctz known.op-2.ensures.out (rw way.value-field-2-is refl)
+                  (emits_cons known.i64_const.ensures.out
+                    (emits_cons (rw way.value-field-0-is at known.local_get-3.ensures.out)
+                      (by_op i64_eqz known.op-3.ensures.out refl
+                        (by_op select known.op-4.ensures.out refl
+                          (by_op (i64_binop b_add) known.op-5.ensures.out refl known.set_wide_count.ensures.out))))))))) ]

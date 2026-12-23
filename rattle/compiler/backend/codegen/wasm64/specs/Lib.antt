@@ -1030,3 +1030,60 @@ bitcast_by none none target = canonical_code target
 
 abbrev pub bitcast_code : (from to : Scalar) → List Instr
 bitcast_code from to = bitcast_by (float_format_of from) (float_format_of to) to
+
+-- ## 128-bit lowerings
+
+-- `half = !half`, on one half of a 128-bit value.
+abbrev pub not_half : (half : ℕ) → List Instr
+not_half half = [ local_get half, const (vi64 0xffff_ffff_ffff_ffff), i64_binop b_xor, local_set half ]
+
+-- `(low, high) = -(low, high)`. A signed negation of the minimum traps.
+abbrev pub wide_neg_code : (signed : Bool) (low high : ℕ) → List Instr
+wide_neg_code signed low high =
+    cond signed
+      ([ local_get high, const (vi64 0x8000_0000_0000_0000), i64_binop b_eq, local_get low, i64_eqz,
+         i32_binop b_and ] ++ trap_code) []
+    ++ [ const (vi64 0), local_get high, i64_binop b_sub, local_get low, const (vi64 0), i64_binop b_ne,
+         i64_extend_i32_u, i64_binop b_sub, local_set high, const (vi64 0), local_get low,
+         i64_binop b_sub, local_set low ]
+
+-- The halves change places and each is reversed by `reverse_code`.
+abbrev pub wide_swap_code : (bits : Bool) (low high scratch swapped : ℕ) → List Instr
+wide_swap_code bits low high scratch swapped =
+    local_get high ∷ (reverse_code scratch bits ++ (local_set swapped ∷ local_get low
+      ∷ (reverse_code scratch bits ++ [ local_set high, local_get swapped, local_set low ])))
+
+-- The count of leading or trailing zeros: `count` on the `first` half, plus its count on the
+-- `second` half only when `first` is zero.
+abbrev pub wide_zeros_code : (count : Instr) (first second low high : ℕ) → List Instr
+wide_zeros_code count first second low high =
+    [ local_get first, count, local_get second, count, const (vi64 0), local_get first, i64_eqz,
+      select, i64_binop b_add, local_set low, const (vi64 0), local_set high ]
+
+-- The code of a 128-bit unary operation on `(low, high)`, with spare locals `scratch` and
+-- `swapped`.
+abbrev pub wide_unary_code : UnaryOp → (signed : Bool) (low high scratch swapped : ℕ) → Option (List Instr)
+wide_unary_code UnaryOp.Not _ low high _ _ = some (not_half low ++ not_half high)
+wide_unary_code UnaryOp.Neg signed low high _ _ = some (wide_neg_code signed low high)
+wide_unary_code UnaryOp.SwapBytes _ low high scratch swapped =
+    some (wide_swap_code false low high scratch swapped)
+wide_unary_code UnaryOp.ReverseBits _ low high scratch swapped =
+    some (wide_swap_code true low high scratch swapped)
+wide_unary_code UnaryOp.CountOnes _ low high _ _ =
+    some [ local_get low, i64_popcnt, local_get high, i64_popcnt, i64_binop b_add, local_set low,
+           const (vi64 0), local_set high ]
+wide_unary_code UnaryOp.LeadingZeros _ low high _ _ = some (wide_zeros_code i64_clz high low low high)
+wide_unary_code UnaryOp.TrailingZeros _ low high _ _ = some (wide_zeros_code i64_ctz low high low high)
+wide_unary_code _ _ _ _ _ _ = none
+
+-- A scalar in `low`, widened by its sign into `(low, high)`.
+abbrev pub widen_code : Scalar → (low high : ℕ) → List Instr
+widen_code scalar low high =
+    local_tee low ∷ (cond (signed_scalar scalar) [ const (vi64 63), i64_binop b_shr_s ] [ drop, const (vi64 0) ]
+      ++ [ local_set high ])
+
+-- An operand set into `(low, high)` as a 128-bit value: its halves, or a scalar widened by its sign.
+abbrev pub Widens : (frame low high : ℕ) → (old new : List ℕ) → Type 0
+Widens frame low high old new =
+    EmitsPieces frame old new [ piece_halves low high ]
+    ⊎ ((scalar : Scalar) × EmitsPieces frame old new [ piece_operand, piece_code (widen_code scalar low high) ])

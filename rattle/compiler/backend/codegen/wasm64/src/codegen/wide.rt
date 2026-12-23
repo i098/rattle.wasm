@@ -11,8 +11,10 @@ impl<'a> Codegen<'a> {
             b_add, b_and, b_eq, b_lt_s, b_lt_u, b_mul, b_or, b_shr_u, b_sub, b_xor, const, i32_binop,
             i64_binop, i64_extend_i32_u, local_get, local_set, local_tee
     };
-    ghost { from std.List use ◌++◌, ◌∷◌ };
-    ghost { from std.Bool use cond };
+    ghost { from std.List use List, ◌++◌, ◌∷◌ };
+    ghost { from std.Bool use Bool, cond };
+    ghost { from RattleWasm.Syntax use Instr, i64_clz, i64_ctz, i64_popcnt };
+    ghost { from RattleGenerated.Prelude use ℕ };
     ghost { from RattleLemmas.Results use OnOk };
     ghost { from RattleWasm.Values use vi64 };
     /// Whether a 128-bit integer of this type is signed, or `None` for any other type. A term
@@ -167,7 +169,13 @@ impl<'a> Codegen<'a> {
     }
 
     /// Sets `low` and `high` to a scalar operand of type `ty`, widened by its sign.
-    pub(super) fn load_widened(&mut self, ty: Ty, value: Operand, low: I64Local, high: I64Local) -> Result<(), Refusal> {
+    pub(super) fn load_widened(&mut self, ty: Ty, value: Operand, low: I64Local, high: I64Local) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.Widens self.old.frame_local.field-0 low.field-0 high.field-0 self.old.out self.new.out)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         if self.wide_signed(ty).is_some() {
             return self.load_halves(value, low, high);
         }
@@ -176,6 +184,15 @@ impl<'a> Codegen<'a> {
             return Err(Refusal::lacks("cast from a float to a 128-bit integer"));
         }
         self.emit_operand_scalar(value)?;
+        self.widen(scalar, low, high);
+        Ok(())
+    }
+
+    pub(super) fn widen(&mut self, scalar: Scalar, low: I64Local, high: I64Local)
+        ensures out { specs.Emits self.old.out self.new.out (specs.widen_code scalar low.field-0 high.field-0) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_tee(low);
         if scalar.is_signed() {
             self.i64_const(63);
@@ -185,7 +202,6 @@ impl<'a> Codegen<'a> {
             self.i64_const(0);
         }
         self.local_set(high);
-        Ok(())
     }
 
     /// An exact cast is given only a value that fits, so it keeps the bits as a truncating one
@@ -196,7 +212,17 @@ impl<'a> Codegen<'a> {
         from: Ty,
         to: Ty,
         value: Operand,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((middle : List ℕ)
+              × specs.Widens self.old.frame_local.field-0 self.old.tmp_i64.field-0 (specs.tmp_at self.old.tmp_i64.field-0 1)
+                  self.old.out middle
+              × specs.StoresHalves self.old.frame_local.field-0 self.old.tmp_i64.field-0 (specs.tmp_at self.old.tmp_i64.field-0 1)
+                  middle self.new.out)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         if self.wide_signed(to).is_none() {
             return Err(Refusal::lacks("cast to an aggregate"));
         }
@@ -212,89 +238,149 @@ impl<'a> Codegen<'a> {
         op: UnaryOp,
         ty: Ty,
         value: Operand,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((signed : Bool) × (code : List Instr)
+              × (specs.wide_unary_code op signed self.old.tmp_i64.field-0 (specs.tmp_at self.old.tmp_i64.field-0 1)
+                  (specs.tmp_at self.old.tmp_i64.field-0 2) (specs.tmp_at self.old.tmp_i64.field-0 3) ≡ Some code)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out [
+                  specs.piece_halves self.old.tmp_i64.field-0 (specs.tmp_at self.old.tmp_i64.field-0 1),
+                  specs.piece_code code,
+                  specs.piece_store self.old.tmp_i64.field-0 (specs.tmp_at self.old.tmp_i64.field-0 1) ])
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         let Some(signed) = self.wide_signed(ty) else {
             return Err(Refusal::IllTyped);
         };
         let (low, high) = (self.tmp_i64, self.tmp(1));
         self.load_halves(value, low, high)?;
         match op {
-            UnaryOp::Not => {
-                for half in [low, high] {
-                    self.local_get(half);
-                    self.i64_const(0xffff_ffff_ffff_ffff);
-                    self.op(0x85);
-                    self.local_set(half);
-                }
-            }
-            UnaryOp::Neg => {
-                if signed {
-                    self.local_get(high);
-                    self.i64_const(0x8000_0000_0000_0000);
-                    self.op(0x51);
-                    self.local_get(low);
-                    self.op(0x50);
-                    self.op(0x71);
-                    self.trap_if();
-                }
-                // -x = !x + 1: the high half takes a carry only when the low half is zero.
-                self.i64_const(0);
-                self.local_get(high);
-                self.op(0x7d);
-                self.local_get(low);
-                self.i64_const(0);
-                self.op(0x52);
-                self.op(0xad);
-                self.op(0x7d);
-                self.local_set(high);
-                self.i64_const(0);
-                self.local_get(low);
-                self.op(0x7d);
-                self.local_set(low);
-            }
-            UnaryOp::SwapBytes | UnaryOp::ReverseBits => {
-                let (scratch, swapped) = (self.tmp(2), self.tmp(3));
-                let bits = op == UnaryOp::ReverseBits;
-                self.local_get(high);
-                self.emit_reverse(scratch, bits);
-                self.local_set(swapped);
-                self.local_get(low);
-                self.emit_reverse(scratch, bits);
-                self.local_set(high);
-                self.local_get(swapped);
-                self.local_set(low);
-            }
-            UnaryOp::CountOnes => {
-                self.local_get(low);
-                self.op(0x7b);
-                self.local_get(high);
-                self.op(0x7b);
-                self.op(0x7c);
-                self.set_wide_count(low, high);
-            }
-            // A zero half counts 64, as `clz` and `ctz` give, and only then does the other half's
-            // count add to it.
-            UnaryOp::LeadingZeros | UnaryOp::TrailingZeros => {
-                let (first, second, opcode) = if op == UnaryOp::LeadingZeros {
-                    (high, low, 0x79)
-                } else {
-                    (low, high, 0x7a)
-                };
-                self.local_get(first);
-                self.op(opcode);
-                self.local_get(second);
-                self.op(opcode);
-                self.i64_const(0);
-                self.local_get(first);
-                self.op(0x50);
-                self.op(0x1b);
-                self.op(0x7c);
-                self.set_wide_count(low, high);
-            }
+            UnaryOp::Not => self.wide_not(low, high),
+            UnaryOp::Neg => self.wide_neg(signed, low, high),
+            UnaryOp::SwapBytes => self.wide_swap(false, low, high),
+            UnaryOp::ReverseBits => self.wide_swap(true, low, high),
+            UnaryOp::CountOnes => self.wide_count_ones(low, high),
+            UnaryOp::LeadingZeros => self.wide_zeros(true, low, high),
+            UnaryOp::TrailingZeros => self.wide_zeros(false, low, high),
             other => return Err(Refusal::lacks_value(&other)),
         }
         self.store_halves(local, low, high);
         Ok(())
+    }
+
+    pub(super) fn wide_not(&mut self, low: I64Local, high: I64Local)
+        ensures out {
+            specs.Emits self.old.out self.new.out (specs.not_half low.field-0 ++ specs.not_half high.field-0)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.not_half(low);
+        self.not_half(high);
+    }
+
+    pub(super) fn wide_count_ones(&mut self, low: I64Local, high: I64Local)
+        ensures out {
+            specs.Emits self.old.out self.new.out [
+              local_get low.field-0, i64_popcnt, local_get high.field-0, i64_popcnt, i64_binop b_add,
+              local_set low.field-0, const (vi64 0), local_set high.field-0 ]
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.local_get(low);
+        self.op(0x7b);
+        self.local_get(high);
+        self.op(0x7b);
+        self.op(0x7c);
+        self.set_wide_count(low, high);
+    }
+
+    pub(super) fn not_half(&mut self, half: I64Local)
+        ensures out { specs.Emits self.old.out self.new.out (specs.not_half half.field-0) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.local_get(half);
+        self.i64_const(0xffff_ffff_ffff_ffff);
+        self.op(0x85);
+        self.local_set(half);
+    }
+
+    pub(super) fn wide_neg(&mut self, signed: bool, low: I64Local, high: I64Local)
+        ensures out { specs.Emits self.old.out self.new.out (specs.wide_neg_code signed low.field-0 high.field-0) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        if signed {
+            self.local_get(high);
+            self.i64_const(0x8000_0000_0000_0000);
+            self.op(0x51);
+            self.local_get(low);
+            self.op(0x50);
+            self.op(0x71);
+            self.trap_if();
+        }
+        // -x = !x + 1: the high half takes a carry only when the low half is zero.
+        self.i64_const(0);
+        self.local_get(high);
+        self.op(0x7d);
+        self.local_get(low);
+        self.i64_const(0);
+        self.op(0x52);
+        self.op(0xad);
+        self.op(0x7d);
+        self.local_set(high);
+        self.i64_const(0);
+        self.local_get(low);
+        self.op(0x7d);
+        self.local_set(low);
+    }
+
+    /// The spare locals are `tmp(2)` and `tmp(3)`.
+    pub(super) fn wide_swap(&mut self, bits: bool, low: I64Local, high: I64Local)
+        ensures out {
+            specs.Emits self.old.out self.new.out (specs.wide_swap_code bits low.field-0 high.field-0
+              (specs.tmp_at self.old.tmp_i64.field-0 2) (specs.tmp_at self.old.tmp_i64.field-0 3))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        let (scratch, swapped) = (self.tmp(2), self.tmp(3));
+        self.local_get(high);
+        self.emit_reverse(scratch, bits);
+        self.local_set(swapped);
+        self.local_get(low);
+        self.emit_reverse(scratch, bits);
+        self.local_set(high);
+        self.local_get(swapped);
+        self.local_set(low);
+    }
+
+    /// A zero half counts 64, as `clz` and `ctz` give, and only then does the other half's count
+    /// add to it.
+    pub(super) fn wide_zeros(&mut self, leading: bool, low: I64Local, high: I64Local)
+        ensures out {
+            specs.Emits self.old.out self.new.out (cond leading
+              (specs.wide_zeros_code i64_clz high.field-0 low.field-0 low.field-0 high.field-0)
+              (specs.wide_zeros_code i64_ctz low.field-0 high.field-0 low.field-0 high.field-0))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        let (first, second, opcode) = if leading { (high, low, 0x79) } else { (low, high, 0x7a) };
+        self.local_get(first);
+        self.op(opcode);
+        self.local_get(second);
+        self.op(opcode);
+        self.i64_const(0);
+        self.local_get(first);
+        self.op(0x50);
+        self.op(0x1b);
+        self.op(0x7c);
+        self.set_wide_count(low, high);
     }
 
     /// Sets `low` to the count on the stack and `high` to zero: a count of bits fits in the low half.
