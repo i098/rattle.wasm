@@ -386,7 +386,7 @@ fn push_scope_term(buf: &mut TermBuf, term: &OwnedTerm, placeholder: Ty) {
 impl<'a> Codegen<'a> {
     ghost { from Rattle.core.specs.Numbers.Int use unsigned };
     ghost { from RattleWasm.Syntax use const, local_get, local_set, local_tee, memory_copy, memory_fill };
-    ghost { from RattleWasm.Values use vi32, vi64 };
+    ghost { from RattleWasm.Values use vf64, vi32, vi64 };
     ghost { from RattleWasm.Encoding use uleb };
 
     fn new(
@@ -510,6 +510,8 @@ impl<'a> Codegen<'a> {
     /// declares.
     fn extra(&mut self, index: u32) -> I64Local
         ensures out { self.new.out ≡ self.old.out }
+        ensures value { result.field-0 ≡ specs.extra_at self.old.tmp_f64.field-0 index }
+        ensures same { self.new ≡ record self.old { extra_i64 = self.new.extra_i64 } }
     {
         if index >= self.extra_i64 {
             self.extra_i64 = index.saturating_add(1);
@@ -518,7 +520,9 @@ impl<'a> Codegen<'a> {
     }
 
     /// One of the four fixed `i64` temporaries, `tmp(0)` being `tmp_i64`.
-    fn tmp(&self, index: u32) -> I64Local {
+    fn tmp(&self, index: u32) -> I64Local
+        ensures { result.field-0 ≡ specs.tmp_at self.now.tmp_i64.field-0 index }
+    {
         assert!(index < TMP_I64_COUNT);
         I64Local(self.tmp_i64.0.wrapping_add(index))
     }
@@ -810,18 +814,24 @@ impl<'a> Codegen<'a> {
                 self.out.byte(((value >> 16) & 0xff) as u8);
                 self.out.byte(((value >> 24) & 0xff) as u8);
             }
-            Scalar::Float(Format::Binary64) => {
-                self.op(0x44);
-                self.out.byte((bits & 0xff) as u8);
-                self.out.byte(((bits >> 8) & 0xff) as u8);
-                self.out.byte(((bits >> 16) & 0xff) as u8);
-                self.out.byte(((bits >> 24) & 0xff) as u8);
-                self.out.byte(((bits >> 32) & 0xff) as u8);
-                self.out.byte(((bits >> 40) & 0xff) as u8);
-                self.out.byte(((bits >> 48) & 0xff) as u8);
-                self.out.byte(((bits >> 56) & 0xff) as u8);
-            }
+            Scalar::Float(Format::Binary64) => self.f64_const(bits),
         }
+    }
+
+    fn f64_const(&mut self, bits: u64)
+        ensures out { specs.Adds self.old.out self.new.out (const (vf64 bits)) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.op(0x44);
+        self.out.byte((bits & 0xff) as u8);
+        self.out.byte(((bits >> 8) & 0xff) as u8);
+        self.out.byte(((bits >> 16) & 0xff) as u8);
+        self.out.byte(((bits >> 24) & 0xff) as u8);
+        self.out.byte(((bits >> 32) & 0xff) as u8);
+        self.out.byte(((bits >> 40) & 0xff) as u8);
+        self.out.byte(((bits >> 48) & 0xff) as u8);
+        self.out.byte(((bits >> 56) & 0xff) as u8);
     }
 
     fn emit_operand_scalar(&mut self, operand: Operand) -> Result<(), Refusal>
@@ -867,7 +877,9 @@ impl<'a> Codegen<'a> {
     }
 
     fn canonicalize(&mut self, scalar: Scalar)
-        ensures out { specs.Grows self.old.out self.new.out }
+        ensures out { specs.Emits self.old.out self.new.out (specs.canonical_code scalar) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         match scalar {
             Scalar::Bool => {

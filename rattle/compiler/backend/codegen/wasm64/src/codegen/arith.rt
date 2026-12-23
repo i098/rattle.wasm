@@ -9,17 +9,20 @@ use super::*;
 impl<'a> Codegen<'a> {
     ghost {
         from RattleWasm.Syntax use
-            Instr, b_and, b_eq, b_ne, b_or, b_rotl, b_shl, b_shr_u, b_sub, b_xor, cnil, code_of, const,
-            f32_reinterpret_i32, f64_reinterpret_i64, i32_reinterpret_f32, i32_wrap_i64, i64_binop,
+            BinOp, Instr, b_and, b_eq, b_ne, b_or, b_rotl, b_shl, b_shr_u, b_sub, b_xor, cnil, code_of, const,
+            f32_reinterpret_i32, f64_reinterpret_i64, i32_reinterpret_f32, i32_wrap_i64, i64_binop, i64_trunc_f, f_convert_i64, i64_trunc_sat_f,
             i32_binop, i64_extend_i32_u, i64_reinterpret_f64, if_else, load_i64, local_get, local_set, local_tee,
             select
     };
     ghost { from RattleLemmas.Results use IfOk, OnOk };
     ghost { from std.Bool use cond };
-    ghost { from std.List use ◌++◌ };
+    ghost { from std.List use List, ◌++◌ };
+    ghost { from Rattle.wasm64_backend.types use abi-Scalar as AbiScalar };
     ghost { from Rattle.core.specs.Numbers.Int use unsigned };
     ghost { from RattleGenerated.Prelude use pos, ◌%◌, ◌+ℤ◌, ◌^◌ };
     ghost { from RattleWasm.Encoding use Encodes };
+    ghost { from native.Bool use ltb };
+    ghost { from std.Bool use ◌||◌ };
     ghost { from RattleWasm.Values use vi64 };
     pub(super) fn compare_opcode(op: BinaryOp, scalar: Scalar) -> Result<u8, Refusal>
         ensures {
@@ -66,6 +69,7 @@ impl<'a> Codegen<'a> {
             OnOk result ((instr : Instr) × (specs.compare_instr op scalar ≡ Some instr)
               × specs.Emits self.old.out self.new.out [ instr, i64_extend_i32_u ])
         }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
     {
         let opcode = Self::compare_opcode(op, scalar)?;
@@ -81,249 +85,393 @@ impl<'a> Codegen<'a> {
         ty: Ty,
         value: Operand,
         _dest: Option<Scalar>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((scalar : AbiScalar) × (pieces : List specs.Piece)
+              × (specs.unary_code op scalar self.old.tmp_i64.field-0 self.old.tmp_f64.field-0 ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         let scalar = self.scalar_kind_of_ty(ty)?;
         match op {
-            UnaryOp::Neg => {
-                match scalar {
-                    Scalar::Float(Format::Binary32) => {
-                        self.emit_operand_scalar(value)?;
-                        self.op(0x8c);
-                    }
-                    Scalar::Float(Format::Binary64) => {
-                        self.emit_operand_scalar(value)?;
-                        self.op(0x9a);
-                    }
-                    Scalar::Bool => return Err(Refusal::IllTyped),
-                    _ => {
-                        self.emit_operand_scalar(value)?;
-                        self.local_set(self.tmp_i64);
-                        if scalar.is_signed() {
-                            let min = Self::min_bits(scalar, scalar.bits());
-                            self.local_get(self.tmp_i64);
-                            self.i64_const(min);
-                            self.op(0x51);
-                            self.trap_if();
-                        } else {
-                            self.local_get(self.tmp_i64);
-                            self.i64_const(0);
-                            self.op(0x52);
-                            self.trap_if();
-                        }
-                        self.i64_const(0);
-                        self.local_get(self.tmp_i64);
-                        self.op(0x7d);
-                        self.canonicalize(scalar);
-                    }
-                }
-                Ok(())
+            UnaryOp::Neg => self.emit_neg(scalar, value),
+            UnaryOp::Not => self.emit_not(scalar, value),
+            UnaryOp::Abs(mode) => self.emit_abs(mode, scalar, value),
+            UnaryOp::LeadingZeros | UnaryOp::TrailingZeros | UnaryOp::CountOnes => {
+                self.emit_count(op, scalar, value)
             }
-            UnaryOp::Not => {
-                match scalar {
-                    Scalar::Bool => {
-                        self.emit_operand_scalar(value)?;
-                        self.op(0x50);
-                        self.op(0xad);
-                    }
-                    Scalar::Float(_) => return Err(Refusal::IllTyped),
-                    _ => {
-                        self.emit_operand_scalar(value)?;
-                        self.i64_const(0xffff_ffff_ffff_ffff);
-                        self.op(0x85);
-                        self.canonicalize(scalar);
-                    }
-                }
-                Ok(())
-            }
-            UnaryOp::Abs(mode) => {
-                match scalar {
-                    Scalar::Float(Format::Binary32) => {
-                        self.emit_operand_scalar(value)?;
-                        self.op(0x8b);
-                    }
-                    Scalar::Float(Format::Binary64) => {
-                        self.emit_operand_scalar(value)?;
-                        self.op(0x99);
-                    }
-                    Scalar::Bool => return Err(Refusal::IllTyped),
-                    _ => {
-                        if mode == Mode::AnyNan {
-                            return Err(Refusal::IllTyped);
-                        }
-                        self.emit_operand_scalar(value)?;
-                        self.local_set(self.tmp_i64);
-                        if scalar.is_signed() {
-                            let width = scalar.bits();
-                            let min = Self::min_bits(scalar, width);
-                            let max = Self::max_bits(scalar, width);
-                            if mode == Mode::Strict {
-                                self.local_get(self.tmp_i64);
-                                self.i64_const(min);
-                                self.op(0x51);
-                                self.trap_if();
-                            } else if mode == Mode::Saturating {
-                                self.i64_const(max);
-                                self.local_get(self.tmp_i64);
-                                self.local_get(self.tmp_i64);
-                                self.i64_const(min);
-                                self.op(0x51);
-                                self.op(0x1b);
-                                self.local_set(self.tmp_i64);
-                            }
-                            self.i64_const(0);
-                            self.local_get(self.tmp_i64);
-                            self.op(0x7d);
-                            self.local_get(self.tmp_i64);
-                            self.local_get(self.tmp_i64);
-                            self.i64_const(0);
-                            self.op(0x53);
-                            self.op(0x1b);
-                            self.canonicalize(scalar);
-                        } else {
-                            self.local_get(self.tmp_i64);
-                            self.canonicalize(scalar);
-                        }
-                    }
-                }
-                Ok(())
-            }
-            UnaryOp::LeadingZeros
-            | UnaryOp::TrailingZeros
-            | UnaryOp::CountOnes => {
-                if scalar.is_float() {
-                    return Err(Refusal::IllTyped);
-                }
-                let width = scalar.bits();
-                self.emit_operand_scalar(value)?;
-                if width < 64 {
-                    self.i64_const(mask_bits(0xffff_ffff_ffff_ffff, width));
-                    self.op(0x83);
-                }
-                self.local_set(self.tmp_i64);
-                match op {
-                    UnaryOp::CountOnes => {
-                        self.local_get(self.tmp_i64);
-                        self.op(0x7b);
-                    }
-                    UnaryOp::LeadingZeros => {
-                        self.local_get(self.tmp_i64);
-                        self.op(0x79);
-                        if width < 64 {
-                            self.i64_const((64 - width) as u64);
-                            self.op(0x7d);
-                        }
-                    }
-                    UnaryOp::TrailingZeros => {
-                        if width == 64 {
-                            self.local_get(self.tmp_i64);
-                            self.op(0x7a);
-                        } else {
-                            self.i64_const(width as u64);
-                            self.local_get(self.tmp_i64);
-                            self.op(0x7a);
-                            self.local_get(self.tmp_i64);
-                            self.op(0x50);
-                            self.op(0x1b);
-                        }
-                    }
-                    other => return Err(Refusal::lacks_value(&other)),
-                }
-                Ok(())
-            }
-            // The value goes to the top of the word first, so that reversing all 64 bits leaves
-            // its reversal in the low bits and zeros above them.
-            UnaryOp::SwapBytes | UnaryOp::ReverseBits => {
-                if scalar.is_float() || scalar == Scalar::Bool {
-                    return Err(Refusal::IllTyped);
-                }
-                let width = scalar.bits();
-                self.emit_operand_scalar(value)?;
-                if width < 64 {
-                    self.i64_const((64 - width) as u64);
-                    self.op(0x86);
-                }
-                self.emit_reverse(self.tmp_i64, op == UnaryOp::ReverseBits);
-                self.canonicalize(scalar);
-                Ok(())
-            }
-            UnaryOp::IsNan => {
-                match scalar {
-                    Scalar::Float(Format::Binary32) => {
-                        self.emit_operand_scalar(value)?;
-                        self.emit_operand_scalar(value)?;
-                        self.op(0x5c);
-                        self.op(0xad);
-                    }
-                    Scalar::Float(Format::Binary64) => {
-                        self.emit_operand_scalar(value)?;
-                        self.emit_operand_scalar(value)?;
-                        self.op(0x62);
-                        self.op(0xad);
-                    }
-                    _ => return Err(Refusal::IllTyped),
-                }
-                Ok(())
-            }
-            UnaryOp::Sqrt(_mode) => {
-                match scalar {
-                    Scalar::Float(Format::Binary32) => {
-                        self.emit_operand_scalar(value)?;
-                        self.op(0x91);
-                    }
-                    Scalar::Float(Format::Binary64) => {
-                        self.emit_operand_scalar(value)?;
-                        self.op(0x9f);
-                    }
-                    _ => return Err(Refusal::IllTyped),
-                }
-                Ok(())
-            }
-            UnaryOp::ToWhole(_mode, rounding) => {
-                let single = match scalar {
-                    Scalar::Float(Format::Binary32) => true,
-                    Scalar::Float(Format::Binary64) => false,
-                    _ => return Err(Refusal::IllTyped),
-                };
-                self.emit_operand_scalar(value)?;
-                // ceil, floor, trunc and nearest, which rounds ties to even.
-                let base = if single { 0x8d } else { 0x9b };
-                match rounding {
-                    Rounding::TowardPositive => self.op(base),
-                    Rounding::TowardNegative => self.op(base + 1),
-                    Rounding::TowardZero => self.op(base + 2),
-                    Rounding::TiesEven => self.op(base + 3),
-                    Rounding::TiesAway => {
-                        // Every whole number near a float of either format is exact in an f64.
-                        if single {
-                            self.op(0xbb);
-                        }
-                        self.emit_round_ties_away();
-                        if single {
-                            self.op(0xb6);
-                        }
-                    }
-                }
-                Ok(())
-            }
+            UnaryOp::SwapBytes => self.emit_swap(false, scalar, value),
+            UnaryOp::ReverseBits => self.emit_swap(true, scalar, value),
+            UnaryOp::IsNan => self.emit_is_nan(scalar, value),
+            UnaryOp::Sqrt(_mode) => self.emit_sqrt(scalar, value),
+            UnaryOp::ToWhole(_mode, rounding) => self.emit_to_whole(rounding, scalar, value),
             other => Err(Refusal::lacks_value(&other)),
         }
+    }
+
+    pub(super) fn emit_neg(&mut self, scalar: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece) × (specs.neg_code scalar self.old.tmp_i64.field-0 ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        match scalar {
+            Scalar::Float(Format::Binary32) => {
+                self.emit_operand_scalar(value)?;
+                self.op(0x8c);
+            }
+            Scalar::Float(Format::Binary64) => {
+                self.emit_operand_scalar(value)?;
+                self.op(0x9a);
+            }
+            Scalar::Bool => return Err(Refusal::IllTyped),
+            _ => return self.emit_neg_int(scalar, value),
+        }
+        Ok(())
+    }
+
+    /// An integer traps on a value it cannot negate: a signed minimum, or an unsigned value other
+    /// than zero.
+    pub(super) fn emit_neg_int(&mut self, scalar: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+              (specs.neg_int scalar self.old.tmp_i64.field-0))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        let a = self.tmp_i64;
+        self.emit_operand_scalar(value)?;
+        self.local_set(a);
+        if scalar.is_signed() {
+            let min = Self::min_bits(scalar, scalar.bits());
+            self.local_get(a);
+            self.i64_const(min);
+            self.op(0x51);
+        } else {
+            self.local_get(a);
+            self.i64_const(0);
+            self.op(0x52);
+        }
+        self.trap_if();
+        self.i64_const(0);
+        self.local_get(a);
+        self.op(0x7d);
+        self.canonicalize(scalar);
+        Ok(())
+    }
+
+    pub(super) fn emit_not(&mut self, scalar: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece) × (specs.not_code scalar ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        match scalar {
+            Scalar::Bool => {
+                self.emit_operand_scalar(value)?;
+                self.op(0x50);
+                self.op(0xad);
+            }
+            Scalar::Float(_) => return Err(Refusal::IllTyped),
+            _ => {
+                self.emit_operand_scalar(value)?;
+                self.i64_const(0xffff_ffff_ffff_ffff);
+                self.op(0x85);
+                self.canonicalize(scalar);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_abs(&mut self, mode: Mode, scalar: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece) × (specs.abs_code mode scalar self.old.tmp_i64.field-0 ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        match scalar {
+            Scalar::Float(Format::Binary32) => {
+                self.emit_operand_scalar(value)?;
+                self.op(0x8b);
+            }
+            Scalar::Float(Format::Binary64) => {
+                self.emit_operand_scalar(value)?;
+                self.op(0x99);
+            }
+            Scalar::Bool => return Err(Refusal::IllTyped),
+            _ => match mode {
+                Mode::Strict => return self.emit_abs_int(true, false, scalar, value),
+                Mode::Saturating => return self.emit_abs_int(false, true, scalar, value),
+                Mode::Wrapping => return self.emit_abs_int(false, false, scalar, value),
+                Mode::AnyNan => return Err(Refusal::IllTyped),
+            },
+        }
+        Ok(())
+    }
+
+    /// A signed minimum has no positive twin: with `trap` it traps, and with `saturate` it takes
+    /// the maximum in its place.
+    pub(super) fn emit_abs_int(
+        &mut self,
+        trap: bool,
+        saturate: bool,
+        scalar: Scalar,
+        value: Operand,
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+              (specs.abs_int trap saturate scalar self.old.tmp_i64.field-0))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        let a = self.tmp_i64;
+        self.emit_operand_scalar(value)?;
+        self.local_set(a);
+        if scalar.is_signed() {
+            let width = scalar.bits();
+            let min = Self::min_bits(scalar, width);
+            let max = Self::max_bits(scalar, width);
+            if trap {
+                self.local_get(a);
+                self.i64_const(min);
+                self.op(0x51);
+                self.trap_if();
+            }
+            if saturate {
+                self.i64_const(max);
+                self.local_get(a);
+                self.local_get(a);
+                self.i64_const(min);
+                self.op(0x51);
+                self.op(0x1b);
+                self.local_set(a);
+            }
+            self.i64_const(0);
+            self.local_get(a);
+            self.op(0x7d);
+            self.local_get(a);
+            self.local_get(a);
+            self.i64_const(0);
+            self.op(0x53);
+            self.op(0x1b);
+            self.canonicalize(scalar);
+        } else {
+            self.local_get(a);
+            self.canonicalize(scalar);
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_count(&mut self, op: UnaryOp, scalar: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece) × (specs.count_code op scalar self.old.tmp_i64.field-0 ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        match scalar {
+            Scalar::Float(_) => Err(Refusal::IllTyped),
+            _ => self.emit_count_int(op, scalar, value),
+        }
+    }
+
+    /// The operand keeps only its low `width` bits, then the count runs on it.
+    pub(super) fn emit_count_int(&mut self, op: UnaryOp, scalar: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece) × (specs.count_int op scalar self.old.tmp_i64.field-0 ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        let a = self.tmp_i64;
+        let width = scalar.bits();
+        self.emit_operand_scalar(value)?;
+        if width < 64 {
+            self.i64_const(Self::max_bits(Scalar::Unsigned(IntTy::U64), width));
+            self.op(0x83);
+        }
+        self.local_set(a);
+        match op {
+            UnaryOp::CountOnes => {
+                self.local_get(a);
+                self.op(0x7b);
+            }
+            UnaryOp::LeadingZeros => {
+                self.local_get(a);
+                self.op(0x79);
+                if width < 64 {
+                    self.i64_const((64 - width) as u64);
+                    self.op(0x7d);
+                }
+            }
+            UnaryOp::TrailingZeros => {
+                if width == 64 {
+                    self.local_get(a);
+                    self.op(0x7a);
+                } else {
+                    self.i64_const(width as u64);
+                    self.local_get(a);
+                    self.op(0x7a);
+                    self.local_get(a);
+                    self.op(0x50);
+                    self.op(0x1b);
+                }
+            }
+            other => return Err(Refusal::lacks_value(&other)),
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_swap(&mut self, bits: bool, scalar: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece) × (specs.swap_code bits scalar self.old.tmp_i64.field-0 ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        match scalar {
+            Scalar::Float(_) | Scalar::Bool => Err(Refusal::IllTyped),
+            _ => self.emit_swap_int(bits, scalar, value),
+        }
+    }
+
+    // The value goes to the top of the word first, so that reversing all 64 bits leaves its
+    // reversal in the low bits and zeros above them.
+    pub(super) fn emit_swap_int(&mut self, bits: bool, scalar: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+              (specs.swap_int bits scalar self.old.tmp_i64.field-0))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        let a = self.tmp_i64;
+        let width = scalar.bits();
+        self.emit_operand_scalar(value)?;
+        if width < 64 {
+            self.i64_const((64 - width) as u64);
+            self.op(0x86);
+        }
+        self.emit_reverse(a, bits);
+        self.canonicalize(scalar);
+        Ok(())
+    }
+
+    pub(super) fn emit_is_nan(&mut self, scalar: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece) × (specs.is_nan_code scalar ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        match scalar {
+            Scalar::Float(Format::Binary32) => {
+                self.emit_operand_scalar(value)?;
+                self.emit_operand_scalar(value)?;
+                self.op(0x5c);
+                self.op(0xad);
+            }
+            Scalar::Float(Format::Binary64) => {
+                self.emit_operand_scalar(value)?;
+                self.emit_operand_scalar(value)?;
+                self.op(0x62);
+                self.op(0xad);
+            }
+            _ => return Err(Refusal::IllTyped),
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_sqrt(&mut self, scalar: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece) × (specs.sqrt_code scalar ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        match scalar {
+            Scalar::Float(Format::Binary32) => {
+                self.emit_operand_scalar(value)?;
+                self.op(0x91);
+            }
+            Scalar::Float(Format::Binary64) => {
+                self.emit_operand_scalar(value)?;
+                self.op(0x9f);
+            }
+            _ => return Err(Refusal::IllTyped),
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_to_whole(&mut self, rounding: Rounding, scalar: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece) × (specs.to_whole_code rounding scalar self.old.tmp_f64.field-0 ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        let single = match scalar {
+            Scalar::Float(Format::Binary32) => true,
+            Scalar::Float(Format::Binary64) => false,
+            _ => return Err(Refusal::IllTyped),
+        };
+        self.emit_operand_scalar(value)?;
+        // ceil, floor, trunc and nearest, which rounds ties to even.
+        let base = if single { 0x8d } else { 0x9b };
+        match rounding {
+            Rounding::TowardPositive => self.op(base),
+            Rounding::TowardNegative => self.op(base + 1),
+            Rounding::TowardZero => self.op(base + 2),
+            Rounding::TiesEven => self.op(base + 3),
+            Rounding::TiesAway => {
+                // Every whole number near a float of either format is exact in an f64.
+                if single {
+                    self.op(0xbb);
+                }
+                self.emit_round_ties_away();
+                if single {
+                    self.op(0xb6);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Rounds the f64 on the stack to a whole number, with ties away from zero. It is
     /// `trunc(x) + copysign(|x - trunc(x)| >= 0.5 ? 1 : 0, x)`: `x - trunc(x)` is exact, and
     /// adding a zero of `x`'s sign keeps the sign of a result of zero.
-    pub(super) fn emit_round_ties_away(&mut self) {
+    pub(super) fn emit_round_ties_away(&mut self)
+        ensures out { specs.Emits self.old.out self.new.out (specs.ties_away_code self.old.tmp_f64.field-0) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         let x = self.tmp_f64;
         self.local_tee(x);
         self.op(0x9d);
-        self.emit_scalar_constant(Scalar::Float(Format::Binary64), F64_ONE);
-        self.emit_scalar_constant(Scalar::Float(Format::Binary64), 0);
+        self.f64_const(F64_ONE);
+        self.f64_const(0);
         self.local_get(x);
         self.local_get(x);
         self.op(0x9d);
         self.op(0xa1);
         self.op(0x99);
-        self.emit_scalar_constant(Scalar::Float(Format::Binary64), F64_HALF);
+        self.f64_const(F64_HALF);
         self.op(0x66);
         self.op(0x1b);
         self.local_get(x);
@@ -386,6 +534,7 @@ impl<'a> Codegen<'a> {
             specs.Emits self.old.out self.new.out [
               const (vi64 0xffff_ffff_ffff_ffff), load_i64 8 false 0, Instr.drop ]
         }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.i64_const(0xffff_ffff_ffff_ffff);
@@ -402,6 +551,7 @@ impl<'a> Codegen<'a> {
               if_else (code_of [ const (vi64 0xffff_ffff_ffff_ffff), load_i64 8 false 0, Instr.drop ])
                 cnil ]
         }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.op(0x04);
@@ -410,17 +560,21 @@ impl<'a> Codegen<'a> {
         self.op(0x0b);
     }
 
-    pub(super) fn min_bits(scalar: Scalar, width: u32) -> u64 {
+    pub(super) fn min_bits(scalar: Scalar, width: u32) -> u64
+        ensures { result ≡ specs.min_value width }
+    {
         if width >= 64 {
             0x8000_0000_0000_0000
         } else if width == 0 {
             0
         } else {
-            sign_extend_bits(1u64 << (width - 1), width)
+            0u64.wrapping_sub(1u64 << (width - 1))
         }
     }
 
-    pub(super) fn max_bits(scalar: Scalar, width: u32) -> u64 {
+    pub(super) fn max_bits(scalar: Scalar, width: u32) -> u64
+        ensures { result ≡ specs.max_value (specs.signed_scalar scalar) width }
+    {
         if width >= 64 {
             if scalar.is_signed() {
                 0x7fff_ffff_ffff_ffff
@@ -430,22 +584,31 @@ impl<'a> Codegen<'a> {
         } else if width == 0 {
             0
         } else if scalar.is_signed() {
-            // A signed width of 1 holds only 0 and -1, whose maximum is 0.
-            if width == 1 { 0 } else { u64::MAX >> (65 - width) }
+            (1u64 << (width - 1)) - 1
         } else {
-            u64::MAX >> (64 - width)
+            (1u64 << width) - 1
         }
     }
 
     /// Traps unless `local` is within its scalar type's range. Only useful for widths below 64,
     /// where an `i64` operation holds the exact mathematical result.
-    pub(super) fn trap_unless_in_range(&mut self, scalar: Scalar, local: I64Local) {
+    pub(super) fn trap_unless_in_range(&mut self, scalar: Scalar, local: I64Local)
+        ensures out {
+            specs.Emits self.old.out self.new.out (specs.out_of_range scalar local.field-0 ++ specs.trap_code)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.push_out_of_range(scalar, local);
         self.trap_if();
     }
 
     /// Pushes whether `local` is outside its scalar type's range, as an `i32`.
-    pub(super) fn push_out_of_range(&mut self, scalar: Scalar, local: I64Local) {
+    pub(super) fn push_out_of_range(&mut self, scalar: Scalar, local: I64Local)
+        ensures out { specs.Emits self.old.out self.new.out (specs.out_of_range scalar local.field-0) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         let width = scalar.bits();
         let max = Self::max_bits(scalar, width);
         if scalar.is_signed() {
@@ -470,7 +633,16 @@ impl<'a> Codegen<'a> {
         scalar: Scalar,
         left: Operand,
         right: Operand,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((instr : BinOp) × (specs.add_sub_mul_op op ≡ Some instr)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+                  (specs.strict_add_sub_mul scalar op instr self.old.tmp_i64.field-0
+                    (specs.tmp_at self.old.tmp_i64.field-0 1) (specs.tmp_at self.old.tmp_i64.field-0 2)))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         let opcode = match op {
             BinaryOp::Add(_) => 0x7c,
             BinaryOp::Sub(_) => 0x7d,
@@ -591,6 +763,7 @@ impl<'a> Codegen<'a> {
     /// calls `end_choice`.
     pub(super) fn begin_choice(&mut self, r: I64Local, value: u64)
         ensures out { specs.Emits self.old.out self.new.out [ const (vi64 value), local_get r.field-0 ] }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.i64_const(value);
@@ -599,6 +772,7 @@ impl<'a> Codegen<'a> {
 
     pub(super) fn end_choice(&mut self, r: I64Local)
         ensures out { specs.Emits self.old.out self.new.out [ select, local_set r.field-0 ] }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.op(0x1b);
@@ -611,7 +785,16 @@ impl<'a> Codegen<'a> {
         scalar: Scalar,
         left: Operand,
         right: Operand,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((instr : BinOp) × (specs.add_sub_mul_op op ≡ Some instr)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+                  (specs.saturating_add_sub_mul scalar op instr self.old.tmp_i64.field-0
+                    (specs.tmp_at self.old.tmp_i64.field-0 1) (specs.tmp_at self.old.tmp_i64.field-0 2)))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         let opcode = match op {
             BinaryOp::Add(_) => 0x7c,
             BinaryOp::Sub(_) => 0x7d,
@@ -774,7 +957,15 @@ impl<'a> Codegen<'a> {
         scalar: Scalar,
         left: Operand,
         right: Operand,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+              (specs.wrapping_div_s scalar self.old.tmp_i64.field-0
+                (specs.tmp_at self.old.tmp_i64.field-0 1)))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         let a = self.tmp_i64;
         let b = self.tmp(1);
         self.emit_operand_scalar(left)?;
@@ -806,7 +997,16 @@ impl<'a> Codegen<'a> {
         scalar: Scalar,
         left: Operand,
         right: Operand,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((instr : BinOp) × (specs.div_rem_op op (specs.signed_scalar scalar) ≡ Some instr)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+                  (specs.strict_div_rem scalar instr self.old.tmp_i64.field-0
+                    (specs.tmp_at self.old.tmp_i64.field-0 1)))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         let a = self.tmp_i64;
         let b = self.tmp(1);
         self.emit_operand_scalar(left)?;
@@ -854,7 +1054,15 @@ impl<'a> Codegen<'a> {
         scalar: Scalar,
         left: Operand,
         right: Operand,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((instr : BinOp) × (specs.shift_op (specs.signed_scalar scalar) op ≡ Some instr)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+                  (specs.strict_shift scalar instr self.old.tmp_i64.field-0 (specs.tmp_at self.old.tmp_i64.field-0 1)))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         let a = self.tmp_i64;
         let b = self.tmp(1);
         self.emit_operand_scalar(left)?;
@@ -890,232 +1098,343 @@ impl<'a> Codegen<'a> {
         left: Operand,
         right: Operand,
         _dest: Option<Scalar>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece)
+              × (((signed : Bool)
+                  × (specs.wide_compare_code op signed self.old.tmp_i64.field-0 (specs.tmp_at self.old.tmp_i64.field-0 1)
+                      (specs.tmp_at self.old.tmp_i64.field-0 2) (specs.tmp_at self.old.tmp_i64.field-0 3) ≡ Some pieces))
+                ⊎ ((scalar : AbiScalar)
+                  × (specs.binary_code op scalar self.old.tmp_i64.field-0 (specs.tmp_at self.old.tmp_i64.field-0 1)
+                      (specs.tmp_at self.old.tmp_i64.field-0 2) ≡ Some pieces)))
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         if let Some(signed) = self.wide_signed(ty) {
             return self.emit_wide_compare(op, signed, left, right);
         }
         let scalar = self.scalar_kind_of_ty(ty)?;
+        self.emit_scalar_binary(op, scalar, left, right)
+    }
+
+    pub(super) fn emit_scalar_binary(&mut self, op: BinaryOp, scalar: Scalar, left: Operand, right: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece) × (specs.binary_code op scalar self.old.tmp_i64.field-0 (specs.tmp_at self.old.tmp_i64.field-0 1) (specs.tmp_at self.old.tmp_i64.field-0 2) ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         match op {
-            BinaryOp::Eq
-            | BinaryOp::Ne
-            | BinaryOp::Lt
-            | BinaryOp::Le
-            | BinaryOp::Gt
-            | BinaryOp::Ge => {
-                self.emit_operand_scalar(left)?;
-                self.emit_operand_scalar(right)?;
-                self.emit_compare(op, scalar)?;
-                return Ok(());
-            }
-            BinaryOp::Min(_) | BinaryOp::Max(_) => {
-                if scalar.is_float() {
-                    return Err(Refusal::lacks("float min or max"));
-                }
-                let compare = if matches!(op, BinaryOp::Min(_)) {
-                    BinaryOp::Lt
-                } else {
-                    BinaryOp::Gt
-                };
-                let opcode = Self::compare_opcode(compare, scalar)?;
-                self.emit_operand_scalar(left)?;
-                self.local_set(self.tmp_i64);
-                self.emit_operand_scalar(right)?;
-                self.local_set(self.tmp(1));
-                self.local_get(self.tmp_i64);
-                self.local_get(self.tmp(1));
-                self.local_get(self.tmp_i64);
-                self.local_get(self.tmp(1));
-                self.op(opcode);
-                self.op(0x1b);
-                self.canonicalize(scalar);
-                return Ok(());
-            }
-            BinaryOp::CopySign => {
-                match scalar {
-                    Scalar::Float(Format::Binary32) => {
-                        self.emit_operand_scalar(left)?;
-                        self.emit_operand_scalar(right)?;
-                        self.op(0x98);
-                    }
-                    Scalar::Float(Format::Binary64) => {
-                        self.emit_operand_scalar(left)?;
-                        self.emit_operand_scalar(right)?;
-                        self.op(0xa6);
-                    }
-                    _ => return Err(Refusal::IllTyped),
-                }
-                return Ok(());
-            }
-            BinaryOp::Add(mode) | BinaryOp::Sub(mode) | BinaryOp::Mul(mode) => {
-                if mode == Mode::Saturating {
-                    if scalar.is_float() || scalar == Scalar::Bool {
-                        return Err(Refusal::IllTyped);
-                    }
-                    return self.emit_saturating_add_sub_mul(op, scalar, left, right);
-                }
-                if !scalar.is_float() {
-                    if mode == Mode::AnyNan {
-                        return Err(Refusal::IllTyped);
-                    }
-                    if mode == Mode::Strict {
-                        return self.emit_strict_add_sub_mul(op, scalar, left, right);
-                    }
-                }
-                self.emit_operand_scalar(left)?;
-                self.emit_operand_scalar(right)?;
-                match scalar {
-                    Scalar::Float(Format::Binary32) => match op {
-                        BinaryOp::Add(_) => self.op(0x92),
-                        BinaryOp::Sub(_) => self.op(0x93),
-                        BinaryOp::Mul(_) => self.op(0x94),
-                        other => return Err(Refusal::lacks_value(&other)),
-                    },
-                    Scalar::Float(Format::Binary64) => match op {
-                        BinaryOp::Add(_) => self.op(0xa0),
-                        BinaryOp::Sub(_) => self.op(0xa1),
-                        BinaryOp::Mul(_) => self.op(0xa2),
-                        other => return Err(Refusal::lacks_value(&other)),
-                    },
-                    _ => {
-                        match op {
-                            BinaryOp::Add(_) => self.op(0x7c),
-                            BinaryOp::Sub(_) => self.op(0x7d),
-                            BinaryOp::Mul(_) => self.op(0x7e),
-                            other => return Err(Refusal::lacks_value(&other)),
-                        }
-                        self.canonicalize(scalar);
-                    }
-                }
-                return Ok(());
-            }
-            BinaryOp::Div(mode) | BinaryOp::Rem(mode) => {
-                if mode == Mode::Saturating {
-                    return Err(Refusal::lacks("saturating division"));
-                }
-                if !scalar.is_float() {
-                    if mode == Mode::AnyNan {
-                        return Err(Refusal::IllTyped);
-                    }
-                    if mode == Mode::Strict {
-                        return self.emit_strict_div_rem(op, scalar, left, right);
-                    }
-                }
-                if scalar.is_float() {
-                    if matches!(op, BinaryOp::Div(_)) {
-                        self.emit_operand_scalar(left)?;
-                        self.emit_operand_scalar(right)?;
-                        match scalar {
-                            Scalar::Float(Format::Binary32) => self.op(0x95),
-                            _ => self.op(0xa3),
-                        }
-                        return Ok(());
-                    }
-                    return Err(Refusal::IllTyped);
-                }
-                if scalar.is_signed() && matches!(op, BinaryOp::Div(_)) {
-                    return self.emit_wrapping_div_s(scalar, left, right);
-                }
-                self.emit_operand_scalar(left)?;
-                self.emit_operand_scalar(right)?;
-                match op {
-                    BinaryOp::Div(_) => self.op(0x80),
-                    BinaryOp::Rem(_) => {
-                        if scalar.is_signed() {
-                            self.op(0x81);
-                        } else {
-                            self.op(0x82);
-                        }
-                    }
-                    other => return Err(Refusal::lacks_value(&other)),
-                }
-                self.canonicalize(scalar);
-                return Ok(());
-            }
-            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
-                if scalar.is_float() {
-                    return Err(Refusal::IllTyped);
-                }
-                self.emit_operand_scalar(left)?;
-                self.emit_operand_scalar(right)?;
-                match op {
-                    BinaryOp::BitAnd => self.op(0x83),
-                    BinaryOp::BitOr => self.op(0x84),
-                    _ => self.op(0x85),
-                }
-                self.canonicalize(scalar);
-                return Ok(());
-            }
-            BinaryOp::Shl(mode) | BinaryOp::Shr(mode) => {
-                if mode == Mode::Saturating || scalar.is_float() {
-                    return Err(Refusal::lacks("saturating or float shift"));
-                }
-                if mode == Mode::AnyNan {
-                    return Err(Refusal::IllTyped);
-                }
-                if mode == Mode::Strict {
-                    return self.emit_strict_shift(op, scalar, left, right);
-                }
-                let width = scalar.bits();
-                self.emit_operand_scalar(left)?;
-                self.emit_operand_scalar(right)?;
-                if width < 64 {
-                    self.i64_const((width - 1) as u64);
-                    self.op(0x83);
-                }
-                match op {
-                    BinaryOp::Shl(_) => self.op(0x86),
-                    BinaryOp::Shr(_) => {
-                        if scalar.is_signed() {
-                            self.op(0x87);
-                        } else {
-                            self.op(0x88);
-                        }
-                    }
-                    other => return Err(Refusal::lacks_value(&other)),
-                }
-                self.canonicalize(scalar);
-                return Ok(());
-            }
-            BinaryOp::RotateLeft | BinaryOp::RotateRight => {
-                if scalar.is_float() {
-                    return Err(Refusal::IllTyped);
-                }
-                let width = scalar.bits();
-                let opcode = if matches!(op, BinaryOp::RotateLeft) { 0x89 } else { 0x8a };
-                if width == 64 {
-                    self.emit_operand_scalar(left)?;
-                    self.emit_operand_scalar(right)?;
-                    self.op(opcode);
-                    self.canonicalize(scalar);
-                    return Ok(());
-                }
-                let pattern: u64 = match width {
-                    8 => 0x0101_0101_0101_0101,
-                    16 => 0x0001_0001_0001_0001,
-                    32 => 0x0000_0001_0000_0001,
-                    _ => return Err(Refusal::lacks("rotate of this width")),
-                };
-                self.emit_operand_scalar(left)?;
-                self.i64_const(mask_bits(0xffff_ffff_ffff_ffff, width));
-                self.op(0x83);
-                self.i64_const(pattern);
-                self.op(0x7e);
-                self.local_set(self.tmp_i64);
-                self.emit_operand_scalar(right)?;
-                self.i64_const((width - 1) as u64);
-                self.op(0x83);
-                self.local_set(self.tmp(1));
-                self.local_get(self.tmp_i64);
-                self.local_get(self.tmp(1));
-                self.op(opcode);
-                self.canonicalize(scalar);
-                return Ok(());
-            }
+            BinaryOp::Eq => self.emit_compare_operands(op, scalar, left, right),
+            BinaryOp::Ne => self.emit_compare_operands(op, scalar, left, right),
+            BinaryOp::Lt => self.emit_compare_operands(op, scalar, left, right),
+            BinaryOp::Le => self.emit_compare_operands(op, scalar, left, right),
+            BinaryOp::Gt => self.emit_compare_operands(op, scalar, left, right),
+            BinaryOp::Ge => self.emit_compare_operands(op, scalar, left, right),
+            BinaryOp::Min(_) => self.emit_min_max(BinaryOp::Lt, scalar, left, right),
+            BinaryOp::Max(_) => self.emit_min_max(BinaryOp::Gt, scalar, left, right),
+            BinaryOp::CopySign => self.emit_plain(op, scalar, left, right),
+            BinaryOp::Add(mode) => self.emit_add_sub_mul(mode, op, scalar, left, right),
+            BinaryOp::Sub(mode) => self.emit_add_sub_mul(mode, op, scalar, left, right),
+            BinaryOp::Mul(mode) => self.emit_add_sub_mul(mode, op, scalar, left, right),
+            BinaryOp::Div(mode) => self.emit_div_rem(mode, op, scalar, left, right),
+            BinaryOp::Rem(mode) => self.emit_div_rem(mode, op, scalar, left, right),
+            BinaryOp::BitAnd => self.emit_plain(op, scalar, left, right),
+            BinaryOp::BitOr => self.emit_plain(op, scalar, left, right),
+            BinaryOp::BitXor => self.emit_plain(op, scalar, left, right),
+            BinaryOp::Shl(mode) => self.emit_shift(mode, op, scalar, left, right),
+            BinaryOp::Shr(mode) => self.emit_shift(mode, op, scalar, left, right),
+            BinaryOp::RotateLeft => self.emit_rotate(false, scalar, left, right),
+            BinaryOp::RotateRight => self.emit_rotate(true, scalar, left, right),
             other => Err(Refusal::lacks_value(&other)),
         }
     }
 
-    pub(super) fn emit_cast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal> {
+    /// The one-byte instruction of an operation that wraps: a float's arithmetic and copysign,
+    /// and an integer's arithmetic and bitwise operations.
+    pub(super) fn arith_opcode(op: BinaryOp, scalar: Scalar) -> Result<u8, Refusal>
+        ensures {
+            IfOk result λ code. (instr : Instr) × (specs.arith_instr op scalar ≡ Some instr)
+              × Encodes [ code ] instr
+        }
+    {
+        match scalar {
+            Scalar::Float(Format::Binary32) => match op {
+                BinaryOp::Add(_) => Ok(0x92),
+                BinaryOp::Sub(_) => Ok(0x93),
+                BinaryOp::Mul(_) => Ok(0x94),
+                BinaryOp::Div(_) => Ok(0x95),
+                BinaryOp::CopySign => Ok(0x98),
+                _ => Err(Refusal::IllTyped),
+            },
+            Scalar::Float(Format::Binary64) => match op {
+                BinaryOp::Add(_) => Ok(0xa0),
+                BinaryOp::Sub(_) => Ok(0xa1),
+                BinaryOp::Mul(_) => Ok(0xa2),
+                BinaryOp::Div(_) => Ok(0xa3),
+                BinaryOp::CopySign => Ok(0xa6),
+                _ => Err(Refusal::IllTyped),
+            },
+            _ => {
+                let signed = scalar.is_signed();
+                match op {
+                    BinaryOp::Add(_) => Ok(0x7c),
+                    BinaryOp::Sub(_) => Ok(0x7d),
+                    BinaryOp::Mul(_) => Ok(0x7e),
+                    BinaryOp::Div(_) => Ok(if signed { 0x7f } else { 0x80 }),
+                    BinaryOp::Rem(_) => Ok(if signed { 0x81 } else { 0x82 }),
+                    BinaryOp::BitAnd => Ok(0x83),
+                    BinaryOp::BitOr => Ok(0x84),
+                    BinaryOp::BitXor => Ok(0x85),
+                    _ => Err(Refusal::IllTyped),
+                }
+            }
+        }
+    }
+
+    /// Both operands, the operation, then the result made canonical, which leaves a float as it is.
+    pub(super) fn emit_plain(&mut self, op: BinaryOp, scalar: Scalar, left: Operand, right: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((instr : Instr) × (specs.arith_instr op scalar ≡ Some instr)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+                  (specs.on_both (instr ∷ specs.canonical_code scalar)))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        let opcode = Self::arith_opcode(op, scalar)?;
+        self.emit_operand_scalar(left)?;
+        self.emit_operand_scalar(right)?;
+        self.op(opcode);
+        self.canonicalize(scalar);
+        Ok(())
+    }
+
+    pub(super) fn emit_compare_operands(&mut self, op: BinaryOp, scalar: Scalar, left: Operand, right: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece) × (specs.compare_code op scalar ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        self.emit_operand_scalar(left)?;
+        self.emit_operand_scalar(right)?;
+        self.emit_compare(op, scalar)
+    }
+
+    /// `compare` is `Lt` for a minimum and `Gt` for a maximum.
+    pub(super) fn emit_min_max(&mut self, compare: BinaryOp, scalar: Scalar, left: Operand, right: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece) × (specs.min_max_code compare scalar self.old.tmp_i64.field-0 (specs.tmp_at self.old.tmp_i64.field-0 1) ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        if scalar.is_float() {
+            return Err(Refusal::lacks("float min or max"));
+        }
+        let opcode = Self::compare_opcode(compare, scalar)?;
+        let (a, b) = (self.tmp_i64, self.tmp(1));
+        self.emit_operand_scalar(left)?;
+        self.local_set(a);
+        self.emit_operand_scalar(right)?;
+        self.local_set(b);
+        self.local_get(a);
+        self.local_get(b);
+        self.local_get(a);
+        self.local_get(b);
+        self.op(opcode);
+        self.op(0x1b);
+        self.canonicalize(scalar);
+        Ok(())
+    }
+
+    pub(super) fn emit_add_sub_mul(
+        &mut self,
+        mode: Mode,
+        op: BinaryOp,
+        scalar: Scalar,
+        left: Operand,
+        right: Operand,
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece) × (specs.add_sub_mul_code mode op scalar self.old.tmp_i64.field-0 (specs.tmp_at self.old.tmp_i64.field-0 1) (specs.tmp_at self.old.tmp_i64.field-0 2) ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        if scalar.is_float() {
+            return match mode {
+                Mode::Saturating => Err(Refusal::IllTyped),
+                _ => self.emit_plain(op, scalar, left, right),
+            };
+        }
+        match mode {
+            Mode::Saturating => match scalar {
+                Scalar::Signed(_) | Scalar::Unsigned(_) => self.emit_saturating_add_sub_mul(op, scalar, left, right),
+                _ => Err(Refusal::IllTyped),
+            },
+            Mode::Strict => self.emit_strict_add_sub_mul(op, scalar, left, right),
+            Mode::Wrapping => self.emit_plain(op, scalar, left, right),
+            Mode::AnyNan => Err(Refusal::IllTyped),
+        }
+    }
+
+    pub(super) fn emit_div_rem(
+        &mut self,
+        mode: Mode,
+        op: BinaryOp,
+        scalar: Scalar,
+        left: Operand,
+        right: Operand,
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece) × (specs.div_rem_code mode op scalar self.old.tmp_i64.field-0 (specs.tmp_at self.old.tmp_i64.field-0 1) ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        if scalar.is_float() {
+            return match mode {
+                Mode::Saturating => Err(Refusal::lacks("saturating division")),
+                _ => self.emit_plain(op, scalar, left, right),
+            };
+        }
+        match mode {
+            Mode::Strict => self.emit_strict_div_rem(op, scalar, left, right),
+            Mode::Wrapping => match op {
+                BinaryOp::Div(_) => {
+                    if scalar.is_signed() {
+                        self.emit_wrapping_div_s(scalar, left, right)
+                    } else {
+                        self.emit_plain(op, scalar, left, right)
+                    }
+                }
+                _ => self.emit_plain(op, scalar, left, right),
+            },
+            Mode::Saturating => Err(Refusal::lacks("saturating division")),
+            Mode::AnyNan => Err(Refusal::IllTyped),
+        }
+    }
+
+    pub(super) fn emit_shift(
+        &mut self,
+        mode: Mode,
+        op: BinaryOp,
+        scalar: Scalar,
+        left: Operand,
+        right: Operand,
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece) × (specs.shift_code mode op scalar self.old.tmp_i64.field-0 (specs.tmp_at self.old.tmp_i64.field-0 1) ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        if scalar.is_float() {
+            return Err(Refusal::lacks("saturating or float shift"));
+        }
+        match mode {
+            Mode::Strict => self.emit_strict_shift(op, scalar, left, right),
+            Mode::Wrapping => self.emit_wrapping_shift(op, scalar, left, right),
+            Mode::Saturating => Err(Refusal::lacks("saturating or float shift")),
+            Mode::AnyNan => Err(Refusal::IllTyped),
+        }
+    }
+
+    pub(super) fn shift_opcode(op: BinaryOp, signed: bool) -> Result<u8, Refusal>
+        ensures {
+            IfOk result λ code. (instr : BinOp) × (specs.shift_op signed op ≡ Some instr)
+              × Encodes [ code ] (i64_binop instr)
+        }
+    {
+        match op {
+            BinaryOp::Shl(_) => Ok(0x86),
+            BinaryOp::Shr(_) => Ok(if signed { 0x87 } else { 0x88 }),
+            other => Err(Refusal::lacks_value(&other)),
+        }
+    }
+
+    /// The shift amount is taken modulo the scalar's width.
+    pub(super) fn emit_wrapping_shift(&mut self, op: BinaryOp, scalar: Scalar, left: Operand, right: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((instr : BinOp) × (specs.shift_op (specs.signed_scalar scalar) op ≡ Some instr)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+                  (specs.wrapping_shift scalar instr))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        let opcode = Self::shift_opcode(op, scalar.is_signed())?;
+        let width = scalar.bits();
+        self.emit_operand_scalar(left)?;
+        self.emit_operand_scalar(right)?;
+        if width < 64 {
+            self.i64_const((width - 1) as u64);
+            self.op(0x83);
+        }
+        self.op(opcode);
+        self.canonicalize(scalar);
+        Ok(())
+    }
+
+    /// A narrow value is copied into every lane of its width across the i64 first, so that the
+    /// 64-bit rotate moves its bits within that width.
+    pub(super) fn emit_rotate(&mut self, to_right: bool, scalar: Scalar, left: Operand, right: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece) × (specs.rotate_code to_right scalar self.old.tmp_i64.field-0 (specs.tmp_at self.old.tmp_i64.field-0 1) ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        if scalar.is_float() {
+            return Err(Refusal::IllTyped);
+        }
+        let width = scalar.bits();
+        let opcode = if to_right { 0x8a } else { 0x89 };
+        if width == 64 {
+            self.emit_operand_scalar(left)?;
+            self.emit_operand_scalar(right)?;
+            self.op(opcode);
+            self.canonicalize(scalar);
+            return Ok(());
+        }
+        let pattern: u64 = match width {
+            8 => 0x0101_0101_0101_0101,
+            16 => 0x0001_0001_0001_0001,
+            32 => 0x0000_0001_0000_0001,
+            _ => return Err(Refusal::lacks("rotate of this width")),
+        };
+        let (a, b) = (self.tmp_i64, self.tmp(1));
+        self.emit_operand_scalar(left)?;
+        self.i64_const(Self::max_bits(Scalar::Unsigned(IntTy::U64), width));
+        self.op(0x83);
+        self.i64_const(pattern);
+        self.op(0x7e);
+        self.local_set(a);
+        self.emit_operand_scalar(right)?;
+        self.i64_const((width - 1) as u64);
+        self.op(0x83);
+        self.local_set(b);
+        self.local_get(a);
+        self.local_get(b);
+        self.op(opcode);
+        self.canonicalize(scalar);
+        Ok(())
+    }
+
+    pub(super) fn emit_cast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         if self.wide_signed(from).is_some() {
             let to_scalar = self.scalar_kind_of_ty(to)?;
             if to_scalar.is_float() {
@@ -1129,50 +1448,82 @@ impl<'a> Codegen<'a> {
         }
         let from_scalar = self.scalar_kind_of_ty(from)?;
         let to_scalar = self.scalar_kind_of_ty(to)?;
-        self.emit_operand_scalar(value)?;
-        match (from_scalar, to_scalar) {
-            (Scalar::Float(Format::Binary32), Scalar::Float(Format::Binary64)) => {
-                self.op(0xbb);
-            }
-            (Scalar::Float(Format::Binary64), Scalar::Float(Format::Binary32)) => {
-                self.op(0xb6);
-            }
-            (Scalar::Float(_), Scalar::Float(_)) => {}
-            (Scalar::Float(Format::Binary32), _) => {
-                if to_scalar.is_signed() {
-                    self.op(0xae);
-                } else {
-                    self.op(0xaf);
-                }
-                self.canonicalize(to_scalar);
-            }
-            (Scalar::Float(Format::Binary64), _) => {
-                if to_scalar.is_signed() {
-                    self.op(0xb0);
-                } else {
-                    self.op(0xb1);
-                }
-                self.canonicalize(to_scalar);
-            }
-            (_, Scalar::Float(Format::Binary32)) => {
-                if from_scalar.is_signed() {
-                    self.op(0xb4);
-                } else {
-                    self.op(0xb5);
-                }
-            }
-            (_, Scalar::Float(Format::Binary64)) => {
-                if from_scalar.is_signed() {
-                    self.op(0xb9);
-                } else {
-                    self.op(0xba);
-                }
-            }
-            (_, _) => {
-                self.canonicalize(to_scalar);
-            }
+        self.emit_scalar_cast(from_scalar, to_scalar, value)
+    }
+
+    pub(super) fn emit_scalar_cast(&mut self, from: Scalar, to: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+              [ specs.piece_operand, specs.piece_code (specs.cast_code from to) ])
         }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        self.emit_operand_scalar(value)?;
+        self.cast_scalar(from, to);
         Ok(())
+    }
+
+    /// The value on the stack, from `from` to `to`.
+    pub(super) fn cast_scalar(&mut self, from: Scalar, to: Scalar)
+        ensures out { specs.Emits self.old.out self.new.out (specs.cast_code from to) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        match from.float_format() {
+            Some(format) => match to.float_format() {
+                Some(target) => self.cast_float(format, target),
+                None => {
+                    self.op(Self::trunc_opcode(format, to.is_signed()));
+                    self.canonicalize(to);
+                }
+            },
+            None => match to.float_format() {
+                Some(target) => self.op(Self::convert_opcode(target, from.is_signed())),
+                None => self.canonicalize(to),
+            },
+        }
+    }
+
+    pub(super) fn cast_float(&mut self, from: Format, to: Format)
+        ensures out { specs.Emits self.old.out self.new.out (specs.float_cast from to) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        match from {
+            Format::Binary32 => match to {
+                Format::Binary32 => {}
+                Format::Binary64 => self.op(0xbb),
+            },
+            Format::Binary64 => match to {
+                Format::Binary32 => self.op(0xb6),
+                Format::Binary64 => {}
+            },
+        }
+    }
+
+    /// `i64.trunc_f32_s`, `f32_u`, `f64_s` or `f64_u`.
+    pub(super) fn trunc_opcode(format: Format, signed: bool) -> u8
+        ensures { Encodes [ result ] (i64_trunc_f (specs.format_of format) signed) }
+    {
+        match (format, signed) {
+            (Format::Binary32, true) => 0xae,
+            (Format::Binary32, false) => 0xaf,
+            (Format::Binary64, true) => 0xb0,
+            (Format::Binary64, false) => 0xb1,
+        }
+    }
+
+    /// `f32.convert_i64_s` and the like.
+    pub(super) fn convert_opcode(format: Format, signed: bool) -> u8
+        ensures { Encodes [ result ] (f_convert_i64 (specs.format_of format) signed) }
+    {
+        match (format, signed) {
+            (Format::Binary32, true) => 0xb4,
+            (Format::Binary32, false) => 0xb5,
+            (Format::Binary64, true) => 0xb9,
+            (Format::Binary64, false) => 0xba,
+        }
     }
 
     /// Wasm's conversions round to nearest, ties to even, as the rounding cast does.
@@ -1182,25 +1533,58 @@ impl<'a> Codegen<'a> {
         from: Ty,
         to: Ty,
         value: Operand,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let to_scalar = self.scalar_kind_of_ty(to)?;
-        if !to_scalar.is_float() || mode == Mode::Wrapping || mode == Mode::Saturating {
+        let Scalar::Float(format) = to_scalar else {
+            return Err(Refusal::IllTyped);
+        };
+        if mode == Mode::Wrapping || mode == Mode::Saturating {
             return Err(Refusal::IllTyped);
         }
-        self.emit_cast(from, to, value)?;
         // Only a `maybe_nan` source can give a NaN, which a strict cast to a plain float faults on.
         let traps = match (mode, from, to) {
             (Mode::Strict, Ty::MaybeNan(_), Ty::Float(_)) => true,
             _ => false,
         };
+        if self.wide_signed(from).is_some() {
+            return Err(Refusal::lacks("cast from a 128-bit integer to a float"));
+        }
+        let from_scalar = self.scalar_kind_of_ty(from)?;
+        self.emit_scalar_rounding_cast(traps, from_scalar, format, value)
+    }
+
+    pub(super) fn emit_scalar_rounding_cast(
+        &mut self,
+        traps: bool,
+        from: Scalar,
+        to: Format,
+        value: Operand,
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+              [ specs.piece_operand, specs.piece_code (specs.rounding_cast_code traps from to self.old.tmp_f32.field-0 self.old.tmp_f64.field-0) ])
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        let (x32, x64) = (self.tmp_f32, self.tmp_f64);
+        self.emit_operand_scalar(value)?;
+        self.cast_scalar(from, Scalar::Float(to));
         if traps {
-            let (tmp, ne) = match to_scalar {
-                Scalar::Float(Format::Binary32) => (AnyLocal::F32(self.tmp_f32), 0x5c),
-                _ => (AnyLocal::F64(self.tmp_f64), 0x62),
-            };
-            self.local_tee(tmp);
-            self.local_get(tmp);
-            self.op(ne);
+            match to {
+                Format::Binary32 => {
+                    self.local_tee(x32);
+                    self.local_get(x32);
+                    self.op(0x5c);
+                }
+                Format::Binary64 => {
+                    self.local_tee(x64);
+                    self.local_get(x64);
+                    self.op(0x62);
+                }
+            }
             self.trap_if();
         }
         Ok(())
@@ -1208,7 +1592,9 @@ impl<'a> Codegen<'a> {
 
     /// A float to the integer nearest it in the target's range: the float is truncated, and a
     /// NaN gives 0. Only MIR written by hand casts between integers this way.
-    pub(super) fn emit_saturating_cast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal> {
+    pub(super) fn emit_saturating_cast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         if self.wide_signed(to).is_some() {
             return Err(Refusal::lacks("saturating cast to a 128-bit integer"));
         }
@@ -1219,24 +1605,62 @@ impl<'a> Codegen<'a> {
         if to_scalar.is_float() || to_scalar == Scalar::Bool {
             return Err(Refusal::IllTyped);
         }
-        let width = to_scalar.bits();
-        let unsigned_64 = !to_scalar.is_signed() && width == 64;
-        self.emit_operand_scalar(value)?;
-        // i64.trunc_sat_f32_s, f32_u, f64_s or f64_u, which also give 0 for a NaN.
-        let index = match format {
-            Format::Binary32 => 4,
-            Format::Binary64 => 6,
-        } + unsigned_64 as u32;
-        self.op(0xfc);
-        self.out.u32(index);
-        if width < 64 {
-            let min = if to_scalar.is_signed() { Self::min_bits(to_scalar, width) } else { 0 };
-            let tmp = self.tmp_i64;
-            self.clamp_toward(tmp, min, 0x53);
-            self.clamp_toward(tmp, Self::max_bits(to_scalar, width), 0x55);
+        self.emit_scalar_saturating_cast(format, to_scalar, value)
+    }
+
+    pub(super) fn emit_scalar_saturating_cast(&mut self, format: Format, to: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+              [ specs.piece_operand, specs.piece_code (specs.saturating_cast_code format to self.old.tmp_i64.field-0) ])
         }
-        self.canonicalize(to_scalar);
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        let tmp = self.tmp_i64;
+        self.emit_operand_scalar(value)?;
+        self.trunc_sat(format, Self::trunc_sat_signed(to));
+        self.clamp_to(tmp, to);
+        self.canonicalize(to);
         Ok(())
+    }
+
+    /// Only an unsigned 64-bit target needs the unsigned truncation: a narrower one fits in the
+    /// signed result, which `clamp_to` then clamps.
+    pub(super) fn trunc_sat_signed(to: Scalar) -> bool
+        ensures { result ≡ (ltb (specs.scalar_bits to) 64 || specs.signed_scalar to) }
+    {
+        to.bits() < 64 || to.is_signed()
+    }
+
+    /// `i64.trunc_sat_f32_s`, `f32_u`, `f64_s` or `f64_u`, which also give 0 for a NaN.
+    pub(super) fn trunc_sat(&mut self, format: Format, signed: bool)
+        ensures out {
+            specs.Emits self.old.out self.new.out [ i64_trunc_sat_f (specs.format_of format) signed ]
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.op(0xfc);
+        match (format, signed) {
+            (Format::Binary32, true) => self.uleb32(4),
+            (Format::Binary32, false) => self.uleb32(5),
+            (Format::Binary64, true) => self.uleb32(6),
+            (Format::Binary64, false) => self.uleb32(7),
+        }
+    }
+
+    /// Clamps the `i64` on the stack into the range of a target narrower than 64 bits.
+    pub(super) fn clamp_to(&mut self, tmp: I64Local, to: Scalar)
+        ensures out { specs.Emits self.old.out self.new.out (specs.clamp_code to tmp.field-0) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        let width = to.bits();
+        if width < 64 {
+            let min = if to.is_signed() { Self::min_bits(to, width) } else { 0 };
+            self.clamp_toward(tmp, min, 0x53);
+            self.clamp_toward(tmp, Self::max_bits(to, width), 0x55);
+        }
     }
 
     /// Replaces the `i64` on the stack with `bound` if `compare` of it and `bound` holds.
@@ -1257,7 +1681,9 @@ impl<'a> Codegen<'a> {
         self.op(0x1b);
     }
 
-    pub(super) fn emit_bitcast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal> {
+    pub(super) fn emit_bitcast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let to_scalar = self.scalar_kind_of_ty(to)?;
         if let Operand::Copy(src_local) = value {
             let src_info = self.local_info(src_local)?;
@@ -1268,33 +1694,61 @@ impl<'a> Codegen<'a> {
             }
         }
         let from_scalar = self.scalar_kind_of_ty(from)?;
+        self.emit_scalar_bitcast(from_scalar, to_scalar, value)
+    }
+
+    pub(super) fn emit_scalar_bitcast(&mut self, from: Scalar, to: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+              [ specs.piece_operand, specs.piece_code (specs.bitcast_code from to) ])
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         self.emit_operand_scalar(value)?;
-        match (from_scalar, to_scalar) {
-            (Scalar::Float(_), Scalar::Float(_)) => Ok(()),
-            (Scalar::Float(Format::Binary32), _) => {
+        match from.float_format() {
+            Some(format) => match to.float_format() {
+                Some(_) => {}
+                None => {
+                    self.float_bits(format);
+                    self.canonicalize(to);
+                }
+            },
+            None => match to.float_format() {
+                Some(target) => self.bits_float(target),
+                None => self.canonicalize(to),
+            },
+        }
+        Ok(())
+    }
+
+    /// A float's bits as an `i64`.
+    pub(super) fn float_bits(&mut self, format: Format)
+        ensures out { specs.Emits self.old.out self.new.out (specs.float_bits format) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        match format {
+            Format::Binary32 => {
                 self.op(0xbc);
                 self.op(0xad);
-                self.canonicalize(to_scalar);
-                Ok(())
             }
-            (Scalar::Float(Format::Binary64), _) => {
-                self.op(0xbd);
-                self.canonicalize(to_scalar);
-                Ok(())
-            }
-            (_, Scalar::Float(Format::Binary32)) => {
+            Format::Binary64 => self.op(0xbd),
+        }
+    }
+
+    /// The float whose bits are the `i64` on the stack.
+    pub(super) fn bits_float(&mut self, format: Format)
+        ensures out { specs.Emits self.old.out self.new.out (specs.bits_float format) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        match format {
+            Format::Binary32 => {
                 self.op(0xa7);
                 self.op(0xbe);
-                Ok(())
             }
-            (_, Scalar::Float(Format::Binary64)) => {
-                self.op(0xbf);
-                Ok(())
-            }
-            (_, _) => {
-                self.canonicalize(to_scalar);
-                Ok(())
-            }
+            Format::Binary64 => self.op(0xbf),
         }
     }
 
