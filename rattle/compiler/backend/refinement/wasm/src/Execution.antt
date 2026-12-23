@@ -16,10 +16,10 @@ from RattleWasm.Machine use Frame, State, frame_block, eval_i32, eval_i64, overf
 from RattleWasm.Memory use copy, fill, in_bounds, load_le, store_le
 from RattleWasm.Syntax use
     BinOp, Code, FBinOp, FRel, FUnOp, Instr, Module, ccons, cnil, code_of, const, drop, f_binop, f_compare, f_unop, global_get, global_set,
-    i32_binop, i32_wrap_i64, i64_binop, i64_eqz, i64_extend_i32_u, i64_extend_s, if_else, if_i32, load_f, load_i64, local_get, local_set,
+    i32_binop, i32_wrap_i64, i32_eqz, i64_binop, i64_eqz, i64_extend_i32_u, i64_extend_s, if_else, if_i32, load_f, load_i64, local_get, local_set,
     local_tee, memory_copy, memory_fill, select, store_f, store_i64, f32_demote_f64, f64_promote_f32, f_convert_i64,
     i64_trunc_f, i64_trunc_sat_f
-from RattleWasm.Values use Val, i64_eqz as i64_eqz_value, sign_extend_low, vf32, vf64, vi32, vi64, wrap32, wrap64
+from RattleWasm.Values use Val, i32_eqz as i32_eqz_value, i64_eqz as i64_eqz_value, sign_extend_low, vf32, vf64, vi32, vi64, wrap32, wrap64
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length, length-set, set
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
@@ -369,3 +369,60 @@ exec_i64_trunc_f m s binary32 signed a n below top gives =
     record { steps = 1; lands = λ rest. rw (top, gives) refl }
 exec_i64_trunc_f m s binary64 signed a n below top gives =
     record { steps = 1; lands = λ rest. rw (top, gives) refl }
+
+pub exec_i32_eqz : (m : Module) (s : State) (n : ℕ) (below : List Val)
+    → s.stack ≡ vi32 n ∷ below
+    → Executes m [ i32_eqz ] s (record s { stack = vi32 (i32_eqz_value n) ∷ below })
+exec_i32_eqz m s n below top = record { steps = 1; lands = λ rest. rw top refl }
+
+-- An `if` with an `else` code and a flag that is not 0 runs its `then` body in a block, as
+-- `exec_if_run` does.
+unfoldable pub exec_if_then : (m : Module) (s t : State) (body other : List Instr) (flag : ℕ) (below : List Val)
+    → s.stack ≡ vi32 flag ∷ below → eqb flag 0 ≡ false
+    → (run : (fs : List Frame) → Executes m body (record s { stack = below; frames = fs }) (record t { frames = fs }))
+    → ((fs : List Frame) → (run fs).steps ≡ (run s.frames).steps)
+    → Executes m [ if_else (code_of body) (code_of other) ] s (record t { stack = below; frames = s.frames })
+exec_if_then m s t body other flag below top nonzero run counts =
+  let n : ℕ = (run s.frames).steps in
+  record {
+  steps = suc (n + 1);
+  lands = λ rest.
+    let fs : List Frame = frame_block below 0 rest ∷ s.frames in
+    let start : State = with_code (record s { stack = below; frames = fs }) (prepend body cnil) in
+    let entered : step m (with_code s (prepend [ if_else (code_of body) (code_of other) ] rest)) ≡ start =
+      rw (top, nonzero, prepend_nil body) refl in
+    ap (run_for (n + 1) m) entered ∙ run_for_add n 1 m start
+      ∙ ap (run_for 1 m) (ap (λ k. run_for k m start) (sym (counts fs)) ∙ (run fs).lands cnil);
+}
+
+-- An `if` whose flag is 0 runs its `else` body in a block.
+unfoldable pub exec_if_else : (m : Module) (s t : State) (body other : List Instr) (below : List Val)
+    → s.stack ≡ vi32 0 ∷ below
+    → (run : (fs : List Frame) → Executes m other (record s { stack = below; frames = fs }) (record t { frames = fs }))
+    → ((fs : List Frame) → (run fs).steps ≡ (run s.frames).steps)
+    → Executes m [ if_else (code_of body) (code_of other) ] s (record t { stack = below; frames = s.frames })
+exec_if_else m s t body other below top run counts =
+  let n : ℕ = (run s.frames).steps in
+  record {
+  steps = suc (n + 1);
+  lands = λ rest.
+    let fs : List Frame = frame_block below 0 rest ∷ s.frames in
+    let start : State = with_code (record s { stack = below; frames = fs }) (prepend other cnil) in
+    let entered : step m (with_code s (prepend [ if_else (code_of body) (code_of other) ] rest)) ≡ start =
+      rw (top, prepend_nil other) refl in
+    ap (run_for (n + 1) m) entered ∙ run_for_add n 1 m start
+      ∙ ap (run_for 1 m) (ap (λ k. run_for k m start) (sym (counts fs)) ∙ (run fs).lands cnil);
+}
+
+-- `exec_const` and `exec_local_set` that other modules may unfold, to count the steps of a body
+-- that `exec_if_run`, `exec_if_then` or `exec_if_else` runs.
+unfoldable pub exec_const_counted : (m : Module) (s : State) (v : Val)
+    → Executes m [ const v ] s (record s { stack = v ∷ s.stack })
+exec_const_counted m s v = record { steps = 1; lands = λ rest. refl }
+
+unfoldable pub exec_local_set_counted : (m : Module) (s : State) (index : ℕ) (v : Val) (below : List Val)
+    → s.stack ≡ v ∷ below
+    → ltb index (length s.locals) ≡ true
+    → Executes m [ local_set index ] s (record s { locals = set s.locals index v; stack = below })
+exec_local_set_counted m s index v below top inside =
+    record { steps = 1; lands = λ rest. rw (top, inside) refl }
