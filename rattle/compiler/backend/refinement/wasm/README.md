@@ -149,6 +149,25 @@ and the x86-64 and Linux layers.
   (`copy_result`, `return_nothing`); and the caller's match comes back when the callee kept the
   caller's homes and MIR's blocks, which holds for a callee that writes linear memory only below
   the caller's frame pointer and outside MIR's blocks (`callee_keeps`).
+- `PointerValues`: float and 128-bit values through a pointer. `f32.load`/`f64.load` with the
+  pointer's address on the stack pushes the pattern that MIR's load reads (`load_float`), and
+  `f32.store`/`f64.store` matches MIR's store of the pattern's bytes (`store_float`). A 128-bit
+  load through a pointer is a `memory.copy` from the place into the local's 16-byte home
+  (`load_wide`); a store is a `memory.copy` from the home (`store_wide`) or, for a constant, the
+  two i64 stores of `store_wide_constant` (`store_wide_constant_through`). Each keeps
+  `WideMatches` (`wide_write_through`).
+- `Frames`: call frames on the wasm stack. `FrameWrites low high` says that linear memory changed
+  only in `[low, high)`; it composes, widens, and holds for a store or a `memory.copy` inside the
+  range. `callee_home_below` puts every home of a callee's frame, which `aligned_prologue` makes
+  from the caller's frame pointer, at or below that pointer. `callee_frame_keeps` is
+  `callee_keeps` with these premises. `ClearBelow` says that no MIR block has a byte in
+  `[low, frame)`. A defined `allocate_stack` adds one block at the address the machine chose
+  (`allocated`); at a slot of the frame, which is where `emit_with_storage` points the local,
+  it keeps the match (`matches_allocate`) and keeps the blocks clear below the frame
+  (`allocate_keeps_clear`), and a store through a pointer keeps them clear too
+  (`store_keeps_clear`). `copy_argument` runs the prologue's copy of an argument passed by
+  address into its home, `argument_reads` gives the bytes it reads back, and `wide_argument`
+  gives the callee's `WideMatches` for a 128-bit argument.
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
@@ -163,14 +182,19 @@ This library provides the checked model and the stated refinement obligation. It
 that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 
 - `Simulation`, `Lowerings`, `Control`, `Pointers` and `Calls` prove only the lowerings above.
-  Loads and stores through pointers cover scalar integers and aggregate copies; float and
-  wide loads and stores through a pointer are not proved. `callee_keeps` takes as premises that
-  the callee wrote only below the caller's frame pointer and that no MIR block of the caller lies
-  there; no proof yet shows that a callee's own code keeps to that, or that MIR's stack blocks
-  come from the wasm stack. A call's aggregate arguments, which the prologue copies into the
-  callee's frame, have no lemma yet. The block lemmas take the body's run as a premise for every
-  outer frame list; no lemma yet builds that run from a whole MIR body by induction, nor joins a
-  `Cond`, a `switch` or a `return` inside the body.
+  `Frames` proves each store and copy of a callee's frame writes below the caller's frame pointer,
+  but no lemma yet joins them over a whole callee body, so `FrameWrites` for a call is still a
+  premise; a callee that stores through a pointer into a caller's block changes MIR's memory,
+  which `callee_keeps` does not cover. `ClearBelow` holds after each allocation at a frame slot
+  and each store, but no lemma yet shows it for the first frame, where static and page blocks must
+  lie outside the wasm stack. MIR's address for `allocate_stack` is the machine's choice, so an
+  explanation picks the slot that `emit_with_storage` uses; no lemma yet shows that MIR's tests on
+  that choice pass (aligned, in the address space and clear of every live block), so
+  `matches_allocate` takes the defined allocation as a premise. An aggregate argument other than a
+  128-bit integer is copied by `copy_argument`; no state relation holds aggregate locals yet, so
+  no lemma says the callee's MIR local holds it. The block lemmas take the body's run as a premise
+  for every outer frame list; no lemma yet builds that run from a whole MIR body by induction, nor
+  joins a `Cond`, a `switch` or a `return` inside the body.
 - Floats: `min` and `max` have no lowering (the backend refuses them), and no lemma relates
   `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero, a
   strict rounding cast from a `maybe_nan` value to a float with its trap on NaN, and rounding
