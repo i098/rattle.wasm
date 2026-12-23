@@ -8,9 +8,9 @@
 -- is stated for every list of outer frames, with one count of steps: that is what lets a `block`
 -- put a frame of its own outside the body and still use the body's run.
 
-from Prim.Native.Nat use suc, ℕ, ◌+◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
 from RattleWasm.Calls use return_word
-from RattleWasm.Control use cond_enters, exec_block_exit, exec_block_run, inner_frames, switch_key_test
+from RattleWasm.Control use cond_enters, loop_again, exec_block_exit, exec_block_run, inner_frames, switch_key_test
 from RattleWasm.Execution use Executes, executes_append, prepend, prepend_nil, prepend_append, run_for_add, with_code
 from RattleWasm.Machine use Frame, State, frame_block, frame_function, frame_loop, run_for, step
 from RattleWasm.Syntax use
@@ -232,3 +232,44 @@ body_returns_word {m} {pre} {s} {t} {inner} sp_local saved word caller_locals ca
           caller_code rest outer found has_global empty
           (sym (append_assoc inner around (frame_function 1 caller_locals caller_stack caller_code ∷ outer)))
           inside
+
+-- ## Loop
+
+-- The steps of `n` passes of a loop, each its body's run and the closing `br 0`.
+abbrev pub passes_steps : (ℕ → ℕ) → ℕ → ℕ
+passes_steps c zero = 0
+passes_steps c (suc n) = passes_steps c n + (c n + 1)
+
+-- MIR's `loop body` whose first `n` passes run to their end (or leave by `exit 0`, which the
+-- backend lowers to the same branch to the loop): the backend's `loop` enters the body, and after
+-- the `n` passes, each its body's code and the closing `br 0`, the run is at the body's start again,
+-- under the same loop frame, on the stack the loop found. Pass `i` goes from `S i` to `S (suc i)`.
+pub loop_passes : {m : Module} {body : List Instr} (S : ℕ → State)
+    → (pass : (i : ℕ) → RunsUnder m body (S i) (S (suc i)) [])
+    → ((i : ℕ) → (S i).stack ≡ (S 0).stack)
+    → (n : ℕ) (fs : List Frame) (rest : Code)
+    → let code : Code = code_of (body ++ [ br 0 ]) in
+      let lf : List Frame = frame_loop (S 0).stack code rest ∷ fs in
+      run_for (passes_steps (λ i. ((pass i).run lf).steps) n)
+        m (with_code (record (S 0) { frames = lf }) code)
+        ≡ with_code (record (S n) { frames = lf }) code
+loop_passes {m} {body} S pass same zero fs rest = refl
+loop_passes {m} {body} S pass same (suc n) fs rest =
+    let code : Code = code_of (body ++ [ br 0 ]) in
+    let lf : List Frame = frame_loop (S 0).stack code rest ∷ fs in
+    let c : ℕ = ((pass n).run lf).steps in
+    let start : State = with_code (record (S n) { frames = lf }) code in
+    let split : code ≡ prepend body (ccons (br 0) cnil) =
+      sym (prepend_nil (body ++ [ br 0 ])) ∙ prepend_append body [ br 0 ] cnil in
+    let ended : State = with_code (record (S (suc n)) { frames = lf }) (ccons (br 0) cnil) in
+    let ran : run_for c m start ≡ ended =
+      ap (λ k. run_for c m (with_code (record (S n) { frames = lf }) k)) split
+        ∙ ((pass n).run lf).lands (ccons (br 0) cnil) in
+    let again : run_for 1 m ended ≡ with_code (record (S (suc n)) { frames = lf }) code =
+      loop_again m (record (S (suc n)) { frames = lf }) (S 0).stack code rest fs cnil refl
+        ∙ rw (same (suc n)) refl in
+    run_for_add (passes_steps (λ i. ((pass i).run lf).steps) n) (c + 1) m _
+      ∙ ap (run_for (c + 1) m) (loop_passes S pass same n fs rest)
+      ∙ run_for_add c 1 m start
+      ∙ ap (run_for 1 m) ran
+      ∙ again

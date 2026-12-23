@@ -180,6 +180,16 @@ and the x86-64 and Linux layers.
   (`store_keeps_clear`). `copy_argument` runs the prologue's copy of an argument passed by
   address into its home, `argument_reads` gives the bytes it reads back, and `wide_argument`
   gives the callee's `WideMatches` for a 128-bit argument.
+- `Bodies`: whole bodies. `RunsUnder` is a code run that holds under every list of outer
+  control frames, with one count of steps, and that leaves a list of inner frames open (none for
+  code that runs to its end, the frames inside the target for code that stops at an exit). Runs
+  compose in sequence (`runs_then`). A `block` around a body that ends or leaves by `exit 0`
+  keeps such a run (`block_runs`, `block_exits`). `cond_runs` joins the condition test with the
+  chosen body. A switch's key test that misses changes nothing (`key_misses`), and the first key
+  that hits runs its arm and branches to the end of the switch (`switch_hits`). A body that ends in
+  the backend's return code leaves through the function frame to the caller
+  (`body_returns_word`). `loop_passes` runs `n` passes of a loop body, each followed by the
+  closing `br 0`.
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
@@ -204,9 +214,12 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   that choice pass (aligned, in the address space and clear of every live block), so
   `matches_allocate` takes the defined allocation as a premise. An aggregate argument other than a
   128-bit integer is copied by `copy_argument`; no state relation holds aggregate locals yet, so
-  no lemma says the callee's MIR local holds it. The block lemmas take the body's run as a premise
-  for every outer frame list; no lemma yet builds that run from a whole MIR body by induction, nor
-  joins a `Cond`, a `switch` or a `return` inside the body.
+  no lemma says the callee's MIR local holds it. `Bodies` joins the runs of a body's code for
+  blocks, `Cond`, a switch's arms, loop passes and a return, but each join takes its parts' runs
+  as premises. No lemma yet builds those runs from a whole MIR body by induction over its
+  statements and relates each one to MIR's `run_body`: that needs each leaf statement's run and
+  an operand's push, which the emit lemmas do not give yet. A loop's exit to a depth past the loop
+  and a return of a value passed by a hidden address have no join yet.
 - Floats: `min` and `max` have no lowering (the backend refuses them), and no lemma relates
   `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero, a
   strict rounding cast from a `maybe_nan` value to a float with its trap on NaN, and rounding
