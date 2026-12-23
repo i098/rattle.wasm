@@ -237,8 +237,8 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 - There is no proof of `RunsAs` or `IsCompiledFrom` for the code generator in
   `compiler/backend/codegen/wasm64`. The generator states the bytes its byte writer, its
   small instruction helpers and its module section writers emit, and the pieces of a scalar
-  assignment of an operand, unary or binary rvalue; it does not yet state what the other MIR
-  statements emit. `compile_program`'s bytes are the `binary_bytes` of a `Binary` that has
+  assignment of an operand, unary or binary rvalue; for the other MIR statements it states
+  only that the code grows, not what they emit. `compile_program`'s bytes are the `binary_bytes` of a `Binary` that has
   `Fits`, so `decode` gives that `Binary`'s `module_of`, and `decode-some` gives a module when
   the `Binary` also has `Decodes`. No proof yet shows `Decodes` for it: `compile_program` does
   not yet state that its bodies are encoded code. The syntax has every instruction and import

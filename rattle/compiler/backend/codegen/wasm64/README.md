@@ -55,10 +55,12 @@ library to the front end's logic.
   `PushesOperand` and `LoadsHalves`. `emit_unary`, `emit_binary`, `emit_scalar_rvalue` and the
   `assign_wide` lowerings give it with their list of operands. `emit_statement` states, for an
   assignment of such an rvalue into a scalar local, `AssignsScalar`: the target's home address,
-  the rvalue's pieces and the store. Other statements and rvalues state nothing yet.
-- Each lowering that `emit_statement` reaches, and `emit_body`, states that it keeps the frame
-  pointer's local, the locals' list and the first temporaries (`keeps`), so a statement's
-  operands are read from the homes that the statement before it left.
+  the rvalue's pieces and the store. For every other statement, rvalue and target it states only
+  `Grows`: the code it emits starts with the code before it.
+- Each lowering that `emit_statement` reaches, and `emit_body`, states that its output only grows
+  (`grows`), and that it keeps the frame pointer's local, the locals' list and the first
+  temporaries (`keeps`), so a statement's operands are read from the homes that the statement
+  before it left.
 - `proofs/` holds the loop invariants of the LEB128 and section writers and their proofs;
   `proofs/Sections.antt` proves the import, export and code writers and the assembler.
   `proofs/Ties.antt` proves the instruction lists of `RattleWasm.Lowerings`, `FloatSimulation`
