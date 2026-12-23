@@ -87,7 +87,9 @@ and the x86-64 and Linux layers.
   canonicalizing an i64 to a narrow or signed type, strict `/` and `%` with their zero and
   `MIN / -1` checks, wrapping `/` and `%` with `MIN / -1` giving `MIN`, strict `+`, `-` and `*`
   with their range, carry, sign and product checks at every width up to 64 bits, and saturating
-  `+` and `-` at every width up to 64 bits and `*` below 64 bits.
+  `+`, `-` and `*` at every width up to 64 bits. A 64-bit saturating `*` tests its product with
+  an `if` with an i32 result, so it divides only where `b` is not 0 and the product is not
+  `MIN * -1`.
 - `FloatSimulation`: strict float lowerings on `binary32` and `binary64` locals: a float local's
   load and store, add, subtract, multiply, divide, the six comparisons, square root and the four
   roundings to a whole number, and the whole statement `target = left op right`.
@@ -134,8 +136,7 @@ This library provides the checked model and the stated refinement obligation. It
 that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 
 - `Simulation`, `Lowerings`, `Control`, `Pointers` and `Calls` prove only the lowerings above.
-  Saturating `*` on 64-bit integers, which needs an `if` with a result, has no simulation lemma
-  yet. Loads and stores through pointers cover scalar integers and aggregate copies; float and
+  Loads and stores through pointers cover scalar integers and aggregate copies; float and
   wide loads and stores through a pointer are not proved. `callee_keeps` takes as premises that
   the callee wrote only below the caller's frame pointer and that no MIR block of the caller lies
   there; no proof yet shows that a callee's own code keeps to that, or that MIR's stack blocks

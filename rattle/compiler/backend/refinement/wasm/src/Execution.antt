@@ -14,8 +14,8 @@ from RattleWasm.Machine use Frame, State, frame_block, eval_i32, eval_i64, overf
 from RattleWasm.Memory use copy, fill, in_bounds, load_le, store_le
 from RattleWasm.Syntax use
     BinOp, Code, FBinOp, FRel, FUnOp, Instr, Module, ccons, cnil, code_of, const, drop, f_binop, f_compare, f_unop, global_get, global_set,
-    i32_binop, i32_wrap_i64, i64_binop, i64_eqz, i64_extend_i32_u, i64_extend_s, if_else, load_f, load_i64, local_get, local_set, local_tee,
-    memory_copy, memory_fill, select, store_f, store_i64
+    i32_binop, i32_wrap_i64, i64_binop, i64_eqz, i64_extend_i32_u, i64_extend_s, if_else, if_i32, load_f, load_i64, local_get, local_set,
+    local_tee, memory_copy, memory_fill, select, store_f, store_i64
 from RattleWasm.Values use Val, i64_eqz as i64_eqz_value, sign_extend_low, vi32, vi64, wrap32, wrap64
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length, length-set, set
@@ -83,7 +83,7 @@ executes_from {m} {instrs} {s} {s'} {t} same run = record {
     ∙ run.lands rest;
 }
 
-pub executes_to : {m : Module} {instrs : List Instr} {s t t' : State}
+unfoldable pub executes_to : {m : Module} {instrs : List Instr} {s t t' : State}
     → with_code t cnil ≡ with_code t' cnil → Executes m instrs s t → Executes m instrs s t'
 executes_to {m} {instrs} {s} {t} {t'} same run = record {
   steps = run.steps;
@@ -92,7 +92,7 @@ executes_to {m} {instrs} {s} {t} {t'} same run = record {
 
 -- ## One instruction each
 
-pub exec_const : (m : Module) (s : State) (v : Val)
+unfoldable pub exec_const : (m : Module) (s : State) (v : Val)
     → Executes m [ const v ] s (record s { stack = v ∷ s.stack })
 exec_const m s v = record { steps = 1; lands = λ rest. refl }
 
@@ -203,7 +203,7 @@ pub exec_i32_binop : (m : Module) (s : State) (op : BinOp) (x y : ℕ) (result :
 exec_i32_binop m s op x y result below top value fine =
     record { steps = 1; lands = λ rest. rw (top, value, fine) refl }
 
-pub exec_i64_eqz : (m : Module) (s : State) (n : ℕ) (below : List Val)
+unfoldable pub exec_i64_eqz : (m : Module) (s : State) (n : ℕ) (below : List Val)
     → s.stack ≡ vi64 n ∷ below
     → Executes m [ i64_eqz ] s (record s { stack = vi32 (i64_eqz_value n) ∷ below })
 exec_i64_eqz m s n below top = record { steps = 1; lands = λ rest. rw top refl }
@@ -304,3 +304,28 @@ pub exec_f_compare : (m : Module) (s : State) (f : Format) (rel : FRel) (a b : �
         (record s { stack = vi32 (cond (f_compare_bits f rel a b) 1 0) ∷ below })
 exec_f_compare m s binary32 rel a b below top = record { steps = 1; lands = λ rest. rw top refl }
 exec_f_compare m s binary64 rel a b below top = record { steps = 1; lands = λ rest. rw top refl }
+
+-- An `if` with an i32 result runs the code its flag picks in a block. The block's end keeps the
+-- one i32 that code leaves, on the stack the `if` found below its flag. As for `exec_if_run`,
+-- the picked code must run under every frame list, with one count of steps.
+unfoldable pub exec_if_i32 : (m : Module) (s t : State) (taken other body : List Instr) (flag result : ℕ)
+    (below : List Val)
+    → s.stack ≡ vi32 flag ∷ below
+    → cond (eqb flag 0) (code_of other) (code_of taken) ≡ code_of body
+    → (run : (fs : List Frame) → Executes m body (record s { stack = below; frames = fs })
+        (record t { stack = vi32 result ∷ below; frames = fs }))
+    → ((fs : List Frame) → (run fs).steps ≡ (run s.frames).steps)
+    → Executes m [ if_i32 (code_of taken) (code_of other) ] s
+        (record t { stack = vi32 result ∷ below; frames = s.frames })
+exec_if_i32 m s t taken other body flag result below top picks run counts =
+  let n : ℕ = (run s.frames).steps in
+  record {
+  steps = suc (n + 1);
+  lands = λ rest.
+    let fs : List Frame = frame_block below 1 rest ∷ s.frames in
+    let start : State = with_code (record s { stack = below; frames = fs }) (prepend body cnil) in
+    let entered : step m (with_code s (prepend [ if_i32 (code_of taken) (code_of other) ] rest)) ≡ start =
+      rw (top, picks, prepend_nil body) refl in
+    ap (run_for (n + 1) m) entered ∙ run_for_add n 1 m start
+      ∙ ap (run_for 1 m) (ap (λ k. run_for k m start) (sym (counts fs)) ∙ (run fs).lands cnil);
+}
