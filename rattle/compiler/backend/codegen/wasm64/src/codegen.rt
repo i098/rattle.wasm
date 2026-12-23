@@ -636,13 +636,16 @@ impl<'a> Codegen<'a> {
     }
 
     /// Pushes the address of `local`. Callers check `local` with `local_info` first; an unknown
-    /// local, which none passes, gives the frame address. The contract names the frame offset
-    /// but not which local's home it is.
+    /// local, which none passes, gives the frame address.
     fn local_address(&mut self, local: Local)
         ensures out {
             (offset : ℕ)
               × specs.AddsAll self.old.out self.new.out
                   (specs.frame_address self.old.frame_local.field-0 offset)
+        }
+        ensures home {
+            specs.AddsAll self.old.out self.new.out
+              (specs.frame_address self.old.frame_local.field-0 (specs.home_offset self.old.locals local))
         }
         ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
@@ -836,7 +839,7 @@ impl<'a> Codegen<'a> {
 
     fn emit_operand_scalar(&mut self, operand: Operand) -> Result<(), Refusal>
         ensures out {
-            OnOk result (specs.PushesOperand self.old.frame_local.field-0 self.old.out self.new.out)
+            OnOk result (specs.PushesOperand self.old.frame_local.field-0 self.old.locals operand self.old.out self.new.out)
         }
         ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
@@ -1055,7 +1058,9 @@ impl<'a> Codegen<'a> {
         subject: Operand,
         arms: mir::List<'_, Arm<'_>>,
         otherwise: Body<'_>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
+    {
         let scalar = self.operand_scalar_kind(subject)?;
         if scalar.is_float() {
             return Err(Refusal::IllTyped);
@@ -1114,7 +1119,16 @@ impl<'a> Codegen<'a> {
         to_index(below.checked_sub(index).ok_or(Refusal::IllTyped)?)
     }
 
-    fn emit_statement(&mut self, statement: Statement<'_>) -> Result<(), Refusal> {
+    fn emit_statement(&mut self, statement: Statement<'_>) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.EmitsStatement self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0
+              self.old.tmp_f64.field-0 statement self.old.out self.new.out)
+        }
+        ensures keeps {
+            OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals)
+              × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64))
+        }
+    {
         match statement {
             Statement::Assign(local, rvalue) => {
                 let info = self.local_info(local)?;
@@ -1272,7 +1286,9 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
-    fn emit_body(&mut self, mut body: Body<'_>) -> Result<(), Refusal> {
+    fn emit_body(&mut self, mut body: Body<'_>) -> Result<(), Refusal>
+        ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
+    {
         while let Some(statement) = body.next() {
             self.emit_statement(statement)?;
         }
