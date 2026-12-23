@@ -1,0 +1,558 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `read_code` reads back every code that `EncodesCode` writes, up to its end byte, with enough
+-- fuel and with each number small enough for its LEB128 reader. What it gives for `call` is what
+-- `callee` says, so the lemmas say that some code is read, not which.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIeee.Float use Format, binary32, binary64
+from RattleWasm.Decoding use from_little, read_code, read_memarg, read_flat, read_instr, read_sleb-sleb, read_uleb-uleb, ◌>>=◌
+from RattleWasm.Encoding use
+    Encodes, EncodesCode, extend_s_code, f_arith_shift, f_convert_code, i64_trunc_code, i64_trunc_sat_index, f_binop_code, f_rel_code, f_rel_shift, f_unop_code,
+    IsAlignFor, const_bytes, float_bytes, little, load_f_code, store_f_code, i32_binop_code, i64_binop_code, load_i32_code, load_i64_code, memarg,
+    sign_extend32_64, store_i32_code, store_i64_code, uleb
+from RattleWasm.Syntax use
+    BinOp, Code, FBinOp, FRel, FUnOp, Instr, b_add, b_and, b_div_s, b_div_u, b_eq, b_ge_s, b_ge_u,
+    b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u, b_mul, b_ne, b_or, b_rem_s, b_rem_u, b_rotl,
+    b_rotr, b_shl, b_shr_s, b_shr_u, b_sub, b_xor, block, br, br_if, call, call_indirect, ccons,
+    cnil, const, data_drop, drop, f32_demote_f64, f32_reinterpret_i32, f64_promote_f32,
+    f64_reinterpret_i64, f_binop, f_compare, f_convert_i64, f_unop, fb_add, fb_copysign, fb_div,
+    fb_max, fb_min, fb_mul, fb_sub, fr_eq, fr_ge, fr_gt, fr_le, fr_lt, fr_ne, fu_abs, fu_ceil,
+    fu_floor, fu_nearest, fu_neg, fu_sqrt, fu_trunc, global_get, global_set, host, i32_binop,
+    i32_eqz, i32_reinterpret_f32, i32_wrap_i64, i64_binop, i64_clz, i64_ctz, i64_eqz,
+    i64_extend_i32_s, i64_extend_i32_u, i64_extend_s, i64_popcnt, i64_reinterpret_f64, i64_trunc_f,
+    i64_trunc_sat_f, if_else, if_i32, load_f, load_i32, load_i64, local_get, local_set, local_tee,
+    loop, memory_copy, memory_fill, memory_grow, memory_init, memory_size, nop, return, select,
+    store_f, store_i32, store_i64, unreachable
+from RattleWasm.Values use Val, two32, two64, vf32, vf64, vi32, vi64
+from RattleWasm.Proofs.Decoding use Small, read_bytes-append
+from native.Bits use lt-two-pow_self
+from native.Bool use eqb
+from native.List use length, length-append
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- ## What the reader needs
+
+-- Each number the reader takes back as LEB128 fits a u64, and each load or store has an opcode.
+abbrev pub FitsVal : Val → Type 0
+FitsVal (vi32 bits) = bits < two32
+FitsVal (vi64 bits) = Small bits
+FitsVal (vf32 _) = Unit
+FitsVal (vf64 _) = Unit
+
+abbrev mutual
+  pub FitsInstr : (bytes : List ℕ) → (i : Instr) → Encodes bytes i → Type 0
+  FitsInstr bytes (const v) e = FitsVal v
+  FitsInstr bytes (local_get index) e = Small index
+  FitsInstr bytes (local_set index) e = Small index
+  FitsInstr bytes (local_tee index) e = Small index
+  FitsInstr bytes (global_get index) e = Small index
+  FitsInstr bytes (global_set index) e = Small index
+  FitsInstr bytes (load_i32 width signed offset) e = (load_i32_code width signed ≢ 0) × Small offset
+  FitsInstr bytes (load_i64 width signed offset) e = (load_i64_code width signed ≢ 0) × Small offset
+  FitsInstr bytes (store_i32 width offset) e = (store_i32_code width ≢ 0) × Small offset
+  FitsInstr bytes (store_i64 width offset) e = (store_i64_code width ≢ 0) × Small offset
+  FitsInstr bytes (load_f format offset) e = Small offset
+  FitsInstr bytes (store_f format offset) e = Small offset
+  FitsInstr bytes (memory_init segment) e = Small segment
+  FitsInstr bytes (data_drop segment) e = Small segment
+  FitsInstr bytes (host _) e = Small e.0
+  FitsInstr bytes (call index) e = Small index
+  FitsInstr bytes (call_indirect type) e = Small type
+  FitsInstr bytes (br depth) e = Small depth
+  FitsInstr bytes (br_if depth) e = Small depth
+  FitsInstr bytes (block body) e = FitsCode e.0 body e.1
+  FitsInstr bytes (loop body) e = FitsCode e.0 body e.1
+  FitsInstr bytes (if_else taken other) e = FitsCode e.0 taken e.2 × FitsCode e.1 other e.3
+  FitsInstr bytes (if_i32 taken other) e = FitsCode e.0 taken e.2 × FitsCode e.1 other e.3
+  FitsInstr bytes _ e = Unit
+
+  pub FitsCode : (bytes : List ℕ) → (c : Code) → EncodesCode bytes c → Type 0
+  FitsCode bytes cnil e = Unit
+  FitsCode bytes (ccons first rest) e = FitsInstr e.0 first e.2 × FitsCode e.1 rest e.3
+
+-- The fuel `read_instr` and `read_code` use up: one for each instruction and each code, and one
+-- more for each block type.
+abbrev mutual
+  pub instr_fuel : Instr → ℕ
+  instr_fuel (block body) = suc (suc (code_fuel body))
+  instr_fuel (loop body) = suc (suc (code_fuel body))
+  instr_fuel (if_else taken other) = suc (suc (code_fuel taken + code_fuel other))
+  instr_fuel (if_i32 taken other) = suc (suc (code_fuel taken + code_fuel other))
+  instr_fuel _ = 1
+
+  pub code_fuel : Code → ℕ
+  code_fuel cnil = 1
+  code_fuel (ccons first rest) = suc (instr_fuel first + code_fuel rest)
+
+-- ## One instruction
+
+-- What `read_code` gives once it has read one instruction `j` and goes on after it.
+abbrev pub Next : (callee : ℕ → Option Instr) → ℕ → Instr → List ℕ → Option ((Code × ℕ) × List ℕ)
+Next callee fuel j tail =
+    read_code callee fuel tail >>= λ others. some ((ccons j others.0.0, others.0.1), others.1)
+
+-- The first byte of an instruction is no end byte.
+abbrev pub NotEnd : List ℕ → Type 0
+NotEnd [] = ⊥
+NotEnd (op ∷ _) = (eqb op 0x0b || eqb op 0x05) ≡ false
+
+-- What `read_instr` does with an instruction's bytes, given this much fuel: it reads them, to
+-- some instruction, and stops where they stop.
+abbrev pub InstrOut : (callee : ℕ → Option Instr) → ℕ → List ℕ → Type 0
+InstrOut callee fuel bytes =
+    NotEnd bytes × ((tail : List ℕ) → (j : Instr) × (read_instr callee fuel (bytes ++ tail) ≡ some (j, tail)))
+
+-- The same for an instruction with no nested code, which takes one unit of fuel.
+abbrev pub Flat : (callee : ℕ → Option Instr) → List ℕ → Type 0
+Flat callee bytes =
+    NotEnd bytes × ((g : ℕ) (tail : List ℕ) → (j : Instr) × (read_instr callee (suc g) (bytes ++ tail) ≡ some (j, tail)))
+
+-- Every index has a callee, as when every function import is a modeled host call.
+abbrev pub Total : (ℕ → Option Instr) → Type 0
+Total callee = (index : ℕ) → (c : Instr) × (callee index ≡ some c)
+
+abbrev pub IsEnd : ℕ → Type 0
+IsEnd e = (eqb e 0x0b || eqb e 0x05) ≡ true
+
+pub not_end-long : (bytes : List ℕ) → NotEnd bytes → 2 ≤ 2 * length bytes
+not_end-long [] ne = absurd ne
+not_end-long (op ∷ rest) ne = omega
+
+mod _ (callee : ℕ → Option Instr) where
+  pub i32_binop-flat : (op : BinOp) → Flat callee [ i32_binop_code op ]
+  i32_binop-flat b_add = (refl, λ g tail. (i32_binop b_add, refl))
+  i32_binop-flat b_sub = (refl, λ g tail. (i32_binop b_sub, refl))
+  i32_binop-flat b_mul = (refl, λ g tail. (i32_binop b_mul, refl))
+  i32_binop-flat b_div_u = (refl, λ g tail. (i32_binop b_div_u, refl))
+  i32_binop-flat b_rem_u = (refl, λ g tail. (i32_binop b_rem_u, refl))
+  i32_binop-flat b_and = (refl, λ g tail. (i32_binop b_and, refl))
+  i32_binop-flat b_or = (refl, λ g tail. (i32_binop b_or, refl))
+  i32_binop-flat b_xor = (refl, λ g tail. (i32_binop b_xor, refl))
+  i32_binop-flat b_shl = (refl, λ g tail. (i32_binop b_shl, refl))
+  i32_binop-flat b_shr_u = (refl, λ g tail. (i32_binop b_shr_u, refl))
+  i32_binop-flat b_eq = (refl, λ g tail. (i32_binop b_eq, refl))
+  i32_binop-flat b_ne = (refl, λ g tail. (i32_binop b_ne, refl))
+  i32_binop-flat b_lt_u = (refl, λ g tail. (i32_binop b_lt_u, refl))
+  i32_binop-flat b_gt_u = (refl, λ g tail. (i32_binop b_gt_u, refl))
+  i32_binop-flat b_le_u = (refl, λ g tail. (i32_binop b_le_u, refl))
+  i32_binop-flat b_ge_u = (refl, λ g tail. (i32_binop b_ge_u, refl))
+  i32_binop-flat b_div_s = (refl, λ g tail. (i32_binop b_div_s, refl))
+  i32_binop-flat b_rem_s = (refl, λ g tail. (i32_binop b_rem_s, refl))
+  i32_binop-flat b_shr_s = (refl, λ g tail. (i32_binop b_shr_s, refl))
+  i32_binop-flat b_rotl = (refl, λ g tail. (i32_binop b_rotl, refl))
+  i32_binop-flat b_rotr = (refl, λ g tail. (i32_binop b_rotr, refl))
+  i32_binop-flat b_lt_s = (refl, λ g tail. (i32_binop b_lt_s, refl))
+  i32_binop-flat b_gt_s = (refl, λ g tail. (i32_binop b_gt_s, refl))
+  i32_binop-flat b_le_s = (refl, λ g tail. (i32_binop b_le_s, refl))
+  i32_binop-flat b_ge_s = (refl, λ g tail. (i32_binop b_ge_s, refl))
+
+  pub i64_binop-flat : (op : BinOp) → Flat callee [ i64_binop_code op ]
+  i64_binop-flat b_add = (refl, λ g tail. (i64_binop b_add, refl))
+  i64_binop-flat b_sub = (refl, λ g tail. (i64_binop b_sub, refl))
+  i64_binop-flat b_mul = (refl, λ g tail. (i64_binop b_mul, refl))
+  i64_binop-flat b_div_u = (refl, λ g tail. (i64_binop b_div_u, refl))
+  i64_binop-flat b_rem_u = (refl, λ g tail. (i64_binop b_rem_u, refl))
+  i64_binop-flat b_and = (refl, λ g tail. (i64_binop b_and, refl))
+  i64_binop-flat b_or = (refl, λ g tail. (i64_binop b_or, refl))
+  i64_binop-flat b_xor = (refl, λ g tail. (i64_binop b_xor, refl))
+  i64_binop-flat b_shl = (refl, λ g tail. (i64_binop b_shl, refl))
+  i64_binop-flat b_shr_u = (refl, λ g tail. (i64_binop b_shr_u, refl))
+  i64_binop-flat b_eq = (refl, λ g tail. (i64_binop b_eq, refl))
+  i64_binop-flat b_ne = (refl, λ g tail. (i64_binop b_ne, refl))
+  i64_binop-flat b_lt_u = (refl, λ g tail. (i64_binop b_lt_u, refl))
+  i64_binop-flat b_gt_u = (refl, λ g tail. (i64_binop b_gt_u, refl))
+  i64_binop-flat b_le_u = (refl, λ g tail. (i64_binop b_le_u, refl))
+  i64_binop-flat b_ge_u = (refl, λ g tail. (i64_binop b_ge_u, refl))
+  i64_binop-flat b_div_s = (refl, λ g tail. (i64_binop b_div_s, refl))
+  i64_binop-flat b_rem_s = (refl, λ g tail. (i64_binop b_rem_s, refl))
+  i64_binop-flat b_shr_s = (refl, λ g tail. (i64_binop b_shr_s, refl))
+  i64_binop-flat b_rotl = (refl, λ g tail. (i64_binop b_rotl, refl))
+  i64_binop-flat b_rotr = (refl, λ g tail. (i64_binop b_rotr, refl))
+  i64_binop-flat b_lt_s = (refl, λ g tail. (i64_binop b_lt_s, refl))
+  i64_binop-flat b_gt_s = (refl, λ g tail. (i64_binop b_gt_s, refl))
+  i64_binop-flat b_le_s = (refl, λ g tail. (i64_binop b_le_s, refl))
+  i64_binop-flat b_ge_s = (refl, λ g tail. (i64_binop b_ge_s, refl))
+
+  pub f_unop-flat : (format : Format) (op : FUnOp) → Flat callee [ f_unop_code op + f_arith_shift format ]
+  f_unop-flat binary32 fu_abs = (refl, λ g tail. (f_unop binary32 fu_abs, refl))
+  f_unop-flat binary32 fu_neg = (refl, λ g tail. (f_unop binary32 fu_neg, refl))
+  f_unop-flat binary32 fu_ceil = (refl, λ g tail. (f_unop binary32 fu_ceil, refl))
+  f_unop-flat binary32 fu_floor = (refl, λ g tail. (f_unop binary32 fu_floor, refl))
+  f_unop-flat binary32 fu_trunc = (refl, λ g tail. (f_unop binary32 fu_trunc, refl))
+  f_unop-flat binary32 fu_nearest = (refl, λ g tail. (f_unop binary32 fu_nearest, refl))
+  f_unop-flat binary32 fu_sqrt = (refl, λ g tail. (f_unop binary32 fu_sqrt, refl))
+  f_unop-flat binary64 fu_abs = (refl, λ g tail. (f_unop binary64 fu_abs, refl))
+  f_unop-flat binary64 fu_neg = (refl, λ g tail. (f_unop binary64 fu_neg, refl))
+  f_unop-flat binary64 fu_ceil = (refl, λ g tail. (f_unop binary64 fu_ceil, refl))
+  f_unop-flat binary64 fu_floor = (refl, λ g tail. (f_unop binary64 fu_floor, refl))
+  f_unop-flat binary64 fu_trunc = (refl, λ g tail. (f_unop binary64 fu_trunc, refl))
+  f_unop-flat binary64 fu_nearest = (refl, λ g tail. (f_unop binary64 fu_nearest, refl))
+  f_unop-flat binary64 fu_sqrt = (refl, λ g tail. (f_unop binary64 fu_sqrt, refl))
+
+  pub f_binop-flat : (format : Format) (op : FBinOp) → Flat callee [ f_binop_code op + f_arith_shift format ]
+  f_binop-flat binary32 fb_add = (refl, λ g tail. (f_binop binary32 fb_add, refl))
+  f_binop-flat binary32 fb_sub = (refl, λ g tail. (f_binop binary32 fb_sub, refl))
+  f_binop-flat binary32 fb_mul = (refl, λ g tail. (f_binop binary32 fb_mul, refl))
+  f_binop-flat binary32 fb_div = (refl, λ g tail. (f_binop binary32 fb_div, refl))
+  f_binop-flat binary32 fb_min = (refl, λ g tail. (f_binop binary32 fb_min, refl))
+  f_binop-flat binary32 fb_max = (refl, λ g tail. (f_binop binary32 fb_max, refl))
+  f_binop-flat binary32 fb_copysign = (refl, λ g tail. (f_binop binary32 fb_copysign, refl))
+  f_binop-flat binary64 fb_add = (refl, λ g tail. (f_binop binary64 fb_add, refl))
+  f_binop-flat binary64 fb_sub = (refl, λ g tail. (f_binop binary64 fb_sub, refl))
+  f_binop-flat binary64 fb_mul = (refl, λ g tail. (f_binop binary64 fb_mul, refl))
+  f_binop-flat binary64 fb_div = (refl, λ g tail. (f_binop binary64 fb_div, refl))
+  f_binop-flat binary64 fb_min = (refl, λ g tail. (f_binop binary64 fb_min, refl))
+  f_binop-flat binary64 fb_max = (refl, λ g tail. (f_binop binary64 fb_max, refl))
+  f_binop-flat binary64 fb_copysign = (refl, λ g tail. (f_binop binary64 fb_copysign, refl))
+
+  pub f_compare-flat : (format : Format) (rel : FRel) → Flat callee [ f_rel_code rel + f_rel_shift format ]
+  f_compare-flat binary32 fr_eq = (refl, λ g tail. (f_compare binary32 fr_eq, refl))
+  f_compare-flat binary32 fr_ne = (refl, λ g tail. (f_compare binary32 fr_ne, refl))
+  f_compare-flat binary32 fr_lt = (refl, λ g tail. (f_compare binary32 fr_lt, refl))
+  f_compare-flat binary32 fr_gt = (refl, λ g tail. (f_compare binary32 fr_gt, refl))
+  f_compare-flat binary32 fr_le = (refl, λ g tail. (f_compare binary32 fr_le, refl))
+  f_compare-flat binary32 fr_ge = (refl, λ g tail. (f_compare binary32 fr_ge, refl))
+  f_compare-flat binary64 fr_eq = (refl, λ g tail. (f_compare binary64 fr_eq, refl))
+  f_compare-flat binary64 fr_ne = (refl, λ g tail. (f_compare binary64 fr_ne, refl))
+  f_compare-flat binary64 fr_lt = (refl, λ g tail. (f_compare binary64 fr_lt, refl))
+  f_compare-flat binary64 fr_gt = (refl, λ g tail. (f_compare binary64 fr_gt, refl))
+  f_compare-flat binary64 fr_le = (refl, λ g tail. (f_compare binary64 fr_le, refl))
+  f_compare-flat binary64 fr_ge = (refl, λ g tail. (f_compare binary64 fr_ge, refl))
+
+  pub i64_trunc-flat : (format : Format) (signed : Bool) → Flat callee [ i64_trunc_code format signed ]
+  i64_trunc-flat binary32 true = (refl, λ g tail. (i64_trunc_f binary32 true, refl))
+  i64_trunc-flat binary32 false = (refl, λ g tail. (i64_trunc_f binary32 false, refl))
+  i64_trunc-flat binary64 true = (refl, λ g tail. (i64_trunc_f binary64 true, refl))
+  i64_trunc-flat binary64 false = (refl, λ g tail. (i64_trunc_f binary64 false, refl))
+
+  pub trunc_sat-flat : (format : Format) (signed : Bool) → Flat callee (0xfc ∷ uleb (i64_trunc_sat_index format signed))
+  trunc_sat-flat binary32 true = (refl, λ g tail. (i64_trunc_sat_f binary32 true, refl))
+  trunc_sat-flat binary32 false = (refl, λ g tail. (i64_trunc_sat_f binary32 false, refl))
+  trunc_sat-flat binary64 true = (refl, λ g tail. (i64_trunc_sat_f binary64 true, refl))
+  trunc_sat-flat binary64 false = (refl, λ g tail. (i64_trunc_sat_f binary64 false, refl))
+
+  pub f_convert-flat : (format : Format) (signed : Bool) → Flat callee [ f_convert_code format signed ]
+  f_convert-flat binary32 true = (refl, λ g tail. (f_convert_i64 binary32 true, refl))
+  f_convert-flat binary32 false = (refl, λ g tail. (f_convert_i64 binary32 false, refl))
+  f_convert-flat binary64 true = (refl, λ g tail. (f_convert_i64 binary64 true, refl))
+  f_convert-flat binary64 false = (refl, λ g tail. (f_convert_i64 binary64 false, refl))
+
+  pub extend_s-flat : (bits : ℕ) → (bits ≡ 8) ⊎ (bits ≡ 16) ⊎ (bits ≡ 32) → Flat callee [ extend_s_code bits ]
+  extend_s-flat bits (inl e) = subst⁻¹ (λ b. Flat callee [ extend_s_code b ]) e (refl, λ g tail. (i64_extend_s 8, refl))
+  extend_s-flat bits (inr (inl e)) = subst⁻¹ (λ b. Flat callee [ extend_s_code b ]) e (refl, λ g tail. (i64_extend_s 16, refl))
+  extend_s-flat bits (inr (inr e)) = subst⁻¹ (λ b. Flat callee [ extend_s_code b ]) e (refl, λ g tail. (i64_extend_s 32, refl))
+
+  -- An opcode with one LEB128 index after it.
+  pub indexed-flat : (op index : ℕ) → (make : ℕ → Instr) → Small index
+      → (eqb op 0x0b || eqb op 0x05) ≡ false → (eqb op 0x02 || eqb op 0x03 || eqb op 0x04) ≡ false
+      → ((rest : List ℕ) → read_flat callee op (uleb index ++ rest) ≡ some (make index, rest))
+      → Flat callee (op ∷ uleb index)
+  indexed-flat op index make small not_end not_nested reads =
+      (not_end, λ g tail. (make index, grind_qf (not_end, not_nested, reads tail)))
+
+  pub const-flat : (v : Val) → FitsVal v → Flat callee (const_bytes v)
+  const-flat (vi32 bits) fits =
+      (refl, λ g tail. (const (vi32 bits),
+        grind_qf (read_sleb-sleb (sign_extend32_64 bits) tail (grind))))
+  const-flat (vi64 bits) fits = (refl, λ g tail. (const (vi64 bits), grind_qf (read_sleb-sleb bits tail fits)))
+  const-flat (vf32 bits) fits =
+      (refl, λ g tail. (const (vf32 (from_little (little 4 bits))),
+        grind_qf (read_bytes-append (little 4 bits) tail)))
+  const-flat (vf64 bits) fits =
+      (refl, λ g tail. (const (vf64 (from_little (little 8 bits))),
+        grind_qf (read_bytes-append (little 8 bits) tail)))
+
+  -- A memory argument: an alignment below the width, then the offset.
+  pub memarg-reads : (align offset : ℕ) (rest : List ℕ) → align < 64 → Small offset
+      → read_memarg (memarg align offset ++ rest) ≡ some (offset, rest)
+  memarg-reads align offset rest small_align small =
+      grind_qf (append_assoc (uleb align) (uleb offset) rest,
+        read_uleb-uleb align (uleb offset ++ rest) (grind), read_uleb-uleb offset rest (grind))
+
+  pub align-small : (width align : ℕ) → IsAlignFor width align → width ≤ 8 → align < 64
+  align-small width align fits narrow = grind (lt-two-pow_self align)
+
+  pub load_i32-flat : (width : ℕ) (signed : Bool) (align offset : ℕ) → IsAlignFor width align
+      → load_i32_code width signed ≢ 0 → Small offset
+      → Flat callee (load_i32_code width signed ∷ memarg align offset)
+  load_i32-flat width signed align offset fits code small =
+      let m = λ (rest : List ℕ). memarg-reads align offset rest (grind (lt-two-pow_self align)) small in
+      (grind_qf, λ g tail.
+        (cond (eqb width 4) (load_i32 4 false offset) (load_i32 width signed offset),
+          grind_qf (m tail)))
+
+  pub load_i64-flat : (width : ℕ) (signed : Bool) (align offset : ℕ) → IsAlignFor width align
+      → load_i64_code width signed ≢ 0 → Small offset
+      → Flat callee (load_i64_code width signed ∷ memarg align offset)
+  load_i64-flat width signed align offset fits code small =
+      let m = λ (rest : List ℕ). memarg-reads align offset rest (grind (lt-two-pow_self align)) small in
+      (grind_qf, λ g tail.
+        (cond (eqb width 8) (load_i64 8 false offset) (load_i64 width signed offset),
+          grind_qf (m tail)))
+
+  pub store_i32-flat : (width align offset : ℕ) → IsAlignFor width align
+      → store_i32_code width ≢ 0 → Small offset
+      → Flat callee (store_i32_code width ∷ memarg align offset)
+  store_i32-flat width align offset fits code small =
+      let m = λ (rest : List ℕ). memarg-reads align offset rest (grind (lt-two-pow_self align)) small in
+      (grind_qf, λ g tail. (store_i32 width offset, grind_qf (m tail)))
+
+  pub store_i64-flat : (width align offset : ℕ) → IsAlignFor width align
+      → store_i64_code width ≢ 0 → Small offset
+      → Flat callee (store_i64_code width ∷ memarg align offset)
+  store_i64-flat width align offset fits code small =
+      let m = λ (rest : List ℕ). memarg-reads align offset rest (grind (lt-two-pow_self align)) small in
+      (grind_qf, λ g tail. (store_i64 width offset, grind_qf (m tail)))
+
+  pub load_f-flat : (format : Format) (align offset : ℕ) → IsAlignFor (float_bytes format) align
+      → Small offset → Flat callee (load_f_code format ∷ memarg align offset)
+  load_f-flat binary32 align offset fits small =
+      let m = λ (rest : List ℕ). memarg-reads align offset rest (grind (lt-two-pow_self align)) small in
+      (refl, λ g tail. (load_f binary32 offset, grind_qf (m tail)))
+  load_f-flat binary64 align offset fits small =
+      let m = λ (rest : List ℕ). memarg-reads align offset rest (grind (lt-two-pow_self align)) small in
+      (refl, λ g tail. (load_f binary64 offset, grind_qf (m tail)))
+
+  pub store_f-flat : (format : Format) (align offset : ℕ) → IsAlignFor (float_bytes format) align
+      → Small offset → Flat callee (store_f_code format ∷ memarg align offset)
+  store_f-flat binary32 align offset fits small =
+      let m = λ (rest : List ℕ). memarg-reads align offset rest (grind (lt-two-pow_self align)) small in
+      (refl, λ g tail. (store_f binary32 offset, grind_qf (m tail)))
+  store_f-flat binary64 align offset fits small =
+      let m = λ (rest : List ℕ). memarg-reads align offset rest (grind (lt-two-pow_self align)) small in
+      (refl, λ g tail. (store_f binary64 offset, grind_qf (m tail)))
+
+  pub call-flat : Total callee → (index : ℕ) → Small index → Flat callee (0x10 ∷ uleb index)
+  call-flat total index small =
+      (refl, λ g tail. ((total index).0,
+        grind_qf (read_uleb-uleb index tail (grind), (total index).1)))
+
+  pub call_indirect-flat : (type : ℕ) → Small type → Flat callee (0x11 ∷ uleb type ++ uleb 0)
+  call_indirect-flat type small =
+      (refl, λ g tail. (call_indirect type,
+        grind_qf (append_assoc (uleb type) (uleb 0) tail, read_uleb-uleb type (uleb 0 ++ tail) (grind),
+          read_uleb-uleb 0 tail (grind))))
+
+  pub memory_init-flat : (segment : ℕ) → Small segment
+      → Flat callee (0xfc ∷ uleb 8 ++ uleb segment ++ [ 0x00 ])
+  memory_init-flat segment small =
+      (refl, λ g tail. (memory_init segment,
+        grind_qf (append_assoc (uleb segment) [ 0x00 ] tail,
+          read_uleb-uleb segment (0x00 ∷ tail) (grind))))
+
+  pub data_drop-flat : (segment : ℕ) → Small segment → Flat callee (0xfc ∷ uleb 9 ++ uleb segment)
+  data_drop-flat segment small =
+      (refl, λ g tail. (data_drop segment, grind_qf (read_uleb-uleb segment tail (grind))))
+
+  -- An instruction with no nested code reads with one unit of fuel.
+  pub flat : (bytes code : List ℕ) (fuel : ℕ) → 1 ≤ fuel → bytes ≡ code → Flat callee code
+      → InstrOut callee fuel bytes × (2 ≤ 2 * length bytes)
+  flat bytes code zero enough e f = absurd omega
+  flat bytes code (suc g) enough e f =
+      subst⁻¹ (λ b. InstrOut callee (suc g) b × (2 ≤ 2 * length b)) e
+        ((f.0, f.1 g), not_end-long code f.0)
+
+  -- An instruction is never written as no bytes, so its first byte is no end byte.
+  pub step : (head : List ℕ) → NotEnd head → (fuel : ℕ) (rest : List ℕ) (j : Instr)
+      → read_instr callee fuel (head ++ rest) ≡ some (j, rest)
+      → read_code callee (suc fuel) (head ++ rest) ≡ Next callee fuel j rest
+  step [] ne fuel rest j read = absurd ne
+  step (op ∷ more) ne fuel rest j read = grind_qf (ne, read)
+
+-- What reading an instruction's bytes gives, and that its fuel is at most twice its length.
+abbrev pub InstrRead : (callee : ℕ → Option Instr) → ℕ → Instr → List ℕ → Type 0
+InstrRead callee fuel i bytes = InstrOut callee fuel bytes × (suc (instr_fuel i) ≤ 2 * length bytes)
+
+-- Code reads to the end byte after it, whichever end byte that is.
+abbrev pub CodeRead : (callee : ℕ → Option Instr) → ℕ → Code → List ℕ → Type 0
+CodeRead callee fuel c bytes =
+    ((endb : ℕ) → IsEnd endb → (tail : List ℕ)
+      → (c' : Code) × (read_code callee fuel (bytes ++ endb ∷ tail) ≡ some ((c', endb), tail)))
+    × (code_fuel c ≤ 2 * length bytes + 1)
+
+mutual
+  pub instr-reads : (callee : ℕ → Option Instr) → Total callee → (bytes : List ℕ) (i : Instr)
+      (e : Encodes bytes i) → FitsInstr bytes i e → (fuel : ℕ) → instr_fuel i ≤ fuel
+      → InstrRead callee fuel i bytes
+  instr-reads callee total bytes (nop) e fits fuel enough =
+      flat callee bytes ([ 0x01 ]) fuel enough e (refl, λ g tail. (nop, refl))
+  instr-reads callee total bytes (unreachable) e fits fuel enough =
+      flat callee bytes ([ 0x00 ]) fuel enough e (refl, λ g tail. (unreachable, refl))
+  instr-reads callee total bytes (drop) e fits fuel enough =
+      flat callee bytes ([ 0x1a ]) fuel enough e (refl, λ g tail. (drop, refl))
+  instr-reads callee total bytes (select) e fits fuel enough =
+      flat callee bytes ([ 0x1b ]) fuel enough e (refl, λ g tail. (select, refl))
+  instr-reads callee total bytes (const value) e fits fuel enough =
+      flat callee bytes (const_bytes value) fuel enough e (const-flat callee value fits)
+  instr-reads callee total bytes (local_get index) e fits fuel enough =
+      flat callee bytes (0x20 ∷ uleb index) fuel enough e (indexed-flat callee 0x20 index local_get fits refl refl (λ rest. grind_qf (read_uleb-uleb index rest (grind))))
+  instr-reads callee total bytes (local_set index) e fits fuel enough =
+      flat callee bytes (0x21 ∷ uleb index) fuel enough e (indexed-flat callee 0x21 index local_set fits refl refl (λ rest. grind_qf (read_uleb-uleb index rest (grind))))
+  instr-reads callee total bytes (local_tee index) e fits fuel enough =
+      flat callee bytes (0x22 ∷ uleb index) fuel enough e (indexed-flat callee 0x22 index local_tee fits refl refl (λ rest. grind_qf (read_uleb-uleb index rest (grind))))
+  instr-reads callee total bytes (global_get index) e fits fuel enough =
+      flat callee bytes (0x23 ∷ uleb index) fuel enough e (indexed-flat callee 0x23 index global_get fits refl refl (λ rest. grind_qf (read_uleb-uleb index rest (grind))))
+  instr-reads callee total bytes (global_set index) e fits fuel enough =
+      flat callee bytes (0x24 ∷ uleb index) fuel enough e (indexed-flat callee 0x24 index global_set fits refl refl (λ rest. grind_qf (read_uleb-uleb index rest (grind))))
+  instr-reads callee total bytes (br index) e fits fuel enough =
+      flat callee bytes (0x0c ∷ uleb index) fuel enough e (indexed-flat callee 0x0c index br fits refl refl (λ rest. grind_qf (read_uleb-uleb index rest (grind))))
+  instr-reads callee total bytes (br_if index) e fits fuel enough =
+      flat callee bytes (0x0d ∷ uleb index) fuel enough e (indexed-flat callee 0x0d index br_if fits refl refl (λ rest. grind_qf (read_uleb-uleb index rest (grind))))
+  instr-reads callee total bytes (i32_binop op) e fits fuel enough =
+      flat callee bytes ([ i32_binop_code op ]) fuel enough e (i32_binop-flat callee op)
+  instr-reads callee total bytes (i64_binop op) e fits fuel enough =
+      flat callee bytes ([ i64_binop_code op ]) fuel enough e (i64_binop-flat callee op)
+  instr-reads callee total bytes (i32_eqz) e fits fuel enough =
+      flat callee bytes ([ 0x45 ]) fuel enough e (refl, λ g tail. (i32_eqz, refl))
+  instr-reads callee total bytes (i64_eqz) e fits fuel enough =
+      flat callee bytes ([ 0x50 ]) fuel enough e (refl, λ g tail. (i64_eqz, refl))
+  instr-reads callee total bytes (i32_wrap_i64) e fits fuel enough =
+      flat callee bytes ([ 0xa7 ]) fuel enough e (refl, λ g tail. (i32_wrap_i64, refl))
+  instr-reads callee total bytes (i64_extend_i32_s) e fits fuel enough =
+      flat callee bytes ([ 0xac ]) fuel enough e (refl, λ g tail. (i64_extend_i32_s, refl))
+  instr-reads callee total bytes (i64_extend_i32_u) e fits fuel enough =
+      flat callee bytes ([ 0xad ]) fuel enough e (refl, λ g tail. (i64_extend_i32_u, refl))
+  instr-reads callee total bytes (i64_clz) e fits fuel enough =
+      flat callee bytes ([ 0x79 ]) fuel enough e (refl, λ g tail. (i64_clz, refl))
+  instr-reads callee total bytes (i64_ctz) e fits fuel enough =
+      flat callee bytes ([ 0x7a ]) fuel enough e (refl, λ g tail. (i64_ctz, refl))
+  instr-reads callee total bytes (i64_popcnt) e fits fuel enough =
+      flat callee bytes ([ 0x7b ]) fuel enough e (refl, λ g tail. (i64_popcnt, refl))
+  instr-reads callee total bytes (f32_demote_f64) e fits fuel enough =
+      flat callee bytes ([ 0xb6 ]) fuel enough e (refl, λ g tail. (f32_demote_f64, refl))
+  instr-reads callee total bytes (f64_promote_f32) e fits fuel enough =
+      flat callee bytes ([ 0xbb ]) fuel enough e (refl, λ g tail. (f64_promote_f32, refl))
+  instr-reads callee total bytes (i32_reinterpret_f32) e fits fuel enough =
+      flat callee bytes ([ 0xbc ]) fuel enough e (refl, λ g tail. (i32_reinterpret_f32, refl))
+  instr-reads callee total bytes (i64_reinterpret_f64) e fits fuel enough =
+      flat callee bytes ([ 0xbd ]) fuel enough e (refl, λ g tail. (i64_reinterpret_f64, refl))
+  instr-reads callee total bytes (f32_reinterpret_i32) e fits fuel enough =
+      flat callee bytes ([ 0xbe ]) fuel enough e (refl, λ g tail. (f32_reinterpret_i32, refl))
+  instr-reads callee total bytes (f64_reinterpret_i64) e fits fuel enough =
+      flat callee bytes ([ 0xbf ]) fuel enough e (refl, λ g tail. (f64_reinterpret_i64, refl))
+  instr-reads callee total bytes (return) e fits fuel enough =
+      flat callee bytes ([ 0x0f ]) fuel enough e (refl, λ g tail. (return, refl))
+  instr-reads callee total bytes (i64_extend_s bits) e fits fuel enough =
+      flat callee bytes [ extend_s_code bits ] fuel enough e.1 (extend_s-flat callee bits e.0)
+  instr-reads callee total bytes (f_unop format op) e fits fuel enough =
+      flat callee bytes ([ f_unop_code op + f_arith_shift format ]) fuel enough e (f_unop-flat callee format op)
+  instr-reads callee total bytes (f_binop format op) e fits fuel enough =
+      flat callee bytes ([ f_binop_code op + f_arith_shift format ]) fuel enough e (f_binop-flat callee format op)
+  instr-reads callee total bytes (f_compare format rel) e fits fuel enough =
+      flat callee bytes ([ f_rel_code rel + f_rel_shift format ]) fuel enough e (f_compare-flat callee format rel)
+  instr-reads callee total bytes (i64_trunc_f format signed) e fits fuel enough =
+      flat callee bytes ([ i64_trunc_code format signed ]) fuel enough e (i64_trunc-flat callee format signed)
+  instr-reads callee total bytes (i64_trunc_sat_f format signed) e fits fuel enough =
+      flat callee bytes (0xfc ∷ uleb (i64_trunc_sat_index format signed)) fuel enough e (trunc_sat-flat callee format signed)
+  instr-reads callee total bytes (f_convert_i64 format signed) e fits fuel enough =
+      flat callee bytes ([ f_convert_code format signed ]) fuel enough e (f_convert-flat callee format signed)
+  instr-reads callee total bytes (load_i32 width signed offset) e fits fuel enough =
+      flat callee bytes (load_i32_code width signed ∷ memarg e.0 offset) fuel enough e.2 (load_i32-flat callee width signed e.0 offset e.1 fits.0 fits.1)
+  instr-reads callee total bytes (load_i64 width signed offset) e fits fuel enough =
+      flat callee bytes (load_i64_code width signed ∷ memarg e.0 offset) fuel enough e.2 (load_i64-flat callee width signed e.0 offset e.1 fits.0 fits.1)
+  instr-reads callee total bytes (store_i32 width offset) e fits fuel enough =
+      flat callee bytes (store_i32_code width ∷ memarg e.0 offset) fuel enough e.2 (store_i32-flat callee width e.0 offset e.1 fits.0 fits.1)
+  instr-reads callee total bytes (store_i64 width offset) e fits fuel enough =
+      flat callee bytes (store_i64_code width ∷ memarg e.0 offset) fuel enough e.2 (store_i64-flat callee width e.0 offset e.1 fits.0 fits.1)
+  instr-reads callee total bytes (load_f format offset) e fits fuel enough =
+      flat callee bytes (load_f_code format ∷ memarg e.0 offset) fuel enough e.2 (load_f-flat callee format e.0 offset e.1 fits)
+  instr-reads callee total bytes (store_f format offset) e fits fuel enough =
+      flat callee bytes (store_f_code format ∷ memarg e.0 offset) fuel enough e.2 (store_f-flat callee format e.0 offset e.1 fits)
+  instr-reads callee total bytes (memory_size) e fits fuel enough =
+      flat callee bytes ([ 0x3f, 0x00 ]) fuel enough e (refl, λ g tail. (memory_size, refl))
+  instr-reads callee total bytes (memory_grow) e fits fuel enough =
+      flat callee bytes ([ 0x40, 0x00 ]) fuel enough e (refl, λ g tail. (memory_grow, refl))
+  instr-reads callee total bytes (memory_fill) e fits fuel enough =
+      flat callee bytes (0xfc ∷ uleb 0x0b ++ uleb 0) fuel enough e (refl, λ g tail. (memory_fill, refl))
+  instr-reads callee total bytes (memory_copy) e fits fuel enough =
+      flat callee bytes (0xfc ∷ uleb 0x0a ++ uleb 0 ++ uleb 0) fuel enough e (refl, λ g tail. (memory_copy, refl))
+  instr-reads callee total bytes (host h) e fits fuel enough =
+      flat callee bytes (0x10 ∷ uleb e.0) fuel enough e.1 (call-flat callee total e.0 fits)
+  instr-reads callee total bytes (call index) e fits fuel enough =
+      flat callee bytes (0x10 ∷ uleb index) fuel enough e (call-flat callee total index fits)
+  instr-reads callee total bytes (call_indirect type) e fits fuel enough =
+      flat callee bytes (0x11 ∷ uleb type ++ uleb 0) fuel enough e (call_indirect-flat callee type fits)
+  instr-reads callee total bytes (memory_init segment) e fits fuel enough =
+      flat callee bytes (0xfc ∷ uleb 8 ++ uleb segment ++ [ 0x00 ]) fuel enough e (memory_init-flat callee segment fits)
+  instr-reads callee total bytes (data_drop segment) e fits fuel enough =
+      flat callee bytes (0xfc ∷ uleb 9 ++ uleb segment) fuel enough e (data_drop-flat callee segment fits)
+  instr-reads callee total bytes (block body) e fits zero enough = absurd omega
+  instr-reads callee total bytes (block body) e fits (suc zero) enough = absurd omega
+  instr-reads callee total bytes (block body) e fits (suc (suc g)) enough =
+      let r = code-reads callee total e.0 body e.1 fits g (omega) in
+      subst⁻¹ (λ b. InstrRead callee (suc (suc g)) (block body) b) e.2
+        ((refl, λ tail. (block ((r.0 0x0b refl tail).0),
+            grind_qf (append_assoc e.0 [ 0x0b ] tail, (r.0 0x0b refl tail).1))),
+          grind (length-append (0x02 ∷ 0x40 ∷ e.0) [ 0x0b ], r.1))
+  instr-reads callee total bytes (loop body) e fits zero enough = absurd omega
+  instr-reads callee total bytes (loop body) e fits (suc zero) enough = absurd omega
+  instr-reads callee total bytes (loop body) e fits (suc (suc g)) enough =
+      let r = code-reads callee total e.0 body e.1 fits g (omega) in
+      subst⁻¹ (λ b. InstrRead callee (suc (suc g)) (loop body) b) e.2
+        ((refl, λ tail. (loop ((r.0 0x0b refl tail).0),
+            grind_qf (append_assoc e.0 [ 0x0b ] tail, (r.0 0x0b refl tail).1))),
+          grind (length-append (0x03 ∷ 0x40 ∷ e.0) [ 0x0b ], r.1))
+  instr-reads callee total bytes (if_else taken other) e fits zero enough = absurd omega
+  instr-reads callee total bytes (if_else taken other) e fits (suc zero) enough = absurd omega
+  instr-reads callee total bytes (if_else taken other) (first, second, ef, es, inl shape) fits (suc (suc g)) enough =
+      let r1 = code-reads callee total first taken ef fits.0 g (omega) in
+      let r2 = code-reads callee total second other es fits.1 g (omega) in
+      subst⁻¹ (λ b. InstrRead callee (suc (suc g)) (if_else taken other) b) shape
+        ((refl, λ tail.
+            let a = r1.0 0x05 refl (second ++ 0x0b ∷ tail) in
+            let b = r2.0 0x0b refl tail in
+            (if_else a.0 b.0,
+              grind_qf (append_assoc (first ++ 0x05 ∷ second) [ 0x0b ] tail,
+                append_assoc first (0x05 ∷ second) (0x0b ∷ tail), a.1, b.1))),
+          grind (length-append (0x04 ∷ 0x40 ∷ first ++ 0x05 ∷ second) [ 0x0b ],
+            length-append (0x04 ∷ 0x40 ∷ first) (0x05 ∷ second), r1.1, r2.1))
+  instr-reads callee total bytes (if_else taken other) (first, second, ef, es, inr shape) fits (suc (suc g)) enough =
+      let r1 = code-reads callee total first taken ef fits.0 g (omega) in
+      let r2 = code-reads callee total second other es fits.1 g (omega) in
+      let none_after : length second ≡ 0 = ap length shape.0 in
+      subst⁻¹ (λ b. InstrRead callee (suc (suc g)) (if_else taken other) b) shape.1
+        ((refl, λ tail.
+            let a = r1.0 0x0b refl tail in
+            (if_else a.0 cnil, grind_qf (append_assoc first [ 0x0b ] tail, a.1))),
+          grind (length-append (0x04 ∷ 0x40 ∷ first) [ 0x0b ], r1.1, r2.1, none_after))
+  instr-reads callee total bytes (if_i32 taken other) e fits zero enough = absurd omega
+  instr-reads callee total bytes (if_i32 taken other) e fits (suc zero) enough = absurd omega
+  instr-reads callee total bytes (if_i32 taken other) (first, second, ef, es, shape) fits (suc (suc g)) enough =
+      let r1 = code-reads callee total first taken ef fits.0 g (omega) in
+      let r2 = code-reads callee total second other es fits.1 g (omega) in
+      subst⁻¹ (λ b. InstrRead callee (suc (suc g)) (if_i32 taken other) b) shape
+        ((refl, λ tail.
+            let a = r1.0 0x05 refl (second ++ 0x0b ∷ tail) in
+            let b = r2.0 0x0b refl tail in
+            (if_i32 a.0 b.0,
+              grind_qf (append_assoc (first ++ 0x05 ∷ second) [ 0x0b ] tail,
+                append_assoc first (0x05 ∷ second) (0x0b ∷ tail), a.1, b.1))),
+          grind (length-append (0x04 ∷ 0x7f ∷ first ++ 0x05 ∷ second) [ 0x0b ],
+            length-append (0x04 ∷ 0x7f ∷ first) (0x05 ∷ second), r1.1, r2.1))
+
+  pub code-reads : (callee : ℕ → Option Instr) → Total callee → (bytes : List ℕ) (c : Code)
+      (e : EncodesCode bytes c) → FitsCode bytes c e → (fuel : ℕ) → code_fuel c ≤ fuel
+      → CodeRead callee fuel c bytes
+  code-reads callee total bytes cnil e fits zero enough = absurd omega
+  code-reads callee total bytes cnil e fits (suc g) enough =
+      subst⁻¹ (λ b. CodeRead callee (suc g) cnil b) e
+        ((λ endb is_end tail. (cnil, grind_qf (is_end))), omega)
+  code-reads callee total bytes (ccons first rest) e fits zero enough = absurd omega
+  code-reads callee total bytes (ccons first rest) (head, tl, ef, er, shape) fits (suc g) enough =
+      let ri = instr-reads callee total head first ef fits.0 g (omega) in
+      let rc = code-reads callee total tl rest er fits.1 g (omega) in
+      subst⁻¹ (λ b. CodeRead callee (suc g) (ccons first rest) b) shape
+        ((λ endb is_end tail.
+            let j = ri.0.1 (tl ++ endb ∷ tail) in
+            let more = rc.0 endb is_end tail in
+            (ccons j.0 more.0,
+              ap (read_code callee (suc g)) (append_assoc head tl (endb ∷ tail))
+                ∙ step callee head ri.0.0 g (tl ++ endb ∷ tail) j.0 j.1
+                ∙ grind_qf (more.1))),
+          grind (length-append head tl, ri.1, rc.1))

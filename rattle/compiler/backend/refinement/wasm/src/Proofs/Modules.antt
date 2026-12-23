@@ -1,0 +1,139 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When `module_of` gives a module: each body is code that `EncodesCode` writes followed by
+-- `end`, each function import is a modeled host call, `_start` names a defined function and
+-- the table holds the element segment.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleWasm.Binary use binary_bytes, Binary, Body, Export, FuncType, Import, import_func, import_shared_memory
+from RattleWasm.Decoding use
+    ascii, callee_of, datas_of, empty_slots, expand, memory_pages, export_index, func_imports, func_of, funcs_of, host_of, imports_of,
+    decode, module_of, read_code, slots_of, table_of, ◌>>=◌
+from RattleWasm.Encoding use EncodesCode
+from RattleWasm.Proofs.Decoding use Fits, decode-binary_bytes
+from RattleWasm.Proofs.Code use CodeRead, code_fuel, FitsCode, Total, code-reads
+from RattleWasm.Syntax use Code, Func, HostCall, Instr, Module, call, host
+from native.Bool use leb
+from native.Nat use le_refl
+from native.List use get_elem?, length, length-append
+from std.Bool use true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from RattleWasm.Memory use zeroed
+from RattleWasm.Values use vi64
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- Each function import names a modeled host call.
+abbrev pub Modeled : List Import → Type 0
+Modeled [] = Unit
+Modeled (i ∷ rest) = ((h : HostCall) × (host_of i.host_module i.name ≡ some h)) × Modeled rest
+
+pub callee_of-total : (imports : List Import) → Modeled imports → Total (callee_of imports)
+callee_of-total [] m index = (call index, refl)
+callee_of-total (i ∷ rest) m zero = (host m.0.0, grind_qf (m.0.1))
+callee_of-total (i ∷ rest) m (suc index) = callee_of-total rest m.1 index
+
+-- A body's code: instructions that `EncodesCode` writes, with each number small enough, then
+-- `end`.
+abbrev pub IsCode : List ℕ → Type 0
+IsCode bytes =
+    (inner : List ℕ) × (c : Code) × (e : EncodesCode inner c) × FitsCode inner c e
+      × (bytes ≡ inner ++ [ 0x0b ])
+
+-- Each defined function has a type in `types` and a body of code.
+abbrev pub AreFuncs : List FuncType → List ℕ → List Body → Type 0
+AreFuncs types [] [] = Unit
+AreFuncs types (t ∷ ts) (body ∷ bodies) =
+    ((f : FuncType) × (get_elem? types t ≡ some f)) × IsCode body.code × AreFuncs types ts bodies
+AreFuncs types _ _ = ⊥
+
+mod _ (callee : ℕ → Option Instr) (total : Total callee) where
+  pub func_of-some : (types : List FuncType) (t : ℕ) (body : Body)
+      → (f : FuncType) × (get_elem? types t ≡ some f) → IsCode body.code
+      → (g : Func) × (func_of callee types t body ≡ some g)
+  func_of-some types t body typed (inner, c, e, fits, shape) =
+      -- A first read at the code's own fuel bounds that fuel by the length of the bytes.
+      let bound = (code-reads callee total inner c e fits (code_fuel c) (le_refl (code_fuel c))).1 in
+      let fuel = 2 * length body.code + 2 in
+      let long : length body.code ≡ length inner + 1 = ap length shape ∙ length-append inner [ 0x0b ] in
+      let r = code-reads callee total inner c e fits fuel (omega) in
+      let read = (r.0 0x0b refl []).1 in
+      (record { params = typed.0.0; results = typed.0.1; locals = expand body.locals; body = (r.0 0x0b refl []).0 },
+        grind_qf (typed.1, ap (read_code callee fuel) shape ∙ read))
+
+  pub funcs_of-some : (types : List FuncType) (ts : List ℕ) (bodies : List Body)
+      → AreFuncs types ts bodies → (fs : List Func) × (funcs_of callee types ts bodies ≡ some fs)
+  funcs_of-some types [] [] are = ([], refl)
+  funcs_of-some types (t ∷ ts) (body ∷ bodies) are =
+      let one = func_of-some types t body are.0 are.1 in
+      let others = funcs_of-some types ts bodies are.2 in
+      (one.0 ∷ others.0, grind_qf (one.1, others.1))
+  funcs_of-some types [] (body ∷ bodies) are = absurd are
+  funcs_of-some types (t ∷ ts) [] are = absurd are
+
+-- The element segment's indices are all past the imports, so each names a defined function.
+abbrev pub PastImports : ℕ → List ℕ → Type 0
+PastImports imported [] = Unit
+PastImports imported (index ∷ rest) = (imported ≤ index) × PastImports imported rest
+
+pub slots_of-some : (imported : ℕ) (elements : List ℕ) → PastImports imported elements
+    → (slots : List (Option ℕ)) × (slots_of imported elements ≡ some slots)
+slots_of-some imported [] past = ([], refl)
+slots_of-some imported (index ∷ rest) past =
+    let others = slots_of-some imported rest past.1 in
+    (some (index - imported) ∷ others.0, grind_qf (others.1, past.0))
+
+-- The table: none with no elements, or one that holds slot 0 and every element.
+abbrev pub TableHolds : (imported : ℕ) → Option ℕ → Option (List ℕ) → Type 0
+TableHolds imported none none = Unit
+TableHolds imported none (some _) = ⊥
+TableHolds imported (some size) none = 1 ≤ size
+TableHolds imported (some size) (some elements) =
+    (suc (length elements) ≤ size) × PastImports imported elements
+
+pub table_of-some : (imported : ℕ) (b : Binary) → TableHolds imported b.table b.elements
+    → (table : List (Option ℕ)) × (table_of imported b ≡ some table)
+table_of-some imported b holds = go b.table b.elements holds refl refl
+  where
+    go : (t : Option ℕ) (es : Option (List ℕ)) → TableHolds imported t es → b.table ≡ t → b.elements ≡ es
+        → (table : List (Option ℕ)) × (table_of imported b ≡ some table)
+    go none none h et ee = ([], grind_qf (et, ee))
+    go none (some _) h et ee = absurd h
+    go (some size) none h et ee = (none ∷ empty_slots (size - 1), grind_qf (et, ee, h))
+    go (some size) (some elements) h et ee =
+        let slots = slots_of-some imported elements h.1 in
+        (none ∷ slots.0 ++ empty_slots (size - suc (length elements)),
+          grind_qf (et, ee, h.0, slots.1))
+
+-- What `module_of` needs of a `Binary` to give a module.
+pub record Decodes (b : Binary) : Type 0 where
+  pub modeled : Modeled (imports_of b.imports)
+  pub funcs : AreFuncs b.types b.funcs b.bodies
+  pub start : (index : ℕ) × (export_index (ascii "_start") b.exports ≡ some index)
+      × (length (imports_of b.imports) ≤ index)
+  pub table : TableHolds (length (imports_of b.imports)) b.table b.elements
+
+pub module_of-some : (b : Binary) → Decodes b → (m : Module) × (module_of b ≡ some m)
+module_of-some b d =
+    let callee = callee_of (imports_of b.imports) in
+    let funcs = funcs_of-some callee (callee_of-total (imports_of b.imports) d.modeled) b.types b.funcs
+      b.bodies d.funcs in
+    let table = table_of-some (length (imports_of b.imports)) b d.table in
+    let imported = length (imports_of b.imports) in
+    (record {
+        funcs = funcs.0;
+        globals = map vi64 b.globals;
+        memory = zeroed (memory_pages b);
+        start = d.start.0 - imported;
+        types = b.types;
+        table = table.0;
+        datas = datas_of b.segment;
+      },
+      grind_qf (funcs.1, d.start.1, d.start.2, table.1))
+
+-- The bytes `binary_bytes` writes for such a `Binary` decode to a module.
+pub decode-some : (b : Binary) → Fits b → Decodes b → (m : Module) × (decode (binary_bytes b) ≡ some m)
+decode-some b fits d =
+    let m = module_of-some b d in
+    (m.0, decode-binary_bytes b fits ∙ m.1)
