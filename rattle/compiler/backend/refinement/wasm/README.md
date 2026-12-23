@@ -132,10 +132,11 @@ and the x86-64 and Linux layers.
   unsigned, wrapping (the count masked by 127) and strict (a trap for a count of 128 or more);
   wrapping multiplication from 64 by 64 to 128-bit products, strict multiplication where the
   product fits, saturating `u128` and `i128` multiplication, and signed `emit_wide_mul_128`'s
-  wrapped product and overflow flag, the two fields of `i128` `OverflowingMul`; a 128-pass long division on 64-bit halves
-  that gives the quotient and remainder, with the zero-divisor and `MIN / -1` checks, for
-  wrapping and strict `/` and `%`. `Execution` gains `exec_loop`, a loop whose body ends in
-  `br_if 0`, and step counts for the instruction lemmas that an `if` or a loop body needs.
+  wrapped product and overflow flag, the two fields of `i128` `OverflowingMul`; a 128-pass
+  long division on 64-bit halves that gives the quotient and remainder, with the zero-divisor
+  and `MIN / -1` checks, for wrapping and strict `/` and `%`. `Execution` gains `exec_loop`, a
+  loop whose body ends in `br_if 0`, and step counts for the instruction lemmas that an `if` or
+  a loop body needs.
 - `Control`: terminators. `unreachable` and the overflow trap (a load from the last address)
   give the exit status of a user abort and of each other abort kind; entering and leaving
   blocks and loops; `br` to a block's end or a loop's start through frames that hold no
