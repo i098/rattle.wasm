@@ -9,19 +9,22 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
 from RattleIeee.Float use Format, binary32, binary64
 from RattleWasm.Encoding use float_bytes
-from RattleWasm.Floats use f_binop_bits, f_compare_bits, f_unop_bits
-from RattleWasm.Machine use Frame, State, frame_block, eval_i32, eval_i64, overflows, run_for, sign_extend64, step, valid_width, vfloat
+from RattleWasm.Floats use
+    f32_demote_bits, f64_promote_bits, f_binop_bits, f_compare_bits, f_convert_i64_bits, f_unop_bits,
+    i64_trunc_bits, i64_trunc_sat_bits
+from RattleWasm.Machine use Frame, State, frame_block, frame_loop, eval_i32, eval_i64, overflows, run_for, sign_extend64, step, valid_width, vfloat
 from RattleWasm.Memory use copy, fill, in_bounds, load_le, store_le
 from RattleWasm.Syntax use
-    BinOp, Code, FBinOp, FRel, FUnOp, Instr, Module, ccons, cnil, code_of, const, drop, f_binop, f_compare, f_unop, global_get, global_set,
-    i32_binop, i32_wrap_i64, i64_binop, i64_eqz, i64_extend_i32_u, i64_extend_s, if_else, if_i32, load_f, load_i64, local_get, local_set,
-    local_tee, memory_copy, memory_fill, select, store_f, store_i64
-from RattleWasm.Values use Val, i64_eqz as i64_eqz_value, sign_extend_low, vi32, vi64, wrap32, wrap64
+    BinOp, Code, FBinOp, FRel, FUnOp, Instr, Module, br_if, loop, ccons, cnil, code_of, const, drop, f_binop, f_compare, f_unop, global_get, global_set,
+    i32_binop, i32_wrap_i64, i32_eqz, i64_binop, i64_eqz, i64_extend_i32_u, i64_extend_s, if_else, if_i32, load_f, load_i64, local_get, local_set,
+    local_tee, memory_copy, memory_fill, select, store_f, store_i64, f32_demote_f64, f64_promote_f32, f_convert_i64,
+    i64_trunc_f, i64_trunc_sat_f
+from RattleWasm.Values use Val, i32_eqz as i32_eqz_value, i64_eqz as i64_eqz_value, sign_extend_low, vf32, vf64, vi32, vi64, wrap32, wrap64
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length, length-set, set
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use none, some
+from std.Option use Option, none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- `instrs` run before `rest`.
@@ -329,3 +332,261 @@ exec_if_i32 m s t taken other body flag result below top picks run counts =
     ap (run_for (n + 1) m) entered ∙ run_for_add n 1 m start
       ∙ ap (run_for 1 m) (ap (λ k. run_for k m start) (sym (counts fs)) ∙ (run fs).lands cnil);
 }
+
+pub exec_f32_demote_f64 : (m : Module) (s : State) (a : ℕ) (below : List Val)
+    → s.stack ≡ vf64 a ∷ below
+    → Executes m [ f32_demote_f64 ] s (record s { stack = vf32 (f32_demote_bits a) ∷ below })
+exec_f32_demote_f64 m s a below top = record { steps = 1; lands = λ rest. rw top refl }
+
+pub exec_f64_promote_f32 : (m : Module) (s : State) (a : ℕ) (below : List Val)
+    → s.stack ≡ vf32 a ∷ below
+    → Executes m [ f64_promote_f32 ] s (record s { stack = vf64 (f64_promote_bits a) ∷ below })
+exec_f64_promote_f32 m s a below top = record { steps = 1; lands = λ rest. rw top refl }
+
+pub exec_f_convert_i64 : (m : Module) (s : State) (f : Format) (signed : Bool) (a : ℕ)
+    (below : List Val)
+    → s.stack ≡ vi64 a ∷ below
+    → Executes m [ f_convert_i64 f signed ] s
+        (record s { stack = vfloat f (f_convert_i64_bits f signed a) ∷ below })
+exec_f_convert_i64 m s binary32 signed a below top = record { steps = 1; lands = λ rest. rw top refl }
+exec_f_convert_i64 m s binary64 signed a below top = record { steps = 1; lands = λ rest. rw top refl }
+
+pub exec_i64_trunc_sat_f : (m : Module) (s : State) (f : Format) (signed : Bool) (a : ℕ)
+    (below : List Val)
+    → s.stack ≡ vfloat f a ∷ below
+    → Executes m [ i64_trunc_sat_f f signed ] s
+        (record s { stack = vi64 (i64_trunc_sat_bits f signed a) ∷ below })
+exec_i64_trunc_sat_f m s binary32 signed a below top = record { steps = 1; lands = λ rest. rw top refl }
+exec_i64_trunc_sat_f m s binary64 signed a below top = record { steps = 1; lands = λ rest. rw top refl }
+
+-- A `trunc` whose float fits the integer range pushes the i64 `i64_trunc_bits` gives.
+pub exec_i64_trunc_f : (m : Module) (s : State) (f : Format) (signed : Bool) (a n : ℕ)
+    (below : List Val)
+    → s.stack ≡ vfloat f a ∷ below
+    → i64_trunc_bits f signed a ≡ some n
+    → Executes m [ i64_trunc_f f signed ] s (record s { stack = vi64 n ∷ below })
+exec_i64_trunc_f m s binary32 signed a n below top gives =
+    record { steps = 1; lands = λ rest. rw (top, gives) refl }
+exec_i64_trunc_f m s binary64 signed a n below top gives =
+    record { steps = 1; lands = λ rest. rw (top, gives) refl }
+
+pub exec_i32_eqz : (m : Module) (s : State) (n : ℕ) (below : List Val)
+    → s.stack ≡ vi32 n ∷ below
+    → Executes m [ i32_eqz ] s (record s { stack = vi32 (i32_eqz_value n) ∷ below })
+exec_i32_eqz m s n below top = record { steps = 1; lands = λ rest. rw top refl }
+
+-- An `if` with an `else` code and a flag that is not 0 runs its `then` body in a block, as
+-- `exec_if_run` does.
+unfoldable pub exec_if_then : (m : Module) (s t : State) (body other : List Instr) (flag : ℕ) (below : List Val)
+    → s.stack ≡ vi32 flag ∷ below → eqb flag 0 ≡ false
+    → (run : (fs : List Frame) → Executes m body (record s { stack = below; frames = fs }) (record t { frames = fs }))
+    → ((fs : List Frame) → (run fs).steps ≡ (run s.frames).steps)
+    → Executes m [ if_else (code_of body) (code_of other) ] s (record t { stack = below; frames = s.frames })
+exec_if_then m s t body other flag below top nonzero run counts =
+  let n : ℕ = (run s.frames).steps in
+  record {
+  steps = suc (n + 1);
+  lands = λ rest.
+    let fs : List Frame = frame_block below 0 rest ∷ s.frames in
+    let start : State = with_code (record s { stack = below; frames = fs }) (prepend body cnil) in
+    let entered : step m (with_code s (prepend [ if_else (code_of body) (code_of other) ] rest)) ≡ start =
+      rw (top, nonzero, prepend_nil body) refl in
+    ap (run_for (n + 1) m) entered ∙ run_for_add n 1 m start
+      ∙ ap (run_for 1 m) (ap (λ k. run_for k m start) (sym (counts fs)) ∙ (run fs).lands cnil);
+}
+
+-- An `if` whose flag is 0 runs its `else` body in a block.
+unfoldable pub exec_if_else : (m : Module) (s t : State) (body other : List Instr) (below : List Val)
+    → s.stack ≡ vi32 0 ∷ below
+    → (run : (fs : List Frame) → Executes m other (record s { stack = below; frames = fs }) (record t { frames = fs }))
+    → ((fs : List Frame) → (run fs).steps ≡ (run s.frames).steps)
+    → Executes m [ if_else (code_of body) (code_of other) ] s (record t { stack = below; frames = s.frames })
+exec_if_else m s t body other below top run counts =
+  let n : ℕ = (run s.frames).steps in
+  record {
+  steps = suc (n + 1);
+  lands = λ rest.
+    let fs : List Frame = frame_block below 0 rest ∷ s.frames in
+    let start : State = with_code (record s { stack = below; frames = fs }) (prepend other cnil) in
+    let entered : step m (with_code s (prepend [ if_else (code_of body) (code_of other) ] rest)) ≡ start =
+      rw (top, prepend_nil other) refl in
+    ap (run_for (n + 1) m) entered ∙ run_for_add n 1 m start
+      ∙ ap (run_for 1 m) (ap (λ k. run_for k m start) (sym (counts fs)) ∙ (run fs).lands cnil);
+}
+
+-- `exec_const` and `exec_local_set` that other modules may unfold, to count the steps of a body
+-- that `exec_if_run`, `exec_if_then` or `exec_if_else` runs.
+unfoldable pub exec_const_counted : (m : Module) (s : State) (v : Val)
+    → Executes m [ const v ] s (record s { stack = v ∷ s.stack })
+exec_const_counted m s v = record { steps = 1; lands = λ rest. refl }
+
+unfoldable pub exec_local_set_counted : (m : Module) (s : State) (index : ℕ) (v : Val) (below : List Val)
+    → s.stack ≡ v ∷ below
+    → ltb index (length s.locals) ≡ true
+    → Executes m [ local_set index ] s (record s { locals = set s.locals index v; stack = below })
+exec_local_set_counted m s index v below top inside =
+    record { steps = 1; lands = λ rest. rw (top, inside) refl }
+
+-- ## Step counts of one instruction
+
+-- An `if` needs its body's step count to be the same under every frame list; these give each
+-- count so that a body's count is a sum of numerals.
+pub exec_const-steps : (m : Module) (s : State) (v : Val) → (exec_const m s v).steps ≡ 1
+unfolding exec_const
+exec_const-steps m s v = refl
+
+pub exec_local_set-steps : (m : Module) (s : State) (index : ℕ) (v : Val) (below : List Val)
+    (top : s.stack ≡ v ∷ below) (inside : ltb index (length s.locals) ≡ true)
+    → (exec_local_set m s index v below top inside).steps ≡ 1
+unfolding exec_local_set
+exec_local_set-steps m s index v below top inside = refl
+
+pub exec_local_tee-steps : (m : Module) (s : State) (index : ℕ) (v : Val) (below : List Val)
+    (top : s.stack ≡ v ∷ below) (inside : ltb index (length s.locals) ≡ true)
+    → (exec_local_tee m s index v below top inside).steps ≡ 1
+unfolding exec_local_tee
+exec_local_tee-steps m s index v below top inside = refl
+
+pub exec_select-steps : (m : Module) (s : State) (first second : Val) (flag : ℕ) (below : List Val)
+    (top : s.stack ≡ vi32 flag ∷ second ∷ first ∷ below)
+    → (exec_select m s first second flag below top).steps ≡ 1
+unfolding exec_select
+exec_select-steps m s first second flag below top = refl
+
+pub exec_i32_wrap_i64-steps : (m : Module) (s : State) (n : ℕ) (below : List Val)
+    (top : s.stack ≡ vi64 n ∷ below) → (exec_i32_wrap_i64 m s n below top).steps ≡ 1
+unfolding exec_i32_wrap_i64
+exec_i32_wrap_i64-steps m s n below top = refl
+
+pub exec_i64_extend_i32_u-steps : (m : Module) (s : State) (n : ℕ) (below : List Val)
+    (top : s.stack ≡ vi32 n ∷ below) → (exec_i64_extend_i32_u m s n below top).steps ≡ 1
+unfolding exec_i64_extend_i32_u
+exec_i64_extend_i32_u-steps m s n below top = refl
+
+pub exec_i64_eqz-steps : (m : Module) (s : State) (n : ℕ) (below : List Val)
+    (top : s.stack ≡ vi64 n ∷ below) → (exec_i64_eqz m s n below top).steps ≡ 1
+unfolding exec_i64_eqz
+exec_i64_eqz-steps m s n below top = refl
+
+pub exec_i32_binop-steps : (m : Module) (s : State) (op : BinOp) (x y : ℕ) (result : Val)
+    (below : List Val) (top : s.stack ≡ vi32 y ∷ vi32 x ∷ below)
+    (value : eval_i32 op x y ≡ some result) (fine : overflows 32 op x y ≡ false)
+    → (exec_i32_binop m s op x y result below top value fine).steps ≡ 1
+unfolding exec_i32_binop
+exec_i32_binop-steps m s op x y result below top value fine = refl
+
+pub executes_to-steps : {m : Module} {instrs : List Instr} {s t t' : State}
+    (same : with_code t cnil ≡ with_code t' cnil) (run : Executes m instrs s t)
+    → (executes_to {t' = t'} same run).steps ≡ run.steps
+unfolding executes_to
+executes_to-steps {t' = t'} same run = refl
+
+pub executes_from-steps : {m : Module} {instrs : List Instr} {s s' t : State}
+    (same : with_code s cnil ≡ with_code s' cnil) (run : Executes m instrs s t)
+    → (executes_from {s' = s'} same run).steps ≡ run.steps
+unfolding executes_from
+executes_from-steps {s' = s'} same run = refl
+
+-- ## `loop` whose body ends in `br_if 0`
+
+-- The steps of passes `i … i + r` of a loop whose pass `j` takes `c j` steps before its `br_if`.
+abbrev pub loop_steps : (c : ℕ → ℕ) (r i : ℕ) → ℕ
+loop_steps c zero i = c i + 2
+loop_steps c (suc r) i = c i + (1 + loop_steps c r (suc i))
+
+-- A loop runs its passes `0 … n`: pass `i` runs `pre` on the locals `L i` and leaves the flag
+-- `flag i` on the stack for the closing `br_if 0`, which branches back for every pass before the
+-- last and falls out of the loop after it. Each pass runs under the loop's frame, so `pass` must
+-- hold under every frame list, in `c i` steps under each.
+pub exec_loop : (m : Module) (s : State) (pre : List Instr) (L : ℕ → List Val) (flag : ℕ → ℕ)
+    (n : ℕ) (c : ℕ → ℕ)
+    → (pass : (i : ℕ) (fs : List Frame) → Executes m pre (record s { locals = L i; frames = fs })
+        (record s { locals = L (suc i); stack = vi32 (flag i) ∷ s.stack; frames = fs }))
+    → ((i : ℕ) (fs : List Frame) → (pass i fs).steps ≡ c i)
+    → ((i : ℕ) → ltb i n ≡ true → eqb (flag i) 0 ≡ false)
+    → flag n ≡ 0
+    → Executes m [ loop (code_of (pre ++ [ br_if 0 ])) ] (record s { locals = L 0 })
+        (record s { locals = L (suc n) })
+exec_loop m s pre L flag n c pass counts back last =
+  let body : List Instr = pre ++ [ br_if 0 ] in
+  record {
+    steps = suc (loop_steps c n 0);
+    lands = λ rest.
+      let entered : step m (with_code (record s { locals = L 0 }) (prepend [ loop (code_of body) ] rest))
+          ≡ inloop 0 rest = rw (prepend_nil body) refl in
+      ap (run_for (loop_steps c n 0) m) entered ∙ passes n 0 omega rest;
+  }
+  where
+    frames_in : Code → List Frame
+    frames_in rest = frame_loop s.stack (code_of (pre ++ [ br_if 0 ])) rest ∷ s.frames
+    inloop : ℕ → Code → State
+    inloop i rest = with_code (record s { locals = L i; frames = frames_in rest }) (prepend (pre ++ [ br_if 0 ]) cnil)
+    -- Pass `i` up to the `br_if`, under the loop's frame.
+    one_pass : (i : ℕ) (rest : Code)
+        → run_for (c i) m (inloop i rest)
+          ≡ with_code (record s { locals = L (suc i); stack = vi32 (flag i) ∷ s.stack; frames = frames_in rest })
+              (ccons (br_if 0) cnil)
+    one_pass i rest =
+      ap (λ k. run_for k m (inloop i rest)) (sym (counts i (frames_in rest)))
+        ∙ ap (λ cd. run_for (pass i (frames_in rest)).steps m
+            (with_code (record s { locals = L i; frames = frames_in rest }) cd))
+            (prepend_append pre [ br_if 0 ] cnil)
+        ∙ (pass i (frames_in rest)).lands (ccons (br_if 0) cnil)
+    passes : (r i : ℕ) → i + r ≡ n → (rest : Code)
+        → run_for (loop_steps c r i) m (inloop i rest) ≡ with_code (record s { locals = L (suc n) }) rest
+    passes zero i at rest =
+      let same : i ≡ n = omega only (at) in
+      let stop : flag i ≡ 0 = ap flag same ∙ last in
+      run_for_add (c i) 2 m (inloop i rest)
+        ∙ ap (run_for 2 m) (one_pass i rest)
+        ∙ rw (stop, same) refl
+    passes (suc r) i at rest =
+      let go : eqb (flag i) 0 ≡ false = back i (grind_qf (at)) in
+      let again : run_for 1 m (with_code (record s { locals = L (suc i); stack = vi32 (flag i) ∷ s.stack;
+            frames = frames_in rest }) (ccons (br_if 0) cnil)) ≡ inloop (suc i) rest =
+        rw (go, prepend_nil (pre ++ [ br_if 0 ])) refl in
+      run_for_add (c i) (1 + loop_steps c r (suc i)) m (inloop i rest)
+        ∙ ap (run_for (1 + loop_steps c r (suc i)) m) (one_pass i rest)
+        ∙ run_for_add 1 (loop_steps c r (suc i)) m _
+        ∙ ap (run_for (loop_steps c r (suc i)) m) again
+        ∙ passes r (suc i) (grind_qf (at)) rest
+
+pub exec_i32_eqz-steps : (m : Module) (s : State) (n : ℕ) (below : List Val)
+    (top : s.stack ≡ vi32 n ∷ below) → (exec_i32_eqz m s n below top).steps ≡ 1
+unfolding exec_i32_eqz
+exec_i32_eqz-steps m s n below top = refl
+
+pub exec_if_run-steps : (m : Module) (s t : State) (body : List Instr) (flag : ℕ) (below : List Val)
+    (top : s.stack ≡ vi32 flag ∷ below) (nonzero : eqb flag 0 ≡ false)
+    (run : (fs : List Frame) → Executes m body (record s { stack = below; frames = fs }) (record t { frames = fs }))
+    (counts : (fs : List Frame) → (run fs).steps ≡ (run s.frames).steps)
+    → (exec_if_run m s t body flag below top nonzero run counts).steps ≡ suc ((run s.frames).steps + 1)
+unfolding exec_if_run
+exec_if_run-steps m s t body flag below top nonzero run counts = refl
+
+pub exec_if_then-steps : (m : Module) (s t : State) (body other : List Instr) (flag : ℕ) (below : List Val)
+    (top : s.stack ≡ vi32 flag ∷ below) (nonzero : eqb flag 0 ≡ false)
+    (run : (fs : List Frame) → Executes m body (record s { stack = below; frames = fs }) (record t { frames = fs }))
+    (counts : (fs : List Frame) → (run fs).steps ≡ (run s.frames).steps)
+    → (exec_if_then m s t body other flag below top nonzero run counts).steps ≡ suc ((run s.frames).steps + 1)
+unfolding exec_if_then
+exec_if_then-steps m s t body other flag below top nonzero run counts = refl
+
+pub exec_if_else-steps : (m : Module) (s t : State) (other body : List Instr) (below : List Val)
+    (top : s.stack ≡ vi32 0 ∷ below)
+    (run : (fs : List Frame) → Executes m body (record s { stack = below; frames = fs }) (record t { frames = fs }))
+    (counts : (fs : List Frame) → (run fs).steps ≡ (run s.frames).steps)
+    → (exec_if_else m s t other body below top run counts).steps ≡ suc ((run s.frames).steps + 1)
+unfolding exec_if_else
+exec_if_else-steps m s t other body below top run counts = refl
+
+pub exec_loop-steps : (m : Module) (s : State) (pre : List Instr) (L : ℕ → List Val) (flag : ℕ → ℕ)
+    (n : ℕ) (c : ℕ → ℕ)
+    (pass : (i : ℕ) (fs : List Frame) → Executes m pre (record s { locals = L i; frames = fs })
+        (record s { locals = L (suc i); stack = vi32 (flag i) ∷ s.stack; frames = fs }))
+    (counts : (i : ℕ) (fs : List Frame) → (pass i fs).steps ≡ c i)
+    (back : (i : ℕ) → ltb i n ≡ true → eqb (flag i) 0 ≡ false)
+    (last : flag n ≡ 0)
+    → (exec_loop m s pre L flag n c pass counts back last).steps ≡ suc (loop_steps c n 0)
+unfolding exec_loop
+exec_loop-steps m s pre L flag n c pass counts back last = refl
