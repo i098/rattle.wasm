@@ -1336,66 +1336,89 @@ saturate_i64_lowering m s subtracts a b r x y v gives fx fy at_a at_b ar br insi
                           (ap (λ u. record done { stack = vi64 (word_of u) ∷ s.stack; code = cnil; outcome = none }) is)
                           (exec_local_get m done r _ (get_elem?-set_same s.locals r _ inside))))))))))))
 
+-- `b == 0 ? 0 : r / b != a`: whether the product `r = a * b` overflowed, as `divides_back_fails`
+-- makes it, with `op` the unsigned or signed division. The `if` keeps a zero `b` out of the
+-- division, which would trap on it.
+abbrev pub back : (op : BinOp) (a b r : ℕ) → List Instr
+back op a b r = [ local_get r, local_get b, i64_binop op, local_get a, i64_binop b_ne ]
+
+abbrev pub divides_back : (op : BinOp) (a b r : ℕ) → List Instr
+divides_back op a b r =
+    [ local_get b, i64_eqz, if_i32 (code_of [ const (vi32 0) ]) (code_of (back op a b r)) ]
+
+back_lowering : (m : Module) (s : State) (op : BinOp) (a b r wa wb wr q : ℕ)
+    → get_elem? s.locals a ≡ some (vi64 wa) → get_elem? s.locals b ≡ some (vi64 wb)
+    → get_elem? s.locals r ≡ some (vi64 wr)
+    → eval_i64 op wr wb ≡ some (vi64 q) → overflows 64 op wr wb ≡ false
+    → Executes m (back op a b r) s (record s { stack = vi32 (i64_ne q wa) ∷ s.stack })
+back_lowering m s op a b r wa wb wr q at_a at_b at_r value fine =
+    let quotient = record s { stack = vi64 q ∷ s.stack } in
+    executes_cons (exec_local_get m s r _ at_r)
+      (executes_cons (exec_local_get m _ b _ at_b)
+        (executes_cons (exec_i64_binop m _ op wr wb _ s.stack refl value fine)
+          (executes_cons (exec_local_get m quotient a _ at_a)
+            (exec_i64_binop m _ b_ne q wa _ s.stack refl refl refl))))
+
+back_steps : (m : Module) (s : State) (op : BinOp) (a b r wa wb wr q : ℕ)
+    → (at_a : get_elem? s.locals a ≡ some (vi64 wa)) → (at_b : get_elem? s.locals b ≡ some (vi64 wb))
+    → (at_r : get_elem? s.locals r ≡ some (vi64 wr))
+    → (value : eval_i64 op wr wb ≡ some (vi64 q)) → (fine : overflows 64 op wr wb ≡ false)
+    → (back_lowering m s op a b r wa wb wr q at_a at_b at_r value fine).steps ≡ 5
+unfolding back_lowering executes_cons executes_append exec_local_get exec_i64_binop
+back_steps m s op a b r wa wb wr q at_a at_b at_r value fine = refl
+
+-- The division runs only where `b` is not 0, so its premises hold only there.
+divides_back_by : (m : Module) (s : State) (op : BinOp) (a b r wa wb wr q : ℕ)
+    → get_elem? s.locals a ≡ some (vi64 wa) → get_elem? s.locals b ≡ some (vi64 wb)
+    → get_elem? s.locals r ≡ some (vi64 wr)
+    → (eqb wb 0 ≡ false → eval_i64 op wr wb ≡ some (vi64 q))
+    → (eqb wb 0 ≡ false → overflows 64 op wr wb ≡ false)
+    → (zero : Bool) → eqb wb 0 ≡ zero
+    → Executes m (divides_back op a b r) s
+        (record s { stack = vi32 (cond (eqb wb 0) 0 (i64_ne q wa)) ∷ s.stack })
+unfolding exec_const
+divides_back_by m s op a b r wa wb wr q at_a at_b at_r value fine true z =
+    let tested = record s { stack = vi32 (eqz_value wb) ∷ s.stack } in
+    executes_cons (exec_local_get m s b _ at_b)
+      (executes_cons (exec_i64_eqz m _ wb s.stack refl)
+        (executes_to (ap (λ n. record s { stack = vi32 n ∷ s.stack; code = cnil; outcome = none }) (rw z refl))
+          (exec_if_i32 m tested tested [ const (vi32 0) ] (back op a b r) [ const (vi32 0) ] (eqz_value wb) 0
+            s.stack refl (rw z refl)
+            (λ fs. exec_const m (record tested { stack = s.stack; frames = fs }) (vi32 0))
+            (λ fs. refl))))
+divides_back_by m s op a b r wa wb wr q at_a at_b at_r value fine false z =
+    let tested = record s { stack = vi32 (eqz_value wb) ∷ s.stack } in
+    executes_cons (exec_local_get m s b _ at_b)
+      (executes_cons (exec_i64_eqz m _ wb s.stack refl)
+        (executes_to (ap (λ n. record s { stack = vi32 n ∷ s.stack; code = cnil; outcome = none }) (rw z refl))
+          (exec_if_i32 m tested tested [ const (vi32 0) ] (back op a b r) (back op a b r) (eqz_value wb)
+            (i64_ne q wa) s.stack refl (rw z refl)
+            (λ fs. back_lowering m (record tested { stack = s.stack; frames = fs }) op a b r wa wb wr q at_a at_b at_r
+              (value z) (fine z))
+            (λ fs. back_steps m (record tested { stack = s.stack; frames = fs }) op a b r wa wb wr q at_a at_b at_r
+                (value z) (fine z)
+              ∙ sym (back_steps m (record tested { stack = s.stack; frames = s.frames }) op a b r wa wb wr q at_a at_b
+                at_r (value z) (fine z))))))
+
+divides_back_steps : (m : Module) (s : State) (op : BinOp) (a b r wa wb wr q : ℕ)
+    → (at_a : get_elem? s.locals a ≡ some (vi64 wa)) → (at_b : get_elem? s.locals b ≡ some (vi64 wb))
+    → (at_r : get_elem? s.locals r ≡ some (vi64 wr))
+    → (value : eqb wb 0 ≡ false → eval_i64 op wr wb ≡ some (vi64 q))
+    → (fine : eqb wb 0 ≡ false → overflows 64 op wr wb ≡ false)
+    → (zero : Bool) → (z : eqb wb 0 ≡ zero)
+    → (divides_back_by m s op a b r wa wb wr q at_a at_b at_r value fine zero z).steps ≡ cond zero 5 9
+unfolding divides_back_by back_lowering executes_cons executes_append executes_to exec_local_get exec_i64_binop
+    exec_i64_eqz exec_if_i32 exec_const
+divides_back_steps m s op a b r wa wb wr q at_a at_b at_r value fine true z = refl
+divides_back_steps m s op a b r wa wb wr q at_a at_b at_r value fine false z = refl
+
 -- ## Saturating `u64` multiplication
 
--- `b == 0 ? 0 : r / b != a`: whether the `u64` product `r = a * b` overflowed, as an `if` with an
--- i32 result, since the division would trap on a zero `b`.
-abbrev pub back_u : (a b r : ℕ) → List Instr
-back_u a b r = [ local_get r, local_get b, i64_binop b_div_u, local_get a, i64_binop b_ne ]
-
 abbrev pub product_overflows_u : (a b r : ℕ) → List Instr
-product_overflows_u a b r =
-    [ local_get b, i64_eqz, if_i32 (code_of [ const (vi32 0) ]) (code_of (back_u a b r)) ]
+product_overflows_u a b r = divides_back b_div_u a b r
 
 abbrev pub overflow_flag_u : (wa wb wr : ℕ) → ℕ
 overflow_flag_u wa wb wr = cond (eqb wb 0) 0 (i64_ne (i64_div_u wr wb) wa)
-
-divides_back_u : (m : Module) (s : State) (a b r wa wb wr : ℕ)
-    → get_elem? s.locals a ≡ some (vi64 wa) → get_elem? s.locals b ≡ some (vi64 wb)
-    → get_elem? s.locals r ≡ some (vi64 wr) → eqb wb 0 ≡ false
-    → Executes m (back_u a b r) s
-        (record s { stack = vi32 (i64_ne (i64_div_u wr wb) wa) ∷ s.stack })
-divides_back_u m s a b r wa wb wr at_a at_b at_r nz =
-    let q = record s { stack = vi64 (i64_div_u wr wb) ∷ s.stack } in
-    executes_cons (exec_local_get m s r _ at_r)
-      (executes_cons (exec_local_get m _ b _ at_b)
-        (executes_cons (exec_i64_binop m _ b_div_u wr wb _ s.stack refl (rw nz refl) refl)
-          (executes_cons (exec_local_get m q a _ at_a)
-            (exec_i64_binop m _ b_ne (i64_div_u wr wb) wa _ s.stack refl refl refl))))
-
-divides_back_u_steps : (m : Module) (s : State) (a b r wa wb wr : ℕ)
-    → (at_a : get_elem? s.locals a ≡ some (vi64 wa)) → (at_b : get_elem? s.locals b ≡ some (vi64 wb))
-    → (at_r : get_elem? s.locals r ≡ some (vi64 wr)) → (nz : eqb wb 0 ≡ false)
-    → (divides_back_u m s a b r wa wb wr at_a at_b at_r nz).steps ≡ 5
-unfolding divides_back_u executes_cons executes_append exec_local_get exec_i64_binop
-divides_back_u_steps m s a b r wa wb wr at_a at_b at_r nz = refl
-
-overflows_u_by : (m : Module) (s : State) (a b r wa wb wr : ℕ)
-    → get_elem? s.locals a ≡ some (vi64 wa) → get_elem? s.locals b ≡ some (vi64 wb)
-    → get_elem? s.locals r ≡ some (vi64 wr)
-    → (zero : Bool) → eqb wb 0 ≡ zero
-    → Executes m (product_overflows_u a b r) s
-        (record s { stack = vi32 (overflow_flag_u wa wb wr) ∷ s.stack })
-unfolding exec_const
-overflows_u_by m s a b r wa wb wr at_a at_b at_r true z =
-    let tested = record s { stack = vi32 (eqz_value wb) ∷ s.stack } in
-    executes_cons (exec_local_get m s b _ at_b)
-      (executes_cons (exec_i64_eqz m _ wb s.stack refl)
-        (executes_to (ap (λ n. record s { stack = vi32 n ∷ s.stack; code = cnil; outcome = none }) (rw z refl))
-          (exec_if_i32 m tested tested [ const (vi32 0) ] (back_u a b r) [ const (vi32 0) ] (eqz_value wb) 0 s.stack refl
-            (rw z refl)
-            (λ fs. exec_const m (record tested { stack = s.stack; frames = fs }) (vi32 0))
-            (λ fs. refl))))
-overflows_u_by m s a b r wa wb wr at_a at_b at_r false z =
-    let tested = record s { stack = vi32 (eqz_value wb) ∷ s.stack } in
-    executes_cons (exec_local_get m s b _ at_b)
-      (executes_cons (exec_i64_eqz m _ wb s.stack refl)
-        (executes_to (ap (λ n. record s { stack = vi32 n ∷ s.stack; code = cnil; outcome = none }) (rw z refl))
-          (exec_if_i32 m tested tested [ const (vi32 0) ] (back_u a b r) (back_u a b r) (eqz_value wb)
-            (i64_ne (i64_div_u wr wb) wa) s.stack refl (rw z refl)
-            (λ fs. divides_back_u m (record tested { stack = s.stack; frames = fs }) a b r wa wb wr at_a at_b at_r z)
-            (λ fs. divides_back_u_steps m (record tested { stack = s.stack; frames = fs }) a b r wa wb wr at_a at_b at_r z
-              ∙ sym (divides_back_u_steps m (record tested { stack = s.stack; frames = s.frames }) a b r wa wb wr at_a at_b at_r z)))))
 
 -- The overflow test pushes its flag and changes nothing else.
 pub product_overflows_u_lowering : (m : Module) (s : State) (a b r wa wb wr : ℕ)
@@ -1404,7 +1427,8 @@ pub product_overflows_u_lowering : (m : Module) (s : State) (a b r wa wb wr : �
     → Executes m (product_overflows_u a b r) s
         (record s { stack = vi32 (overflow_flag_u wa wb wr) ∷ s.stack })
 product_overflows_u_lowering m s a b r wa wb wr at_a at_b at_r =
-    overflows_u_by m s a b r wa wb wr at_a at_b at_r (eqb wb 0) refl
+    divides_back_by m s b_div_u a b r wa wb wr (i64_div_u wr wb) at_a at_b at_r (λ nz. rw nz refl) (λ nz. refl)
+      (eqb wb 0) refl
 
 -- The code `emit_saturating_add_sub_mul` emits for a `u64` product, after it sets `a` and `b`:
 -- `r = a * b`, then the greatest `u64` where the product overflowed.
@@ -1458,78 +1482,10 @@ saturating_u64_mul_lowering m s a b r x y v gives fx fy at_a at_b ar br inside =
 
 -- ## Saturating `i64` multiplication
 
-abbrev pub back_s : (a b r : ℕ) → List Instr
-back_s a b r = [ local_get r, local_get b, i64_binop b_div_s, local_get a, i64_binop b_ne ]
-
--- `b == 0 ? 0 : r / b != a` for a signed product, as `divides_back_fails b_div_s` makes it.
-abbrev pub divides_back_s : (a b r : ℕ) → List Instr
-divides_back_s a b r =
-    [ local_get b, i64_eqz, if_i32 (code_of [ const (vi32 0) ]) (code_of (back_s a b r)) ]
-
--- 1 for `MIN * -1` or `-1 * MIN`, which would trap in the division, else `divides_back_s`.
+-- 1 for `MIN * -1` or `-1 * MIN`, which would trap in the division, else `divides_back b_div_s`.
 abbrev pub product_overflows_s : (a b r : ℕ) → List Instr
 product_overflows_s a b r =
-    min_flag a b ++ [ if_i32 (code_of [ const (vi32 1) ]) (code_of (divides_back_s a b r)) ]
-
-back_s_lowering : (m : Module) (s : State) (a b r wa wb wr : ℕ)
-    → get_elem? s.locals a ≡ some (vi64 wa) → get_elem? s.locals b ≡ some (vi64 wb)
-    → get_elem? s.locals r ≡ some (vi64 wr) → eqb wb 0 ≡ false → div_s_overflows 64 wr wb ≡ false
-    → Executes m (back_s a b r) s (record s { stack = vi32 (i64_ne (div_s_in 64 wr wb) wa) ∷ s.stack })
-back_s_lowering m s a b r wa wb wr at_a at_b at_r nz safe =
-    let q = record s { stack = vi64 (div_s_in 64 wr wb) ∷ s.stack } in
-    executes_cons (exec_local_get m s r _ at_r)
-      (executes_cons (exec_local_get m _ b _ at_b)
-        (executes_cons (exec_i64_binop m _ b_div_s wr wb _ s.stack refl (rw nz refl) safe)
-          (executes_cons (exec_local_get m q a _ at_a)
-            (exec_i64_binop m _ b_ne (div_s_in 64 wr wb) wa _ s.stack refl refl refl))))
-
-back_s_steps : (m : Module) (s : State) (a b r wa wb wr : ℕ)
-    → (at_a : get_elem? s.locals a ≡ some (vi64 wa)) → (at_b : get_elem? s.locals b ≡ some (vi64 wb))
-    → (at_r : get_elem? s.locals r ≡ some (vi64 wr)) → (nz : eqb wb 0 ≡ false)
-    → (safe : div_s_overflows 64 wr wb ≡ false)
-    → (back_s_lowering m s a b r wa wb wr at_a at_b at_r nz safe).steps ≡ 5
-unfolding back_s_lowering executes_cons executes_append exec_local_get exec_i64_binop
-back_s_steps m s a b r wa wb wr at_a at_b at_r nz safe = refl
-
--- With `b` not 0, the division is safe whenever `MIN * -1` is ruled out.
-divides_back_s_by : (m : Module) (s : State) (a b r wa wb wr : ℕ)
-    → get_elem? s.locals a ≡ some (vi64 wa) → get_elem? s.locals b ≡ some (vi64 wb)
-    → get_elem? s.locals r ≡ some (vi64 wr)
-    → (eqb wb 0 ≡ false → div_s_overflows 64 wr wb ≡ false)
-    → (zero : Bool) → eqb wb 0 ≡ zero
-    → Executes m (divides_back_s a b r) s
-        (record s { stack = vi32 (cond (eqb wb 0) 0 (i64_ne (div_s_in 64 wr wb) wa)) ∷ s.stack })
-unfolding exec_const
-divides_back_s_by m s a b r wa wb wr at_a at_b at_r safe true z =
-    let tested = record s { stack = vi32 (eqz_value wb) ∷ s.stack } in
-    executes_cons (exec_local_get m s b _ at_b)
-      (executes_cons (exec_i64_eqz m _ wb s.stack refl)
-        (executes_to (ap (λ n. record s { stack = vi32 n ∷ s.stack; code = cnil; outcome = none }) (rw z refl))
-          (exec_if_i32 m tested tested [ const (vi32 0) ] (back_s a b r) [ const (vi32 0) ] (eqz_value wb) 0 s.stack refl
-            (rw z refl)
-            (λ fs. exec_const m (record tested { stack = s.stack; frames = fs }) (vi32 0))
-            (λ fs. refl))))
-divides_back_s_by m s a b r wa wb wr at_a at_b at_r safe false z =
-    let tested = record s { stack = vi32 (eqz_value wb) ∷ s.stack } in
-    executes_cons (exec_local_get m s b _ at_b)
-      (executes_cons (exec_i64_eqz m _ wb s.stack refl)
-        (executes_to (ap (λ n. record s { stack = vi32 n ∷ s.stack; code = cnil; outcome = none }) (rw z refl))
-          (exec_if_i32 m tested tested [ const (vi32 0) ] (back_s a b r) (back_s a b r) (eqz_value wb)
-            (i64_ne (div_s_in 64 wr wb) wa) s.stack refl (rw z refl)
-            (λ fs. back_s_lowering m (record tested { stack = s.stack; frames = fs }) a b r wa wb wr at_a at_b at_r z (safe z))
-            (λ fs. back_s_steps m (record tested { stack = s.stack; frames = fs }) a b r wa wb wr at_a at_b at_r z (safe z)
-              ∙ sym (back_s_steps m (record tested { stack = s.stack; frames = s.frames }) a b r wa wb wr at_a at_b at_r z (safe z))))))
-
-divides_back_s_steps : (m : Module) (s : State) (a b r wa wb wr : ℕ)
-    → (at_a : get_elem? s.locals a ≡ some (vi64 wa)) → (at_b : get_elem? s.locals b ≡ some (vi64 wb))
-    → (at_r : get_elem? s.locals r ≡ some (vi64 wr))
-    → (safe : eqb wb 0 ≡ false → div_s_overflows 64 wr wb ≡ false)
-    → (zero : Bool) → (z : eqb wb 0 ≡ zero)
-    → (divides_back_s_by m s a b r wa wb wr at_a at_b at_r safe zero z).steps ≡ cond zero 5 9
-unfolding divides_back_s_by back_s_lowering executes_cons executes_append executes_to exec_local_get exec_i64_binop
-    exec_i64_eqz exec_if_i32 exec_const
-divides_back_s_steps m s a b r wa wb wr at_a at_b at_r safe true z = refl
-divides_back_s_steps m s a b r wa wb wr at_a at_b at_r safe false z = refl
+    min_flag a b ++ [ if_i32 (code_of [ const (vi32 1) ]) (code_of (divides_back b_div_s a b r)) ]
 
 overflows_s_by : (m : Module) (s : State) (a b r : ℕ) (x y : ℤ)
     → fits i64 x ≡ true → fits i64 y ≡ true
@@ -1544,7 +1500,7 @@ overflows_s_by m s a b r x y fx fy at_a at_b at_r false c =
     let flagged = record s { stack = vi32 mm ∷ s.stack } in
     executes_append (min_flag_lowering m s a b _ _ at_a at_b)
       (executes_to (ap (λ n. record s { stack = vi32 n ∷ s.stack; code = cnil; outcome = none }) (rw c refl))
-        (exec_if_i32 m flagged flagged [ const (vi32 1) ] (divides_back_s a b r) [ const (vi32 1) ] mm 1 s.stack refl
+        (exec_if_i32 m flagged flagged [ const (vi32 1) ] (divides_back b_div_s a b r) [ const (vi32 1) ] mm 1 s.stack refl
           (rw c refl)
           (λ fs. exec_const m (record flagged { stack = s.stack; frames = fs }) (vi32 1))
           (λ fs. refl)))
@@ -1554,19 +1510,21 @@ overflows_s_by m s a b r x y fx fy at_a at_b at_r true c =
     let wr : ℕ = modulo (x *ℤ y) two64 in
     let mm : ℕ = min_minus_one wa wb in
     let flagged = record s { stack = vi32 mm ∷ s.stack } in
-    let safe : eqb wb 0 ≡ false → div_s_overflows 64 wr wb ≡ false = λ nz. product_div_safe_word x y fx fy c in
+    let q : ℕ = div_s_in 64 wr wb in
+    let value : eqb wb 0 ≡ false → eval_i64 b_div_s wr wb ≡ some (vi64 q) = λ nz. rw nz refl in
+    let safe : eqb wb 0 ≡ false → overflows 64 b_div_s wr wb ≡ false = λ nz. product_div_safe_word x y fx fy c in
     let inner = λ (fs : List Frame).
-      divides_back_s_by m (record flagged { stack = s.stack; frames = fs }) a b r wa wb wr at_a at_b at_r safe
-        (eqb wb 0) refl in
+      divides_back_by m (record flagged { stack = s.stack; frames = fs }) b_div_s a b r wa wb wr q at_a at_b at_r
+        value safe (eqb wb 0) refl in
     executes_append (min_flag_lowering m s a b _ _ at_a at_b)
       (executes_to (ap (λ n. record s { stack = vi32 n ∷ s.stack; code = cnil; outcome = none }) (rw c refl))
-        (exec_if_i32 m flagged flagged [ const (vi32 1) ] (divides_back_s a b r) (divides_back_s a b r) mm
+        (exec_if_i32 m flagged flagged [ const (vi32 1) ] (divides_back b_div_s a b r) (divides_back b_div_s a b r) mm
           (cond (eqb wb 0) 0 (i64_ne (div_s_in 64 wr wb) wa)) s.stack refl (rw c refl)
           inner
-          (λ fs. divides_back_s_steps m (record flagged { stack = s.stack; frames = fs }) a b r wa wb wr at_a at_b at_r
-              safe (eqb wb 0) refl
-            ∙ sym (divides_back_s_steps m (record flagged { stack = s.stack; frames = s.frames }) a b r wa wb wr at_a
-              at_b at_r safe (eqb wb 0) refl))))
+          (λ fs. divides_back_steps m (record flagged { stack = s.stack; frames = fs }) b_div_s a b r wa wb wr q at_a
+              at_b at_r value safe (eqb wb 0) refl
+            ∙ sym (divides_back_steps m (record flagged { stack = s.stack; frames = s.frames }) b_div_s a b r wa wb wr q
+              at_a at_b at_r value safe (eqb wb 0) refl))))
 
 -- The code `emit_saturating_add_sub_mul` emits for an `i64` product, after it sets `a` and `b`:
 -- `r = a * b`, then `max ^ ((a ^ b) >> 63)` where the product overflowed.
