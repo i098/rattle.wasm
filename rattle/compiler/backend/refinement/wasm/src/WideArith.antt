@@ -7,7 +7,7 @@ from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+
 from RattleWasm.Execution use
     Executes, exec_const, exec_const-steps, exec_i32_binop, exec_i32_binop-steps, exec_i32_eqz,
     exec_i32_eqz-steps, exec_i32_wrap_i64, exec_i32_wrap_i64-steps, exec_i64_binop,
-    exec_i64_extend_i32_u, exec_i64_extend_i32_u-steps, exec_i64_eqz, exec_if_else,
+    exec_const_counted, exec_i64_extend_i32_u, exec_i64_extend_i32_u-steps, exec_i64_eqz, exec_if_else,
     exec_if_run, exec_if_run-steps, exec_if_skip, exec_if_then,
     exec_local_get, exec_local_set, exec_local_set-steps, exec_local_tee,
     exec_local_tee-steps, exec_loop, exec_loop-steps, exec_select, exec_select-steps,
@@ -18,14 +18,15 @@ from RattleWasm.Memory use max_pages, store_le
 from RattleWasm.Matching use Home, Homes
 from RattleDenotation.Expressions use Locals, update
 from RattleMemory.Memory use Memory as MirMemory
-from RattleWasm.Syntax use b_add, b_and, b_div_u, b_eq, b_ge_u, b_lt_u, b_mul, b_ne, b_or, b_rem_u, b_shl, b_shr_s, b_shr_u, b_sub, b_xor, BinOp, br_if, cnil, Code, code_of, const, drop, i32_binop, i32_eqz, i32_wrap_i64, i64_binop, i64_eqz, i64_extend_i32_u, if_else, Instr, load_i64, local_get, local_set, local_tee, loop, Module, select, trap_out_of_bounds, trapped
-from RattleWasm.Values use i32_eqz as i32_eqz_value, i64_eqz as i64_eqz_value, Val, i64_add, i64_and, i64_eq, i64_ge_u, i64_lt_u, i64_mul, i64_ne, i64_or, i64_shl, i64_shr_u, i64_sub, i64_xor, i32_and, i32_or, shr_s_in, two64, vi32, vi64, wrap32
+from RattleWasm.Syntax use b_add, b_and, b_div_u, b_eq, b_ge_u, b_lt_s, b_lt_u, b_mul, b_ne, b_or, b_rem_u, b_shl, b_shr_s, b_shr_u, b_sub, b_xor, BinOp, br_if, cnil, Code, code_of, const, drop, i32_binop, i32_eqz, i32_wrap_i64, i64_binop, i64_eqz, i64_extend_i32_u, if_else, Instr, load_i64, local_get, local_set, local_tee, loop, Module, select, trap_out_of_bounds, trapped
+from RattleWasm.Values use below_s, i32_eqz as i32_eqz_value, i64_eqz as i64_eqz_value, Val, i64_add, i64_and, i64_eq, i64_ge_u, i64_lt_u, i64_mul, i64_ne, i64_or, i64_shl, i64_shr_u, i64_sub, i64_xor, i32_and, i32_or, shr_s_in, two64, vi32, vi64, wrap32
 from native.Bits use bit_and-two-pow, bit_and-two-pow-sub-one, bit_not, bit_or_comm, digit_laws, eq_of_test_bit-eq, mul-two-pow-bit_or, test_bit, test_bit_def, two-pow-pos
 from native.Nat use mod-add-div, mul-le-mul, div-add-mod, mod-lt, mul-mod-mod, div-le_self, div-lt_iff_lt-mul, mod-eq_of_lt, pow-add, pow-succ', mul-le-mul_right, add-mul-div_left, add-mul-mod_self_left, div-eq_of_lt, pow-le-pow_right, mod-le
 from RattleIntegers.Integer use eqb_ℤ, floor_div, ltb_ℤ, magnitude, modulo, negative, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌/ℤ◌
 from RattleLanguage.Proofs.Value use fits-from_bits, fits_iff, to_bits-from_bits, to_bits-lt
 from RattleIntegers.Proofs.Modulo use modulo-lt, modulo-mul, modulo-neg
 from RattleLanguage.Operators use clamp, int_binary, shift, wrap
+from RattleWasm.WideMore use sat_low as bound_low, sat_high as bound_high, clamp_suits, high_sign, sat_signed_arms, sat_signed_arms_steps, set_constant_code, xor_differ
 from RattleWasm.WideSimulation use
     WideMatches, wide_word-lt, joined, load_halves_code, load_wide_local, store_halves_code, store_wide_local,
     wide_matches_keep, wide_matches_store, wide_suits, wide_word
@@ -6812,3 +6813,298 @@ mul_128_s_run m s al ah bl bh rl rh overflow ll lh hl mid cross_low cross_high n
     neg_if_keep l6 rl rh spare rlv rhv nv overflow (ne 19 6 refl refl refl) (ne 4 6 refl refl refl) (ne 5 6 refl refl refl)
       ∙ g_ov6,
     mod-lt _ (two-pow-pos 64), so.1, e_ov, val )
+
+-- ## Saturating `i128` multiply
+
+-- `emit_wide_mul_saturating`'s signed bound: the minimum when the operands' signs differ, the
+-- maximum otherwise, into `(sat_low, sat_high)`.
+abbrev pub sat_i128_body_code : (ah bh sat_low sat_high : ℕ) → List Instr
+sat_i128_body_code ah bh sat_low sat_high =
+    [ local_get ah, local_get bh, i64_binop b_xor, const (vi64 0), i64_binop b_lt_s,
+      if_else (code_of (set_constant_code 0 0x8000_0000_0000_0000 sat_low sat_high))
+        (code_of (set_constant_code 0xffff_ffff_ffff_ffff 0x7fff_ffff_ffff_ffff sat_low sat_high)) ]
+
+-- After signed `emit_wide_mul_128` into `(sat_low, sat_high)`: the bound on an overflow, then the
+-- copy into `(rl, rh)`.
+abbrev pub sat_i128_clamp_code : (ah bh sat_low sat_high overflow rl rh : ℕ) → List Instr
+sat_i128_clamp_code ah bh sat_low sat_high overflow rl rh =
+    [ local_get overflow, const (vi64 0), i64_binop b_ne,
+      if_else (code_of (sat_i128_body_code ah bh sat_low sat_high)) cnil,
+      local_get sat_low, local_set rl,
+      local_get sat_high, local_set rh ]
+
+unfoldable sat_i128_body_run : (m : Module) (s : State) (ah bh sat_low sat_high ahv bhv : ℕ)
+    → get_elem? s.locals ah ≡ some (vi64 ahv) → get_elem? s.locals bh ≡ some (vi64 bhv)
+    → sat_low < length s.locals → sat_high < length s.locals
+    → Executes m (sat_i128_body_code ah bh sat_low sat_high) s
+        (record s { locals = set (set s.locals sat_low (vi64 (bound_low true true (below_s 64 (i64_xor ahv bhv) 0))))
+                      sat_high (vi64 (bound_high true true (below_s 64 (i64_xor ahv bhv) 0))) })
+sat_i128_body_run m s ah bh sat_low sat_high ahv bhv g_ah g_bh isl ish =
+  let st = s.stack in
+  let xv = i64_xor ahv bhv in
+  executes_cons (exec_local_get m s ah _ g_ah)
+  (executes_cons (exec_local_get m (record s { stack = vi64 ahv ∷ st }) bh _ g_bh)
+  (executes_cons (exec_i64_binop m (record s { stack = vi64 bhv ∷ vi64 ahv ∷ st }) b_xor ahv bhv (vi64 xv) st refl refl refl)
+  (executes_cons (exec_const_counted m (record s { stack = vi64 xv ∷ st }) (vi64 0))
+  (executes_cons (exec_i64_binop m (record s { stack = vi64 0 ∷ vi64 xv ∷ st }) b_lt_s xv 0 _ st refl refl refl)
+    (sat_signed_arms m (record s { stack = vi32 (cond (below_s 64 xv 0) 1 0) ∷ st }) true (below_s 64 xv 0)
+      sat_low sat_high st isl ish refl)))))
+
+sat_i128_body_steps : (m : Module) (s : State) (ah bh sat_low sat_high ahv bhv : ℕ)
+    → (g_ah : get_elem? s.locals ah ≡ some (vi64 ahv)) → (g_bh : get_elem? s.locals bh ≡ some (vi64 bhv))
+    → (isl : sat_low < length s.locals) → (ish : sat_high < length s.locals)
+    → (sat_i128_body_run m s ah bh sat_low sat_high ahv bhv g_ah g_bh isl ish).steps ≡ 11
+unfolding sat_i128_body_run executes_cons executes_append exec_local_get exec_const_counted exec_i64_binop
+sat_i128_body_steps m s ah bh sat_low sat_high ahv bhv g_ah g_bh isl ish =
+  rw (sat_signed_arms_steps m (record s { stack = vi32 (cond (below_s 64 (i64_xor ahv bhv) 0) 1 0) ∷ s.stack })
+    true (below_s 64 (i64_xor ahv bhv) 0) sat_low sat_high s.stack isl ish refl) refl
+
+sat_i128_bound_signs : (a b : ℤ) → fits i128 a ≡ true → fits i128 b ≡ true → fits i128 (a *ℤ b) ≡ false
+    → let d = not (std.Bool.beq (leb (2 ^ 127) (modulo a (two64 * two64))) (leb (2 ^ 127) (modulo b (two64 * two64)))) in
+      joined (bound_low true true d) (bound_high true true d) ≡ modulo (clamp i128 (a *ℤ b)) (two64 * two64)
+sat_i128_bound_signs (pos m) (pos n) fa fb over = grind (fa, fb, over)
+sat_i128_bound_signs (pos m) (negsuc n) fa fb over = grind (fa, fb, over)
+sat_i128_bound_signs (negsuc m) (pos n) fa fb over = grind (fa, fb, over)
+sat_i128_bound_signs (negsuc m) (negsuc n) fa fb over = grind (fa, fb, over)
+
+-- On an overflow, MIR's saturated product is the bound that the operands' high halves pick.
+sat_i128_bound : (a b : ℤ) → fits i128 a ≡ true → fits i128 b ≡ true → fits i128 (a *ℤ b) ≡ false
+    → let x = modulo a (two64 * two64) in
+      let y = modulo b (two64 * two64) in
+      let d = below_s 64 (i64_xor (x / two64) (y / two64)) 0 in
+      joined (bound_low true true d) (bound_high true true d) ≡ modulo (clamp i128 (a *ℤ b)) (two64 * two64)
+sat_i128_bound a b fa fb over =
+  let x = modulo a (two64 * two64) in
+  let y = modulo b (two64 * two64) in
+  let bx : x < two64 * two64 = modulo-lt (two64 * two64) (two-pow-pos 128) a in
+  let by : y < two64 * two64 = modulo-lt (two64 * two64) (two-pow-pos 128) b in
+  let dx = xor_differ (x / two64) (y / two64) (omega only (bx)) (omega only (by)) in
+  rw (dx, high_sign x bx, high_sign y by) (sat_i128_bound_signs a b fa fb over)
+
+bound_low_small : (d : Bool) → bound_low true true d < two64
+bound_low_small true = grind_qf
+bound_low_small false = grind_qf
+
+sat_i128_value_fits : (a b : ℤ) → fits i128 (a *ℤ b) ≡ true
+    → modulo (a *ℤ b) (two64 * two64) ≡ wide_word (int i128 (clamp i128 (a *ℤ b)))
+sat_i128_value_fits a b f = rw f refl
+
+-- `target = left * right`, saturating, on `i128` locals: signed `emit_wide_mul_128` into
+-- `(sat_low, sat_high)`, the bound on an overflow, the copy to `(rl, rh)` and the store.
+pub wide_mul_saturating_i128_assign : {homes wide : Homes} {frame_local : ℕ} {locals : Locals}
+    {memory : MirMemory}
+    (m : Module) (s : State) (a b : ℤ) (result : Value)
+    (target left right : Local) (home left_home right_home : Home)
+    (al ah bl bh rl rh sat_low sat_high overflow ll lh hl mid cross_low cross_high new_high
+     a_low a_high b_low b_high neg spare sign_a sign_b fit : ℕ)
+    → (w : WideMatches homes wide frame_local locals memory s)
+    → int_binary (mul saturating) i128 a b ≡ some result
+    → wide target ≡ some home
+    → wide left ≡ some left_home → locals left ≡ some (int i128 a)
+    → wide right ≡ some right_home → locals right ≡ some (int i128 b)
+    → distinct [ frame_local, al, ah, bl, bh, sat_low, sat_high, overflow, ll, lh, hl, mid, cross_low, cross_high,
+        new_high, a_low, a_high, b_low, b_high, neg, spare, sign_a, sign_b, fit ] ≡ true
+    → all_lt [ frame_local, al, ah, bl, bh, sat_low, sat_high, overflow, ll, lh, hl, mid, cross_low, cross_high,
+        new_high, a_low, a_high, b_low, b_high, neg, spare, sign_a, sign_b, fit ] (length s.locals) ≡ true
+    → eqb frame_local rl ≡ false → eqb frame_local rh ≡ false → eqb rh rl ≡ false
+    → eqb rl sat_high ≡ false
+    → rl < length s.locals → rh < length s.locals
+    → (t : State)
+      × Executes m
+          ((load_halves_code frame_local left_home.offset al ah
+            ++ (load_halves_code frame_local right_home.offset bl bh
+              ++ (mul_128_s_code al ah bl bh sat_low sat_high overflow ll lh hl mid cross_low cross_high new_high
+                    a_low a_high b_low b_high neg spare sign_a sign_b fit
+                ++ sat_i128_clamp_code ah bh sat_low sat_high overflow rl rh)))
+            ++ store_halves_code frame_local home.offset rl rh)
+          s t
+      × WideMatches homes wide frame_local (update locals target result) memory t
+wide_mul_saturating_i128_assign {homes = homes} {wide = wide} {frame_local = fl} {locals = locals} {memory = memory}
+    m s a b result target left right home left_home right_home al ah bl bh rl rh sat_low sat_high overflow
+    ll lh hl mid cross_low cross_high new_high a_low a_high b_low b_high neg spare sign_a sign_b fit
+    w mir at lat la rat ra apart inb dfrl dfrh drl drlsh rl_in rh_in =
+  let L = [ fl, al, ah, bl, bh, sat_low, sat_high, overflow, ll, lh, hl, mid, cross_low, cross_high,
+        new_high, a_low, a_high, b_low, b_high, neg, spare, sign_a, sign_b, fit ] in
+  let ne : (i j : ℕ) → eqb i j ≡ false → ltb i 24 ≡ true → ltb j 24 ≡ true
+      → eqb (nth_or L i) (nth_or L j) ≡ false =
+    λ i j d li lj. distinct_ne L i j apart d li lj in
+  let lt_at : (k : ℕ) → ltb k 24 ≡ true → nth_or L k < length s.locals =
+    λ k lk. grind_qf only (all_lt_nth L (length s.locals) k inb lk) in
+  let x = wide_word (int i128 a) in
+  let y = wide_word (int i128 b) in
+  let frame : ℕ = w.matched.frame in
+  let l2 = set (set s.locals al (vi64 (x % two64))) ah (vi64 (x / two64)) in
+  let l4 = set (set l2 bl (vi64 (y % two64))) bh (vi64 (y / two64)) in
+  let s2 = record s { locals = l2 } in
+  let s4 = record s { locals = l4 } in
+  let f2 : get_elem? l2 fl ≡ some (vi64 frame) =
+    skip ah fl _ _ (ne 2 0 refl refl refl) (skip al fl _ _ (ne 1 0 refl refl refl) w.matched.frame_is) in
+  let w2 = wide_matches_keep {t = s2} w (f2 ∙ sym w.matched.frame_is) refl refl in
+  let len2 : length l2 ≡ length s.locals =
+    length-set (set s.locals al (vi64 (x % two64))) ah (vi64 (x / two64)) ∙ length-set s.locals al (vi64 (x % two64)) in
+  let len4 : length l4 ≡ length s.locals =
+    length-set (set l2 bl (vi64 (y % two64))) bh (vi64 (y / two64)) ∙ length-set l2 bl (vi64 (y % two64)) ∙ len2 in
+  let first = load_wide_local m s left left_home (int i128 a) al ah w lat la (lt_at 1 refl) (lt_at 2 refl)
+    (ne 1 0 refl refl refl) (ne 2 0 refl refl refl) in
+  let second = load_wide_local m s2 right right_home (int i128 b) bl bh w2 rat ra
+    (grind_qf only (lt_at 3 refl, len2)) (grind_qf only (lt_at 4 refl, len2)) (ne 3 0 refl refl refl) (ne 4 0 refl refl refl) in
+  let g_al : get_elem? l4 al ≡ some (vi64 (x % two64)) =
+    skip bh al _ _ (ne 4 1 refl refl refl) (skip bl al _ _ (ne 3 1 refl refl refl)
+      (skip ah al _ _ (ne 2 1 refl refl refl) (get_elem?-set_same s.locals al _ (grind_qf only (lt_at 1 refl))))) in
+  let g_ah : get_elem? l4 ah ≡ some (vi64 (x / two64)) =
+    skip bh ah _ _ (ne 4 2 refl refl refl) (skip bl ah _ _ (ne 3 2 refl refl refl)
+      (get_elem?-set_same _ ah _ (grind_qf only (lt_at 2 refl, length-set s.locals al (vi64 (x % two64)))))) in
+  let g_bl : get_elem? l4 bl ≡ some (vi64 (y % two64)) =
+    skip bh bl _ _ (ne 4 3 refl refl refl) (get_elem?-set_same l2 bl _ (grind_qf only (lt_at 3 refl, len2))) in
+  let g_bh : get_elem? l4 bh ≡ some (vi64 (y / two64)) =
+    get_elem?-set_same _ bh _ (grind_qf only (lt_at 4 refl, len2, length-set l2 bl (vi64 (y % two64)))) in
+  let f4 : get_elem? l4 fl ≡ some (vi64 frame) =
+    skip bh fl _ _ (ne 4 0 refl refl refl) (skip bl fl _ _ (ne 3 0 refl refl refl) f2) in
+  let d23 : distinct [ al, ah, bl, bh, sat_low, sat_high, overflow, ll, lh, hl, mid, cross_low, cross_high,
+        new_high, a_low, a_high, b_low, b_high, neg, spare, sign_a, sign_b, fit ] ≡ true = and_r apart in
+  let b23 : all_lt [ al, ah, bl, bh, sat_low, sat_high, overflow, ll, lh, hl, mid, cross_low, cross_high,
+        new_high, a_low, a_high, b_low, b_high, neg, spare, sign_a, sign_b, fit ] (length l4) ≡ true =
+    rw len4 (and_r inb) in
+  let hx : x < two64 * two64 = wide_word-lt (int i128 a) in
+  let hy : y < two64 * two64 = wide_word-lt (int i128 b) in
+  let mr = mul_128_s_run m s4 al ah bl bh sat_low sat_high overflow ll lh hl mid cross_low cross_high new_high
+    a_low a_high b_low b_high neg spare sign_a sign_b fit x y d23 b23 g_al g_ah g_bl g_bh hx hy in
+  let l5 = mr.0 in
+  let s5 = record s { locals = l5 } in
+  let len5 : length l5 ≡ length s.locals = mr.5 ∙ len4 in
+  -- The run writes only positions 5 .. 23 of `L`.
+  let kp : (k : ℕ) → ltb k 5 ≡ true → get_elem? l5 (nth_or L k) ≡ get_elem? l4 (nth_or L k) =
+    λ k lk.
+      let d : (j : ℕ) → ltb 4 j ≡ true → ltb j 24 ≡ true → eqb (nth_or L j) (nth_or L k) ≡ false =
+        λ j gj lj. ne j k (grind_qf only (gj, lk)) lj (grind_qf only (lk)) in
+      mr.6 (nth_or L k) (d 5 refl refl) (d 6 refl refl) (d 7 refl refl) (d 8 refl refl) (d 9 refl refl)
+        (d 10 refl refl) (d 11 refl refl) (d 12 refl refl) (d 13 refl refl) (d 14 refl refl)
+        (d 15 refl refl) (d 16 refl refl) (d 17 refl refl) (d 18 refl refl) (d 19 refl refl)
+        (d 20 refl refl) (d 21 refl refl) (d 22 refl refl) (d 23 refl refl) in
+  let f5 : get_elem? l5 fl ≡ some (vi64 frame) = kp 0 refl ∙ f4 in
+  let g_ah5 : get_elem? l5 ah ≡ some (vi64 (x / two64)) = kp 2 refl ∙ g_ah in
+  let g_bh5 : get_elem? l5 bh ≡ some (vi64 (y / two64)) = kp 4 refl ∙ g_bh in
+  let lvv = mr.1 in
+  let hvv = mr.2 in
+  let ovv = mr.3 in
+  let fa : fits i128 a ≡ true = grind_qf only ((w.holds left left_home (int i128 a) lat la).0) in
+  let fb : fits i128 b ≡ true = grind_qf only ((w.holds right right_home (int i128 b) rat ra).0) in
+  let ws = mul_s_word a b fa fb in
+  let e_ov : eqb ovv 0 ≡ fits i128 (a *ℤ b) = mr.12 ∙ sym ws.1 in
+  let is_res : int i128 (clamp i128 (a *ℤ b)) ≡ result = some-injective _ _ mir in
+  let suited : wide_suits result ≡ true =
+    subst (λ v. wide_suits v ≡ true) is_res (clamp_suits i128 (a *ℤ b) refl) in
+  let st = s.stack in
+  let isl : ltb sat_low (length l5) ≡ true = rw len5 (all_lt_nth L (length s.locals) 5 inb refl) in
+  let ish : ltb sat_high (length l5) ≡ true = rw len5 (all_lt_nth L (length s.locals) 6 inb refl) in
+  let finish : (l6 : List Val) (lv hv : ℕ)
+      → Executes m (sat_i128_clamp_code ah bh sat_low sat_high overflow rl rh) s5 (record s { locals = l6 })
+      → get_elem? l6 fl ≡ get_elem? s.locals fl
+      → get_elem? l6 rl ≡ some (vi64 lv) → get_elem? l6 rh ≡ some (vi64 hv)
+      → lv < two64 → joined lv hv ≡ wide_word (int i128 (clamp i128 (a *ℤ b)))
+      → (t : State)
+        × Executes m
+            ((load_halves_code fl left_home.offset al ah
+              ++ (load_halves_code fl right_home.offset bl bh
+                ++ (mul_128_s_code al ah bl bh sat_low sat_high overflow ll lh hl mid cross_low cross_high new_high
+                      a_low a_high b_low b_high neg spare sign_a sign_b fit
+                  ++ sat_i128_clamp_code ah bh sat_low sat_high overflow rl rh)))
+              ++ store_halves_code fl home.offset rl rh)
+            s t
+        × WideMatches homes wide fl (update locals target result) memory t =
+    λ l6 lv hv crun sf grl grh hlv val.
+      store_result m s _ l6 target home result rl rh lv hv w at
+        (executes_append first (executes_append second (executes_append mr.4 crun)))
+        sf grl grh hlv (val ∙ ap wide_word is_res) suited in
+  -- Copies `(sat_low, sat_high)` from `lx` into `(rl, rh)`.
+  let copy_out : (lx : List Val) (lv hv : ℕ) → length lx ≡ length s.locals
+      → get_elem? lx sat_low ≡ some (vi64 lv) → get_elem? lx sat_high ≡ some (vi64 hv)
+      → Executes m [ local_get sat_low, local_set rl, local_get sat_high, local_set rh ]
+          (record s { locals = lx }) (record s { locals = set (set lx rl (vi64 lv)) rh (vi64 hv) }) =
+    λ lx lv hv lenx gsl gsh.
+      let irl : ltb rl (length lx) ≡ true = grind_qf only (lenx, rl_in) in
+      let irh : ltb rh (length (set lx rl (vi64 lv))) ≡ true = len_in lx rl rh _ (grind_qf only (lenx, rh_in)) in
+      executes_cons (exec_local_get m (record s { locals = lx }) sat_low _ gsl)
+      (executes_cons (exec_local_set m _ rl _ st refl irl)
+      (executes_cons (exec_local_get m _ sat_high _ (skip rl sat_high _ _ drlsh gsh))
+        (exec_local_set m _ rh _ st refl irh))) in
+  let go : (z : Bool) → eqb ovv 0 ≡ z
+      → (t : State)
+        × Executes m
+            ((load_halves_code fl left_home.offset al ah
+              ++ (load_halves_code fl right_home.offset bl bh
+                ++ (mul_128_s_code al ah bl bh sat_low sat_high overflow ll lh hl mid cross_low cross_high new_high
+                      a_low a_high b_low b_high neg spare sign_a sign_b fit
+                  ++ sat_i128_clamp_code ah bh sat_low sat_high overflow rl rh)))
+              ++ store_halves_code fl home.offset rl rh)
+            s t
+        × WideMatches homes wide fl (update locals target result) memory t =
+    λ z ez.
+      elim z as (λ c. eqb ovv 0 ≡ c
+          → (t : State)
+            × Executes m
+                ((load_halves_code fl left_home.offset al ah
+                  ++ (load_halves_code fl right_home.offset bl bh
+                    ++ (mul_128_s_code al ah bl bh sat_low sat_high overflow ll lh hl mid cross_low cross_high new_high
+                          a_low a_high b_low b_high neg spare sign_a sign_b fit
+                      ++ sat_i128_clamp_code ah bh sat_low sat_high overflow rl rh)))
+                  ++ store_halves_code fl home.offset rl rh)
+                s t
+            × WideMatches homes wide fl (update locals target result) memory t) [
+        | true ↦ λ et.
+          let e0 : ovv ≡ 0 = grind_qf only (et) in
+          let fp : fits i128 (a *ℤ b) ≡ true = sym e_ov ∙ et in
+          let pre =
+            executes_cons (exec_local_get m s5 overflow _ (mr.9 ∙ ap (λ n. some (vi64 n)) e0))
+            (executes_cons (exec_const m _ (vi64 0))
+            (executes_cons (exec_i64_binop m _ b_ne 0 0 (vi32 0) st refl refl refl)
+              (exec_if_skip m _ _ st refl))) in
+          let l6 = set l5 rl (vi64 lvv) in
+          let l7 = set l6 rh (vi64 hvv) in
+          let irl : ltb rl (length l5) ≡ true = grind_qf only (len5, rl_in) in
+          let irh : ltb rh (length l6) ≡ true = len_in l5 rl rh _ (grind_qf only (len5, rh_in)) in
+          finish l7 lvv hvv (executes_append pre (copy_out l5 lvv hvv len5 mr.7 mr.8))
+            (skip rh fl _ _ (grind_qf only (dfrh)) (skip rl fl _ _ (grind_qf only (dfrl)) f5) ∙ sym w.matched.frame_is)
+            (skip rh rl _ _ drl (get_elem?-set_same l5 rl _ irl))
+            (get_elem?-set_same l6 rh _ irh)
+            mr.10 (mr.13 ∙ ws.0 ∙ sat_i128_value_fits a b fp)
+        | false ↦ λ ef.
+          let fp : fits i128 (a *ℤ b) ≡ false = sym e_ov ∙ ef in
+          let e1 : ovv ≡ 1 = grind_qf only (ef, mr.11) in
+          let d = below_s 64 (i64_xor (x / two64) (y / two64)) 0 in
+          let blo = bound_low true true d in
+          let bhi = bound_high true true d in
+          let l5a = set l5 sat_low (vi64 blo) in
+          let l5b = set l5a sat_high (vi64 bhi) in
+          let len5b : length l5b ≡ length s.locals = length-set l5a sat_high _ ∙ length-set l5 sat_low _ ∙ len5 in
+          let body : (fs : List Frame) → Executes m (sat_i128_body_code ah bh sat_low sat_high)
+                (record s5 { frames = fs }) (record s { locals = l5b; frames = fs }) =
+            λ fs. sat_i128_body_run m (record s5 { frames = fs }) ah bh sat_low sat_high (x / two64) (y / two64)
+              g_ah5 g_bh5 (grind_qf only (isl)) (grind_qf only (ish)) in
+          let body_steps : (fs : List Frame) → (body fs).steps ≡ (body s.frames).steps =
+            λ fs. sat_i128_body_steps m (record s5 { frames = fs }) ah bh sat_low sat_high (x / two64) (y / two64)
+                g_ah5 g_bh5 (grind_qf only (isl)) (grind_qf only (ish))
+              ∙ sym (sat_i128_body_steps m (record s5 { frames = s.frames }) ah bh sat_low sat_high (x / two64) (y / two64)
+                g_ah5 g_bh5 (grind_qf only (isl)) (grind_qf only (ish))) in
+          let pre =
+            executes_cons (exec_local_get m s5 overflow _ (mr.9 ∙ ap (λ n. some (vi64 n)) e1))
+            (executes_cons (exec_const m _ (vi64 0))
+            (executes_cons (exec_i64_binop m _ b_ne 1 0 (vi32 1) st refl refl refl)
+              (exec_if_run m _ (record s { locals = l5b }) _ 1 st refl refl body body_steps))) in
+          let l6 = set l5b rl (vi64 blo) in
+          let l7 = set l6 rh (vi64 bhi) in
+          let irl : ltb rl (length l5b) ≡ true = grind_qf only (len5b, rl_in) in
+          let irh : ltb rh (length l6) ≡ true = len_in l5b rl rh _ (grind_qf only (len5b, rh_in)) in
+          let gsl : get_elem? l5b sat_low ≡ some (vi64 blo) =
+            skip sat_high sat_low _ _ (ne 6 5 refl refl refl) (get_elem?-set_same l5 sat_low _ isl) in
+          let gsh : get_elem? l5b sat_high ≡ some (vi64 bhi) =
+            get_elem?-set_same l5a sat_high _ (len_in l5 sat_low sat_high _ ish) in
+          finish l7 blo bhi (executes_append pre (copy_out l5b blo bhi len5b gsl gsh))
+            (skip rh fl _ _ (grind_qf only (dfrh)) (skip rl fl _ _ (grind_qf only (dfrl))
+              (skip sat_high fl _ _ (ne 6 0 refl refl refl) (skip sat_low fl _ _ (ne 5 0 refl refl refl) f5)))
+              ∙ sym w.matched.frame_is)
+            (skip rh rl _ _ drl (get_elem?-set_same l5b rl _ irl))
+            (get_elem?-set_same l6 rh _ irh)
+            (bound_low_small d) (sat_i128_bound a b fa fb fp)
+      ] ez in
+  go (eqb ovv 0) refl
