@@ -11,14 +11,17 @@ from Rattle.wasm64_backend.specs use
     choose, not_sub, saturate_wide_signed, saturate_wide_unsigned, shift_op, canonical_code,
     EmitsPieces, neg_int, not_int, not_code, abs_int, swap_int, reverse_code, count_int, count_tail,
     ties_away_code, to_whole_code, float_unop, rounding_unop, unary_code, Piece, piece_operand, piece_code,
-    float_scalar, min_max_code, wrapping_shift, arith_instr, on_both, rotate_code, rotate_narrow, rotate_pattern
+    float_scalar, min_max_code, wrapping_shift, arith_instr, on_both, rotate_code, rotate_narrow, rotate_pattern,
+    cast_code, cast_by, float_cast, float_format_of, float_bits, bits_float, bitcast_code, bitcast_by,
+    clamp_code, saturating_cast_code, rounding_cast_code, rounding_trap, nan_check, format_of
 from RattleWasm.Syntax use
     Instr, b_and, b_eq, b_gt_s, b_gt_u, b_lt_s, b_lt_u, b_ne, b_or, b_rotl, b_shr_u, b_sub, f32_reinterpret_i32, f64_reinterpret_i64,
     i32_binop, i32_reinterpret_f32, i32_wrap_i64, i64_binop, i64_extend_i32_u, i64_reinterpret_f64,
     BinOp, b_add, b_mul, b_xor, b_div_s, b_div_u, b_rem_s, b_rem_u, local_get, local_set,
     const, load_i64, select, b_shr_s, i64_eqz, b_shl, b_ge_u, f_unop, f_binop, f_compare, fu_neg, fu_sqrt,
     fu_trunc, fu_abs, fb_sub, fb_add, fb_copysign, fr_ne, fr_ge, fu_ceil, fu_floor, fu_nearest, i64_clz,
-    i64_ctz, i64_popcnt, f64_promote_f32, f32_demote_f64, b_rotr
+    i64_ctz, i64_popcnt, f64_promote_f32, f32_demote_f64, b_rotr, i64_trunc_f, i64_trunc_sat_f, f_convert_i64,
+    local_tee
 from RattleIeee.Float use binary32, binary64
 from RattleWasm.Values use vi64
 from std.Bool use ◌||◌
@@ -1211,3 +1214,143 @@ codegen-arith-impl-Codegen-a-emit_rotate-returns-clause-out known =
           (_, first,
             (_, rw frame at (rw known.in_ok-emit_operand_scalar-4.is at known.emit_operand_scalar-3.ensures.out),
               (_, second, refl)))))
+
+-- ## Casts
+
+pub codegen-arith-impl-Codegen-a-cast_float-returns-clause-out {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-cast_float-returns-clause-out-goal {𝓁}
+codegen-arith-impl-Codegen-a-cast_float-returns-clause-out known =
+    elim known.match-from.branch [
+      | inl f ↦ elim f.match-to.branch [
+          | inl t ↦ rw (f.in-Binary32.is, t.in-Binary32-to.is, ap (λ it. it.out) t.end-self) (emits_nil _)
+          | inr t ↦ rw (f.in-Binary32.is, t.in-Binary64.is)
+              (by_op f64_promote_f32 t.op.ensures.out refl (emits_nil _)) ]
+      | inr f ↦ elim f.match-to-in-Binary64.branch [
+          | inl t ↦ rw (f.in-Binary64-from.is, t.in-Binary32-to-2.is)
+              (by_op f32_demote_f64 t.op-in-Binary32.ensures.out refl (emits_nil _))
+          | inr t ↦ rw (f.in-Binary64-from.is, t.in-Binary64-to.is, ap (λ it. it.out) t.end-self) (emits_nil _) ] ]
+
+pub codegen-arith-impl-Codegen-a-cast_scalar-returns-clause-out {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-cast_scalar-returns-clause-out-goal {𝓁}
+codegen-arith-impl-Codegen-a-cast_scalar-returns-clause-out known =
+    elim known.match-float_format.branch [
+      | inl f ↦
+          let src = sym known.float_format.ensures.value ∙ f.in-Some.is in
+          elim f.match-float_format-in-Some.branch [
+            | inl t ↦ rw (src, sym f.float_format-in-Some.ensures.value ∙ t.in-Some-float_format.is)
+                t.cast_float.ensures.out
+            | inr t ↦ rw (src, sym f.float_format-in-Some.ensures.value ∙ t.in-None.is, sym t.is_signed.ensures.value)
+                (by_op _ t.op.ensures.out t.trunc_opcode.ensures.value t.canonicalize.ensures.out) ]
+      | inr f ↦
+          let src = sym known.float_format.ensures.value ∙ f.in-None-float_format.is in
+          elim f.match-float_format-in-None.branch [
+            | inl t ↦ rw (src, sym f.float_format-in-None.ensures.value ∙ t.in-Some-float_format-2.is,
+                  sym t.is_signed-in-Some.ensures.value)
+                (by_op _ t.op-in-Some.ensures.out t.convert_opcode.ensures.value (emits_nil _))
+            | inr t ↦ rw (src, sym f.float_format-in-None.ensures.value ∙ t.in-None-float_format-2.is)
+                t.canonicalize-in-None.ensures.out ] ]
+
+pub codegen-arith-impl-Codegen-a-float_bits-returns-clause-out {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-float_bits-returns-clause-out-goal {𝓁}
+codegen-arith-impl-Codegen-a-float_bits-returns-clause-out known =
+    elim known.match-format.branch [
+      | inl way ↦ rw way.in-Binary32.is (by_op i32_reinterpret_f32 way.op.ensures.out refl
+          (by_op i64_extend_i32_u way.op-in-Binary32.ensures.out refl (emits_nil _)))
+      | inr way ↦ rw way.in-Binary64.is (by_op i64_reinterpret_f64 way.op-in-Binary64.ensures.out refl (emits_nil _)) ]
+
+pub codegen-arith-impl-Codegen-a-bits_float-returns-clause-out {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-bits_float-returns-clause-out-goal {𝓁}
+codegen-arith-impl-Codegen-a-bits_float-returns-clause-out known =
+    elim known.match-format.branch [
+      | inl way ↦ rw way.in-Binary32.is (by_op i32_wrap_i64 way.op.ensures.out refl
+          (by_op f32_reinterpret_i32 way.op-in-Binary32.ensures.out refl (emits_nil _)))
+      | inr way ↦ rw way.in-Binary64.is (by_op f64_reinterpret_i64 way.op-in-Binary64.ensures.out refl (emits_nil _)) ]
+
+pub codegen-arith-impl-Codegen-a-emit_scalar_bitcast-returns-clause-out {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-emit_scalar_bitcast-returns-clause-out-goal {𝓁}
+codegen-arith-impl-Codegen-a-emit_scalar_bitcast-returns-clause-out known =
+    let first = rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.out in
+    let code : Emits known.borrow-emit_operand_scalar.new.out known.args.self.new.out
+        (bitcast_code known.args.from known.args.to) =
+      elim known.match-float_format.branch [
+        | inl f ↦
+            let src = sym known.float_format.ensures.value ∙ f.in-Some.is in
+            elim f.match-float_format-in-Some.branch [
+              | inl t ↦ rw (src, sym f.float_format-in-Some.ensures.value ∙ t.in-Some-float_format.is,
+                    ap (λ it. it.out) t.end-self) (emits_nil _)
+              | inr t ↦ rw (src, sym f.float_format-in-Some.ensures.value ∙ t.in-None.is)
+                  (emits_append _ t.float_bits.ensures.out t.canonicalize.ensures.out) ]
+        | inr f ↦
+            let src = sym known.float_format.ensures.value ∙ f.in-None-float_format.is in
+            elim f.match-float_format-in-None.branch [
+              | inl t ↦ rw (src, sym f.float_format-in-None.ensures.value ∙ t.in-Some-float_format-2.is)
+                  t.bits_float.ensures.out
+              | inr t ↦ rw (src, sym f.float_format-in-None.ensures.value ∙ t.in-None-float_format-2.is)
+                  t.canonicalize-in-None.ensures.out ] ] in
+    (_, first, (_, code, refl))
+
+pub codegen-arith-impl-Codegen-a-trunc_sat-returns-clause-out {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-trunc_sat-returns-clause-out-goal {𝓁}
+codegen-arith-impl-Codegen-a-trunc_sat-returns-clause-out known =
+    elim known.match.branch [
+      | inl f ↦ elim f.if.branch [
+          | inl t ↦ rw (f.in-Binary32.is, t.if.is)
+              (by_bytes _ (appends_then _ [ 0xfc ] _ known.op.ensures.out t.uleb32.ensures.out) refl (emits_nil _))
+          | inr t ↦ rw (f.in-Binary32.is, t.if.is)
+              (by_bytes _ (appends_then _ [ 0xfc ] _ known.op.ensures.out t.uleb32-else.ensures.out) refl (emits_nil _)) ]
+      | inr f ↦ elim f.if-in-Binary64.branch [
+          | inl t ↦ rw (f.in-Binary64.is, t.if-in-Binary64.is)
+              (by_bytes _ (appends_then _ [ 0xfc ] _ known.op.ensures.out t.uleb32-then.ensures.out) refl (emits_nil _))
+          | inr t ↦ rw (f.in-Binary64.is, t.if-in-Binary64.is)
+              (by_bytes _ (appends_then _ [ 0xfc ] _ known.op.ensures.out t.uleb32-else-2.ensures.out) refl (emits_nil _)) ] ]
+
+pub codegen-arith-impl-Codegen-a-clamp_to-returns-clause-out {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-clamp_to-returns-clause-out-goal {𝓁}
+codegen-arith-impl-Codegen-a-clamp_to-returns-clause-out known =
+    let to = known.args.to in
+    let wid : known.bits-width.result ≡ scalar_bits to = known.bits-width.ensures.value.2 in
+    elim known.if-width-lt64.branch [
+      | inl way ↦
+          let lt : ltb (scalar_bits to) 64 ≡ true = grind (way.if-width-lt64.is, wid) in
+          let lo : way.if-is_signed.min ≡ cond (signed_scalar to) (min_value (scalar_bits to)) 0 =
+            elim way.if-is_signed.branch [
+              | inl s ↦ rw (sym way.is_signed.ensures.value ∙ s.if-is_signed.is)
+                  (s.min-is ∙ s.min_bits-min.ensures.value ∙ ap min_value wid)
+              | inr s ↦ rw (sym way.is_signed.ensures.value ∙ s.if-is_signed.is) s.min-is ] in
+          let hi : way.max_bits.result ≡ max_value (signed_scalar to) (scalar_bits to) =
+            way.max_bits.ensures.value ∙ ap (max_value (signed_scalar to)) wid in
+          rw (lt, sym lo, sym hi)
+            (emits_append _ (way.clamp_toward.ensures.out (i64_binop b_lt_s) refl)
+              (way.clamp_toward-then-width-lt64.ensures.out (i64_binop b_gt_s) refl))
+      | inr way ↦
+          let ge : ltb (scalar_bits to) 64 ≡ false = grind (way.if-width-lt64.is, wid) in
+          rw (ge, ap (λ it. it.out) way.end-self) (emits_nil _) ]
+
+pub codegen-arith-impl-Codegen-a-emit_scalar_saturating_cast-returns-clause-out {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-emit_scalar_saturating_cast-returns-clause-out-goal {𝓁}
+codegen-arith-impl-Codegen-a-emit_scalar_saturating_cast-returns-clause-out known =
+    rw (sym known.trunc_sat_signed.ensures.value)
+      (_, rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.out,
+        (_, emits_append _ known.trunc_sat.ensures.out
+          (emits_append _ known.clamp_to.ensures.out known.canonicalize.ensures.out), refl))
+
+pub codegen-arith-impl-Codegen-a-emit_scalar_rounding_cast-returns-clause-out {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-emit_scalar_rounding_cast-returns-clause-out-goal {𝓁}
+codegen-arith-impl-Codegen-a-emit_scalar_rounding_cast-returns-clause-out known =
+    let first = rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.out in
+    let x32 = known.args.self.old.tmp_f32.field-0 in
+    let x64 = known.args.self.old.tmp_f64.field-0 in
+    let check : Emits known.borrow-cast_scalar.new.out known.args.self.new.out
+        (cond known.args.traps (rounding_trap known.args.to x32 x64) []) = elim known.if-traps.branch [
+      | inl way ↦
+          let nan : Emits known.borrow-cast_scalar.new.out way.match-to.self.out (nan_check known.args.to x32 x64) =
+            elim way.match-to.branch [
+            | inl m ↦ rw (m.in-Binary32.is, ap (λ it. it.out) m.self-is)
+                (emits_cons m.local_tee.ensures.out (emits_cons m.local_get.ensures.out
+                  (by_op _ m.op.ensures.out refl (emits_nil _))))
+            | inr m ↦ rw (m.in-Binary64.is, ap (λ it. it.out) m.self-is)
+                (emits_cons m.local_tee-in-Binary64.ensures.out (emits_cons m.local_get-in-Binary64.ensures.out
+                  (by_op _ m.op-in-Binary64.ensures.out refl (emits_nil _)))) ] in
+          rw way.if-traps.is (emits_append _ nan way.trap_if.ensures.out)
+      | inr way ↦ rw (way.if-traps.is, ap (λ it. it.out) way.end-self) (emits_nil _) ] in
+    (_, first, (_, emits_append _ known.cast_scalar.ensures.out check, refl))

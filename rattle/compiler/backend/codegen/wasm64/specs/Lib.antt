@@ -23,7 +23,8 @@ from RattleWasm.Syntax use
     store_i64, b_div_s, b_div_u, b_rem_s, b_rem_u, drop, i32_binop, local_set, b_mul, b_sub, b_xor, b_shr_s,
     i64_eqz, if_i32, select, FUnOp, f_unop, f_binop, fu_abs, fu_neg, fu_ceil, fu_floor, fu_trunc,
     fu_nearest, fu_sqrt, fb_sub, fb_add, fb_copysign, i64_clz, i64_ctz, i64_popcnt, i64_extend_i32_u,
-    f64_promote_f32, f32_demote_f64, b_rotl, b_rotr, FBinOp, fb_mul, fb_div
+    f64_promote_f32, f32_demote_f64, b_rotl, b_rotr, FBinOp, fb_mul, fb_div, i64_trunc_f, i64_trunc_sat_f,
+    f_convert_i64, i32_reinterpret_f32, i64_reinterpret_f64, f32_reinterpret_i32, f64_reinterpret_i64, i32_wrap_i64
 from RattleWasm.Values use ValType, t_f32, t_f64, t_i32, t_i64, vf32, vf64, vi32, vi64
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
@@ -920,3 +921,80 @@ binary_code (BinaryOp.Shr mode) scalar a b _ = shift_code mode (BinaryOp.Shr mod
 binary_code BinaryOp.RotateLeft scalar a b _ = rotate_code false scalar a b
 binary_code BinaryOp.RotateRight scalar a b _ = rotate_code true scalar a b
 binary_code _ _ _ _ _ = none
+
+-- ## Cast lowerings
+
+-- `emit_scalar_cast`: the instructions after the operand that turn a `from` value into a `to`
+-- value. A float to an integer truncates, and traps where the truncation does not fit.
+-- The format of a float scalar, and none for an integer or a boolean.
+abbrev pub float_format_of : Scalar → Option MirFormat
+float_format_of (Scalar.Float format) = some format
+float_format_of _ = none
+
+abbrev pub float_cast : (from to : MirFormat) → List Instr
+float_cast MirFormat.Binary32 MirFormat.Binary32 = []
+float_cast MirFormat.Binary32 MirFormat.Binary64 = [ f64_promote_f32 ]
+float_cast MirFormat.Binary64 MirFormat.Binary32 = [ f32_demote_f64 ]
+float_cast MirFormat.Binary64 MirFormat.Binary64 = []
+
+abbrev pub cast_by : (from to : Option MirFormat) → (source target : Scalar) → List Instr
+cast_by (some from) (some to) _ _ = float_cast from to
+cast_by (some from) none _ target =
+    i64_trunc_f (format_of from) (signed_scalar target) ∷ canonical_code target
+cast_by none (some to) source _ = [ f_convert_i64 (format_of to) (signed_scalar source) ]
+cast_by none none _ target = canonical_code target
+
+-- `cast_scalar`: a float rounds toward zero to an integer, which traps when out of range.
+abbrev pub cast_code : (from to : Scalar) → List Instr
+cast_code from to = cast_by (float_format_of from) (float_format_of to) from to
+
+-- A narrow integer target clamps the 64-bit truncation into its range, through temporary `a`.
+abbrev pub clamp_code : Scalar → (a : ℕ) → List Instr
+clamp_code to a = cond (ltb (scalar_bits to) 64)
+    [ local_set a, const (vi64 (cond (signed_scalar to) (min_value (scalar_bits to)) 0)), local_get a,
+        local_get a, const (vi64 (cond (signed_scalar to) (min_value (scalar_bits to)) 0)),
+        i64_binop b_lt_s, select,
+      local_set a, const (vi64 (max_value (signed_scalar to) (scalar_bits to))), local_get a,
+        local_get a, const (vi64 (max_value (signed_scalar to) (scalar_bits to))),
+        i64_binop b_gt_s, select ]
+    []
+
+-- `emit_scalar_saturating_cast` with temporary `a`: a float truncated toward the integer
+-- nearest it in `to`'s range, and 0 for a NaN. Only an unsigned 64-bit target needs the
+-- unsigned truncation; a narrower one clamps the signed result.
+abbrev pub saturating_cast_code : MirFormat → Scalar → (a : ℕ) → List Instr
+saturating_cast_code format to a =
+    i64_trunc_sat_f (format_of format) (ltb (scalar_bits to) 64 || signed_scalar to)
+      ∷ (clamp_code to a ++ canonical_code to)
+
+-- A rounding cast to a float, then, when `traps`, a trap if the result is a NaN. `x32` and `x64`
+-- are the float temporaries.
+abbrev pub nan_check : MirFormat → (x32 x64 : ℕ) → List Instr
+nan_check MirFormat.Binary32 x32 _ = [ local_tee x32, local_get x32, f_compare binary32 fr_ne ]
+nan_check MirFormat.Binary64 _ x64 = [ local_tee x64, local_get x64, f_compare binary64 fr_ne ]
+
+abbrev pub rounding_trap : MirFormat → (x32 x64 : ℕ) → List Instr
+rounding_trap to x32 x64 = nan_check to x32 x64 ++ trap_code
+
+abbrev pub rounding_cast_code : (traps : Bool) (from : Scalar) (to : MirFormat) (x32 x64 : ℕ) → List Instr
+rounding_cast_code traps from to x32 x64 =
+    cast_code from (Scalar.Float to) ++ cond traps (rounding_trap to x32 x64) []
+
+-- `emit_scalar_bitcast`: the same bits read as `to`. A 32-bit float sits in the low half of
+-- the backend's i64.
+abbrev pub float_bits : MirFormat → List Instr
+float_bits MirFormat.Binary32 = [ i32_reinterpret_f32, i64_extend_i32_u ]
+float_bits MirFormat.Binary64 = [ i64_reinterpret_f64 ]
+
+abbrev pub bits_float : MirFormat → List Instr
+bits_float MirFormat.Binary32 = [ i32_wrap_i64, f32_reinterpret_i32 ]
+bits_float MirFormat.Binary64 = [ f64_reinterpret_i64 ]
+
+abbrev pub bitcast_by : (from to : Option MirFormat) → Scalar → List Instr
+bitcast_by (some _) (some _) _ = []
+bitcast_by (some from) none target = float_bits from ++ canonical_code target
+bitcast_by none (some to) _ = bits_float to
+bitcast_by none none target = canonical_code target
+
+abbrev pub bitcast_code : (from to : Scalar) → List Instr
+bitcast_code from to = bitcast_by (float_format_of from) (float_format_of to) to

@@ -10,7 +10,7 @@ impl<'a> Codegen<'a> {
     ghost {
         from RattleWasm.Syntax use
             BinOp, Instr, b_and, b_eq, b_ne, b_or, b_rotl, b_shl, b_shr_u, b_sub, b_xor, cnil, code_of, const,
-            f32_reinterpret_i32, f64_reinterpret_i64, i32_reinterpret_f32, i32_wrap_i64, i64_binop,
+            f32_reinterpret_i32, f64_reinterpret_i64, i32_reinterpret_f32, i32_wrap_i64, i64_binop, i64_trunc_f, f_convert_i64, i64_trunc_sat_f,
             i32_binop, i64_extend_i32_u, i64_reinterpret_f64, if_else, load_i64, local_get, local_set, local_tee,
             select
     };
@@ -21,6 +21,8 @@ impl<'a> Codegen<'a> {
     ghost { from Rattle.core.specs.Numbers.Int use unsigned };
     ghost { from RattleGenerated.Prelude use pos, ◌%◌, ◌+ℤ◌, ◌^◌ };
     ghost { from RattleWasm.Encoding use Encodes };
+    ghost { from native.Bool use ltb };
+    ghost { from std.Bool use ◌||◌ };
     ghost { from RattleWasm.Values use vi64 };
     pub(super) fn compare_opcode(op: BinaryOp, scalar: Scalar) -> Result<u8, Refusal>
         ensures {
@@ -1417,7 +1419,9 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
-    pub(super) fn emit_cast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal> {
+    pub(super) fn emit_cast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         if self.wide_signed(from).is_some() {
             let to_scalar = self.scalar_kind_of_ty(to)?;
             if to_scalar.is_float() {
@@ -1431,50 +1435,82 @@ impl<'a> Codegen<'a> {
         }
         let from_scalar = self.scalar_kind_of_ty(from)?;
         let to_scalar = self.scalar_kind_of_ty(to)?;
-        self.emit_operand_scalar(value)?;
-        match (from_scalar, to_scalar) {
-            (Scalar::Float(Format::Binary32), Scalar::Float(Format::Binary64)) => {
-                self.op(0xbb);
-            }
-            (Scalar::Float(Format::Binary64), Scalar::Float(Format::Binary32)) => {
-                self.op(0xb6);
-            }
-            (Scalar::Float(_), Scalar::Float(_)) => {}
-            (Scalar::Float(Format::Binary32), _) => {
-                if to_scalar.is_signed() {
-                    self.op(0xae);
-                } else {
-                    self.op(0xaf);
-                }
-                self.canonicalize(to_scalar);
-            }
-            (Scalar::Float(Format::Binary64), _) => {
-                if to_scalar.is_signed() {
-                    self.op(0xb0);
-                } else {
-                    self.op(0xb1);
-                }
-                self.canonicalize(to_scalar);
-            }
-            (_, Scalar::Float(Format::Binary32)) => {
-                if from_scalar.is_signed() {
-                    self.op(0xb4);
-                } else {
-                    self.op(0xb5);
-                }
-            }
-            (_, Scalar::Float(Format::Binary64)) => {
-                if from_scalar.is_signed() {
-                    self.op(0xb9);
-                } else {
-                    self.op(0xba);
-                }
-            }
-            (_, _) => {
-                self.canonicalize(to_scalar);
-            }
+        self.emit_scalar_cast(from_scalar, to_scalar, value)
+    }
+
+    pub(super) fn emit_scalar_cast(&mut self, from: Scalar, to: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+              [ specs.piece_operand, specs.piece_code (specs.cast_code from to) ])
         }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        self.emit_operand_scalar(value)?;
+        self.cast_scalar(from, to);
         Ok(())
+    }
+
+    /// The value on the stack, from `from` to `to`.
+    pub(super) fn cast_scalar(&mut self, from: Scalar, to: Scalar)
+        ensures out { specs.Emits self.old.out self.new.out (specs.cast_code from to) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        match from.float_format() {
+            Some(format) => match to.float_format() {
+                Some(target) => self.cast_float(format, target),
+                None => {
+                    self.op(Self::trunc_opcode(format, to.is_signed()));
+                    self.canonicalize(to);
+                }
+            },
+            None => match to.float_format() {
+                Some(target) => self.op(Self::convert_opcode(target, from.is_signed())),
+                None => self.canonicalize(to),
+            },
+        }
+    }
+
+    pub(super) fn cast_float(&mut self, from: Format, to: Format)
+        ensures out { specs.Emits self.old.out self.new.out (specs.float_cast from to) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        match from {
+            Format::Binary32 => match to {
+                Format::Binary32 => {}
+                Format::Binary64 => self.op(0xbb),
+            },
+            Format::Binary64 => match to {
+                Format::Binary32 => self.op(0xb6),
+                Format::Binary64 => {}
+            },
+        }
+    }
+
+    /// `i64.trunc_f32_s`, `f32_u`, `f64_s` or `f64_u`.
+    pub(super) fn trunc_opcode(format: Format, signed: bool) -> u8
+        ensures { Encodes [ result ] (i64_trunc_f (specs.format_of format) signed) }
+    {
+        match (format, signed) {
+            (Format::Binary32, true) => 0xae,
+            (Format::Binary32, false) => 0xaf,
+            (Format::Binary64, true) => 0xb0,
+            (Format::Binary64, false) => 0xb1,
+        }
+    }
+
+    /// `f32.convert_i64_s` and the like.
+    pub(super) fn convert_opcode(format: Format, signed: bool) -> u8
+        ensures { Encodes [ result ] (f_convert_i64 (specs.format_of format) signed) }
+    {
+        match (format, signed) {
+            (Format::Binary32, true) => 0xb4,
+            (Format::Binary32, false) => 0xb5,
+            (Format::Binary64, true) => 0xb9,
+            (Format::Binary64, false) => 0xba,
+        }
     }
 
     /// Wasm's conversions round to nearest, ties to even, as the rounding cast does.
@@ -1484,25 +1520,58 @@ impl<'a> Codegen<'a> {
         from: Ty,
         to: Ty,
         value: Operand,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let to_scalar = self.scalar_kind_of_ty(to)?;
-        if !to_scalar.is_float() || mode == Mode::Wrapping || mode == Mode::Saturating {
+        let Scalar::Float(format) = to_scalar else {
+            return Err(Refusal::IllTyped);
+        };
+        if mode == Mode::Wrapping || mode == Mode::Saturating {
             return Err(Refusal::IllTyped);
         }
-        self.emit_cast(from, to, value)?;
         // Only a `maybe_nan` source can give a NaN, which a strict cast to a plain float faults on.
         let traps = match (mode, from, to) {
             (Mode::Strict, Ty::MaybeNan(_), Ty::Float(_)) => true,
             _ => false,
         };
+        if self.wide_signed(from).is_some() {
+            return Err(Refusal::lacks("cast from a 128-bit integer to a float"));
+        }
+        let from_scalar = self.scalar_kind_of_ty(from)?;
+        self.emit_scalar_rounding_cast(traps, from_scalar, format, value)
+    }
+
+    pub(super) fn emit_scalar_rounding_cast(
+        &mut self,
+        traps: bool,
+        from: Scalar,
+        to: Format,
+        value: Operand,
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+              [ specs.piece_operand, specs.piece_code (specs.rounding_cast_code traps from to self.old.tmp_f32.field-0 self.old.tmp_f64.field-0) ])
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        let (x32, x64) = (self.tmp_f32, self.tmp_f64);
+        self.emit_operand_scalar(value)?;
+        self.cast_scalar(from, Scalar::Float(to));
         if traps {
-            let (tmp, ne) = match to_scalar {
-                Scalar::Float(Format::Binary32) => (AnyLocal::F32(self.tmp_f32), 0x5c),
-                _ => (AnyLocal::F64(self.tmp_f64), 0x62),
-            };
-            self.local_tee(tmp);
-            self.local_get(tmp);
-            self.op(ne);
+            match to {
+                Format::Binary32 => {
+                    self.local_tee(x32);
+                    self.local_get(x32);
+                    self.op(0x5c);
+                }
+                Format::Binary64 => {
+                    self.local_tee(x64);
+                    self.local_get(x64);
+                    self.op(0x62);
+                }
+            }
             self.trap_if();
         }
         Ok(())
@@ -1510,7 +1579,9 @@ impl<'a> Codegen<'a> {
 
     /// A float to the integer nearest it in the target's range: the float is truncated, and a
     /// NaN gives 0. Only MIR written by hand casts between integers this way.
-    pub(super) fn emit_saturating_cast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal> {
+    pub(super) fn emit_saturating_cast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         if self.wide_signed(to).is_some() {
             return Err(Refusal::lacks("saturating cast to a 128-bit integer"));
         }
@@ -1521,24 +1592,62 @@ impl<'a> Codegen<'a> {
         if to_scalar.is_float() || to_scalar == Scalar::Bool {
             return Err(Refusal::IllTyped);
         }
-        let width = to_scalar.bits();
-        let unsigned_64 = !to_scalar.is_signed() && width == 64;
-        self.emit_operand_scalar(value)?;
-        // i64.trunc_sat_f32_s, f32_u, f64_s or f64_u, which also give 0 for a NaN.
-        let index = match format {
-            Format::Binary32 => 4,
-            Format::Binary64 => 6,
-        } + unsigned_64 as u32;
-        self.op(0xfc);
-        self.out.u32(index);
-        if width < 64 {
-            let min = if to_scalar.is_signed() { Self::min_bits(to_scalar, width) } else { 0 };
-            let tmp = self.tmp_i64;
-            self.clamp_toward(tmp, min, 0x53);
-            self.clamp_toward(tmp, Self::max_bits(to_scalar, width), 0x55);
+        self.emit_scalar_saturating_cast(format, to_scalar, value)
+    }
+
+    pub(super) fn emit_scalar_saturating_cast(&mut self, format: Format, to: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+              [ specs.piece_operand, specs.piece_code (specs.saturating_cast_code format to self.old.tmp_i64.field-0) ])
         }
-        self.canonicalize(to_scalar);
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
+        let tmp = self.tmp_i64;
+        self.emit_operand_scalar(value)?;
+        self.trunc_sat(format, Self::trunc_sat_signed(to));
+        self.clamp_to(tmp, to);
+        self.canonicalize(to);
         Ok(())
+    }
+
+    /// Only an unsigned 64-bit target needs the unsigned truncation: a narrower one fits in the
+    /// signed result, which `clamp_to` then clamps.
+    pub(super) fn trunc_sat_signed(to: Scalar) -> bool
+        ensures { result ≡ (ltb (specs.scalar_bits to) 64 || specs.signed_scalar to) }
+    {
+        to.bits() < 64 || to.is_signed()
+    }
+
+    /// `i64.trunc_sat_f32_s`, `f32_u`, `f64_s` or `f64_u`, which also give 0 for a NaN.
+    pub(super) fn trunc_sat(&mut self, format: Format, signed: bool)
+        ensures out {
+            specs.Emits self.old.out self.new.out [ i64_trunc_sat_f (specs.format_of format) signed ]
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.op(0xfc);
+        match (format, signed) {
+            (Format::Binary32, true) => self.uleb32(4),
+            (Format::Binary32, false) => self.uleb32(5),
+            (Format::Binary64, true) => self.uleb32(6),
+            (Format::Binary64, false) => self.uleb32(7),
+        }
+    }
+
+    /// Clamps the `i64` on the stack into the range of a target narrower than 64 bits.
+    pub(super) fn clamp_to(&mut self, tmp: I64Local, to: Scalar)
+        ensures out { specs.Emits self.old.out self.new.out (specs.clamp_code to tmp.field-0) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        let width = to.bits();
+        if width < 64 {
+            let min = if to.is_signed() { Self::min_bits(to, width) } else { 0 };
+            self.clamp_toward(tmp, min, 0x53);
+            self.clamp_toward(tmp, Self::max_bits(to, width), 0x55);
+        }
     }
 
     /// Replaces the `i64` on the stack with `bound` if `compare` of it and `bound` holds.
@@ -1559,7 +1668,9 @@ impl<'a> Codegen<'a> {
         self.op(0x1b);
     }
 
-    pub(super) fn emit_bitcast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal> {
+    pub(super) fn emit_bitcast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal>
+        ensures out { specs.Grows self.old.out self.new.out }
+    {
         let to_scalar = self.scalar_kind_of_ty(to)?;
         if let Operand::Copy(src_local) = value {
             let src_info = self.local_info(src_local)?;
@@ -1570,33 +1681,61 @@ impl<'a> Codegen<'a> {
             }
         }
         let from_scalar = self.scalar_kind_of_ty(from)?;
+        self.emit_scalar_bitcast(from_scalar, to_scalar, value)
+    }
+
+    pub(super) fn emit_scalar_bitcast(&mut self, from: Scalar, to: Scalar, value: Operand) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+              [ specs.piece_operand, specs.piece_code (specs.bitcast_code from to) ])
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         self.emit_operand_scalar(value)?;
-        match (from_scalar, to_scalar) {
-            (Scalar::Float(_), Scalar::Float(_)) => Ok(()),
-            (Scalar::Float(Format::Binary32), _) => {
+        match from.float_format() {
+            Some(format) => match to.float_format() {
+                Some(_) => {}
+                None => {
+                    self.float_bits(format);
+                    self.canonicalize(to);
+                }
+            },
+            None => match to.float_format() {
+                Some(target) => self.bits_float(target),
+                None => self.canonicalize(to),
+            },
+        }
+        Ok(())
+    }
+
+    /// A float's bits as an `i64`.
+    pub(super) fn float_bits(&mut self, format: Format)
+        ensures out { specs.Emits self.old.out self.new.out (specs.float_bits format) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        match format {
+            Format::Binary32 => {
                 self.op(0xbc);
                 self.op(0xad);
-                self.canonicalize(to_scalar);
-                Ok(())
             }
-            (Scalar::Float(Format::Binary64), _) => {
-                self.op(0xbd);
-                self.canonicalize(to_scalar);
-                Ok(())
-            }
-            (_, Scalar::Float(Format::Binary32)) => {
+            Format::Binary64 => self.op(0xbd),
+        }
+    }
+
+    /// The float whose bits are the `i64` on the stack.
+    pub(super) fn bits_float(&mut self, format: Format)
+        ensures out { specs.Emits self.old.out self.new.out (specs.bits_float format) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        match format {
+            Format::Binary32 => {
                 self.op(0xa7);
                 self.op(0xbe);
-                Ok(())
             }
-            (_, Scalar::Float(Format::Binary64)) => {
-                self.op(0xbf);
-                Ok(())
-            }
-            (_, _) => {
-                self.canonicalize(to_scalar);
-                Ok(())
-            }
+            Format::Binary64 => self.op(0xbf),
         }
     }
 
