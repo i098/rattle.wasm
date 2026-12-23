@@ -10,15 +10,22 @@ from RattleWasm.Binary use
     Binary, Body, Export, FuncType, Import, ImportDesc, export_func, export_memory, import_func,
     import_shared_memory, magic
 from RattleWasm.Proofs.Encoding use spread
-from RattleWasm.Encoding use i32_binop_code, i64_binop_code
+from RattleWasm.Encoding use
+    extend_s_code, f_arith_shift, f_binop_code, f_convert_code, f_rel_code, f_rel_shift, f_unop_code,
+    i32_binop_code, i64_binop_code, i64_trunc_code
 from RattleWasm.Syntax use
     BinOp, Code, Instr, call_indirect, data_drop, memory_init, b_add, b_and, b_div_u, b_eq, b_ge_u, b_gt_u, b_le_u, b_lt_u, b_mul, b_ne,
     b_or, b_rem_u, b_shl, b_shr_u, b_sub, b_xor, block, br, br_if, ccons, cnil, const, drop as ins_drop,
     global_get, global_set, i32_binop, i32_eqz, i32_wrap_i64, i64_binop, i64_clz, i64_ctz,
     i64_eqz, i64_extend_i32_s, i64_extend_i32_u, i64_popcnt, if_else, load_f, load_i32, load_i64,
     local_get, local_set, local_tee, loop, memory_copy, memory_fill, memory_grow, memory_size,
-    nop, return, select, store_f, store_i32, store_i64, unreachable
-from RattleIeee.Float use binary32, binary64
+    nop, return, select, store_f, store_i32, store_i64, unreachable, b_div_s, b_ge_s, b_gt_s,
+    b_le_s, b_lt_s, b_rem_s, b_rotl, b_rotr, b_shr_s, f32_demote_f64,
+    f32_reinterpret_i32, f64_promote_f32, f64_reinterpret_i64, f_binop, f_compare, f_convert_i64,
+    f_unop, fb_add, fb_copysign, fb_div, fb_max, fb_min, fb_mul, fb_sub, fr_eq, fr_ge, fr_gt, fr_le,
+    fr_lt, fr_ne, fu_abs, fu_ceil, fu_floor, fu_nearest, fu_neg, fu_sqrt, fu_trunc,
+    i32_reinterpret_f32, i64_extend_s, i64_reinterpret_f64, i64_trunc_f, i64_trunc_sat_f, if_i32
+from RattleIeee.Float use Format, binary32, binary64
 from RattleWasm.Memory use zeroed
 from RattleWasm.Syntax use
     Func, HostCall, Module, args_get, args_sizes_get, call, clock_time_get, environ_get,
@@ -260,7 +267,8 @@ read_memarg bytes = read_uleb bytes >>= λ align. read_uleb align.1
 
 abbrev pub binops : List BinOp
 binops = [ b_add, b_sub, b_mul, b_div_u, b_rem_u, b_and, b_or, b_xor, b_shl, b_shr_u, b_eq, b_ne,
-  b_lt_u, b_le_u, b_gt_u, b_ge_u ]
+  b_lt_u, b_le_u, b_gt_u, b_ge_u, b_div_s, b_rem_s, b_shr_s, b_rotl, b_rotr, b_lt_s, b_le_s, b_gt_s,
+  b_ge_s ]
 
 abbrev pub find_binop_in : ℕ → List BinOp → Option Instr
 find_binop_in op [] = none
@@ -270,6 +278,38 @@ find_binop_in op (b ∷ rest) =
 
 abbrev pub find_binop : ℕ → Option Instr
 find_binop op = find_binop_in op binops
+
+abbrev pub lookup : ℕ → List (ℕ × Instr) → Option Instr
+lookup op [] = none
+lookup op (entry ∷ rest) = cond (eqb op entry.0) (some entry.1) (lookup op rest)
+
+-- The float opcodes of one format, with the instruction each stands for.
+abbrev pub float_ops_of : Format → List (ℕ × Instr)
+float_ops_of f =
+    map (λ o. (f_unop_code o + f_arith_shift f, f_unop f o))
+      [ fu_abs, fu_neg, fu_ceil, fu_floor, fu_trunc, fu_nearest, fu_sqrt ]
+    ++ map (λ o. (f_binop_code o + f_arith_shift f, f_binop f o))
+      [ fb_add, fb_sub, fb_mul, fb_div, fb_min, fb_max, fb_copysign ]
+    ++ map (λ r. (f_rel_code r + f_rel_shift f, f_compare f r)) [ fr_eq, fr_ne, fr_lt, fr_gt, fr_le, fr_ge ]
+
+-- Conversions, float operations and sign extensions: opcodes with no immediate, taken from the
+-- encoder's own opcode functions.
+abbrev pub conversions : List (ℕ × Instr)
+conversions =
+    float_ops_of binary32 ++ float_ops_of binary64 ++ [
+      (i64_trunc_code binary32 true, i64_trunc_f binary32 true),
+      (i64_trunc_code binary32 false, i64_trunc_f binary32 false),
+      (i64_trunc_code binary64 true, i64_trunc_f binary64 true),
+      (i64_trunc_code binary64 false, i64_trunc_f binary64 false),
+      (f_convert_code binary32 true, f_convert_i64 binary32 true),
+      (f_convert_code binary32 false, f_convert_i64 binary32 false),
+      (f_convert_code binary64 true, f_convert_i64 binary64 true),
+      (f_convert_code binary64 false, f_convert_i64 binary64 false),
+      (0xb6, f32_demote_f64), (0xbb, f64_promote_f32), (0xbc, i32_reinterpret_f32),
+      (0xbd, i64_reinterpret_f64), (0xbe, f32_reinterpret_i32), (0xbf, f64_reinterpret_i64),
+      (extend_s_code 8, i64_extend_s 8), (extend_s_code 16, i64_extend_s 16),
+      (extend_s_code 32, i64_extend_s 32)
+    ]
 
 -- What an opcode alone stands for, if it takes no immediate.
 abbrev pub plain_of : ℕ → Option Instr
@@ -281,7 +321,7 @@ plain_of op =
     (cond (eqb op 0xac) (some i64_extend_i32_s) (cond (eqb op 0xad) (some i64_extend_i32_u)
     (cond (eqb op 0x79) (some i64_clz) (cond (eqb op 0x7a) (some i64_ctz)
     (cond (eqb op 0x7b) (some i64_popcnt)
-      (find_binop op)))))))))))))
+      (elim (find_binop op) [ some instr ↦ some instr | none ↦ lookup op conversions ])))))))))))))
 
 -- The width and sign of a load opcode, as `load_i32_code` and `load_i64_code` give them.
 abbrev pub load_of : ℕ → Option (Bool × ℕ × Bool)
@@ -351,7 +391,10 @@ read_misc op rest =
           (cond (eqb sub.0 0x08)
             (read_uleb sub.1 >>= λ d. expect 0x00 d.1 >>= λ r. some (memory_init d.0, r))
           (cond (eqb sub.0 0x09)
-            (read_uleb sub.1 >>= λ d. some (data_drop d.0, d.1)) none))))
+            (read_uleb sub.1 >>= λ d. some (data_drop d.0, d.1))
+          (cond (leb 4 sub.0 && leb sub.0 7)
+            (some (i64_trunc_sat_f (cond (leb sub.0 5) binary32 binary64) (eqb (sub.0 % 2) 0), sub.1))
+            none)))))
       none)))))))))))
 
 -- The instruction after an opcode with no nested code. `callee` says what a `call` stands for.
@@ -383,19 +426,28 @@ abbrev mutual
     cond (eqb op 0x02 || eqb op 0x03 || eqb op 0x04) (read_nested callee fuel op rest)
       (read_flat callee op rest)
 
-  -- A block, loop or if/else after its opcode: the empty block type, then its code to `end`.
+  -- A block, loop or if/else after its opcode: the empty block type, then its code to `end`. An
+  -- if/else may have the i32 block type instead, and then has both branches.
   pub read_nested : (callee : ℕ → Option Instr) → (fuel : ℕ) → (op : ℕ) → Reader Instr
   read_nested callee zero op rest = none
-  read_nested callee (suc fuel) op rest =
-    expect 0x40 rest >>= λ body.
-    read_code callee fuel body >>= λ first.
-    cond (eqb first.0.1 0x0b)
-      (cond (eqb op 0x02) (some (block first.0.0, first.1))
-        (cond (eqb op 0x03) (some (loop first.0.0, first.1))
-          (some (if_else first.0.0 cnil, first.1))))
-      (cond (eqb op 0x04)
-        (read_code callee fuel first.1 >>= λ second.
-          cond (eqb second.0.1 0x0b) (some (if_else first.0.0 second.0.0, second.1)) none)
+  read_nested callee (suc fuel) op [] = none
+  read_nested callee (suc fuel) op (type ∷ body) =
+    cond (eqb type 0x40)
+      (read_code callee fuel body >>= λ first.
+        cond (eqb first.0.1 0x0b)
+          (cond (eqb op 0x02) (some (block first.0.0, first.1))
+            (cond (eqb op 0x03) (some (loop first.0.0, first.1))
+              (some (if_else first.0.0 cnil, first.1))))
+          (cond (eqb op 0x04)
+            (read_code callee fuel first.1 >>= λ second.
+              cond (eqb second.0.1 0x0b) (some (if_else first.0.0 second.0.0, second.1)) none)
+            none))
+      (cond (eqb op 0x04 && eqb type 0x7f)
+        (read_code callee fuel body >>= λ first.
+          cond (eqb first.0.1 0x05)
+            (read_code callee fuel first.1 >>= λ second.
+              cond (eqb second.0.1 0x0b) (some (if_i32 first.0.0 second.0.0, second.1)) none)
+            none)
         none)
 
   -- Instructions up to an `end` (0x0b) or `else` (0x05) byte, which it reads and gives.

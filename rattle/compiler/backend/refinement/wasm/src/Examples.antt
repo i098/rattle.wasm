@@ -4,7 +4,7 @@
 -- Executable tests of the WebAssembly machine model: concrete modules step to their expected
 -- outcomes and visible events.
 
-from RattleWasm.Decoding use ascii, decode
+from RattleWasm.Decoding use ascii, decode, read_code
 from RattleWasm.Encoding use Encodes, const_bytes, sleb, uleb
 from RattleWasm.Machine use run_for, starting, trace_of
 from RattleWasm.Memory use Memory, empty, write_bytes, zeroed
@@ -14,7 +14,8 @@ from RattleWasm.Syntax use
     i32_binop, i32_reinterpret_f32, i32_wrap_i64, i64_binop, i64_reinterpret_f64, if_else, if_i32, load_f,
     load_i32, load_i64, local_get, local_set, local_tee, loop, memory_copy, memory_fill, proc_exit,
     proc_exit_event, return, returned, store_f, store_i64, thread_spawn, trapped, unreachable,
-    trap_div_zero, trap_out_of_bounds, trap_stack_underflow, trap_type, wrote
+    trap_div_zero, trap_out_of_bounds, trap_stack_underflow, trap_type, wrote, Instr, b_lt_s,
+    f_unop, fu_neg, i64_extend_s, i64_trunc_sat_f
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌
 from RattleIeee.Float use binary32, binary64
 from RattleWasm.Values use t_i32, t_i64, vf32, vf64, vi32, vi64
@@ -1189,3 +1190,18 @@ pub encodes_if_i32 :
 encodes_if_i32 =
     ([ 0x41, 0x01 ], [ 0x41, 0x00 ], ([ 0x41, 0x01 ], [], refl, refl, refl),
       ([ 0x41, 0x00 ], [], refl, refl, refl), refl)
+
+-- ## Reading back what the backend emits
+
+abbrev pub no_callee : ℕ → Option Instr
+no_callee _ = none
+
+-- Signed i64 comparisons, float operations, sign extensions, saturating truncations and an
+-- `if` with an i32 result are all read back as the instructions they encode.
+pub reads_backend_ops :
+    read_code no_callee 40 [ 0x20, 0x00, 0x20, 0x01, 0x53, 0x9a, 0xc2, 0xfc, 0x07, 0xbd,
+      0x04, 0x7f, 0x41, 0x01, 0x05, 0x41, 0x00, 0x0b, 0x0b ]
+      ≡ some ((code_of [ local_get 0, local_get 1, i64_binop b_lt_s, f_unop binary64 fu_neg,
+        i64_extend_s 8, i64_trunc_sat_f binary64 false, i64_reinterpret_f64,
+        if_i32 (code_of [ const (vi32 1) ]) (code_of [ const (vi32 0) ]) ], 0x0b), [])
+reads_backend_ops = refl

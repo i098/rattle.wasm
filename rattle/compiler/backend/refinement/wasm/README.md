@@ -60,6 +60,13 @@ and the x86-64 and Linux layers.
   whose counts and sizes fit a u64, and `decode-binary_bytes`, that `decode` then gives its
   `module_of`. `small-fits` gives that `Fits` from what a writer knows: that all the bytes are
   fewer than 2^64, and `Values`, that each number in the `Binary` is below 2^64.
+- `Proofs/Code`: `code-reads`, that `read_code` reads back each code that `EncodesCode` writes,
+  up to the end byte after it, with fuel twice its length. It needs each LEB128 number below
+  2^64, an opcode for each load and store width, and a callee for each `call` index.
+- `Proofs/Modules`: `module_of-some`, that `module_of` gives a module for a `Binary` with
+  `Decodes`: each function import is a modeled host call, each body is encoded code and then
+  `end`, `_start` names a defined function, and the table holds the element segment.
+  `decode-some` joins it to `decode-binary_bytes`.
 - `Proofs/Encoding`: the steps of LEB128 that a loop writing one byte at a time needs, and
   the bit identities that connect the backend's masks and shifts to them.
 - `Proofs/Values`, `Proofs/Memory`, `Proofs/Machine`: proved properties of the model (wrapped
@@ -193,15 +200,16 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `compiler/backend/codegen/wasm64`. The generator states the bytes its byte writer, its
   small instruction helpers and its module section writers emit, but not yet what each MIR
   lowering emits. `compile_program`'s bytes are the `binary_bytes` of a `Binary` that has
-  `Fits`, so `decode` gives that `Binary`'s `module_of`. No proof yet shows that `module_of`
-  gives `some` for it.
+  `Fits`, so `decode` gives that `Binary`'s `module_of`, and `decode-some` gives a module when
+  the `Binary` also has `Decodes`. No proof yet shows `Decodes` for it: `compile_program` does
+  not yet state that its bodies are encoded code, and a program that uses atomics or a WASI call
+  outside the ten modeled ones has no `Decodes` at all.
 - Of the twelve modules that the backend's tests write, `read_binary` reads all
   twelve and every function body decodes. `decode` gives a `Module` for the one module with a
   `_start` export; the other eleven are library modules, which export their functions by name
   and have no entry point.
 - The model covers a subset of Wasm that the backend can emit. Threads and atomics, SIMD
-  instructions, signed integer
-  operations and some control instructions such as br_table are not modeled. Block, loop and
+  instructions and some control instructions such as br_table are not modeled. Block, loop and
   if frames have no result arity: values leave them through locals or memory, not the stack.
 - `step_host` models only `proc_exit` and `fd_write`. The other modeled WASI calls pop their
   declared parameters and return ENOSYS (52); `thread_spawn` returns its signed negative errno
