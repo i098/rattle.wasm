@@ -1,0 +1,486 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The instruction lists that `RattleWasm.Lowerings`, `FloatSimulation` and `WideSimulation` run are
+-- the code that `emit_binary`, `emit_unary` and `assign_wide_binary` state they emit. Each lemma
+-- equates a code the specs name (`binary_code`, `unary_code`, `wide_binary_code`, `LoadsHalves`,
+-- `StoresHalves`) with the list a simulation lemma executes, through `int_ty_of`, `binary_op_of`
+-- and `unary_op_of`. Where the specs write a lowering's constants as i64 bits and the simulation
+-- as `modulo` of `RattleLanguage.Value`'s bounds, the two compute to one number for each type.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Ties ⦃this_target : ThisTarget⦄ where
+
+use Rattle.wasm64_backend.specs as specs
+use Rattle.mir.specs.Meaning as meaning
+use RattleWasm.Lowerings as lw
+use RattleWasm.FloatSimulation as fsim
+use RattleWasm.WideSimulation as wsim
+from Rattle.wasm64_backend.specs use
+    Piece, binary_code, frame_address, load_half, on_both, piece_code, piece_halves, piece_operand,
+    piece_store, scalar_load, scalar_store, store_half, unary_code, wide_binary_code
+from Rattle.mir.types use
+    operator-BinaryOp as BinaryOp, operator-Mode as Mode, operator-Rounding as Rounding,
+    operator-UnaryOp as UnaryOp, ty-Format as MirFormat, ty-IntTy as IntTy
+from Rattle.mir.specs.Meaning use binary_op_of, int_ty_of, unary_op_of
+from Rattle.wasm64_backend.types use abi-Scalar as Scalar
+from RattleLanguage.Value use is_signed, width
+from RattleWasm.Simulation use address_code
+from RattleWasm.Syntax use
+    BinOp, FBinOp, FRel, FUnOp, Instr, b_add, b_and, b_div_s, b_div_u, b_or, b_rem_s, b_rem_u, b_sub, b_xor,
+    f_binop, f_compare, f_unop, fb_add, fb_div, fb_mul, fb_sub, fu_ceil, fu_floor, fu_nearest, fu_sqrt,
+    fu_trunc, i64_binop, i64_extend_i32_u, load_f, load_i64, local_get, local_set, store_f, store_i64
+from Prim.Native.Nat use ℕ
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, false≢true, not, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap₂, refl, sym, ◌≡◌
+
+-- The scalar `scalar_of` in `abi.rt` gives an integer type, by its sign.
+abbrev pub int_scalar : IntTy → Scalar
+int_scalar IntTy.U8 = Scalar.Unsigned IntTy.U8
+int_scalar IntTy.U16 = Scalar.Unsigned IntTy.U16
+int_scalar IntTy.U32 = Scalar.Unsigned IntTy.U32
+int_scalar IntTy.U64 = Scalar.Unsigned IntTy.U64
+int_scalar IntTy.U128 = Scalar.Unsigned IntTy.U128
+int_scalar IntTy.I8 = Scalar.Signed IntTy.I8
+int_scalar IntTy.I16 = Scalar.Signed IntTy.I16
+int_scalar IntTy.I32 = Scalar.Signed IntTy.I32
+int_scalar IntTy.I64 = Scalar.Signed IntTy.I64
+int_scalar IntTy.I128 = Scalar.Signed IntTy.I128
+
+-- ## Shared pieces
+
+pub address_tie : (frame offset : ℕ) → frame_address frame offset ≡ address_code frame offset
+address_tie frame offset = refl
+
+pub trap_tie : lw.trap_code ≡ specs.trap_code
+trap_tie = refl
+
+pub canonical_tie : (t : IntTy) → lw.canonical (int_ty_of t) ≡ specs.canonical_code (int_scalar t)
+canonical_tie IntTy.U8 = refl
+canonical_tie IntTy.U16 = refl
+canonical_tie IntTy.U32 = refl
+canonical_tie IntTy.U64 = refl
+canonical_tie IntTy.U128 = refl
+canonical_tie IntTy.I8 = refl
+canonical_tie IntTy.I16 = refl
+canonical_tie IntTy.I32 = refl
+canonical_tie IntTy.I64 = refl
+canonical_tie IntTy.I128 = refl
+
+-- The pieces of a lowering that sets `a` and `b` to its operands and then runs `code`.
+abbrev pub through_locals : (a b : ℕ) → List Instr → List Piece
+through_locals a b code = [ piece_operand, piece_code [ local_set a ], piece_operand, piece_code (local_set b ∷ code) ]
+
+-- ## Integer compares
+
+-- `compare_lowering` starts from both operands on the stack, as the two operand pieces leave them.
+pub compare_tie : (op : BinaryOp) (t : IntTy) (code : BinOp) (a b r : ℕ)
+    → lw.compare_op (is_signed (int_ty_of t)) (binary_op_of op) ≡ some code
+    → binary_code op (int_scalar t) a b r ≡ some (on_both [ i64_binop code, i64_extend_i32_u ])
+compare_tie BinaryOp.Eq IntTy.U8 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Eq IntTy.U16 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Eq IntTy.U32 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Eq IntTy.U64 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Eq IntTy.U128 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Eq IntTy.I8 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Eq IntTy.I16 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Eq IntTy.I32 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Eq IntTy.I64 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Eq IntTy.I128 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ne IntTy.U8 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ne IntTy.U16 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ne IntTy.U32 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ne IntTy.U64 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ne IntTy.U128 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ne IntTy.I8 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ne IntTy.I16 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ne IntTy.I32 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ne IntTy.I64 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ne IntTy.I128 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Lt IntTy.U8 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Lt IntTy.U16 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Lt IntTy.U32 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Lt IntTy.U64 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Lt IntTy.U128 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Lt IntTy.I8 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Lt IntTy.I16 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Lt IntTy.I32 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Lt IntTy.I64 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Lt IntTy.I128 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Le IntTy.U8 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Le IntTy.U16 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Le IntTy.U32 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Le IntTy.U64 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Le IntTy.U128 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Le IntTy.I8 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Le IntTy.I16 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Le IntTy.I32 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Le IntTy.I64 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Le IntTy.I128 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Gt IntTy.U8 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Gt IntTy.U16 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Gt IntTy.U32 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Gt IntTy.U64 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Gt IntTy.U128 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Gt IntTy.I8 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Gt IntTy.I16 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Gt IntTy.I32 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Gt IntTy.I64 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Gt IntTy.I128 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ge IntTy.U8 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ge IntTy.U16 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ge IntTy.U32 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ge IntTy.U64 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ge IntTy.U128 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ge IntTy.I8 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ge IntTy.I16 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ge IntTy.I32 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ge IntTy.I64 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie BinaryOp.Ge IntTy.I128 code a b r picks = rw (sym (some-injective _ _ picks)) refl
+compare_tie op t code a b r picks = absurd (none-ne-some code picks)
+
+-- ## Strict division and remainder
+
+pub strict_div_rem_tie : (op : BinaryOp) (t : IntTy) (code : BinOp) (a b r : ℕ)
+    → leb (width (int_ty_of t)) 64 ≡ true
+    → lw.div_rem_op (is_signed (int_ty_of t)) (binary_op_of op) ≡ some code
+    → binary_code op (int_scalar t) a b r
+      ≡ some (through_locals a b (lw.strict_div_rem (is_signed (int_ty_of t)) (int_ty_of t) code a b))
+strict_div_rem_tie (BinaryOp.Div Mode.Strict) IntTy.U8 code a b r w picks = rw (sym (some-injective _ _ picks)) refl
+strict_div_rem_tie (BinaryOp.Div Mode.Strict) IntTy.U16 code a b r w picks = rw (sym (some-injective _ _ picks)) refl
+strict_div_rem_tie (BinaryOp.Div Mode.Strict) IntTy.U32 code a b r w picks = rw (sym (some-injective _ _ picks)) refl
+strict_div_rem_tie (BinaryOp.Div Mode.Strict) IntTy.U64 code a b r w picks = rw (sym (some-injective _ _ picks)) refl
+strict_div_rem_tie (BinaryOp.Div Mode.Strict) IntTy.I8 code a b r w picks = rw (sym (some-injective _ _ picks)) refl
+strict_div_rem_tie (BinaryOp.Div Mode.Strict) IntTy.I16 code a b r w picks = rw (sym (some-injective _ _ picks)) refl
+strict_div_rem_tie (BinaryOp.Div Mode.Strict) IntTy.I32 code a b r w picks = rw (sym (some-injective _ _ picks)) refl
+strict_div_rem_tie (BinaryOp.Div Mode.Strict) IntTy.I64 code a b r w picks = rw (sym (some-injective _ _ picks)) refl
+strict_div_rem_tie (BinaryOp.Rem Mode.Strict) IntTy.U8 code a b r w picks = rw (sym (some-injective _ _ picks)) refl
+strict_div_rem_tie (BinaryOp.Rem Mode.Strict) IntTy.U16 code a b r w picks = rw (sym (some-injective _ _ picks)) refl
+strict_div_rem_tie (BinaryOp.Rem Mode.Strict) IntTy.U32 code a b r w picks = rw (sym (some-injective _ _ picks)) refl
+strict_div_rem_tie (BinaryOp.Rem Mode.Strict) IntTy.U64 code a b r w picks = rw (sym (some-injective _ _ picks)) refl
+strict_div_rem_tie (BinaryOp.Rem Mode.Strict) IntTy.I8 code a b r w picks = rw (sym (some-injective _ _ picks)) refl
+strict_div_rem_tie (BinaryOp.Rem Mode.Strict) IntTy.I16 code a b r w picks = rw (sym (some-injective _ _ picks)) refl
+strict_div_rem_tie (BinaryOp.Rem Mode.Strict) IntTy.I32 code a b r w picks = rw (sym (some-injective _ _ picks)) refl
+strict_div_rem_tie (BinaryOp.Rem Mode.Strict) IntTy.I64 code a b r w picks = rw (sym (some-injective _ _ picks)) refl
+strict_div_rem_tie op IntTy.U128 code a b r w picks = absurd (false≢true w)
+strict_div_rem_tie op IntTy.I128 code a b r w picks = absurd (false≢true w)
+strict_div_rem_tie op t code a b r w picks = absurd (none-ne-some code picks)
+
+-- ## Strict addition, subtraction and multiplication
+
+pub strict_narrow_tie : (op : BinaryOp) (t : IntTy) (code : BinOp) (a b r : ℕ)
+    → ltb (width (int_ty_of t)) 64 ≡ true
+    → lw.add_sub_mul_op (binary_op_of op) ≡ some code
+    → binary_code op (int_scalar t) a b r
+      ≡ some (through_locals a b (lw.strict_narrow (is_signed (int_ty_of t)) (int_ty_of t) code a b r))
+strict_narrow_tie (BinaryOp.Add Mode.Strict) IntTy.U8 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Add Mode.Strict) IntTy.U16 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Add Mode.Strict) IntTy.U32 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Add Mode.Strict) IntTy.I8 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Add Mode.Strict) IntTy.I16 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Add Mode.Strict) IntTy.I32 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Sub Mode.Strict) IntTy.U8 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Sub Mode.Strict) IntTy.U16 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Sub Mode.Strict) IntTy.U32 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Sub Mode.Strict) IntTy.I8 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Sub Mode.Strict) IntTy.I16 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Sub Mode.Strict) IntTy.I32 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Mul Mode.Strict) IntTy.U8 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Mul Mode.Strict) IntTy.U16 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Mul Mode.Strict) IntTy.U32 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Mul Mode.Strict) IntTy.I8 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Mul Mode.Strict) IntTy.I16 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie (BinaryOp.Mul Mode.Strict) IntTy.I32 code a b r narrow picks = rw (sym (some-injective _ _ picks)) refl
+strict_narrow_tie op IntTy.U64 code a b r narrow picks = absurd (false≢true narrow)
+strict_narrow_tie op IntTy.U128 code a b r narrow picks = absurd (false≢true narrow)
+strict_narrow_tie op IntTy.I64 code a b r narrow picks = absurd (false≢true narrow)
+strict_narrow_tie op IntTy.I128 code a b r narrow picks = absurd (false≢true narrow)
+strict_narrow_tie op t code a b r narrow picks = absurd (none-ne-some code picks)
+
+-- MIR's strict `-` when `subtracts`, and its strict `+` otherwise.
+abbrev pub strict_add_sub : Bool → BinaryOp
+strict_add_sub true = BinaryOp.Sub Mode.Strict
+strict_add_sub false = BinaryOp.Add Mode.Strict
+
+pub strict_u64_tie : (subtracts : Bool) (a b r : ℕ)
+    → binary_code (strict_add_sub subtracts) (Scalar.Unsigned IntTy.U64) a b r
+      ≡ some (through_locals a b (lw.strict_u64 (binary_op_of (strict_add_sub subtracts)) (cond subtracts b_sub b_add) a b r))
+strict_u64_tie true a b r = refl
+strict_u64_tie false a b r = refl
+
+pub strict_i64_tie : (subtracts : Bool) (a b r : ℕ)
+    → binary_code (strict_add_sub subtracts) (Scalar.Signed IntTy.I64) a b r
+      ≡ some (through_locals a b (lw.strict_i64 (binary_op_of (strict_add_sub subtracts)) (cond subtracts b_sub b_add) a b r))
+strict_i64_tie true a b r = refl
+strict_i64_tie false a b r = refl
+
+pub strict_u64_mul_tie : (a b r : ℕ)
+    → binary_code (BinaryOp.Mul Mode.Strict) (Scalar.Unsigned IntTy.U64) a b r
+      ≡ some (through_locals a b (lw.strict_u64_mul a b r))
+strict_u64_mul_tie a b r = refl
+
+pub strict_i64_mul_tie : (a b r : ℕ)
+    → binary_code (BinaryOp.Mul Mode.Strict) (Scalar.Signed IntTy.I64) a b r
+      ≡ some (through_locals a b (lw.strict_i64_mul a b r))
+strict_i64_mul_tie a b r = refl
+
+-- ## Saturating addition, subtraction and multiplication
+
+-- MIR's saturating `+`, `-` or `*` below 64 bits, but for an unsigned `-`, clamps the exact result.
+pub saturating_narrow_tie : (op : BinaryOp) (t : IntTy) (code : BinOp) (a b r : ℕ)
+    → ltb (width (int_ty_of t)) 64 ≡ true
+    → cond (is_signed (int_ty_of t)) true (not (lw.is_sub (binary_op_of op))) ≡ true
+    → lw.saturating_op (binary_op_of op) ≡ some code
+    → binary_code op (int_scalar t) a b r
+      ≡ some (through_locals a b (lw.saturating_narrow (is_signed (int_ty_of t)) (int_ty_of t) code a b r))
+saturating_narrow_tie (BinaryOp.Add Mode.Saturating) IntTy.I8 code a b r narrow keep picks = rw (sym (some-injective _ _ picks)) refl
+saturating_narrow_tie (BinaryOp.Sub Mode.Saturating) IntTy.I8 code a b r narrow keep picks = rw (sym (some-injective _ _ picks)) refl
+saturating_narrow_tie (BinaryOp.Mul Mode.Saturating) IntTy.I8 code a b r narrow keep picks = rw (sym (some-injective _ _ picks)) refl
+saturating_narrow_tie (BinaryOp.Add Mode.Saturating) IntTy.I16 code a b r narrow keep picks = rw (sym (some-injective _ _ picks)) refl
+saturating_narrow_tie (BinaryOp.Sub Mode.Saturating) IntTy.I16 code a b r narrow keep picks = rw (sym (some-injective _ _ picks)) refl
+saturating_narrow_tie (BinaryOp.Mul Mode.Saturating) IntTy.I16 code a b r narrow keep picks = rw (sym (some-injective _ _ picks)) refl
+saturating_narrow_tie (BinaryOp.Add Mode.Saturating) IntTy.I32 code a b r narrow keep picks = rw (sym (some-injective _ _ picks)) refl
+saturating_narrow_tie (BinaryOp.Sub Mode.Saturating) IntTy.I32 code a b r narrow keep picks = rw (sym (some-injective _ _ picks)) refl
+saturating_narrow_tie (BinaryOp.Mul Mode.Saturating) IntTy.I32 code a b r narrow keep picks = rw (sym (some-injective _ _ picks)) refl
+saturating_narrow_tie (BinaryOp.Add Mode.Saturating) IntTy.U8 code a b r narrow keep picks = rw (sym (some-injective _ _ picks)) refl
+saturating_narrow_tie (BinaryOp.Mul Mode.Saturating) IntTy.U8 code a b r narrow keep picks = rw (sym (some-injective _ _ picks)) refl
+saturating_narrow_tie (BinaryOp.Sub Mode.Saturating) IntTy.U8 code a b r narrow keep picks = absurd (false≢true keep)
+saturating_narrow_tie (BinaryOp.Add Mode.Saturating) IntTy.U16 code a b r narrow keep picks = rw (sym (some-injective _ _ picks)) refl
+saturating_narrow_tie (BinaryOp.Mul Mode.Saturating) IntTy.U16 code a b r narrow keep picks = rw (sym (some-injective _ _ picks)) refl
+saturating_narrow_tie (BinaryOp.Sub Mode.Saturating) IntTy.U16 code a b r narrow keep picks = absurd (false≢true keep)
+saturating_narrow_tie (BinaryOp.Add Mode.Saturating) IntTy.U32 code a b r narrow keep picks = rw (sym (some-injective _ _ picks)) refl
+saturating_narrow_tie (BinaryOp.Mul Mode.Saturating) IntTy.U32 code a b r narrow keep picks = rw (sym (some-injective _ _ picks)) refl
+saturating_narrow_tie (BinaryOp.Sub Mode.Saturating) IntTy.U32 code a b r narrow keep picks = absurd (false≢true keep)
+saturating_narrow_tie op IntTy.U64 code a b r narrow keep picks = absurd (false≢true narrow)
+saturating_narrow_tie op IntTy.U128 code a b r narrow keep picks = absurd (false≢true narrow)
+saturating_narrow_tie op IntTy.I64 code a b r narrow keep picks = absurd (false≢true narrow)
+saturating_narrow_tie op IntTy.I128 code a b r narrow keep picks = absurd (false≢true narrow)
+saturating_narrow_tie op t code a b r narrow keep picks = absurd (none-ne-some code picks)
+
+-- MIR's saturating `-` when `subtracts`, and its saturating `+` otherwise.
+abbrev pub saturating_add_sub : Bool → BinaryOp
+saturating_add_sub true = BinaryOp.Sub Mode.Saturating
+saturating_add_sub false = BinaryOp.Add Mode.Saturating
+
+pub saturate_i64_tie : (subtracts : Bool) (a b r : ℕ)
+    → binary_code (saturating_add_sub subtracts) (Scalar.Signed IntTy.I64) a b r
+      ≡ some (through_locals a b (lw.saturate_i64 subtracts (cond subtracts b_sub b_add) a b r))
+saturate_i64_tie true a b r = refl
+saturate_i64_tie false a b r = refl
+
+-- A 64-bit saturating `*` tests its product by dividing it back, inside an `if` with a result.
+pub saturating_u64_mul_tie : (a b r : ℕ)
+    → binary_code (BinaryOp.Mul Mode.Saturating) (Scalar.Unsigned IntTy.U64) a b r
+      ≡ some (through_locals a b (lw.saturating_u64_mul a b r))
+saturating_u64_mul_tie a b r = refl
+
+pub saturating_i64_mul_tie : (a b r : ℕ)
+    → binary_code (BinaryOp.Mul Mode.Saturating) (Scalar.Signed IntTy.I64) a b r
+      ≡ some (through_locals a b (lw.saturating_i64_mul a b r))
+saturating_i64_mul_tie a b r = refl
+
+-- An unsigned saturating `-` clamps at zero at every width.
+pub floor_sub_tie : (t : IntTy) (a b r : ℕ) → is_signed (int_ty_of t) ≡ false
+    → binary_code (BinaryOp.Sub Mode.Saturating) (int_scalar t) a b r
+      ≡ some (through_locals a b (lw.floor_sub (int_ty_of t) a b r))
+floor_sub_tie IntTy.U8 a b r unsigned = refl
+floor_sub_tie IntTy.U16 a b r unsigned = refl
+floor_sub_tie IntTy.U32 a b r unsigned = refl
+floor_sub_tie IntTy.U64 a b r unsigned = refl
+floor_sub_tie IntTy.U128 a b r unsigned = refl
+floor_sub_tie IntTy.I8 a b r unsigned = absurd (false≢true (sym unsigned))
+floor_sub_tie IntTy.I16 a b r unsigned = absurd (false≢true (sym unsigned))
+floor_sub_tie IntTy.I32 a b r unsigned = absurd (false≢true (sym unsigned))
+floor_sub_tie IntTy.I64 a b r unsigned = absurd (false≢true (sym unsigned))
+floor_sub_tie IntTy.I128 a b r unsigned = absurd (false≢true (sym unsigned))
+
+pub carry_add_tie : (a b r : ℕ)
+    → binary_code (BinaryOp.Add Mode.Saturating) (Scalar.Unsigned IntTy.U64) a b r
+      ≡ some (through_locals a b (lw.carry_add a b r))
+carry_add_tie a b r = refl
+
+-- ## Wrapping division and remainder
+
+-- A signed wrapping `/` goes through `wrapping_quotient`, so that `MIN / -1` does not trap.
+pub wrapping_quotient_tie : (t : IntTy) (a b r : ℕ) → is_signed (int_ty_of t) ≡ true
+    → binary_code (BinaryOp.Div Mode.Wrapping) (int_scalar t) a b r
+      ≡ some (through_locals a b
+          (lw.wrapping_div_rem true (binary_op_of (BinaryOp.Div Mode.Wrapping)) b_div_s (int_ty_of t) a b))
+wrapping_quotient_tie IntTy.I8 a b r signed = refl
+wrapping_quotient_tie IntTy.I16 a b r signed = refl
+wrapping_quotient_tie IntTy.I32 a b r signed = refl
+wrapping_quotient_tie IntTy.I64 a b r signed = refl
+wrapping_quotient_tie IntTy.I128 a b r signed = refl
+wrapping_quotient_tie IntTy.U8 a b r signed = absurd (false≢true signed)
+wrapping_quotient_tie IntTy.U16 a b r signed = absurd (false≢true signed)
+wrapping_quotient_tie IntTy.U32 a b r signed = absurd (false≢true signed)
+wrapping_quotient_tie IntTy.U64 a b r signed = absurd (false≢true signed)
+wrapping_quotient_tie IntTy.U128 a b r signed = absurd (false≢true signed)
+
+-- The other wrapping `/` and `%` are one i64 operation, which `emit_plain` runs on the two operands
+-- it pushes and `wrapping_div_rem` on the same two values read back from `a` and `b`: the two
+-- lists share the operation and the canonical code after it.
+abbrev pub plain_div_rem : Bool → BinaryOp → Option BinOp
+plain_div_rem signed (BinaryOp.Div Mode.Wrapping) = cond signed none (some b_div_u)
+plain_div_rem signed (BinaryOp.Rem Mode.Wrapping) = some (cond signed b_rem_s b_rem_u)
+plain_div_rem _ _ = none
+
+pub wrapping_plain_tie : (op : BinaryOp) (t : IntTy) (code : BinOp) (a b r : ℕ)
+    → plain_div_rem (is_signed (int_ty_of t)) op ≡ some code
+    → (lw.wrapping_div_rem_op (is_signed (int_ty_of t)) (binary_op_of op) ≡ some code)
+      × (binary_code op (int_scalar t) a b r ≡ some (on_both (i64_binop code ∷ lw.canonical (int_ty_of t))))
+      × (lw.wrapping_div_rem (is_signed (int_ty_of t)) (binary_op_of op) code (int_ty_of t) a b
+          ≡ local_get a ∷ local_get b ∷ i64_binop code ∷ lw.canonical (int_ty_of t))
+wrapping_plain_tie (BinaryOp.Div Mode.Wrapping) IntTy.U8 code a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl, refl)
+wrapping_plain_tie (BinaryOp.Div Mode.Wrapping) IntTy.U16 code a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl, refl)
+wrapping_plain_tie (BinaryOp.Div Mode.Wrapping) IntTy.U32 code a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl, refl)
+wrapping_plain_tie (BinaryOp.Div Mode.Wrapping) IntTy.U64 code a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl, refl)
+wrapping_plain_tie (BinaryOp.Div Mode.Wrapping) IntTy.U128 code a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl, refl)
+wrapping_plain_tie (BinaryOp.Rem Mode.Wrapping) IntTy.U8 code a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl, refl)
+wrapping_plain_tie (BinaryOp.Rem Mode.Wrapping) IntTy.U16 code a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl, refl)
+wrapping_plain_tie (BinaryOp.Rem Mode.Wrapping) IntTy.U32 code a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl, refl)
+wrapping_plain_tie (BinaryOp.Rem Mode.Wrapping) IntTy.U64 code a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl, refl)
+wrapping_plain_tie (BinaryOp.Rem Mode.Wrapping) IntTy.U128 code a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl, refl)
+wrapping_plain_tie (BinaryOp.Rem Mode.Wrapping) IntTy.I8 code a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl, refl)
+wrapping_plain_tie (BinaryOp.Rem Mode.Wrapping) IntTy.I16 code a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl, refl)
+wrapping_plain_tie (BinaryOp.Rem Mode.Wrapping) IntTy.I32 code a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl, refl)
+wrapping_plain_tie (BinaryOp.Rem Mode.Wrapping) IntTy.I64 code a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl, refl)
+wrapping_plain_tie (BinaryOp.Rem Mode.Wrapping) IntTy.I128 code a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl, refl)
+wrapping_plain_tie (BinaryOp.Div Mode.Wrapping) IntTy.I8 code a b r picks = absurd (none-ne-some code picks)
+wrapping_plain_tie (BinaryOp.Div Mode.Wrapping) IntTy.I16 code a b r picks = absurd (none-ne-some code picks)
+wrapping_plain_tie (BinaryOp.Div Mode.Wrapping) IntTy.I32 code a b r picks = absurd (none-ne-some code picks)
+wrapping_plain_tie (BinaryOp.Div Mode.Wrapping) IntTy.I64 code a b r picks = absurd (none-ne-some code picks)
+wrapping_plain_tie (BinaryOp.Div Mode.Wrapping) IntTy.I128 code a b r picks = absurd (none-ne-some code picks)
+wrapping_plain_tie op t code a b r picks = absurd (none-ne-some code picks)
+
+-- ## Floats
+
+-- A float operand is its home's address and a load of its format, as `float_binary_locals`,
+-- `float_compare_locals` and `float_unary_local` load it, and a float result stores the same way.
+pub float_load_tie : (format : MirFormat) → scalar_load (Scalar.Float format) 0 ≡ some (load_f (meaning.format_of format) 0)
+float_load_tie MirFormat.Binary32 = refl
+float_load_tie MirFormat.Binary64 = refl
+
+pub float_store_tie : (format : MirFormat) → scalar_store (Scalar.Float format) 0 ≡ some (store_f (meaning.format_of format) 0)
+float_store_tie MirFormat.Binary32 = refl
+float_store_tie MirFormat.Binary64 = refl
+
+-- The wasm operation of MIR's strict float `+`, `-`, `*` and `/`.
+abbrev pub float_binop_of : BinaryOp → Option FBinOp
+float_binop_of (BinaryOp.Add Mode.Strict) = some fb_add
+float_binop_of (BinaryOp.Sub Mode.Strict) = some fb_sub
+float_binop_of (BinaryOp.Mul Mode.Strict) = some fb_mul
+float_binop_of (BinaryOp.Div Mode.Strict) = some fb_div
+float_binop_of _ = none
+
+pub float_binop_tie : (op : BinaryOp) (format : MirFormat) (fop : FBinOp) (a b r : ℕ)
+    → float_binop_of op ≡ some fop
+    → (fsim.mir_float_op fop ≡ some (binary_op_of op))
+      × (binary_code op (Scalar.Float format) a b r ≡ some (on_both [ f_binop (meaning.format_of format) fop ]))
+float_binop_tie (BinaryOp.Add Mode.Strict) MirFormat.Binary32 fop a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_binop_tie (BinaryOp.Add Mode.Strict) MirFormat.Binary64 fop a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_binop_tie (BinaryOp.Sub Mode.Strict) MirFormat.Binary32 fop a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_binop_tie (BinaryOp.Sub Mode.Strict) MirFormat.Binary64 fop a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_binop_tie (BinaryOp.Mul Mode.Strict) MirFormat.Binary32 fop a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_binop_tie (BinaryOp.Mul Mode.Strict) MirFormat.Binary64 fop a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_binop_tie (BinaryOp.Div Mode.Strict) MirFormat.Binary32 fop a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_binop_tie (BinaryOp.Div Mode.Strict) MirFormat.Binary64 fop a b r picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_binop_tie op format fop a b r picks = absurd (none-ne-some fop picks)
+
+pub float_compare_tie : (op : BinaryOp) (format : MirFormat) (rel : FRel) (a b r : ℕ)
+    → fsim.float_rel (binary_op_of op) ≡ some rel
+    → binary_code op (Scalar.Float format) a b r
+      ≡ some (on_both [ f_compare (meaning.format_of format) rel, i64_extend_i32_u ])
+float_compare_tie BinaryOp.Eq MirFormat.Binary32 rel a b r picks = rw (sym (some-injective _ _ picks)) refl
+float_compare_tie BinaryOp.Eq MirFormat.Binary64 rel a b r picks = rw (sym (some-injective _ _ picks)) refl
+float_compare_tie BinaryOp.Ne MirFormat.Binary32 rel a b r picks = rw (sym (some-injective _ _ picks)) refl
+float_compare_tie BinaryOp.Ne MirFormat.Binary64 rel a b r picks = rw (sym (some-injective _ _ picks)) refl
+float_compare_tie BinaryOp.Lt MirFormat.Binary32 rel a b r picks = rw (sym (some-injective _ _ picks)) refl
+float_compare_tie BinaryOp.Lt MirFormat.Binary64 rel a b r picks = rw (sym (some-injective _ _ picks)) refl
+float_compare_tie BinaryOp.Le MirFormat.Binary32 rel a b r picks = rw (sym (some-injective _ _ picks)) refl
+float_compare_tie BinaryOp.Le MirFormat.Binary64 rel a b r picks = rw (sym (some-injective _ _ picks)) refl
+float_compare_tie BinaryOp.Gt MirFormat.Binary32 rel a b r picks = rw (sym (some-injective _ _ picks)) refl
+float_compare_tie BinaryOp.Gt MirFormat.Binary64 rel a b r picks = rw (sym (some-injective _ _ picks)) refl
+float_compare_tie BinaryOp.Ge MirFormat.Binary32 rel a b r picks = rw (sym (some-injective _ _ picks)) refl
+float_compare_tie BinaryOp.Ge MirFormat.Binary64 rel a b r picks = rw (sym (some-injective _ _ picks)) refl
+float_compare_tie op format rel a b r picks = absurd (none-ne-some rel picks)
+
+-- The wasm operation of MIR's strict `sqrt` and of its `to_whole` but for ties away from zero,
+-- which `emit_to_whole` lowers to more than one instruction.
+abbrev pub float_unop_of : UnaryOp → Option FUnOp
+float_unop_of (UnaryOp.Sqrt Mode.Strict) = some fu_sqrt
+float_unop_of (UnaryOp.ToWhole Mode.Strict Rounding.TowardPositive) = some fu_ceil
+float_unop_of (UnaryOp.ToWhole Mode.Strict Rounding.TowardNegative) = some fu_floor
+float_unop_of (UnaryOp.ToWhole Mode.Strict Rounding.TowardZero) = some fu_trunc
+float_unop_of (UnaryOp.ToWhole Mode.Strict Rounding.TiesEven) = some fu_nearest
+float_unop_of _ = none
+
+pub float_unop_tie : (op : UnaryOp) (format : MirFormat) (fop : FUnOp) (a x : ℕ)
+    → float_unop_of op ≡ some fop
+    → (fsim.mir_float_unary fop ≡ some (unary_op_of op))
+      × (unary_code op (Scalar.Float format) a x
+          ≡ some [ piece_operand, piece_code [ f_unop (meaning.format_of format) fop ] ])
+float_unop_tie (UnaryOp.Sqrt Mode.Strict) MirFormat.Binary32 fop a x picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_unop_tie (UnaryOp.Sqrt Mode.Strict) MirFormat.Binary64 fop a x picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_unop_tie (UnaryOp.ToWhole Mode.Strict Rounding.TowardPositive) MirFormat.Binary32 fop a x picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_unop_tie (UnaryOp.ToWhole Mode.Strict Rounding.TowardPositive) MirFormat.Binary64 fop a x picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_unop_tie (UnaryOp.ToWhole Mode.Strict Rounding.TowardNegative) MirFormat.Binary32 fop a x picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_unop_tie (UnaryOp.ToWhole Mode.Strict Rounding.TowardNegative) MirFormat.Binary64 fop a x picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_unop_tie (UnaryOp.ToWhole Mode.Strict Rounding.TowardZero) MirFormat.Binary32 fop a x picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_unop_tie (UnaryOp.ToWhole Mode.Strict Rounding.TowardZero) MirFormat.Binary64 fop a x picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_unop_tie (UnaryOp.ToWhole Mode.Strict Rounding.TiesEven) MirFormat.Binary32 fop a x picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_unop_tie (UnaryOp.ToWhole Mode.Strict Rounding.TiesEven) MirFormat.Binary64 fop a x picks = rw (sym (some-injective _ _ picks)) (refl, refl)
+float_unop_tie op format fop a x picks = absurd (none-ne-some fop picks)
+
+-- ## 128-bit integers
+
+-- `load_halves` and `store_halves` take each half's address from `local_address`; where both name
+-- one home's offset, the code is the one `WideSimulation` runs.
+pub load_halves_tie : (frame offset low high : ℕ)
+    → load_half frame offset 0 low ++ load_half frame offset 8 high ≡ wsim.load_halves_code frame offset low high
+load_halves_tie frame offset low high =
+    ap₂ (λ x y. x ++ y)
+      (sym (append_assoc (frame_address frame offset) [ load_i64 8 false 0 ] [ local_set low ]))
+      (sym (append_assoc (frame_address frame offset) [ load_i64 8 false 8 ] [ local_set high ]))
+
+pub store_halves_tie : (frame offset low high : ℕ)
+    → store_half frame offset 0 low ++ store_half frame offset 8 high ≡ wsim.store_halves_code frame offset low high
+store_halves_tie frame offset low high =
+    ap₂ (λ x y. x ++ y)
+      (sym (append_assoc (frame_address frame offset) [ local_get low ] [ store_i64 8 0 ]))
+      (sym (append_assoc (frame_address frame offset) [ local_get high ] [ store_i64 8 8 ]))
+
+-- MIR's wrapping `+` when `add`, and its wrapping `-` otherwise.
+abbrev pub wrapping_add_sub : Bool → BinaryOp
+wrapping_add_sub true = BinaryOp.Add Mode.Wrapping
+wrapping_add_sub false = BinaryOp.Sub Mode.Wrapping
+
+-- The pieces of a 128-bit binary assignment that runs `code` between its halves.
+abbrev pub around_halves : (al ah bl bh rl rh : ℕ) → List Instr → List Piece
+around_halves al ah bl bh rl rh code =
+    [ piece_halves al ah, piece_halves bl bh, piece_code code, piece_store rl rh ]
+
+pub wide_add_sub_tie : (add signed : Bool) (al ah bl bh rl rh base : ℕ)
+    → wide_binary_code (wrapping_add_sub add) signed al ah bl bh rl rh base
+      ≡ some (around_halves al ah bl bh rl rh (wsim.add_sub_code add al ah bl bh rl rh))
+wide_add_sub_tie true signed al ah bl bh rl rh base = refl
+wide_add_sub_tie false signed al ah bl bh rl rh base = refl
+
+-- The i64 operation of MIR's `&`, `|` and `^`.
+abbrev pub wide_bitop_of : BinaryOp → Option BinOp
+wide_bitop_of BinaryOp.BitAnd = some b_and
+wide_bitop_of BinaryOp.BitOr = some b_or
+wide_bitop_of BinaryOp.BitXor = some b_xor
+wide_bitop_of _ = none
+
+pub wide_bitwise_tie : (op : BinaryOp) (code : BinOp) (signed : Bool) (al ah bl bh rl rh base : ℕ)
+    → wide_bitop_of op ≡ some code
+    → wide_binary_code op signed al ah bl bh rl rh base
+      ≡ some (around_halves al ah bl bh rl rh (wsim.bitwise_code code al ah bl bh rl rh))
+wide_bitwise_tie BinaryOp.BitAnd code signed al ah bl bh rl rh base picks = rw (sym (some-injective _ _ picks)) refl
+wide_bitwise_tie BinaryOp.BitOr code signed al ah bl bh rl rh base picks = rw (sym (some-injective _ _ picks)) refl
+wide_bitwise_tie BinaryOp.BitXor code signed al ah bl bh rl rh base picks = rw (sym (some-injective _ _ picks)) refl
+wide_bitwise_tie op code signed al ah bl bh rl rh base picks = absurd (none-ne-some code picks)
