@@ -242,6 +242,86 @@ fn wrapping_division() -> Object {
     compile_object(&entries, &[]).expect("the backend compiles wrapping division")
 }
 
+/// A `main`, compiled from MIR by the backend, that returns 50 exactly where saturating `*` on
+/// `i128` gives MIR's results. A product fits when it lies in [-2^127, 2^127), whatever its low
+/// 64 bits, so 2^64 * 1 is 2^64, not `i128::MAX`. The library computes `i128::saturating_mul`
+/// with its own code, so only MIR that the compiler makes reaches this lowering.
+fn saturating_wide_multiplication() -> Object {
+    let i128_ty = Ty::Int(IntTy::I128);
+    let i64_ty = Ty::Int(IntTy::I64);
+    let two64 = 1u128 << 64;
+    let max = (1u128 << 127) - 1;
+    let min = 1u128 << 127;
+    // Each case is two factors and the i128 MIR gives, as two's complement bits.
+    let cases = [
+        (two64, 1, two64),
+        (two64.wrapping_neg(), 3, (3 * two64).wrapping_neg()),
+        (1u128 << 100, 1u128 << 20, 1u128 << 120),
+        (two64.wrapping_neg(), 1u128 << 63, min),
+        (1u128 << 126, 2, max),
+        (1u128 << 126, 2u128.wrapping_neg(), min),
+        (7u128.wrapping_neg(), 6, 42u128.wrapping_neg()),
+    ];
+    // Local 0 gathers the OR of each result's XOR with what MIR gives, which is 0 where all agree.
+    let mut body = BodyBuf::new();
+    body.push(&Statement::Assign(0, Rvalue::Operand(Operand::WideConstant(i128_ty, 0))));
+    for (x, y, expected) in cases {
+        body.push(&Statement::Assign(1, Rvalue::Operand(Operand::WideConstant(i128_ty, x))));
+        body.push(&Statement::Assign(2, Rvalue::Operand(Operand::WideConstant(i128_ty, y))));
+        body.push(&Statement::Assign(
+            3,
+            Rvalue::Binary(BinaryOp::Mul(Mode::Saturating), i128_ty, Operand::Copy(1), Operand::Copy(2)),
+        ));
+        body.push(&Statement::Assign(
+            3,
+            Rvalue::Binary(BinaryOp::BitXor, i128_ty, Operand::Copy(3), Operand::WideConstant(i128_ty, expected)),
+        ));
+        body.push(&Statement::Assign(
+            0,
+            Rvalue::Binary(BinaryOp::BitOr, i128_ty, Operand::Copy(0), Operand::Copy(3)),
+        ));
+    }
+    // A cast keeps only the low half, so the high half is folded into it first.
+    body.push(&Statement::Assign(
+        1,
+        Rvalue::Binary(BinaryOp::Shr(Mode::Wrapping), i128_ty, Operand::Copy(0), Operand::WideConstant(i128_ty, 64)),
+    ));
+    body.push(&Statement::Assign(
+        0,
+        Rvalue::Binary(BinaryOp::BitOr, i128_ty, Operand::Copy(0), Operand::Copy(1)),
+    ));
+    body.push(&Statement::Assign(4, Rvalue::TruncatingCast(i128_ty, i64_ty, Operand::Copy(0))));
+    body.push(&Statement::Assign(
+        4,
+        Rvalue::Binary(BinaryOp::Add(Mode::Wrapping), i64_ty, Operand::Copy(4), Operand::Constant(i64_ty, 50)),
+    ));
+    body.push(&Statement::Return(Operand::Copy(4)));
+    let terms = TermBuf::new();
+    let variables = [i128_ty, i128_ty, i128_ty, i128_ty, i64_ty];
+    let function = Function {
+        generics: Generics {
+            parameter_count: 0,
+            terms: terms.as_list(),
+        },
+        parameters: List::empty(),
+        result: i64_ty,
+        variables: List::new(&variables),
+        entry: MirEntry::Start,
+        body: body.as_body(),
+    };
+    let items = ItemMap::new(CompilationConfig::default());
+    let mut reader = &items;
+    let Ok(layouts) = Layouts::new(&function.generics, &mut reader) else {
+        panic!("the function's layouts are known");
+    };
+    let entries = [Entry {
+        id: main_id(),
+        function: &function,
+        layouts: &layouts,
+    }];
+    compile_object(&entries, &[]).expect("the backend compiles saturating 128-bit multiplication")
+}
+
 fn recursive() -> Object {
     let main = main_id();
     let mut code = Vec::new();
@@ -404,6 +484,7 @@ fn main() {
     write(&folder, "overflow", trapping(runtime::overflow_id()));
     write(&folder, "divide", dividing());
     write(&folder, "wrapping_division", wrapping_division());
+    write(&folder, "saturating_wide_multiplication", saturating_wide_multiplication());
     write(&folder, "stack", recursive());
     write_threaded(&folder, "threads", threaded());
     let rest: Vec<String> = std::env::args().skip(2).collect();
