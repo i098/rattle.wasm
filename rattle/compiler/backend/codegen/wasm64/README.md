@@ -50,6 +50,15 @@ library to the front end's logic.
   bytes, and `decode-binary_bytes` says that `decode` gives its `module_of`. The bytes are in a
   `Vec` on a 64-bit target, so they are fewer than 2^64, and so is each section; the counts and
   numbers in them are `u32`s and `u64`s, and a local run's count stops at the largest u64.
+- An operand lowering states its code as `EmitsPieces`: pieces of fixed code, and each operand
+  read from its home, the frame slot at the offset its `LocalInfo` gives, through
+  `PushesOperand` and `LoadsHalves`. `emit_unary`, `emit_binary`, `emit_scalar_rvalue` and the
+  `assign_wide` lowerings give it with their list of operands. `emit_statement` states, for an
+  assignment of such an rvalue into a scalar local, `AssignsScalar`: the target's home address,
+  the rvalue's pieces and the store. Other statements and rvalues state nothing yet.
+- Each lowering that `emit_statement` reaches, and `emit_body`, states that it keeps the frame
+  pointer's local, the locals' list and the first temporaries (`keeps`), so a statement's
+  operands are read from the homes that the statement before it left.
 - `proofs/` holds the loop invariants of the LEB128 and section writers and their proofs;
   `proofs/Sections.antt` proves the import, export and code writers and the assembler.
   `proofs/Ties.antt` proves the instruction lists of `RattleWasm.Lowerings`, `FloatSimulation`

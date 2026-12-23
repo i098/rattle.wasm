@@ -15,6 +15,11 @@ from Rattle.wasm64_backend.types use
     F32, F64, I32, I64, abi-Scalar as Scalar, abi-ValType, abi-ValueKind as ValueKind,
     codegen-LocalInfo as LocalInfo
 from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.mir.types use rvalue-Rvalue as Rvalue-variants
+from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue
+from Rattle.mir.specs.Types.BodyStatement use Statement
+from Rattle.mir.types use body-Statement as Statement-variants
+from RattleGenerated.Prelude use ⊤
 from native.List use get_elem?
 from Rattle.mir.specs.Meaning use int_ty_of
 from RattleLanguage.Value use width
@@ -1689,3 +1694,52 @@ AssignsWide op frame locals operands al ah bl bh rl rh overflow base old new =
               × EmitsPieces frame locals rest mid1 mid2 (widening_mul_pieces (signed_scalar scalar) has_third has_fourth al ah bl bh base)))
         × StoresField frame first_offset first bl mid2 mid3
         × StoresField frame second_offset second bh mid3 new)
+
+-- ## Statements
+
+-- How `emit_scalar_rvalue` lowers an rvalue that reads only operands: the pieces of one of the
+-- operand lowerings, each operand read from its home. `tmp` and `x` are the first `i64` temporary
+-- and the scratch `f64` local. An rvalue of another kind states nothing yet.
+abbrev pub EmitsRvalue : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → Rvalue
+    → (old new : List ℕ) → Type 0
+EmitsRvalue frame locals _ _ (Rvalue-variants.Operand operand) old new =
+    PushesOperand frame locals operand old new
+EmitsRvalue frame locals tmp x (Rvalue-variants.Unary op _ value) old new =
+    (scalar : Scalar) × (pieces : List Piece) × (unary_code op scalar tmp x ≡ some pieces)
+      × EmitsPieces frame locals (unary_operands op value) old new pieces
+EmitsRvalue frame locals tmp _ (Rvalue-variants.Binary op _ left right) old new =
+    (pieces : List Piece)
+      × (((signed : Bool)
+          × (wide_compare_code op signed tmp (tmp_at tmp 1) (tmp_at tmp 2) (tmp_at tmp 3) ≡ some pieces))
+        ⊎ ((scalar : Scalar) × (binary_code op scalar tmp (tmp_at tmp 1) (tmp_at tmp 2) ≡ some pieces)))
+      × EmitsPieces frame locals [ left, right ] old new pieces
+EmitsRvalue frame locals _ _ (Rvalue-variants.ChooseBits _ value) old new =
+    PushesOperand frame locals value old new
+EmitsRvalue _ _ _ _ _ _ _ = ⊤
+
+-- How `emit_statement` lowers `target = rvalue` into a scalar local: it pushes the address of
+-- the target's home, the rvalue's code, and a store of `scalar` there.
+abbrev pub AssignsScalar : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → (target : ℕ)
+    → Scalar → Rvalue → (old new : List ℕ) → Type 0
+AssignsScalar frame locals tmp x target scalar rvalue old new =
+    (mid1 mid2 : List ℕ)
+      × AddsAll old mid1 (frame_address frame (home_offset locals target))
+      × EmitsRvalue frame locals tmp x rvalue mid1 mid2
+      × AddsSome mid2 new (scalar_store scalar 0)
+
+-- How `emit_statement` lowers an assignment into a local of this kind. Only a scalar local's is
+-- stated yet.
+abbrev pub AssignsKind : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → (target : ℕ)
+    → ValueKind → Rvalue → (old new : List ℕ) → Type 0
+AssignsKind frame locals tmp x target (ValueKind.Scalar scalar) rvalue old new =
+    AssignsScalar frame locals tmp x target scalar rvalue old new
+AssignsKind _ _ _ _ _ _ _ _ _ = ⊤
+
+-- What `emit_statement` emits for one statement. An assignment's lowering follows its target's
+-- kind; the other statements state nothing yet.
+abbrev pub EmitsStatement : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → Statement
+    → (old new : List ℕ) → Type 0
+EmitsStatement frame locals tmp x (Statement-variants.Assign target rvalue) old new =
+    (info : LocalInfo) × (get_elem? locals target ≡ some info)
+      × AssignsKind frame locals tmp x target info.kind rvalue old new
+EmitsStatement _ _ _ _ _ _ _ = ⊤

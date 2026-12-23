@@ -217,13 +217,15 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `emit_binary`, `emit_unary` and `assign_wide_binary` emit, through `int_ty_of`,
   `binary_op_of` and `unary_op_of`: one lemma for each lowering above, and the halves loads and
   stores of `LoadsHalves` and `StoresHalves` where both halves name one home's offset. The specs
-  push each operand where the integer lemmas read it from a wasm local, so no lemma yet joins an
-  operand piece to the local that holds its value, and no lemma yet joins these lowerings into
-  the run of a whole statement from `EmitsPieces`.
+  name, for each operand piece, the MIR operand it reads and that operand's home, and
+  `emit_statement` states the pieces of a scalar assignment; no lemma yet runs those pieces to
+  the integer lemmas' locals, nor joins these lowerings into the run of a whole statement from
+  `EmitsPieces`.
 - There is no proof of `RunsAs` or `IsCompiledFrom` for the code generator in
   `compiler/backend/codegen/wasm64`. The generator states the bytes its byte writer, its
-  small instruction helpers and its module section writers emit, but not yet what each MIR
-  lowering emits. `compile_program`'s bytes are the `binary_bytes` of a `Binary` that has
+  small instruction helpers and its module section writers emit, and the pieces of a scalar
+  assignment of an operand, unary or binary rvalue; it does not yet state what the other MIR
+  statements emit. `compile_program`'s bytes are the `binary_bytes` of a `Binary` that has
   `Fits`, so `decode` gives that `Binary`'s `module_of`, and `decode-some` gives a module when
   the `Binary` also has `Decodes`. No proof yet shows `Decodes` for it: `compile_program` does
   not yet state that its bodies are encoded code, and a program that uses atomics or a WASI call
