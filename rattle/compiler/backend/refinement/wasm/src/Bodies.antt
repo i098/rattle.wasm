@@ -8,15 +8,19 @@
 -- is stated for every list of outer frames, with one count of steps: that is what lets a `block`
 -- put a frame of its own outside the body and still use the body's run.
 
-from Prim.Native.Nat use suc, ◌+◌
-from RattleWasm.Control use exec_block_exit, exec_block_run, inner_frames
-from RattleWasm.Execution use Executes, executes_append
-from RattleWasm.Machine use Frame, State
-from RattleWasm.Syntax use Instr, Module, block, br, code_of
-from native.List use length
-from std.Bool use true
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from RattleWasm.Control use cond_enters, switch_key_test, exec_block_exit, exec_block_run, inner_frames
+from RattleWasm.Execution use Executes, executes_append, prepend, prepend_nil, prepend_append, run_for_add, with_code
+from RattleWasm.Machine use Frame, State, frame_block, run_for, step
+from RattleWasm.Syntax use
+    Code, Instr, Module, b_eq, b_ne, block, br, ccons, cnil, code_of, const, i64_binop, if_else, local_get
+from RattleWasm.Values use Val, vi64
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Path use ap, refl, ◌≡◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 -- `code` takes `s` to `t` under any outer frames `fs`, and leaves `inner` open inside them: `[]`
 -- for code that runs to its end, and the frames between a `br` and its target for code that
@@ -68,4 +72,118 @@ block_exits {m} {body} {after} {s} {t} {inner} framed inside = record {
     exec_block_exit m (record s { frames = fs }) t body inner after framed (λ gs. inside.run gs)
       (λ gs. inside.counts gs fs);
   counts = λ fs gs. ap (λ n. suc (n + 1)) (inside.counts fs gs);
+}
+
+-- MIR's `cond` whose chosen body runs to its end, after the condition's i64 is on the stack: the
+-- backend's `i64.ne` against 0 and `if` enter the chosen body in a block frame, and the body's end
+-- leaves that frame on the stack below the condition.
+pub cond_runs : {m : Module} (holds : Bool) {on_true on_false : List Instr} {s t : State}
+    {below : List Val}
+    → s.stack ≡ vi64 (cond holds 1 0) ∷ below
+    → RunsUnder m (cond holds on_true on_false) (record s { stack = below }) t []
+    → RunsUnder m
+        [ const (vi64 0), i64_binop b_ne, if_else (code_of on_true) (code_of on_false) ] s
+        (record t { stack = below }) []
+cond_runs {m} true {on_true} {on_false} {s} {t} {below} top chosen = record {
+  run = λ fs. record {
+    steps = 3 + ((chosen.run fs).steps + 1);
+    lands = λ rest.
+      let start : State = record s { frames = fs } in
+      let inside : List Frame = frame_block below 0 rest ∷ fs in
+      let entered : State = with_code (record s { stack = below; frames = inside }) (prepend on_true cnil) in
+      let opened = cond_enters m start true below (code_of on_true) (code_of on_false) rest top
+          ∙ ap (λ c. with_code (record s { stack = below; frames = inside }) c) (sym (prepend_nil on_true)) in
+      run_for_add 3 ((chosen.run fs).steps + 1) m _
+        ∙ ap (run_for ((chosen.run fs).steps + 1) m) opened
+        ∙ run_for_add (chosen.run fs).steps 1 m entered
+        ∙ ap (run_for 1 m)
+            (ap (λ k. run_for k m entered) (chosen.counts fs inside) ∙ (chosen.run inside).lands cnil);
+  };
+  counts = λ fs gs. ap (λ n. 3 + (n + 1)) (chosen.counts fs gs);
+}
+cond_runs {m} false {on_true} {on_false} {s} {t} {below} top chosen = record {
+  run = λ fs. record {
+    steps = 3 + ((chosen.run fs).steps + 1);
+    lands = λ rest.
+      let start : State = record s { frames = fs } in
+      let inside : List Frame = frame_block below 0 rest ∷ fs in
+      let entered : State = with_code (record s { stack = below; frames = inside }) (prepend on_false cnil) in
+      let opened = cond_enters m start false below (code_of on_true) (code_of on_false) rest top
+          ∙ ap (λ c. with_code (record s { stack = below; frames = inside }) c) (sym (prepend_nil on_false)) in
+      run_for_add 3 ((chosen.run fs).steps + 1) m _
+        ∙ ap (run_for ((chosen.run fs).steps + 1) m) opened
+        ∙ run_for_add (chosen.run fs).steps 1 m entered
+        ∙ ap (run_for 1 m)
+            (ap (λ k. run_for k m entered) (chosen.counts fs inside) ∙ (chosen.run inside).lands cnil);
+  };
+  counts = λ fs gs. ap (λ n. 3 + (n + 1)) (chosen.counts fs gs);
+}
+
+-- ## Switch
+
+-- One key's test in the backend's `switch`: the masked subject from the scratch local, the key,
+-- `i64.eq` and an `if` around the arm's body and its `br 1` to the block that ends the switch.
+abbrev pub key_test : (scratch key : ℕ) → List Instr → List Instr
+key_test scratch key body =
+    [ local_get scratch, const (vi64 key), i64_binop b_eq, if_else (code_of (body ++ [ br 1 ])) cnil ]
+
+-- A key that is not MIR's bits leaves the state as it was.
+pub key_misses : {m : Module} (scratch bits key : ℕ) (body : List Instr) {s : State}
+    → get_elem? s.locals scratch ≡ some (vi64 bits)
+    → eqb bits key ≡ false
+    → RunsUnder m (key_test scratch key body) s s []
+key_misses {m} scratch bits key body {s} found other = record {
+  run = λ fs. record {
+    steps = 4 + 1;
+    lands = λ rest. rw (found, other) refl;
+  };
+  counts = λ _ _. refl;
+}
+
+-- The first key that is MIR's bits runs its arm's body, and the `br 1` after the body leaves the
+-- `if` and the switch's block for the code after the switch, on the stack the switch found. The
+-- keys before it all missed, and the code after it never runs.
+pub switch_hits : {m : Module} (scratch bits key : ℕ) {pre body after : List Instr} {s t : State}
+    → RunsUnder m pre s s []
+    → get_elem? s.locals scratch ≡ some (vi64 bits)
+    → eqb bits key ≡ true
+    → RunsUnder m body s t []
+    → RunsUnder m [ block (code_of (pre ++ (key_test scratch key body ++ after))) ] s
+        (record t { stack = s.stack }) []
+switch_hits {m} scratch bits key {pre} {body} {after} {s} {t} misses found same arm = record {
+  run = λ fs.
+    let a : ℕ = (misses.run fs).steps in
+    let b : ℕ = (arm.run fs).steps in
+    record {
+    steps = suc (a + (4 + (b + 1)));
+    lands = λ rest.
+      let done : List Frame = frame_block s.stack 0 rest ∷ fs in
+      let tail : Code = prepend after cnil in
+      let tested : Code = prepend (key_test scratch key body) tail in
+      let entered : State = with_code (record s { frames = done }) (prepend pre tested) in
+      let opened : step m (with_code (record s { frames = fs })
+            (prepend [ block (code_of (pre ++ (key_test scratch key body ++ after))) ] rest))
+          ≡ entered =
+        let whole : List Instr = pre ++ (key_test scratch key body ++ after) in
+        ap (λ c. with_code (record s { frames = done }) c)
+          (sym (prepend_nil whole) ∙ prepend_append pre (key_test scratch key body ++ after) cnil
+            ∙ ap (prepend pre) (prepend_append (key_test scratch key body) after cnil)) in
+      let in_if : List Frame = frame_block s.stack 0 tail ∷ done in
+      let arm_start : State = with_code (record s { frames = in_if }) (prepend body (ccons (br 1) cnil)) in
+      let keyed : run_for 4 m (with_code (record s { frames = done }) tested) ≡ arm_start =
+        switch_key_test m (record s { frames = done }) scratch bits key (code_of (body ++ [ br 1 ])) tail found
+          ∙ rw (same, ← prepend_nil (body ++ [ br 1 ]), prepend_append body [ br 1 ] cnil) refl in
+      ap (run_for (a + (4 + (b + 1))) m) opened
+        ∙ run_for_add a (4 + (b + 1)) m entered
+        ∙ ap (run_for (4 + (b + 1)) m)
+            (ap (λ k. run_for k m entered) (misses.counts fs done) ∙ (misses.run done).lands tested)
+        ∙ run_for_add 4 (b + 1) m (with_code (record s { frames = done }) tested)
+        ∙ ap (run_for (b + 1) m) keyed
+        ∙ run_for_add b 1 m arm_start
+        ∙ ap (run_for 1 m)
+            (ap (λ k. run_for k m arm_start) (arm.counts fs in_if) ∙ (arm.run in_if).lands (ccons (br 1) cnil))
+        ∙ refl;
+  };
+  counts = λ fs gs. ap (λ n. suc (n + (4 + ((arm.run fs).steps + 1)))) (misses.counts fs gs)
+      ∙ ap (λ n. suc ((misses.run gs).steps + (4 + (n + 1)))) (arm.counts fs gs);
 }
