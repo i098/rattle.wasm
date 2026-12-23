@@ -1,7 +1,7 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
-from RattleGenerated.Prelude use ThisTarget
+from RattleGenerated.Prelude use ThisTarget, ⊤
 mod Wide ⦃this_target : ThisTarget⦄ where
 
 use Rattle.wasm64_backend.crate.needs as goal
@@ -9,24 +9,25 @@ from Rattle.wasm64_backend.specs use
     Emits, EmitsPieces, PushesOperand, wide_high, wide_low, appends_then, by_bytes, by_op, emits_append, emits_cons, emits_if, emits_if_else, emits_if_i32, emits_loop, emits_nil, emits_of_adds_all, frame_address,
     not_half, signed_scalar, wide_neg_code, wide_swap_code, wide_zeros_code, widen_code, reverse_code, trap_code,
     wide_compare_code, wide_less_code, store_half_at, mul_overflows_code, wide_add_sub_pieces, wide_shift_code,
-    is_strict_mode, piece_code, piece_halves, piece_operand, piece_store, extra_at,
+    is_strict_mode, piece_code, piece_halves, piece_operand, piece_store, extra_at, option_operands,
     add_shifted_high_code, sub_sign_term_code, widening_mul_head_code, widening_mul_pieces, mul_addend_code,
     strict_mul_cross_code, negate_if_negative_code, strict_wide_mul_code, wide_negate_if_code,
     wide_mul_cross_code, wide_mul_128_code, shift_bit_in_code, natural_div_rem_code, wide_div_rem_code,
     wide_add_sub_128_code, wide_mul_wrapping_code, wide_mul_saturating_code, wide_binary_code,
     wide_128_overflowing_pieces, narrow_wide_op, narrow_wide_pieces, out_of_range, scalar_bits,
     is_overflowing_sub, is_widening_mul, tmp_at
-from Rattle.mir.types use operator-Mode as Mode, operator-WideOp as WideOp
+from Rattle.mir.types use operator-Mode as Mode, operator-WideOp as WideOp, rvalue-Operand as Operand
 from RattleWasm.Syntax use
     Instr, b_add, b_and, b_div_s, b_div_u, b_eq, b_ge_u, b_lt_s, b_lt_u, b_mul, b_ne, b_or, b_rem_u, b_shl, b_shr_s, b_shr_u, b_sub, b_xor,
     cnil, code_of, const, drop, i32_binop, i32_eqz, i32_wrap_i64, i64_binop, i64_clz, i64_ctz, i64_eqz, i64_extend_i32_u, i64_popcnt,
     if_else, if_i32, local_get, local_set, local_tee, load_i64, loop, br_if, select, store_i64
-from std.Option use some
+from std.Option use Option, none, some
+from Rattle.core.specs.Traits.Iterator use YieldsFirst
 from RattleWasm.Values use vi32, vi64
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
 from RattleWasm.Encoding use Encodes
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
-from std.List use List, [], append-nil, append_assoc, ◌∷◌, ◌++◌
+from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌
+from std.List use List, [], cons≢nil, append-nil, append_assoc, ◌∷◌, ◌++◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from native.Bool use eqb
 
@@ -105,13 +106,12 @@ codegen-wide-impl-Codegen-a-set_wide_constant-returns-clause-out known =
 pub codegen-wide-impl-Codegen-a-load_half-returns-clause-out {𝓁}
     : goal.codegen-wide-impl-Codegen-a-load_half-returns-clause-out-goal {𝓁}
 codegen-wide-impl-Codegen-a-load_half-returns-clause-out known =
-    let address = known.local_address.ensures.out in
-    (address.0, emits_append (frame_address _ address.0) (emits_of_adds_all _ address.1)
+    emits_append (frame_address _ _) (emits_of_adds_all _ known.local_address.ensures.home)
       (by_bytes (load_i64 8 false known.args.offset)
         (appends_then _ [ 0x29 ] _ known.op.ensures.out
           (appends_then _ _ _ known.uleb32.ensures.out known.uleb64.ensures.out))
         (3, omega, refl)
-        (emits_cons known.local_set.ensures.out (emits_nil _))))
+        (emits_cons known.local_set.ensures.out (emits_nil _)))
 
 pub codegen-wide-impl-Codegen-a-store_half-returns-clause-out {𝓁}
     : goal.codegen-wide-impl-Codegen-a-store_half-returns-clause-out-goal {𝓁}
@@ -145,10 +145,17 @@ codegen-wide-impl-Codegen-a-load_halves-returns-clause-out known =
     elim known.match-operand.branch [
       | inl way ↦
           let frame = ap (λ it. it.frame_local.field-0) way.load_half.ensures.same in
-          inl (way.load_half.ensures.out.0, way.load_half-in-Copy.ensures.out.0,
-            emits_append _ way.load_half.ensures.out.1 (rw frame at way.load_half-in-Copy.ensures.out.1))
-      | inr (inl way) ↦ inr (_, _, way.set_halves.ensures.out)
-      | inr (inr way) ↦ inr (_, _, way.set_halves-in-WideConstant.ensures.out) ]
+          let locals = ap (λ it. it.locals) way.load_half.ensures.same in
+          let found = rw way.in_ok-info.is at way.local_info-info.ensures.value in
+          rw way.in-Copy.is
+            (way.in_ok-info.field-0, found,
+              elim way.matches!match-kind.branch [
+                | inl m ↦ m.matches!in-Fixed.is
+                | inr m ↦ absurd (grind (m.value-is, way.if-not-matches.is)) ],
+              emits_append _ (rw found at way.load_half.ensures.out)
+                (rw (frame, locals, found) at way.load_half-in-Copy.ensures.out))
+      | inr (inl way) ↦ rw way.in-Constant.is (_, _, way.set_halves.ensures.out)
+      | inr (inr way) ↦ rw way.in-WideConstant.is (_, _, way.set_halves-in-WideConstant.ensures.out) ]
 
 pub codegen-wide-impl-Codegen-a-widen-returns-clause-out {𝓁}
     : goal.codegen-wide-impl-Codegen-a-widen-returns-clause-out-goal {𝓁}
@@ -262,6 +269,7 @@ pub codegen-wide-impl-Codegen-a-emit_wide_compare-returns-clause-out {𝓁}
     : goal.codegen-wide-impl-Codegen-a-emit_wide_compare-returns-clause-out-goal {𝓁}
 codegen-wide-impl-Codegen-a-emit_wide_compare-returns-clause-out known =
     let f1 = ap (λ it. it.frame_local.field-0) (rw known.in_ok-load_halves.is at known.load_halves.ensures.same) in
+    let l1 = ap (λ it. it.locals) (rw known.in_ok-load_halves.is at known.load_halves.ensures.same) in
     let lh1 = rw known.in_ok-load_halves.is at known.load_halves.ensures.out in
     let lh2 = rw known.in_ok-load_halves-2.is at known.load_halves-2.ensures.out in
     let tail : (t : List Instr)
@@ -324,7 +332,7 @@ codegen-wide-impl-Codegen-a-emit_wide_compare-returns-clause-out known =
     rw (sym known.tmp.ensures.value, sym known.tmp-2.ensures.value, sym known.tmp-3.ensures.value)
       (_, tail.1,
         (known.borrow-load_halves.new.out, lh1,
-          (known.borrow-load_halves-2.new.out, rw f1 at lh2,
+          (known.borrow-load_halves-2.new.out, rw (f1, l1) at lh2,
             (known.args.self.new.out, tail.2, refl))))
 
 pub codegen-wide-impl-Codegen-a-load_shift_amount-returns-clause-out {𝓁}
@@ -335,8 +343,9 @@ codegen-wide-impl-Codegen-a-load_shift_amount-returns-clause-out known =
           let strict : is_strict_mode known.args.mode ≡ true =
             grind_qf only (way.eq.ensures.value, way.if-not-eq.is) in
           let f_e = ap (λ it. it.frame_local.field-0) way.extra-high.ensures.same in
+          let l_e = ap (λ it. it.locals) way.extra-high.ensures.same in
           let lh = rw way.in_ok-load_halves.is at way.load_halves.ensures.out in
-          let h = rw (f_e, way.extra-high.ensures.value) at lh in
+          let h = rw (f_e, l_e, way.extra-high.ensures.value) at lh in
           inr (rw strict (way.borrow-load_halves.new.out, rw way.extra-high.ensures.out at h,
             (known.args.self.new.out,
               emits_cons way.local_get.ensures.out
@@ -555,9 +564,21 @@ codegen-wide-impl-Codegen-a-emit_wide_add_sub-returns-clause-out known =
                   (emits_cons x.local_get-else-add.ensures.out (emits_cons x.local_get-else-add-2.ensures.out (emits_nil _))) ] in
           let f_c = ap (λ it. it.frame_local.field-0) w.extra-c.ensures.same in
           let f_b = ap (λ it. it.frame_local.field-0) w.extra-before.ensures.same in
-          (true, inl (w.in-Some.field-0, w.in-Some.is, refl),
+          let l_c = ap (λ it. it.locals) w.extra-c.ensures.same in
+          let l_b = ap (λ it. it.locals) w.extra-before.ensures.same in
+          let head_l =
+            ap (λ it. it.locals) known.local_set-2.ensures.same
+              ∙ ap (λ it. it.locals) known.op-3.ensures.same
+              ∙ ap (λ it. it.locals) known.op-2.ensures.same
+              ∙ ap (λ it. it.locals) known.local_get-4.ensures.same
+              ∙ ap (λ it. it.locals) known.local_get-3.ensures.same
+              ∙ ap (λ it. it.locals) known.local_set.ensures.same
+              ∙ ap (λ it. it.locals) known.op.ensures.same
+              ∙ ap (λ it. it.locals) known.local_get-2.ensures.same
+              ∙ ap (λ it. it.locals) known.local_get.ensures.same in
+          rw w.in-Some.is (true, inl (w.in-Some.field-0, refl, refl),
             (known.borrow-local_set-2.new.out, first,
-              (w.borrow-emit_operand_scalar.new.out, rw (w.extra-before.ensures.out ∙ w.extra-c.ensures.out, f_b ∙ f_c ∙ head_fl) at eo,
+              (w.borrow-emit_operand_scalar.new.out, rw (w.extra-before.ensures.out ∙ w.extra-c.ensures.out, f_b ∙ f_c ∙ head_fl, l_b ∙ l_c ∙ head_l) at eo,
                 (known.args.self.new.out,
                   rw (sym c_eq, sym b_eq)
                     (emits_cons w.local_set-in-Some.ensures.out
@@ -575,7 +596,7 @@ codegen-wide-impl-Codegen-a-emit_wide_add_sub-returns-clause-out known =
                                             (rw (ap (λ it. it.out) w.self-is) at tail))))))))))))),
                   refl))))
       | inr w ↦
-          (false, inr (w.in-None.is, refl),
+          rw w.in-None.is (false, inr (refl, refl),
             (known.args.self.new.out,
               emits_append _ (rw (sym (ap (λ it. it.out) w.self-is)) at first) tail,
               refl)) ]
@@ -830,22 +851,27 @@ codegen-wide-impl-Codegen-a-emit_widening_mul-returns-clause-out known =
     let outs = known.extra-mid.ensures.out ∙ known.extra-ll.ensures.out in
     let head = rw (tf_m ∙ tf_ll, outs) at known.emit_widening_mul_head.ensures.out in
     let fl_head = fl_h ∙ fl_m ∙ fl_ll in
+    let l_head = ap (λ it. it.locals) known.emit_widening_mul_head.ensures.same
+        ∙ ap (λ it. it.locals) known.extra-mid.ensures.same ∙ ap (λ it. it.locals) known.extra-ll.ensures.same in
     elim known.after-match-third.branch [
       | inl w3 ↦
           let m3 = rw w3.in_ok-emit_mul_addend.is at w3.emit_mul_addend.ensures.out in
-          let m3' : EmitsPieces known.args.self.old.frame_local.field-0 known.borrow-emit_widening_mul_head.new.out w3.borrow-emit_mul_addend.new.out
+          let m3' : EmitsPieces known.args.self.old.frame_local.field-0 known.args.self.old.locals [ w3.in-Some.field-0 ]
+              known.borrow-emit_widening_mul_head.new.out w3.borrow-emit_mul_addend.new.out
               [ piece_operand, piece_code (mul_addend_code known.args.signed (extra_at known.args.self.old.tmp_f64.field-0 0)
                   known.args.low.field-0 known.args.high.field-0 (extra_at known.args.self.old.tmp_f64.field-0 3)) ] =
-            rw (fl_head, t0, t3) at m3 in
+            rw (fl_head, l_head, t0, t3) at m3 in
           let fl3 = ap (λ it. it.frame_local.field-0) (rw w3.in_ok-emit_mul_addend.is at w3.emit_mul_addend.ensures.same) ∙ fl_head in
+          let l3 = ap (λ it. it.locals) (rw w3.in_ok-emit_mul_addend.is at w3.emit_mul_addend.ensures.same) ∙ l_head in
           elim known.after-match-fourth.branch [
             | inl w4 ↦
                 let m4 = rw w4.in_ok-emit_mul_addend-2.is at w4.emit_mul_addend-in-Some.ensures.out in
-                let m4' : EmitsPieces known.args.self.old.frame_local.field-0 known.after-match-third.self.out known.args.self.new.out
+                let m4' : EmitsPieces known.args.self.old.frame_local.field-0 known.args.self.old.locals [ w4.in-Some-fourth.field-0 ]
+                    known.after-match-third.self.out known.args.self.new.out
                     [ piece_operand, piece_code (mul_addend_code known.args.signed (extra_at known.args.self.old.tmp_f64.field-0 0)
                         known.args.low.field-0 known.args.high.field-0 (extra_at known.args.self.old.tmp_f64.field-0 3)) ] =
-                  rw (ap (λ it. it.frame_local.field-0) w3.self-is ∙ fl3, t0, t3) at m4 in
-                (true, true, inl (w3.in-Some.field-0, w3.in-Some.is, refl), inl (w4.in-Some-fourth.field-0, w4.in-Some-fourth.is, refl),
+                  rw (ap (λ it. it.frame_local.field-0) w3.self-is ∙ fl3, ap (λ it. it.locals) w3.self-is ∙ l3, t0, t3) at m4 in
+                rw (w3.in-Some.is, w4.in-Some-fourth.is) (true, true, inl (w3.in-Some.field-0, refl, refl), inl (w4.in-Some-fourth.field-0, refl, refl),
                   (known.borrow-emit_widening_mul_head.new.out, head,
                     (m3'.0, m3'.1,
                       (known.after-match-third.self.out,
@@ -853,7 +879,7 @@ codegen-wide-impl-Codegen-a-emit_widening_mul-returns-clause-out known =
                         (m4'.0, m4'.1,
                           (m4'.2.0, m4'.2.1, m4'.2.2))))))
             | inr w4 ↦
-                (true, false, inl (w3.in-Some.field-0, w3.in-Some.is, refl), inr (w4.in-None-fourth.is, refl),
+                rw (w3.in-Some.is, w4.in-None-fourth.is) (true, false, inl (w3.in-Some.field-0, refl, refl), inr (refl, refl),
                   (known.borrow-emit_widening_mul_head.new.out, head,
                     (m3'.0, m3'.1,
                       (known.args.self.new.out,
@@ -863,16 +889,17 @@ codegen-wide-impl-Codegen-a-emit_widening_mul-returns-clause-out known =
           elim known.after-match-fourth.branch [
             | inl w4 ↦
                 let m4 = rw w4.in_ok-emit_mul_addend-2.is at w4.emit_mul_addend-in-Some.ensures.out in
-                let m4' : EmitsPieces known.args.self.old.frame_local.field-0 known.after-match-third.self.out known.args.self.new.out
+                let m4' : EmitsPieces known.args.self.old.frame_local.field-0 known.args.self.old.locals [ w4.in-Some-fourth.field-0 ]
+                    known.after-match-third.self.out known.args.self.new.out
                     [ piece_operand, piece_code (mul_addend_code known.args.signed (extra_at known.args.self.old.tmp_f64.field-0 0)
                         known.args.low.field-0 known.args.high.field-0 (extra_at known.args.self.old.tmp_f64.field-0 3)) ] =
-                  rw (ap (λ it. it.frame_local.field-0) w3.self-is ∙ fl_head, t0, t3) at m4 in
-                (false, true, inr (w3.in-None.is, refl), inl (w4.in-Some-fourth.field-0, w4.in-Some-fourth.is, refl),
+                  rw (ap (λ it. it.frame_local.field-0) w3.self-is ∙ fl_head, ap (λ it. it.locals) w3.self-is ∙ l_head, t0, t3) at m4 in
+                rw (w3.in-None.is, w4.in-Some-fourth.is) (false, true, inr (refl, refl), inl (w4.in-Some-fourth.field-0, refl, refl),
                   (known.after-match-third.self.out, rw (sym (ap (λ it. it.out) w3.self-is)) at head,
                     (m4'.0, m4'.1,
                       (m4'.2.0, m4'.2.1, m4'.2.2))))
             | inr w4 ↦
-                (false, false, inr (w3.in-None.is, refl), inr (w4.in-None-fourth.is, refl),
+                rw (w3.in-None.is, w4.in-None-fourth.is) (false, false, inr (refl, refl), inr (refl, refl),
                   (known.args.self.new.out, rw (sym (ap (λ it. it.out) w4.end-self ∙ ap (λ it. it.out) w3.self-is)) at head, refl)) ] ]
 
 pub codegen-wide-impl-Codegen-a-emit_strict_mul_cross-returns-clause-out {𝓁}
@@ -1609,11 +1636,13 @@ codegen-wide-impl-Codegen-a-assign_wide_binary-returns-clause-out known =
     let tf2 = ap (λ it. it.tmp_f64.field-0) known.extra-2.ensures.same ∙ tf1 in
     let fl_e = ap (λ it. it.frame_local.field-0) known.extra-2.ensures.same ∙ ap (λ it. it.frame_local.field-0) known.extra.ensures.same in
     let fl_lh = ap (λ it. it.frame_local.field-0) (rw known.in_ok-load_halves.is at known.load_halves.ensures.same) ∙ fl_e in
+    let l_e = ap (λ it. it.locals) known.extra-2.ensures.same ∙ ap (λ it. it.locals) known.extra.ensures.same in
+    let l_lh = ap (λ it. it.locals) (rw known.in_ok-load_halves.is at known.load_halves.ensures.same) ∙ l_e in
     let tf_lh = ap (λ it. it.tmp_f64.field-0) (rw known.in_ok-load_halves.is at known.load_halves.ensures.same) ∙ tf2 in
     let fl_sa = ap (λ it. it.frame_local.field-0) (rw known.in_ok-load_shift_amount.is at known.load_shift_amount.ensures.same) ∙ fl_lh in
     let outs = known.extra-2.ensures.out ∙ known.extra.ensures.out in
-    let lh = rw (known.tmp.ensures.value, fl_e, outs) at (rw known.in_ok-load_halves.is at known.load_halves.ensures.out) in
-    let sa = rw (known.tmp-2.ensures.value, fl_lh, tf_lh) at (rw known.in_ok-load_shift_amount.is at known.load_shift_amount.ensures.out) in
+    let lh = rw (known.tmp.ensures.value, fl_e, l_e, outs) at (rw known.in_ok-load_halves.is at known.load_halves.ensures.out) in
+    let sa = rw (known.tmp-2.ensures.value, fl_lh, l_lh, tf_lh) at (rw known.in_ok-load_shift_amount.is at known.load_shift_amount.ensures.out) in
     let sh = rw (known.tmp.ensures.value, known.tmp-2.ensures.value, known.extra.ensures.value, rw tf1 at known.extra-2.ensures.value)
         at (rw known.in_ok-emit_wide_shift.is at known.emit_wide_shift.ensures.out) in
     let fl_es = ap (λ it. it.frame_local.field-0) (rw known.in_ok-emit_wide_shift.is at known.emit_wide_shift.ensures.same) ∙ fl_sa in
@@ -1650,10 +1679,12 @@ codegen-wide-impl-Codegen-a-assign_wide_binary-returns-3-clause-out known =
     let fl_e = ap (λ it. it.frame_local.field-0) known.extra-2.ensures.same ∙ ap (λ it. it.frame_local.field-0) known.extra.ensures.same in
     let fl_lh1 = ap (λ it. it.frame_local.field-0) (rw known.in_ok-load_halves.is at known.load_halves.ensures.same) ∙ fl_e in
     let fl_lh2 = ap (λ it. it.frame_local.field-0) (rw known.in_ok-load_halves-2.is at known.load_halves-2.ensures.same) ∙ fl_lh1 in
+    let l_e = ap (λ it. it.locals) known.extra-2.ensures.same ∙ ap (λ it. it.locals) known.extra.ensures.same in
+    let l_lh1 = ap (λ it. it.locals) (rw known.in_ok-load_halves.is at known.load_halves.ensures.same) ∙ l_e in
     let tf_lh = ap (λ it. it.tmp_f64.field-0) (rw known.in_ok-load_halves-2.is at known.load_halves-2.ensures.same)
         ∙ ap (λ it. it.tmp_f64.field-0) (rw known.in_ok-load_halves.is at known.load_halves.ensures.same) ∙ tf2 in
-    let lh1 = rw (t1, fl_e, outs) at (rw known.in_ok-load_halves.is at known.load_halves.ensures.out) in
-    let lh2 = rw (t2, t3, fl_lh1) at (rw known.in_ok-load_halves-2.is at known.load_halves-2.ensures.out) in
+    let lh1 = rw (t1, fl_e, l_e, outs) at (rw known.in_ok-load_halves.is at known.load_halves.ensures.out) in
+    let lh2 = rw (t2, t3, fl_lh1, l_lh1) at (rw known.in_ok-load_halves-2.is at known.load_halves-2.ensures.out) in
     let tail : (c : List Instr)
         × (wide_binary_code known.args.op known.in-Some.field-0 known.args.self.old.tmp_i64.field-0
             (tmp_at known.args.self.old.tmp_i64.field-0 1) (tmp_at known.args.self.old.tmp_i64.field-0 2)
@@ -1736,6 +1767,7 @@ codegen-wide-impl-Codegen-a-emit_wide_128_overflowing_add_sub-returns-clause-out
     let base = known.args.self.old.tmp_f64.field-0 in
     let tf_c = ap (λ it. it.tmp_f64.field-0) known.extra-carry.ensures.same in
     let fl_c = ap (λ it. it.frame_local.field-0) known.extra-carry.ensures.same in
+    let l_c = ap (λ it. it.locals) known.extra-carry.ensures.same in
     let t26 = known.extra-carry.ensures.value in
     let tf_aft : known.after-match-third.self.tmp_f64.field-0 ≡ base =
       elim known.after-match-third.branch [
@@ -1874,18 +1906,32 @@ codegen-wide-impl-Codegen-a-emit_wide_128_overflowing_add_sub-returns-clause-out
                                                                                       (emits_cons {first = local_set known.args.overflow.field-0} known.local_set-11.ensures.out (emits_nil _))))))))))))))))))))))))))))))))))))))))) in
     elim known.after-match-third.branch [
       | inl w ↦
-          let eo = rw (fl_c, known.extra-carry.ensures.out) at (rw w.in_ok-emit_operand_scalar.is at w.emit_operand_scalar.ensures.out) in
-          (true, inl (w.in-Some.field-0, w.in-Some.is, refl),
+          let eo = rw (fl_c, l_c, known.extra-carry.ensures.out) at (rw w.in_ok-emit_operand_scalar.is at w.emit_operand_scalar.ensures.out) in
+          rw w.in-Some.is (true, inl (w.in-Some.field-0, refl, refl),
             (w.borrow-emit_operand_scalar.new.out, eo,
               (known.args.self.new.out,
                 emits_cons (rw t26 at w.local_set.ensures.out) (rw (ap (λ it. it.out) w.self-is) at body),
                 refl)))
       | inr w ↦
-          (false, inr (w.in-None.is, refl),
+          rw w.in-None.is (false, inr (refl, refl),
             (known.args.self.new.out,
               emits_cons (rw known.extra-carry.ensures.out at w.i64_const.ensures.out)
                 (emits_cons (rw t26 at w.local_set-else-third.ensures.out) (rw (ap (λ it. it.out) w.self-is) at body)),
               refl)) ]
+
+-- `next` read `third` and `fourth` and then found nothing, so they were the whole rest of the list.
+pub yields_rest : (rest after3 after4 after5 : List Operand) (third fourth : Option Operand)
+    → YieldsFirst rest third after3 → YieldsFirst after3 fourth after4 → YieldsFirst after4 none after5
+    → rest ≡ option_operands third ++ option_operands fourth
+yields_rest _ _ _ _ none none y3 _ _ = y3.0
+yields_rest _ _ _ _ none (some f) y3 y4 _ = absurd (cons≢nil (sym y4 ∙ y3.1))
+yields_rest _ _ _ _ (some x) none y3 y4 _ = y3 ∙ ap (λ l. x ∷ l) y4.0
+yields_rest _ _ _ _ (some x) (some f) y3 y4 y5 = y3 ∙ ap (λ l. x ∷ l) (y4 ∙ ap (λ l. f ∷ l) y5.0)
+
+-- `is_some` gave false, so the option is empty.
+pub none_of_not_some : (o : Option Operand) → elim o [ some _ ↦ true | none ↦ false ] ≡ false → o ≡ none
+none_of_not_some none _ = refl
+none_of_not_some (some _) e = absurd (true≢false e)
 
 pub codegen-wide-impl-Codegen-a-assign_wide_128-returns-clause-out {𝓁}
     : goal.codegen-wide-impl-Codegen-a-assign_wide_128-returns-clause-out-goal {𝓁}
@@ -1907,10 +1953,29 @@ codegen-wide-impl-Codegen-a-assign_wide_128-returns-clause-out known =
         ∙ ap (λ it. it.frame_local.field-0) known.extra.ensures.same ∙ fl_lh1 in
     let fl_lh2 = ap (λ it. it.frame_local.field-0) (rw known.in_ok-load_halves-2.is at known.load_halves-2.ensures.same) ∙ fl_e in
     let tf_lh2 = ap (λ it. it.tmp_f64.field-0) (rw known.in_ok-load_halves-2.is at known.load_halves-2.ensures.same) ∙ tf3 in
+    let l_lh1 = ap (λ it. it.locals) (rw known.in_ok-load_halves.is at known.load_halves.ensures.same) in
+    let l_e = ap (λ it. it.locals) known.extra-3.ensures.same
+        ∙ ap (λ it. it.locals) known.extra-2.ensures.same
+        ∙ ap (λ it. it.locals) known.extra.ensures.same ∙ l_lh1 in
+    let l_lh2 = ap (λ it. it.locals) (rw known.in_ok-load_halves-2.is at known.load_halves-2.ensures.same) ∙ l_e in
+    let iter_ops : known.args.operands ≡ known.in-Some-2.field-0 ∷ known.in-Some-3.field-0
+        ∷ option_operands known.next-third.result ++ option_operands known.next-fourth.result =
+      let no_more = none_of_not_some known.next-3.result (sym known.is_some.ensures.value ∙ known.if-is_some.is) in
+      let rest = yields_rest _ _ _ _ _ _ known.next-third.ensures.value.lower known.next-fourth.ensures.value.lower
+          (rw no_more at known.next-3.ensures.value.lower) in
+      sym known.clone-iter.ensures.value
+        ∙ rw known.in-Some-2.is at known.next.ensures.value.lower
+        ∙ ap (λ l. known.in-Some-2.field-0 ∷ l)
+            (rw known.in-Some-3.is at known.next-2.ensures.value.lower ∙ ap (λ l. known.in-Some-3.field-0 ∷ l) rest) in
+    let fourth_none : known.next-fourth.result ≡ none =
+      elim known.after-match-3.branch [
+      | inl x ↦ x.in-None-4.is
+      | inr x ↦ x.in-None-6.is ] in
     let lh1 = rw t1 at (rw known.in_ok-load_halves.is at known.load_halves.ensures.out) in
-    let lh2 = rw (t2, t3, fl_e, outs) at (rw known.in_ok-load_halves-2.is at known.load_halves-2.ensures.out) in
+    let lh2 = rw (t2, t3, fl_e, l_e, outs) at (rw known.in_ok-load_halves-2.is at known.load_halves-2.ensures.out) in
     let mid : (((known.args.op ≡ _) × Emits known.borrow-load_halves-2.new.out known.if-eq.self.out _)
-        ⊎ ((add : Bool) × (has_carry : Bool) × _ × EmitsPieces known.args.self.old.frame_local.field-0 known.borrow-load_halves-2.new.out known.if-eq.self.out _))
+        ⊎ ((add : Bool) × (has_carry : Bool) × _ × EmitsPieces known.args.self.old.frame_local.field-0 known.args.self.old.locals
+            (option_operands known.next-third.result) known.borrow-load_halves-2.new.out known.if-eq.self.out _))
         × (known.if-eq.self.frame_local.field-0 ≡ known.args.self.old.frame_local.field-0) =
       elim known.if-eq.branch [
         | inl w ↦
@@ -1918,7 +1983,7 @@ codegen-wide-impl-Codegen-a-assign_wide_128-returns-clause-out known =
             (inl (hm, rw (t1, t2, t3, t23, t24, t25, tf_lh2, ← ap (λ it. it.out) w.self-is) at (rw w.in_ok-emit_wide_mul_128.is at w.emit_wide_mul_128.ensures.out)),
               ap (λ it. it.frame_local.field-0) w.self-is ∙ ap (λ it. it.frame_local.field-0) (rw w.in_ok-emit_wide_mul_128.is at w.emit_wide_mul_128.ensures.same) ∙ fl_lh2)
         | inr w ↦
-            let r = rw (t1, t2, t3, t23, t24, t25, fl_lh2, tf_lh2, ← ap (λ it. it.out) w.self-is)
+            let r = rw (t1, t2, t3, t23, t24, t25, fl_lh2, l_lh2, tf_lh2, ← ap (λ it. it.out) w.self-is)
                 at (rw w.in_ok-emit_wide_128_overflowing_add_sub.is at w.emit_wide_128_overflowing_add_sub.ensures.out) in
             let op_is : ((known.args.op ≡ WideOp.OverflowingAdd) × (w.eq-else-eq.result ≡ true))
                 ⊎ ((known.args.op ≡ WideOp.OverflowingSub) × (w.eq-else-eq.result ≡ false)) =
@@ -1932,7 +1997,7 @@ codegen-wide-impl-Codegen-a-assign_wide_128-returns-clause-out known =
     let sh = rw (mid.1, t23, t24) at known.store_halves_field.ensures.out in
     let sf = rw (ap (λ it. it.frame_local.field-0) known.store_halves_field.ensures.same ∙ mid.1, t25) at known.store_field.ensures.out in
     (known.in-Some-wide_operand_signed.field-0, known.in-Some-shape_offset.field-0, known.in_ok-second_offset.field-0.0,
-      known.in_ok-second_offset.field-0.1, known.borrow-load_halves.new.out, known.borrow-load_halves-2.new.out,
+      known.in_ok-second_offset.field-0.1, _, _, _, rw (fourth_none, append-nil) at iter_ops, known.borrow-load_halves.new.out, known.borrow-load_halves-2.new.out,
       known.if-eq.self.out, known.borrow-store_halves_field.new.out, lh1, lh2, mid.0, sh, sf)
 
 pub codegen-wide-impl-Codegen-a-emit_narrow_wide-returns-clause-out {𝓁}
@@ -1981,6 +2046,9 @@ codegen-wide-impl-Codegen-a-emit_narrow_wide-returns-clause-out known =
           let fl = ap (λ it. it.frame_local.field-0) known.op.ensures.same
               ∙ ap (λ it. it.frame_local.field-0) known.local_get-2.ensures.same
               ∙ ap (λ it. it.frame_local.field-0) known.local_get.ensures.same in
+          let fl_l = ap (λ it. it.locals) known.op.ensures.same
+              ∙ ap (λ it. it.locals) known.local_get-2.ensures.same
+              ∙ ap (λ it. it.locals) known.local_get.ensures.same in
           let sub_enc : Encodes [ w3.if-eq.value ] (i64_binop (cond (is_overflowing_sub known.args.op) b_sub b_add)) =
             elim w3.if-eq.branch [
               | inl x ↦
@@ -1989,16 +2057,19 @@ codegen-wide-impl-Codegen-a-emit_narrow_wide-returns-clause-out known =
               | inr x ↦
                   let es : is_overflowing_sub known.args.op ≡ false = grind_qf only (w3.eq.ensures.value, x.if-eq.is) in
                   rw (es, x.value-is) refl ] in
-          let p3_em = rw fl at (rw w3.in_ok-emit_operand_scalar.is at w3.emit_operand_scalar.ensures.out) in
+          let p3_em = rw (fl, fl_l) at (rw w3.in_ok-emit_operand_scalar.is at w3.emit_operand_scalar.ensures.out) in
           let p3_c = by_op (i64_binop (cond (is_overflowing_sub known.args.op) b_sub b_add)) (rw (← ap (λ it. it.out) w3.self-is) at w3.op-in-Some.ensures.out) sub_enc (emits_nil _) in
           let fl_t = ap (λ it. it.frame_local.field-0) w3.self-is
               ∙ ap (λ it. it.frame_local.field-0) w3.op-in-Some.ensures.same
               ∙ ap (λ it. it.frame_local.field-0) (rw w3.in_ok-emit_operand_scalar.is at w3.emit_operand_scalar.ensures.same) ∙ fl in
+          let fl_t_l = ap (λ it. it.locals) w3.self-is
+              ∙ ap (λ it. it.locals) w3.op-in-Some.ensures.same
+              ∙ ap (λ it. it.locals) (rw w3.in_ok-emit_operand_scalar.is at w3.emit_operand_scalar.ensures.same) ∙ fl_l in
           elim known.after-match-fourth.branch [
             | inl w4 ↦
-                let p4_em = rw fl_t at (rw w4.in_ok-emit_operand_scalar-2.is at w4.emit_operand_scalar-in-Some.ensures.out) in
+                let p4_em = rw (fl_t, fl_t_l) at (rw w4.in_ok-emit_operand_scalar-2.is at w4.emit_operand_scalar-in-Some.ensures.out) in
                 let p4_c = by_op (i64_binop b_add) (rw (← ap (λ it. it.out) w4.self-is) at w4.op-in-Some-2.ensures.out) refl (emits_nil _) in
-                (true, true, inl (w3.in-Some.field-0, w3.in-Some.is, refl), inl (w4.in-Some-fourth.field-0, w4.in-Some-fourth.is, refl),
+                rw (w3.in-Some.is, w4.in-Some-fourth.is) (true, true, inl (w3.in-Some.field-0, refl, refl), inl (w4.in-Some-fourth.field-0, refl, refl),
                   (known.borrow-op.new.out, head,
                     (w3.borrow-emit_operand_scalar.new.out, p3_em,
                       (known.after-match-third.self.out, p3_c,
@@ -2006,7 +2077,7 @@ codegen-wide-impl-Codegen-a-emit_narrow_wide-returns-clause-out known =
                           (known.after-match-fourth.self.out, p4_c,
                             (known.args.self.new.out, tail, refl)))))))
             | inr w4 ↦
-                (true, false, inl (w3.in-Some.field-0, w3.in-Some.is, refl), inr (w4.in-None-fourth.is, refl),
+                rw (w3.in-Some.is, w4.in-None-fourth.is) (true, false, inl (w3.in-Some.field-0, refl, refl), inr (refl, refl),
                   (known.borrow-op.new.out, head,
                     (w3.borrow-emit_operand_scalar.new.out, p3_em,
                       (known.after-match-third.self.out, p3_c,
@@ -2016,17 +2087,21 @@ codegen-wide-impl-Codegen-a-emit_narrow_wide-returns-clause-out known =
               ∙ ap (λ it. it.frame_local.field-0) known.op.ensures.same
               ∙ ap (λ it. it.frame_local.field-0) known.local_get-2.ensures.same
               ∙ ap (λ it. it.frame_local.field-0) known.local_get.ensures.same in
+          let fl_l = ap (λ it. it.locals) w3.self-is
+              ∙ ap (λ it. it.locals) known.op.ensures.same
+              ∙ ap (λ it. it.locals) known.local_get-2.ensures.same
+              ∙ ap (λ it. it.locals) known.local_get.ensures.same in
           elim known.after-match-fourth.branch [
             | inl w4 ↦
-                let p4_em = rw fl at (rw w4.in_ok-emit_operand_scalar-2.is at w4.emit_operand_scalar-in-Some.ensures.out) in
+                let p4_em = rw (fl, fl_l) at (rw w4.in_ok-emit_operand_scalar-2.is at w4.emit_operand_scalar-in-Some.ensures.out) in
                 let p4_c = by_op (i64_binop b_add) (rw (← ap (λ it. it.out) w4.self-is) at w4.op-in-Some-2.ensures.out) refl (emits_nil _) in
-                (false, true, inr (w3.in-None.is, refl), inl (w4.in-Some-fourth.field-0, w4.in-Some-fourth.is, refl),
+                rw (w3.in-None.is, w4.in-Some-fourth.is) (false, true, inr (refl, refl), inl (w4.in-Some-fourth.field-0, refl, refl),
                   (known.borrow-op.new.out, head,
                     (w4.borrow-emit_operand_scalar-in-Some.new.out, rw (ap (λ it. it.out) w3.self-is) at p4_em,
                       (known.after-match-fourth.self.out, p4_c,
                         (known.args.self.new.out, tail, refl)))))
             | inr w4 ↦
-                (false, false, inr (w3.in-None.is, refl), inr (w4.in-None-fourth.is, refl),
+                rw (w3.in-None.is, w4.in-None-fourth.is) (false, false, inr (refl, refl), inr (refl, refl),
                   (known.borrow-op.new.out, head,
                     (known.args.self.new.out, rw (ap (λ it. it.out) w4.self-is ∙ ap (λ it. it.out) w3.self-is) at tail, refl))) ] ]
 
@@ -2038,18 +2113,23 @@ codegen-wide-impl-Codegen-a-assign_wide-returns-clause-out known =
     let th = known.tmp-high.ensures.value in
     let fl_s1 = ap (λ it. it.frame_local.field-0) known.local_set.ensures.same
         ∙ ap (λ it. it.frame_local.field-0) (rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.same) in
+    let fl_s1_l = ap (λ it. it.locals) known.local_set.ensures.same
+        ∙ ap (λ it. it.locals) (rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.same) in
     let fl_s2 = ap (λ it. it.frame_local.field-0) known.local_set-2.ensures.same
         ∙ ap (λ it. it.frame_local.field-0) (rw known.in_ok-emit_operand_scalar-2.is at known.emit_operand_scalar-2.ensures.same) ∙ fl_s1 in
+    let fl_s2_l = ap (λ it. it.locals) known.local_set-2.ensures.same
+        ∙ ap (λ it. it.locals) (rw known.in_ok-emit_operand_scalar-2.is at known.emit_operand_scalar-2.ensures.same) ∙ fl_s1_l in
     let tf_s2 = ap (λ it. it.tmp_f64.field-0) known.local_set-2.ensures.same
         ∙ ap (λ it. it.tmp_f64.field-0) (rw known.in_ok-emit_operand_scalar-2.is at known.emit_operand_scalar-2.ensures.same)
         ∙ ap (λ it. it.tmp_f64.field-0) known.local_set.ensures.same
         ∙ ap (λ it. it.tmp_f64.field-0) (rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.same) in
-    let pre : EmitsPieces known.args.self.old.frame_local.field-0 known.args.self.old.out known.borrow-local_set-2.new.out
+    let pre : EmitsPieces known.args.self.old.frame_local.field-0 known.args.self.old.locals [ known.in-Some-2.field-0, known.in-Some-3.field-0 ]
+        known.args.self.old.out known.borrow-local_set-2.new.out
         [ piece_operand, piece_code [ local_set known.args.self.old.tmp_i64.field-0 ],
           piece_operand, piece_code [ local_set (tmp_at known.args.self.old.tmp_i64.field-0 1) ] ] =
       (known.borrow-emit_operand_scalar.new.out, rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.out,
         (known.borrow-local_set.new.out, emits_cons known.local_set.ensures.out (emits_nil _),
-          (known.borrow-emit_operand_scalar-2.new.out, rw fl_s1 at (rw known.in_ok-emit_operand_scalar-2.is at known.emit_operand_scalar-2.ensures.out),
+          (known.borrow-emit_operand_scalar-2.new.out, rw (fl_s1, fl_s1_l) at (rw known.in_ok-emit_operand_scalar-2.is at known.emit_operand_scalar-2.ensures.out),
             (known.borrow-local_set-2.new.out, emits_cons (rw tb at known.local_set-2.ensures.out) (emits_nil _), refl)))) in
     let al = known.args.self.old.tmp_i64.field-0 in
     let ah = tmp_at al 1 in
@@ -2058,30 +2138,52 @@ codegen-wide-impl-Codegen-a-assign_wide-returns-clause-out known =
     let base = known.args.self.old.tmp_f64.field-0 in
     let fr = known.args.self.old.frame_local.field-0 in
     let sc = known.in_ok-scalar.field-0 in
-    let mid : (((has_third has_fourth : Bool) × EmitsPieces fr known.borrow-local_set-2.new.out known.if-width-lt64.self.out (narrow_wide_pieces known.args.op sc has_third has_fourth al ah bl bh))
+    let no_more = none_of_not_some known.next-3.result (sym known.is_some.ensures.value ∙ known.if-is_some.is) in
+    let iter_ops : known.args.operands ≡ known.in-Some-2.field-0 ∷ known.in-Some-3.field-0 ∷ (option_operands known.next-third.result ++ option_operands known.next-fourth.result) =
+      sym known.clone-iter.ensures.value
+        ∙ rw known.in-Some-2.is at known.next.ensures.value.lower
+        ∙ ap (λ l. known.in-Some-2.field-0 ∷ l)
+            (rw known.in-Some-3.is at known.next-2.ensures.value.lower
+              ∙ ap (λ l. known.in-Some-3.field-0 ∷ l)
+                  (yields_rest _ _ _ _ _ _ known.next-third.ensures.value.lower known.next-fourth.ensures.value.lower
+                    (rw no_more at known.next-3.ensures.value.lower))) in
+    let mid : (((has_third has_fourth : Bool) × EmitsPieces fr known.args.self.old.locals (option_operands known.next-third.result ++ option_operands known.next-fourth.result) known.borrow-local_set-2.new.out known.if-width-lt64.self.out (narrow_wide_pieces known.args.op sc has_third has_fourth al ah bl bh))
         ⊎ ((add has_carry : Bool)
             × (((known.args.op ≡ WideOp.OverflowingAdd) × (add ≡ true)) ⊎ ((known.args.op ≡ WideOp.OverflowingSub) × (add ≡ false)))
-            × EmitsPieces fr known.borrow-local_set-2.new.out known.if-width-lt64.self.out (wide_add_sub_pieces add (signed_scalar sc) has_carry al ah bl bh (extra_at base 0) (extra_at base 1)))
+            × EmitsPieces fr known.args.self.old.locals (option_operands known.next-third.result ++ option_operands known.next-fourth.result) known.borrow-local_set-2.new.out known.if-width-lt64.self.out (wide_add_sub_pieces add (signed_scalar sc) has_carry al ah bl bh (extra_at base 0) (extra_at base 1)))
         ⊎ ((known.args.op ≡ WideOp.OverflowingMul)
             × Emits known.borrow-local_set-2.new.out known.if-width-lt64.self.out (local_get al ∷ local_get ah ∷ i64_binop b_mul ∷ local_set bl ∷ mul_overflows_code (signed_scalar sc) al ah bl ++ [ i64_extend_i32_u, local_set bh ]))
         ⊎ ((has_third has_fourth : Bool) × (known.args.op ≡ WideOp.WideningMul)
-            × EmitsPieces fr known.borrow-local_set-2.new.out known.if-width-lt64.self.out (widening_mul_pieces (signed_scalar sc) has_third has_fourth al ah bl bh base)))
+            × EmitsPieces fr known.args.self.old.locals (option_operands known.next-third.result ++ option_operands known.next-fourth.result) known.borrow-local_set-2.new.out known.if-width-lt64.self.out (widening_mul_pieces (signed_scalar sc) has_third has_fourth al ah bl bh base)))
         × (known.if-width-lt64.self.frame_local.field-0 ≡ fr) =
       elim known.if-width-lt64.branch [
       | inl w ↦
-          let nw = rw (tb, tl, th, fl_s2) at (rw w.in_ok-emit_narrow_wide.is at w.emit_narrow_wide.ensures.out) in
+          let nw = rw (tb, tl, th, fl_s2, fl_s2_l) at (rw w.in_ok-emit_narrow_wide.is at w.emit_narrow_wide.ensures.out) in
           (inl (nw.0, nw.1, rw (← ap (λ it. it.out) w.self-is) at nw.4),
             ap (λ it. it.frame_local.field-0) w.self-is ∙ ap (λ it. it.frame_local.field-0) (rw w.in_ok-emit_narrow_wide.is at w.emit_narrow_wide.ensures.same) ∙ fl_s2)
       | inr w ↦ elim w.match-op.branch [
           | inl x ↦
-              let aa = rw (tb, tl, th, fl_s2, tf_s2, known.is_signed-signed.ensures.value)
+              let aa = rw (tb, tl, th, fl_s2, fl_s2_l, tf_s2, known.is_signed-signed.ensures.value)
                   at (rw x.in_ok-emit_wide_add_sub.is at x.emit_wide_add_sub.ensures.out) in
               let op_is : ((known.args.op ≡ WideOp.OverflowingAdd) × (x.eq-in-OverflowingAdd.result ≡ true))
                   ⊎ ((known.args.op ≡ WideOp.OverflowingSub) × (x.eq-in-OverflowingAdd.result ≡ false)) =
                 elim x.in-OverflowingAdd-op.is [
                   | inl a ↦ inl (a.is, grind_qf only (a.is, x.eq-in-OverflowingAdd.ensures.value))
                   | inr s ↦ inr (s.is, grind_qf only (s.is, x.eq-in-OverflowingAdd.ensures.value)) ] in
-              (inr (inl (x.eq-in-OverflowingAdd.result, aa.0, op_is, rw (← (ap (λ it. it.out) w.self-is ∙ ap (λ it. it.out) x.self-is)) at aa.2)),
+              let no_fourth : known.next-fourth.result ≡ none =
+                elim known.after-match-3.branch [
+                  | inl a ↦ a.in-None-4.is
+                  | inr (inl m) ↦ absurd (elim x.in-OverflowingAdd-op.is [
+                      | inl o ↦ grind_qf only (m.in-OverflowingMul.is, o.is)
+                      | inr o ↦ grind_qf only (m.in-OverflowingMul.is, o.is) ])
+                  | inr (inr (inl m)) ↦ absurd (elim x.in-OverflowingAdd-op.is [
+                      | inl o ↦ grind_qf only (m.in-WideningMul.is, o.is)
+                      | inr o ↦ grind_qf only (m.in-WideningMul.is, o.is) ])
+                  | inr (inr (inr m)) ↦ absurd (elim x.in-OverflowingAdd-op.is [
+                      | inl o ↦ grind_qf only (m.in-WideningMul-2.is, o.is)
+                      | inr o ↦ grind_qf only (m.in-WideningMul-2.is, o.is) ]) ] in
+              (inr (inl (x.eq-in-OverflowingAdd.result, aa.0, op_is,
+                rw (no_fourth, append-nil) (rw (← (ap (λ it. it.out) w.self-is ∙ ap (λ it. it.out) x.self-is)) at aa.2))),
                 ap (λ it. it.frame_local.field-0) w.self-is ∙ ap (λ it. it.frame_local.field-0) x.self-is ∙ ap (λ it. it.frame_local.field-0) (rw x.in_ok-emit_wide_add_sub.is at x.emit_wide_add_sub.ensures.same) ∙ fl_s2)
           | inr (inl x) ↦
               (inr (inr (inl (x.in-OverflowingMul-op.is,
@@ -2103,7 +2205,7 @@ codegen-wide-impl-Codegen-a-assign_wide-returns-clause-out known =
                   ∙ ap (λ it. it.frame_local.field-0) x.local_get.ensures.same
                   ∙ fl_s2)
           | inr (inr x) ↦
-              let wm = rw (tb, tl, th, fl_s2, tf_s2, known.is_signed-signed.ensures.value)
+              let wm = rw (tb, tl, th, fl_s2, fl_s2_l, tf_s2, known.is_signed-signed.ensures.value)
                   at (rw x.in_ok-emit_widening_mul.is at x.emit_widening_mul.ensures.out) in
               let is_wm : known.args.op ≡ WideOp.WideningMul =
                 elim known.after-match-3.branch [
@@ -2117,6 +2219,7 @@ codegen-wide-impl-Codegen-a-assign_wide-returns-clause-out known =
                 ap (λ it. it.frame_local.field-0) w.self-is ∙ ap (λ it. it.frame_local.field-0) x.self-is ∙ ap (λ it. it.frame_local.field-0) (rw x.in_ok-emit_widening_mul.is at x.emit_widening_mul.ensures.same) ∙ fl_s2) ] ] in
     inr (known.in_ok-scalar.field-0, known.in_ok-first_offset.field-0.1, known.in_ok-second_offset.field-0.1,
       known.in_ok-first_offset.field-0.0, known.in_ok-second_offset.field-0.0,
+      _, _, _, iter_ops,
       known.borrow-local_set-2.new.out, known.if-width-lt64.self.out, known.borrow-store_field.new.out,
       pre, mid.0, rw (mid.1, tl) at known.store_field.ensures.out,
       rw (ap (λ it. it.frame_local.field-0) known.store_field.ensures.same ∙ mid.1, th) at known.store_field-2.ensures.out)

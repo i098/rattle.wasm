@@ -11,14 +11,17 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.goal_lemmas.specs.Bridge use usual
 from Prim.Native.Nat use ℕ, ◌^◌, ◌<◌, ◌≤◌
-from Rattle.mir.types use ty-Format as MirFormat, ty-IntTy as IntTy
-from Rattle.wasm64_backend.specs use Adds, AddsAll, AddsSome, Appends, Emits, Grows, is_prefix, PushesConstant, PushesOperand, frame_address, load_code, scalar_bytes, scalar_load, scalar_store, store_code
+from Rattle.mir.types use ty-Format as MirFormat, ty-IntTy as IntTy, rvalue-Operand as Operand
+from Rattle.wasm64_backend.types use codegen-LocalInfo as LocalInfo
+from Rattle.wasm64_backend.specs use Adds, AddsAll, AddsSome, Appends, Emits, Grows, is_prefix, PushesConstant, PushesOperand, frame_address, home_offset, load_code, scalar_bytes, scalar_load, scalar_store, store_code
 from Rattle.wasm64_backend.types use abi-Scalar as Scalar
 from Rattle.wasm64_backend.crate.needs use
     codegen-impl-Codegen-a-align_exp-returns-goal,
     codegen-impl-Codegen-a-f64_const-returns-clause-out-goal,
     codegen-impl-Codegen-a-load_scalar_at-returns-clause-out-goal,
     codegen-impl-Codegen-a-local_address-returns-clause-out-goal,
+    codegen-impl-Codegen-a-local_address-returns-clause-home-goal,
+    codegen-impl-Codegen-a-emit_operand_scalar-returns-clause-out-goal,
     codegen-impl-Codegen-a-store_scalar_at-returns-clause-out-goal,
     codegen-calls-impl-Codegen-a-load_table_word-returns-clause-out-goal,
     codegen-memory-impl-Codegen-a-copy_slot-returns-clause-out-goal,
@@ -37,6 +40,7 @@ from Rattle.wasm64_backend.crate.needs use
     codegen-calls-impl-Codegen-a-emit_report-returns-in_err-offset-clause-out-goal,
     codegen-calls-impl-Codegen-a-emit_report-returns-clause-out-goal,
     codegen-calls-impl-Codegen-a-emit_call_indirect-returns-clause-out-goal,
+    codegen-calls-impl-Codegen-a-emit_call_indirect-returns-in_err-offset-clause-out-goal,
     codegen-calls-impl-Codegen-a-emit_argument-returns-clause-out-goal,
     codegen-memory-impl-Codegen-a-assign_repeat-returns-clause-out-goal,
     codegen-memory-impl-Codegen-a-emit_variant_at_address-returns-else-shape_variant_count-clause-out-goal,
@@ -105,7 +109,7 @@ from Rattle.wasm64_backend.specs use by_op, emits_cons, emits_nil, signed_canoni
 from RattleWasm.Values use vf32, vf64, vi64
 from std.Option use Option, none, some
 from native.Bool use eqb
-from std.Bool use Bool, false, true, ◌&&◌
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
 from RattleWasm.Proofs.Encoding use sleb-pass, sleb-step, uleb-last, uleb-pass
 from std.List use List, append-nil, append_assoc, [], ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -319,6 +323,35 @@ codegen-impl-Codegen-a-local_address-returns-clause-out known =
             (ap (λ it. it.out) way.end-self))
     ])
 
+-- The offset `local_address` adds is the home offset `get` finds, or 0 past the list's end.
+pub codegen-impl-Codegen-a-local_address-returns-clause-home {𝓁} : codegen-impl-Codegen-a-local_address-returns-clause-home-goal {𝓁}
+unfolding codegen-impl-Codegen-a-local_address-returns-clause-out
+codegen-impl-Codegen-a-local_address-returns-clause-home known =
+    let is : known.match-get.offset ≡ home_offset known.args.self.old.locals known.args.local =
+      elim known.match-get.branch [
+        | inl way ↦ grind (usual, way.offset-is, way.in-Some.is, known.get.ensures)
+        | inr way ↦ grind (usual, way.offset-is, way.in-None.is, known.get.ensures) ] in
+    subst (λ o. AddsAll known.args.self.old.out known.args.self.new.out
+        (frame_address known.args.self.old.frame_local.field-0 o))
+      is (codegen-impl-Codegen-a-local_address-returns-clause-out known).1
+
+pub codegen-impl-Codegen-a-emit_operand_scalar-returns-clause-out {𝓁} : codegen-impl-Codegen-a-emit_operand_scalar-returns-clause-out-goal {𝓁}
+codegen-impl-Codegen-a-emit_operand_scalar-returns-clause-out known = elim known.match-operand.branch [
+      | inl way ↦
+          let found = rw way.in_ok-info.is at way.local_info-info.ensures.value in
+          elim way.match-kind.branch [
+            | inl k ↦ rw (way.value-is, k.value-is, way.in-Copy.is)
+                (way.in_ok-info.field-0, found, k.in-Scalar.field-0, 0, inl (k.in-Scalar.is, refl),
+                  k.borrow-local_address.new.out, rw found at k.local_address.ensures.home,
+                  k.load_scalar_op.ensures.out)
+            | inr (inl k) ↦ rw (way.value-is, k.value-is, way.in-Copy.is)
+                (way.in_ok-info.field-0, found, k.in_ok-lanes.field-0.scalar, _, inr k.in-Fixed.is,
+                  k.borrow-local_address-in-Fixed.new.out, rw found at k.local_address-in-Fixed.ensures.home,
+                  k.load_scalar_at.ensures.out)
+            | inr (inr k) ↦ rw (way.value-is, k.value-is) record {} ]
+      | inr (inl way) ↦ rw (way.value-is, way.in-Constant.is) (way.in-Some-scalar_of.field-0, way.emit_scalar_constant.ensures.out)
+      | inr (inr way) ↦ rw way.value-is record {} ]
+
 
 
 
@@ -342,11 +375,13 @@ grows-from-pushes-constant Scalar.Bool (bits, adds) = grows-from-adds (const (vi
 grows-from-pushes-constant (Scalar.Signed _) (bits, adds) = grows-from-adds (const (vi64 bits)) adds
 grows-from-pushes-constant (Scalar.Unsigned _) (bits, adds) = grows-from-adds (const (vi64 bits)) adds
 
-pub grows-from-pushes-operand : {frame : ℕ} {old new : List ℕ} → PushesOperand frame old new → Grows old new
-grows-from-pushes-operand {old = old} {new = new} (inl (offset, at, scalar, middle, address, load)) =
-    grows-trans old middle new (grows-from-adds-all (frame_address _ offset) address)
+pub grows-from-pushes-operand : {frame : ℕ} {locals : List LocalInfo} {old new : List ℕ} (operand : Operand)
+    → PushesOperand frame locals operand old new → Grows old new
+grows-from-pushes-operand {old = old} {new = new} (Operand.Copy _) (info, _, scalar, at, _, middle, address, load) =
+    grows-trans old middle new (grows-from-adds-all (frame_address _ info.offset) address)
       (grows-from-adds-some (scalar_load scalar at) load)
-grows-from-pushes-operand (inr (scalar, pushes)) = grows-from-pushes-constant scalar pushes
+grows-from-pushes-operand (Operand.Constant _ _) (scalar, pushes) = grows-from-pushes-constant scalar pushes
+grows-from-pushes-operand (Operand.WideConstant _ _) never = absurd (false≢true never)
 
 pub grows-from-eq : {old new : List ℕ} → new ≡ old → Grows old new
 grows-from-eq {old} is = subst (λ it. Grows old it) (sym is) (grows-refl old)
@@ -730,6 +765,77 @@ codegen-calls-impl-Codegen-a-emit_call_indirect-returns-clause-out known =
     ⨾ known.uleb32.ensures.grows
     ⨾ known.free_stack.ensures.grows
     ⨾ known.store_result.ensures.out
+
+-- The site index failed after the call's code was out, so the output still only grew.
+pub codegen-calls-impl-Codegen-a-emit_call_indirect-returns-in_err-offset-clause-out {𝓁} : codegen-calls-impl-Codegen-a-emit_call_indirect-returns-in_err-offset-clause-out-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_call_indirect-returns-in_err-offset-clause-out known =
+    grows-then-eq _ _ _
+      (
+      (let b5 : Grows known.args.self.old.out known.match-slot.self.out =
+          elim known.match-slot.branch [
+            | inl w0 ↦
+                grows-then-eq _ _ _
+                  (  (let b2 : Grows known.args.self.old.out known.match-result_type.self.out =
+                         elim known.match-result_type.branch [
+                           | inl w1 ↦
+                               grows-then-eq _ _ _
+                                 (known.loop-each.invariant)
+                                 (ap (λ it. it.out) w1.self-is)
+                           | inr w1 ↦
+                               grows-then-eq _ _ _
+                                 (let b1 : Grows known.args.self.old.out w1.if-eq.self.out =
+                                      elim w1.if-eq.branch [
+                                        | inl w2 ↦
+                                            grows-then-eq _ _ _
+                                              (  known.loop-each.invariant
+                                               ⨾ w2.emit_result_address.ensures.out)
+                                              (ap (λ it. it.out) w2.self-is)
+                                        | inr w2 ↦
+                                            grows-then-eq _ _ _
+                                              (known.loop-each.invariant)
+                                              (ap (λ it. it.out) w2.self-is)
+                                        ]
+                                  in b1)
+                                 (ap (λ it. it.out) w1.self-is)
+                           ]
+                     in b2)
+                   ⨾ w0.emit_operand_scalar.ensures.grows)
+                  (ap (λ it. it.out) w0.self-is)
+            | inr w0 ↦
+                grows-then-eq _ _ _
+                  (  (let b4 : Grows known.args.self.old.out known.match-result_type.self.out =
+                         elim known.match-result_type.branch [
+                           | inl w1 ↦
+                               grows-then-eq _ _ _
+                                 (known.loop-each.invariant)
+                                 (ap (λ it. it.out) w1.self-is)
+                           | inr w1 ↦
+                               grows-then-eq _ _ _
+                                 (let b3 : Grows known.args.self.old.out w1.if-eq.self.out =
+                                      elim w1.if-eq.branch [
+                                        | inl w2 ↦
+                                            grows-then-eq _ _ _
+                                              (  known.loop-each.invariant
+                                               ⨾ w2.emit_result_address.ensures.out)
+                                              (ap (λ it. it.out) w2.self-is)
+                                        | inr w2 ↦
+                                            grows-then-eq _ _ _
+                                              (known.loop-each.invariant)
+                                              (ap (λ it. it.out) w2.self-is)
+                                        ]
+                                  in b3)
+                                 (ap (λ it. it.out) w1.self-is)
+                           ]
+                     in b4)
+                   ⨾ w0.emit_method_slot.ensures.out)
+                  (ap (λ it. it.out) w0.self-is)
+            ]
+      in b5)
+    ⨾ known.op.ensures.grows
+    ⨾ known.op-2.ensures.grows
+    ⨾ known.site_index-offset.ensures.grows
+      )
+      (ap (λ it. it.out) known.end-self)
 
 pub codegen-calls-impl-Codegen-a-emit_argument-returns-clause-out {𝓁} : codegen-calls-impl-Codegen-a-emit_argument-returns-clause-out-goal {𝓁}
 codegen-calls-impl-Codegen-a-emit_argument-returns-clause-out known =

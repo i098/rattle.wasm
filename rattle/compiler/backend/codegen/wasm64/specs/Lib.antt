@@ -11,7 +11,11 @@ from RattleWasm.Binary use
 from Rattle.mir.types use
     operator-BinaryOp as BinaryOp, operator-Mode as Mode, operator-Rounding as Rounding,
     operator-UnaryOp as UnaryOp, operator-WideOp as WideOp, ty-Format as MirFormat, ty-IntTy as IntTy
-from Rattle.wasm64_backend.types use F32, F64, I32, I64, abi-Scalar as Scalar, abi-ValType
+from Rattle.wasm64_backend.types use
+    F32, F64, I32, I64, abi-Scalar as Scalar, abi-ValType, abi-ValueKind as ValueKind,
+    codegen-LocalInfo as LocalInfo
+from Rattle.mir.types use rvalue-Operand as Operand
+from native.List use get_elem?
 from Rattle.mir.specs.Meaning use int_ty_of
 from RattleLanguage.Value use width
 from RattleIeee.Float use Format, binary32, binary64
@@ -362,13 +366,31 @@ abbrev pub frame_address : (frame offset : ℕ) → List Instr
 frame_address frame offset =
     local_get frame ∷ cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ]
 
--- An operand's scalar value: loaded from `offset` in the frame, `at` bytes into its home, or a
--- constant.
-abbrev pub PushesOperand : (frame : ℕ) → (old new : List ℕ) → Type 0
-PushesOperand frame old new =
-    ((offset at : ℕ) × (scalar : Scalar) × (middle : List ℕ)
-      × AddsAll old middle (frame_address frame offset) × AddsSome middle new (scalar_load scalar at))
-    ⊎ ((scalar : Scalar) × PushesConstant scalar old new)
+-- The operands an optional MIR operand gives: none or one.
+abbrev pub option_operands : Option Operand → List Operand
+option_operands none = []
+option_operands (some operand) = [ operand ]
+
+-- The frame offset of a local's home, as `local_address` reads it from the locals' list. A local
+-- past the list's end has none, and `local_address` then pushes the frame address itself.
+abbrev pub offset_or_zero : Option LocalInfo → ℕ
+offset_or_zero none = 0
+offset_or_zero (some info) = info.offset
+
+abbrev pub home_offset : (locals : List LocalInfo) → (local : ℕ) → ℕ
+home_offset locals local = offset_or_zero (get_elem? locals local)
+
+-- How `emit_operand_scalar` pushes one MIR operand's scalar value. A copied local's scalar is
+-- loaded from that local's own home, `at` bytes in: 0 for a scalar local, a lane's offset for a
+-- vector one. A constant is pushed as one. A 128-bit constant has no scalar, so nothing is pushed.
+abbrev pub PushesOperand : (frame : ℕ) → (locals : List LocalInfo) → Operand → (old new : List ℕ) → Type 0
+PushesOperand frame locals (Operand.Copy local) old new =
+    (info : LocalInfo) × (get_elem? locals local ≡ some info) × (scalar : Scalar) × (at : ℕ)
+      × (((info.kind ≡ ValueKind.Scalar scalar) × (at ≡ 0)) ⊎ (info.kind ≡ ValueKind.Fixed))
+      × (middle : List ℕ)
+      × AddsAll old middle (frame_address frame info.offset) × AddsSome middle new (scalar_load scalar at)
+PushesOperand frame locals (Operand.Constant _ _) old new = (scalar : Scalar) × PushesConstant scalar old new
+PushesOperand _ _ (Operand.WideConstant _ _) _ _ = false ≡ true
 
 -- The code that sets `into` to the 8 bytes `at` bytes into the frame slot at `offset`.
 abbrev pub load_half : (frame offset at into : ℕ) → List Instr
@@ -378,12 +400,16 @@ load_half frame offset at into = frame_address frame offset ++ [ load_i64 8 fals
 abbrev pub store_half : (frame offset at from : ℕ) → List Instr
 store_half frame offset at from = frame_address frame offset ++ [ local_get from, store_i64 8 at ]
 
--- A 128-bit operand's halves set into `low` and `high`: loaded from its home in the frame, or
--- constants. The two loads name their own frame offsets, as `local_address` does.
-abbrev pub LoadsHalves : (frame low high : ℕ) → (old new : List ℕ) → Type 0
-LoadsHalves frame low high old new =
-    ((first second : ℕ) × Emits old new (load_half frame first 0 low ++ load_half frame second 8 high))
-    ⊎ ((lo hi : ℕ) × Emits old new [ const (vi64 lo), local_set low, const (vi64 hi), local_set high ])
+-- A 128-bit operand's halves set into `low` and `high`: loaded from the copied local's own home,
+-- which `locals` gives, or constants.
+abbrev pub LoadsHalves : (frame : ℕ) → (locals : List LocalInfo) → Operand → (low high : ℕ) → (old new : List ℕ) → Type 0
+LoadsHalves frame locals (Operand.Copy local) low high old new =
+    (info : LocalInfo) × (get_elem? locals local ≡ some info) × (info.kind ≡ ValueKind.Fixed)
+      × Emits old new (load_half frame info.offset 0 low ++ load_half frame info.offset 8 high)
+LoadsHalves _ _ (Operand.Constant _ _) low high old new =
+    (lo hi : ℕ) × Emits old new [ const (vi64 lo), local_set low, const (vi64 hi), local_set high ]
+LoadsHalves _ _ (Operand.WideConstant _ _) low high old new =
+    (lo hi : ℕ) × Emits old new [ const (vi64 lo), local_set low, const (vi64 hi), local_set high ]
 
 -- `low` and `high` stored as the halves of a 128-bit value in the frame.
 abbrev pub StoresHalves : (frame low high : ℕ) → (old new : List ℕ) → Type 0
@@ -467,16 +493,23 @@ pub data Piece : Type 0 where
   piece_store : (low high : ℕ) → Piece
 
 -- The bytes added stand for `pieces`, one after another; `frame` is the frame pointer's local.
-abbrev pub EmitsPieces : (frame : ℕ) → (old new : List ℕ) → List Piece → Type 0
-EmitsPieces _ old new [] = new ≡ old
-EmitsPieces frame old new (piece_code instrs ∷ rest) =
-    (middle : List ℕ) × Emits old middle instrs × EmitsPieces frame middle new rest
-EmitsPieces frame old new (piece_operand ∷ rest) =
-    (middle : List ℕ) × PushesOperand frame old middle × EmitsPieces frame middle new rest
-EmitsPieces frame old new (piece_halves low high ∷ rest) =
-    (middle : List ℕ) × LoadsHalves frame low high old middle × EmitsPieces frame middle new rest
-EmitsPieces frame old new (piece_store low high ∷ rest) =
-    (middle : List ℕ) × StoresHalves frame low high old middle × EmitsPieces frame middle new rest
+-- Each operand piece, `piece_operand` or `piece_halves`, reads the next of `operands` from its
+-- home, which `locals` gives. A piece past the last operand reads none, so it cannot be met.
+abbrev pub EmitsPieces : (frame : ℕ) → (locals : List LocalInfo) → (operands : List Operand)
+    → (old new : List ℕ) → List Piece → Type 0
+EmitsPieces _ _ _ old new [] = new ≡ old
+EmitsPieces frame locals operands old new (piece_code instrs ∷ rest) =
+    (middle : List ℕ) × Emits old middle instrs × EmitsPieces frame locals operands middle new rest
+EmitsPieces _ _ [] _ _ (piece_operand ∷ _) = false ≡ true
+EmitsPieces frame locals (operand ∷ operands) old new (piece_operand ∷ rest) =
+    (middle : List ℕ) × PushesOperand frame locals operand old middle
+      × EmitsPieces frame locals operands middle new rest
+EmitsPieces _ _ [] _ _ (piece_halves _ _ ∷ _) = false ≡ true
+EmitsPieces frame locals (operand ∷ operands) old new (piece_halves low high ∷ rest) =
+    (middle : List ℕ) × LoadsHalves frame locals operand low high old middle
+      × EmitsPieces frame locals operands middle new rest
+EmitsPieces frame locals operands old new (piece_store low high ∷ rest) =
+    (middle : List ℕ) × StoresHalves frame low high old middle × EmitsPieces frame locals operands middle new rest
 
 -- The `i64` temporary `index` places after `base`, as `tmp` numbers it.
 abbrev pub tmp_at : (base index : ℕ) → ℕ
@@ -802,6 +835,12 @@ to_whole_code rounding (Scalar.Float format) _ = some (float_unop format (roundi
 to_whole_code _ _ _ = none
 
 -- `emit_unary` with temporary `a` and scratch f64 local `x`.
+-- The operands a unary lowering's pieces read, in order: `is_nan_code` compares the value with
+-- itself, so it reads it twice.
+abbrev pub unary_operands : UnaryOp → Operand → List Operand
+unary_operands UnaryOp.IsNan value = [ value, value ]
+unary_operands _ value = [ value ]
+
 abbrev pub unary_code : UnaryOp → Scalar → (a x : ℕ) → Option (List Piece)
 unary_code UnaryOp.Neg scalar a _ = neg_code scalar a
 unary_code UnaryOp.Not scalar _ _ = not_code scalar
@@ -1119,10 +1158,10 @@ abbrev pub extra_at : (tmp_f64 index : ℕ) → ℕ
 extra_at tmp_f64 index = ((tmp_f64 + 1) % 2 ^ 32 + index) % 2 ^ 32
 
 -- An operand set into `(low, high)` as a 128-bit value: its halves, or a scalar widened by its sign.
-abbrev pub Widens : (frame low high : ℕ) → (old new : List ℕ) → Type 0
-Widens frame low high old new =
-    EmitsPieces frame old new [ piece_halves low high ]
-    ⊎ ((scalar : Scalar) × EmitsPieces frame old new [ piece_operand, piece_code (widen_code scalar low high) ])
+abbrev pub Widens : (frame : ℕ) → (locals : List LocalInfo) → Operand → (low high : ℕ) → (old new : List ℕ) → Type 0
+Widens frame locals value low high old new =
+    EmitsPieces frame locals [ value ] old new [ piece_halves low high ]
+    ⊎ ((scalar : Scalar) × EmitsPieces frame locals [ value ] old new [ piece_operand, piece_code (widen_code scalar low high) ])
 
 -- Whether `(al, ah) < (bl, bh)` as an `i32`.
 abbrev pub wide_less_code : (signed : Bool) (al ah bl bh : ℕ) → List Instr
@@ -1216,10 +1255,11 @@ is_overflowing_add WideOp.OverflowingAdd = true
 is_overflowing_add _ = false
 
 -- A shift amount loaded into `amount`, possibly using `high` as a spare when the operand is 128-bit.
-abbrev pub LoadsShiftAmount : (frame amount high : ℕ) (strict : Bool) → (old new : List ℕ) → Type 0
-LoadsShiftAmount frame amount high strict old new =
-    EmitsPieces frame old new [ piece_operand, piece_code [ local_set amount ] ]
-    ⊎ EmitsPieces frame old new
+abbrev pub LoadsShiftAmount : (frame : ℕ) → (locals : List LocalInfo) → Operand → (amount high : ℕ) (strict : Bool)
+    → (old new : List ℕ) → Type 0
+LoadsShiftAmount frame locals operand amount high strict old new =
+    EmitsPieces frame locals [ operand ] old new [ piece_operand, piece_code [ local_set amount ] ]
+    ⊎ EmitsPieces frame locals [ operand ] old new
         (piece_halves amount high ∷ cond strict
           [ piece_code [ local_get amount, const (vi64 0xffff_ffff_ffff_ffff), local_get high, i64_eqz, select, local_set amount ] ]
           [])
@@ -1542,15 +1582,17 @@ wide_binary_code op signed al ah bl bh rl rh base =
 
 -- A 128-bit binary assignment: either a shift (with its scalar or 128-bit shift amount) or any
 -- other 128-bit binary operation.
-abbrev pub AssignsWideBinary : BinaryOp → (signed : Bool) (frame al ah bl bh rl rh base : ℕ) → (old new : List ℕ) → Type 0
-AssignsWideBinary op signed frame al ah bl bh rl rh base old new =
-    ((pieces : List Piece) × (wide_binary_code op signed al ah bl bh rl rh base ≡ some pieces) × EmitsPieces frame old new pieces)
+abbrev pub AssignsWideBinary : BinaryOp → (signed : Bool) (frame : ℕ) (locals : List LocalInfo) (first second : Operand)
+    (al ah bl bh rl rh base : ℕ) → (old new : List ℕ) → Type 0
+AssignsWideBinary op signed frame locals first second al ah bl bh rl rh base old new =
+    ((pieces : List Piece) × (wide_binary_code op signed al ah bl bh rl rh base ≡ some pieces)
+      × EmitsPieces frame locals [ first, second ] old new pieces)
     ⊎ ((left : Bool) × (mode : Mode) × (code : List Instr)
         × (((op ≡ BinaryOp.Shl mode) × (left ≡ true)) ⊎ ((op ≡ BinaryOp.Shr mode) × (left ≡ false)))
         × (wide_shift_code left signed mode al ah bl rl rh ≡ some code)
-        × (mid1 mid2 : List ℕ) × LoadsHalves frame al ah old mid1
-        × LoadsShiftAmount frame bl (extra_at base 2) (is_strict_mode mode) mid1 mid2
-        × EmitsPieces frame mid2 new [ piece_code code, piece_store rl rh ])
+        × (mid1 mid2 : List ℕ) × LoadsHalves frame locals first al ah old mid1
+        × LoadsShiftAmount frame locals second bl (extra_at base 2) (is_strict_mode mode) mid1 mid2
+        × EmitsPieces frame locals [] mid2 new [ piece_code code, piece_store rl rh ])
 
 -- 128-bit overflowing add/sub with optional carry/borrow operand.
 abbrev pub wide_128_overflowing_pieces : (add signed has_carry : Bool) (al ah bl bh rl rh overflow base : ℕ) → List Piece
@@ -1584,16 +1626,19 @@ wide_128_overflowing_pieces add signed has_carry al ah bl bh rl rh overflow base
       [ piece_code (const (vi64 0) ∷ tail) ]
 
 -- A 128-bit `assign_wide_128` result stored into two struct fields.
-abbrev pub AssignsWide128 : WideOp → (frame al ah bl bh rl rh overflow base : ℕ) → (old new : List ℕ) → Type 0
-AssignsWide128 op frame al ah bl bh rl rh overflow base old new =
+abbrev pub AssignsWide128 : WideOp → (frame : ℕ) (locals : List LocalInfo) (operands : List Operand)
+    (al ah bl bh rl rh overflow base : ℕ) → (old new : List ℕ) → Type 0
+AssignsWide128 op frame locals operands al ah bl bh rl rh overflow base old new =
     (signed : Bool) × (first_offset second_offset : ℕ) × (second : Scalar)
+      × (left right : Operand) × (third : Option Operand) × (operands ≡ left ∷ right ∷ option_operands third)
       × (mid1 mid2 mid3 mid4 : List ℕ)
-      × LoadsHalves frame al ah old mid1
-      × LoadsHalves frame bl bh mid1 mid2
+      × LoadsHalves frame locals left al ah old mid1
+      × LoadsHalves frame locals right bl bh mid1 mid2
       × (((op ≡ WideOp.OverflowingMul) × Emits mid2 mid3 (wide_mul_128_code signed al ah bl bh rl rh overflow base))
         ⊎ ((add : Bool) × (has_carry : Bool)
             × (((op ≡ WideOp.OverflowingAdd) × (add ≡ true)) ⊎ ((op ≡ WideOp.OverflowingSub) × (add ≡ false)))
-            × EmitsPieces frame mid2 mid3 (wide_128_overflowing_pieces add signed has_carry al ah bl bh rl rh overflow base)))
+            × EmitsPieces frame locals (option_operands third) mid2 mid3
+                (wide_128_overflowing_pieces add signed has_carry al ah bl bh rl rh overflow base)))
       × StoresHalvesField frame first_offset rl rh mid3 mid4
       × StoresField frame second_offset second overflow mid4 new
 
@@ -1625,19 +1670,22 @@ narrow_wide_pieces op scalar has_third has_fourth a b low high =
               ++ [ local_set high ]) ])
 
 -- Any `assign_wide` lowering: either 128-bit (`AssignsWide128`) or <=64-bit scalars stored to two fields.
-abbrev pub AssignsWide : WideOp → (frame al ah bl bh rl rh overflow base : ℕ) → (old new : List ℕ) → Type 0
-AssignsWide op frame al ah bl bh rl rh overflow base old new =
-    AssignsWide128 op frame al ah bl bh rl rh overflow base old new
+abbrev pub AssignsWide : WideOp → (frame : ℕ) (locals : List LocalInfo) (operands : List Operand)
+    (al ah bl bh rl rh overflow base : ℕ) → (old new : List ℕ) → Type 0
+AssignsWide op frame locals operands al ah bl bh rl rh overflow base old new =
+    AssignsWide128 op frame locals operands al ah bl bh rl rh overflow base old new
     ⊎ ((scalar first second : Scalar) × (first_offset second_offset : ℕ)
+        × (left right : Operand) × (rest : List Operand) × (operands ≡ left ∷ right ∷ rest)
         × (mid1 mid2 mid3 : List ℕ)
-        × EmitsPieces frame old mid1 [ piece_operand, piece_code [ local_set al ], piece_operand, piece_code [ local_set ah ] ]
-        × (((has_third has_fourth : Bool) × EmitsPieces frame mid1 mid2 (narrow_wide_pieces op scalar has_third has_fourth al ah bl bh))
+        × EmitsPieces frame locals [ left, right ] old mid1
+            [ piece_operand, piece_code [ local_set al ], piece_operand, piece_code [ local_set ah ] ]
+        × (((has_third has_fourth : Bool) × EmitsPieces frame locals rest mid1 mid2 (narrow_wide_pieces op scalar has_third has_fourth al ah bl bh))
           ⊎ ((add has_carry : Bool)
               × (((op ≡ WideOp.OverflowingAdd) × (add ≡ true)) ⊎ ((op ≡ WideOp.OverflowingSub) × (add ≡ false)))
-              × EmitsPieces frame mid1 mid2 (wide_add_sub_pieces add (signed_scalar scalar) has_carry al ah bl bh (extra_at base 0) (extra_at base 1)))
+              × EmitsPieces frame locals rest mid1 mid2 (wide_add_sub_pieces add (signed_scalar scalar) has_carry al ah bl bh (extra_at base 0) (extra_at base 1)))
           ⊎ ((op ≡ WideOp.OverflowingMul)
               × Emits mid1 mid2 (local_get al ∷ local_get ah ∷ i64_binop b_mul ∷ local_set bl ∷ mul_overflows_code (signed_scalar scalar) al ah bl ++ [ i64_extend_i32_u, local_set bh ]))
           ⊎ ((has_third has_fourth : Bool) × (op ≡ WideOp.WideningMul)
-              × EmitsPieces frame mid1 mid2 (widening_mul_pieces (signed_scalar scalar) has_third has_fourth al ah bl bh base)))
+              × EmitsPieces frame locals rest mid1 mid2 (widening_mul_pieces (signed_scalar scalar) has_third has_fourth al ah bl bh base)))
         × StoresField frame first_offset first bl mid2 mid3
         × StoresField frame second_offset second bh mid3 new)
