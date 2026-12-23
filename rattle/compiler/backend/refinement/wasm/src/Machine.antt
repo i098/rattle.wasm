@@ -5,10 +5,10 @@
 -- memory, host calls and observations. It is a deterministic function from a state to its next
 -- state; a halted state steps to itself.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
 from RattleIeee.Bits use of_bits
 from RattleIeee.Float use Format, binary32, binary64, is_nan
-from RattleWasm.Encoding use float_bytes
+from RattleWasm.Encoding use float_bytes, lane_wide, lane_width
 from RattleWasm.Floats use
     f32_demote_bits, f64_promote_bits, f_binop_bits, f_compare_bits, f_convert_i64_bits,
     f_unop_bits, i64_trunc_bits, i64_trunc_sat_bits
@@ -16,6 +16,9 @@ from RattleWasm.Memory use
     Memory, copy, fill, grow, in_bounds, load_le, may_grow, read_bytes, store_le, write_bytes
 from RattleWasm.Syntax use
     BinOp, Code, Event, HostCall, Instr, Module, Outcome, Trap,
+    AtomicOp, Lane, RmwOp, a_cmpxchg, a_load, a_rmw, a_store, atomic, atomic_fence, atomic_notify,
+    atomic_wait32, other_call, rmw_add, rmw_and, rmw_or, rmw_sub, rmw_xchg, rmw_xor,
+    trap_unaligned_atomic,
     args_get, args_sizes_get, b_add, b_and, b_div_s, b_div_u, b_eq, b_ge_s, b_ge_u, b_gt_s, b_gt_u,
     b_le_s, b_le_u, b_lt_s, b_lt_u, b_mul, b_ne, b_or, b_rem_s, b_rem_u, b_rotl, b_rotr, b_shl,
     b_shr_s, b_shr_u, b_sub, b_xor, f32_demote_f64, f32_reinterpret_i32, f64_promote_f32,
@@ -667,6 +670,142 @@ step_memory_fill s =
       | none ↦ trap_state s trap_stack_underflow
     ]
 
+-- ## Atomics
+--
+-- The model runs one thread, so an atomic access is a plain access that also traps when its
+-- address is not a multiple of its width.
+
+abbrev pub as_lane : (wide : Bool) → Val → Option ℕ
+as_lane wide v = cond wide (as_i64 v) (as_i32 v)
+
+abbrev pub lane_val : (wide : Bool) → ℕ → Val
+lane_val wide n = cond wide (vi64 n) (vi32 n)
+
+-- Bounds first, then alignment, as the threads proposal checks them.
+abbrev pub atomic_trap : Memory → (effective width : ℕ) → Option Trap
+atomic_trap mem effective width =
+    cond (in_bounds mem effective width)
+      (cond (eqb (effective % width) 0) none (some trap_unaligned_atomic))
+      (some trap_out_of_bounds)
+
+-- Goes on with the effective address of an atomic access to the popped i64 `address`.
+abbrev pub at_atomic : State → (offset width : ℕ) → Val → (ℕ → State) → State
+at_atomic s offset width address next =
+    elim (as_i64 address) [
+      | some a ↦
+          elim (atomic_trap s.mem (a + offset) width) [
+            | none ↦ next (a + offset)
+            | some trap ↦ trap_state s trap
+          ]
+      | none ↦ trap_state s trap_type
+    ]
+
+abbrev pub rmw_value : RmwOp → (old operand : ℕ) → ℕ
+rmw_value rmw_add old v = i64_add old v
+rmw_value rmw_sub old v = i64_sub old v
+rmw_value rmw_and old v = i64_and old v
+rmw_value rmw_or old v = i64_or old v
+rmw_value rmw_xor old v = i64_xor old v
+rmw_value rmw_xchg old v = v
+
+abbrev pub atomic_arity : AtomicOp → ℕ
+atomic_arity a_load = 1
+atomic_arity a_store = 2
+atomic_arity (a_rmw _) = 2
+atomic_arity a_cmpxchg = 3
+
+-- `store_le` keeps the low bytes of the width, so a result computed on 64 bits is stored right.
+abbrev pub atomic_args : State → AtomicOp → (wide : Bool) → (width offset : ℕ) → List Val
+    → List Val → State
+atomic_args s a_load wide width offset (address ∷ []) rest =
+    at_atomic s offset width address λ e.
+      record s { stack = lane_val wide (load_le width s.mem e) ∷ rest }
+atomic_args s a_store wide width offset (address ∷ value ∷ []) rest =
+    elim (as_lane wide value) [
+      | some v ↦
+          at_atomic s offset width address λ e.
+            record s { stack = rest; mem = store_le width v s.mem e }
+      | none ↦ trap_state s trap_type
+    ]
+atomic_args s (a_rmw op) wide width offset (address ∷ value ∷ []) rest =
+    elim (as_lane wide value) [
+      | some v ↦
+          at_atomic s offset width address λ e.
+            let old : ℕ = load_le width s.mem e in
+            record s {
+              stack = lane_val wide old ∷ rest;
+              mem = store_le width (rmw_value op old v) s.mem e;
+            }
+      | none ↦ trap_state s trap_type
+    ]
+atomic_args s a_cmpxchg wide width offset (address ∷ expected ∷ replacement ∷ []) rest =
+    elim (as_lane wide expected) [
+      | some x ↦
+          elim (as_lane wide replacement) [
+            | some v ↦
+                at_atomic s offset width address λ e.
+                  let old : ℕ = load_le width s.mem e in
+                  record s {
+                    stack = lane_val wide old ∷ rest;
+                    mem = cond (eqb old (x % 2 ^ (8 * width))) (store_le width v s.mem e) s.mem;
+                  }
+            | none ↦ trap_state s trap_type
+          ]
+      | none ↦ trap_state s trap_type
+    ]
+atomic_args s _ wide width offset _ rest = trap_state s trap_stack_underflow
+
+abbrev pub step_atomic : State → AtomicOp → Lane → (offset : ℕ) → State
+step_atomic s op lane offset =
+    elim (pop_args (atomic_arity op) s.stack []) [
+      | some popped ↦ atomic_args s op (lane_wide lane) (lane_width lane) offset popped.0 popped.1
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+-- With one thread no waiter is ever queued, so `notify` wakes none.
+abbrev pub step_notify : State → (offset : ℕ) → State
+step_notify s offset =
+    elim (pop_args 2 s.stack []) [
+      | some popped ↦
+          elim popped.0 [
+            | address ∷ count ∷ [] ↦
+                elim (as_i32 count) [
+                  | some _ ↦ at_atomic s offset 4 address λ e. record s { stack = vi32 0 ∷ popped.1 }
+                  | none ↦ trap_state s trap_type
+                ]
+            | _ ↦ trap_state s trap_stack_underflow
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
+-- `wait32` gives 1 when the word is not the expected one. Otherwise only another thread could
+-- wake it, and the model runs one: a wait with a time-out gives 2 when that time is out, and one
+-- with none (a negative time-out) stays at this instruction for ever.
+abbrev pub step_wait32 : State → (offset : ℕ) → State
+step_wait32 s offset =
+    elim (pop_args 3 s.stack []) [
+      | some popped ↦
+          elim popped.0 [
+            | address ∷ expected ∷ timeout ∷ [] ↦
+                elim (as_i32 expected) [
+                  | some x ↦
+                      elim (as_i64 timeout) [
+                        | some t ↦
+                            at_atomic s offset 4 address λ e.
+                              cond (eqb (load_le 4 s.mem e) x)
+                                (cond (leb (2 ^ 63) t)
+                                  (record s { code = ccons (atomic_wait32 offset) s.code })
+                                  (record s { stack = vi32 2 ∷ popped.1 }))
+                                (record s { stack = vi32 1 ∷ popped.1 })
+                        | none ↦ trap_state s trap_type
+                      ]
+                  | none ↦ trap_state s trap_type
+                ]
+            | _ ↦ trap_state s trap_stack_underflow
+          ]
+      | none ↦ trap_state s trap_stack_underflow
+    ]
+
 abbrev pub step_memory_copy : State → State
 step_memory_copy s =
     elim (pop_one s.stack) [
@@ -790,7 +929,8 @@ step_errno_host s types code =
       | pop_fails trap ↦ trap_state s trap
     ]
 
--- The host calls without a host model pop their declared arguments, then push ENOSYS (52);
+-- The host calls without a host model pop their declared arguments, then push ENOSYS (52); an
+-- `other_call` lists its parameters first to last, so it pops them reversed;
 -- thread_spawn returns the signed negative errno its caller checks.
 abbrev pub step_host : State → HostCall → State
 step_host s proc_exit =
@@ -819,6 +959,7 @@ step_host s clock_time_get = step_errno_host s [ t_i32, t_i64, t_i32 ] host_erro
 step_host s random_get = step_errno_host s [ t_i32, t_i32 ] host_error
 step_host s poll_oneoff = step_errno_host s [ t_i32, t_i32, t_i32, t_i32 ] host_error
 step_host s thread_spawn = step_errno_host s [ t_i32 ] (two32 - host_error)
+step_host s (other_call params) = step_errno_host s (reverse params) host_error
 
 abbrev pub step_call : Module → State → ℕ → State
 step_call m s index =
@@ -1014,6 +1155,10 @@ exec_ins m s memory_fill = step_memory_fill s
 exec_ins m s memory_copy = step_memory_copy s
 exec_ins m s (memory_init segment) = step_memory_init s segment
 exec_ins m s (data_drop segment) = step_data_drop s segment
+exec_ins m s (atomic op lane offset) = step_atomic s op lane offset
+exec_ins m s (atomic_notify offset) = step_notify s offset
+exec_ins m s (atomic_wait32 offset) = step_wait32 s offset
+exec_ins m s atomic_fence = s
 exec_ins m s (host operation) = step_host s operation
 exec_ins m s (call index) = step_call m s index
 exec_ins m s (call_indirect type) = step_call_indirect m s type

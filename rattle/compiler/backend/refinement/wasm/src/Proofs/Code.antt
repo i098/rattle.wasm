@@ -7,12 +7,15 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleIeee.Float use Format, binary32, binary64
-from RattleWasm.Decoding use from_little, read_code, read_memarg, read_flat, read_instr, read_sleb-sleb, read_uleb-uleb, ◌>>=◌
+from RattleWasm.Decoding use read_atomic, from_little, read_code, read_memarg, read_flat, read_instr, read_sleb-sleb, read_uleb-uleb, ◌>>=◌
 from RattleWasm.Encoding use
-    Encodes, EncodesCode, extend_s_code, f_arith_shift, f_convert_code, i64_trunc_code, i64_trunc_sat_index, f_binop_code, f_rel_code, f_rel_shift, f_unop_code,
+    atomic_code, lane_align, Encodes, EncodesCode, extend_s_code, f_arith_shift, f_convert_code, i64_trunc_code, i64_trunc_sat_index, f_binop_code, f_rel_code, f_rel_shift, f_unop_code,
     IsAlignFor, const_bytes, float_bytes, little, load_f_code, store_f_code, i32_binop_code, i64_binop_code, load_i32_code, load_i64_code, memarg,
     sign_extend32_64, store_i32_code, store_i64_code, uleb
 from RattleWasm.Syntax use
+    AtomicOp, Lane, a_cmpxchg, a_load, a_rmw, a_store, at_i32, at_i32_16, at_i32_8, at_i64,
+    at_i64_16, at_i64_32, at_i64_8, atomic, atomic_fence, atomic_notify, atomic_wait32, rmw_add,
+    rmw_and, rmw_or, rmw_sub, rmw_xchg, rmw_xor,
     BinOp, Code, FBinOp, FRel, FUnOp, Instr, b_add, b_and, b_div_s, b_div_u, b_eq, b_ge_s, b_ge_u,
     b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u, b_mul, b_ne, b_or, b_rem_s, b_rem_u, b_rotl,
     b_rotr, b_shl, b_shr_s, b_shr_u, b_sub, b_xor, block, br, br_if, call, call_indirect, ccons,
@@ -61,6 +64,9 @@ abbrev mutual
   FitsInstr bytes (store_f format offset) e = Small offset
   FitsInstr bytes (memory_init segment) e = Small segment
   FitsInstr bytes (data_drop segment) e = Small segment
+  FitsInstr bytes (atomic op lane offset) e = Small offset
+  FitsInstr bytes (atomic_notify offset) e = Small offset
+  FitsInstr bytes (atomic_wait32 offset) e = Small offset
   FitsInstr bytes (host _) e = Small e.0
   FitsInstr bytes (call index) e = Small index
   FitsInstr bytes (call_indirect type) e = Small type
@@ -123,6 +129,74 @@ IsEnd e = (eqb e 0x0b || eqb e 0x05) ≡ true
 pub not_end-long : (bytes : List ℕ) → NotEnd bytes → 2 ≤ 2 * length bytes
 not_end-long [] ne = absurd ne
 not_end-long (op ∷ rest) ne = omega
+
+-- The reader finds each atomic access by its index after 0xfe and its natural alignment.
+pub read_atomic-reads : (op : AtomicOp) (lane : Lane) (offset : ℕ) (tail : List ℕ) → Small offset
+    → read_atomic (uleb (0x10 + atomic_code op lane) ++ memarg (lane_align lane) offset ++ tail)
+      ≡ some (atomic op lane offset, tail)
+read_atomic-reads a_load at_i32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_load at_i64 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_load at_i32_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_load at_i32_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_load at_i64_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_load at_i64_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_load at_i64_32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_store at_i32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_store at_i64 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_store at_i32_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_store at_i32_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_store at_i64_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_store at_i64_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_store at_i64_32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_add) at_i32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_add) at_i64 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_add) at_i32_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_add) at_i32_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_add) at_i64_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_add) at_i64_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_add) at_i64_32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_sub) at_i32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_sub) at_i64 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_sub) at_i32_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_sub) at_i32_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_sub) at_i64_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_sub) at_i64_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_sub) at_i64_32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_and) at_i32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_and) at_i64 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_and) at_i32_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_and) at_i32_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_and) at_i64_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_and) at_i64_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_and) at_i64_32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_or) at_i32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_or) at_i64 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_or) at_i32_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_or) at_i32_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_or) at_i64_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_or) at_i64_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_or) at_i64_32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_xor) at_i32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_xor) at_i64 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_xor) at_i32_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_xor) at_i32_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_xor) at_i64_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_xor) at_i64_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_xor) at_i64_32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_xchg) at_i32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_xchg) at_i64 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_xchg) at_i32_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_xchg) at_i32_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_xchg) at_i64_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_xchg) at_i64_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads (a_rmw rmw_xchg) at_i64_32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_cmpxchg at_i32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_cmpxchg at_i64 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_cmpxchg at_i32_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_cmpxchg at_i32_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_cmpxchg at_i64_8 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_cmpxchg at_i64_16 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
+read_atomic-reads a_cmpxchg at_i64_32 offset tail small = grind_qf (read_uleb-uleb offset tail (omega small))
 
 mod _ (callee : ℕ → Option Instr) where
   pub i32_binop-flat : (op : BinOp) → Flat callee [ i32_binop_code op ]
@@ -350,6 +424,21 @@ mod _ (callee : ℕ → Option Instr) where
   data_drop-flat segment small =
       (refl, λ g tail. (data_drop segment, grind_qf (read_uleb-uleb segment tail (grind))))
 
+  pub atomic-flat : (op : AtomicOp) (lane : Lane) (offset : ℕ) → Small offset
+      → Flat callee (0xfe ∷ uleb (0x10 + atomic_code op lane) ++ memarg (lane_align lane) offset)
+  atomic-flat op lane offset small =
+      (refl, λ g tail. (atomic op lane offset,
+        grind_qf (append_assoc (uleb (0x10 + atomic_code op lane)) (memarg (lane_align lane) offset) tail,
+          read_atomic-reads op lane offset tail small)))
+
+  pub notify-flat : (offset : ℕ) → Small offset → Flat callee (0xfe ∷ uleb 0x00 ++ memarg 2 offset)
+  notify-flat offset small =
+      (refl, λ g tail. (atomic_notify offset, grind_qf (read_uleb-uleb offset tail (omega small))))
+
+  pub wait32-flat : (offset : ℕ) → Small offset → Flat callee (0xfe ∷ uleb 0x01 ++ memarg 2 offset)
+  wait32-flat offset small =
+      (refl, λ g tail. (atomic_wait32 offset, grind_qf (read_uleb-uleb offset tail (omega small))))
+
   -- An instruction with no nested code reads with one unit of fuel.
   pub flat : (bytes code : List ℕ) (fuel : ℕ) → 1 ≤ fuel → bytes ≡ code → Flat callee code
       → InstrOut callee fuel bytes × (2 ≤ 2 * length bytes)
@@ -472,6 +561,14 @@ mutual
       flat callee bytes (0xfc ∷ uleb 0x0b ++ uleb 0) fuel enough e (refl, λ g tail. (memory_fill, refl))
   instr-reads callee total bytes (memory_copy) e fits fuel enough =
       flat callee bytes (0xfc ∷ uleb 0x0a ++ uleb 0 ++ uleb 0) fuel enough e (refl, λ g tail. (memory_copy, refl))
+  instr-reads callee total bytes (atomic op lane offset) e fits fuel enough =
+      flat callee bytes (0xfe ∷ uleb (0x10 + atomic_code op lane) ++ memarg (lane_align lane) offset) fuel enough e (atomic-flat callee op lane offset fits)
+  instr-reads callee total bytes (atomic_notify offset) e fits fuel enough =
+      flat callee bytes (0xfe ∷ uleb 0x00 ++ memarg 2 offset) fuel enough e (notify-flat callee offset fits)
+  instr-reads callee total bytes (atomic_wait32 offset) e fits fuel enough =
+      flat callee bytes (0xfe ∷ uleb 0x01 ++ memarg 2 offset) fuel enough e (wait32-flat callee offset fits)
+  instr-reads callee total bytes (atomic_fence) e fits fuel enough =
+      flat callee bytes ([ 0xfe, 0x03, 0x00 ]) fuel enough e (refl, λ g tail. (atomic_fence, refl))
   instr-reads callee total bytes (host h) e fits fuel enough =
       flat callee bytes (0x10 ∷ uleb e.0) fuel enough e.1 (call-flat callee total e.0 fits)
   instr-reads callee total bytes (call index) e fits fuel enough =

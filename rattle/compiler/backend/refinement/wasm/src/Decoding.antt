@@ -11,7 +11,7 @@ from RattleWasm.Binary use
     import_shared_memory, magic
 from RattleWasm.Proofs.Encoding use spread
 from RattleWasm.Encoding use
-    extend_s_code, f_arith_shift, f_binop_code, f_convert_code, f_rel_code, f_rel_shift, f_unop_code,
+    atomic_code, lane_align, extend_s_code, f_arith_shift, f_binop_code, f_convert_code, f_rel_code, f_rel_shift, f_unop_code,
     i32_binop_code, i64_binop_code, i64_trunc_code
 from RattleWasm.Syntax use
     BinOp, Code, Instr, call_indirect, data_drop, memory_init, b_add, b_and, b_div_u, b_eq, b_ge_u, b_gt_u, b_le_u, b_lt_u, b_mul, b_ne,
@@ -29,7 +29,10 @@ from RattleIeee.Float use Format, binary32, binary64
 from RattleWasm.Memory use zeroed
 from RattleWasm.Syntax use
     Func, HostCall, Module, args_get, args_sizes_get, call, clock_time_get, environ_get,
-    environ_sizes_get, fd_write, host, poll_oneoff, proc_exit, random_get, thread_spawn
+    environ_sizes_get, fd_write, host, other_call, poll_oneoff, proc_exit, random_get, thread_spawn,
+    AtomicOp, Lane, a_cmpxchg, a_load, a_rmw, a_store, at_i32, at_i32_16, at_i32_8, at_i64,
+    at_i64_16, at_i64_32, at_i64_8, atomic, atomic_fence, atomic_notify, atomic_wait32, rmw_add,
+    rmw_and, rmw_or, rmw_sub, rmw_xchg, rmw_xor
 from RattleWasm.Values use ValType, t_f32, t_f64, t_i32, t_i64, two32, two64, vf32, vf64, vi32, vi64
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, replicate, take
@@ -369,6 +372,41 @@ indexed_of op =
     (cond (eqb op 0x24) (some global_set) (cond (eqb op 0x0c) (some br)
     (cond (eqb op 0x0d) (some br_if) none))))))
 
+abbrev pub atomic_ops : List AtomicOp
+atomic_ops = [ a_load, a_store, a_rmw rmw_add, a_rmw rmw_sub, a_rmw rmw_and, a_rmw rmw_or,
+  a_rmw rmw_xor, a_rmw rmw_xchg, a_cmpxchg ]
+
+abbrev pub lanes : List Lane
+lanes = [ at_i32, at_i64, at_i32_8, at_i32_16, at_i64_8, at_i64_16, at_i64_32 ]
+
+abbrev pub find_lane : ℕ → AtomicOp → List Lane → Option (AtomicOp × Lane)
+find_lane code op [] = none
+find_lane code op (lane ∷ rest) =
+    cond (eqb code (atomic_code op lane)) (some (op, lane)) (find_lane code op rest)
+
+-- The atomic access whose index after 0xfe is 0x10 plus `code`.
+abbrev pub find_atomic : ℕ → List AtomicOp → Option (AtomicOp × Lane)
+find_atomic code [] = none
+find_atomic code (op ∷ rest) =
+    elim (find_lane code op lanes) [ some found ↦ some found | none ↦ find_atomic code rest ]
+
+-- A memory argument whose alignment has to be `align`.
+abbrev pub read_aligned : ℕ → Reader ℕ
+read_aligned align bytes =
+    read_uleb bytes >>= λ a. cond (eqb a.0 align) (read_uleb a.1) none
+
+-- What follows the 0xfe prefix.
+abbrev pub read_atomic : Reader Instr
+read_atomic bytes =
+    read_uleb bytes >>= λ sub.
+    cond (eqb sub.0 0x00) (read_aligned 2 sub.1 >>= λ m. some (atomic_notify m.0, m.1))
+    (cond (eqb sub.0 0x01) (read_aligned 2 sub.1 >>= λ m. some (atomic_wait32 m.0, m.1))
+    (cond (eqb sub.0 0x03) (expect 0x00 sub.1 >>= λ r. some (atomic_fence, r))
+      (find_atomic (sub.0 - 0x10) atomic_ops >>= λ found.
+        cond (leb 0x10 sub.0)
+          (read_aligned (lane_align found.1) sub.1 >>= λ m. some (atomic found.0 found.1 m.0, m.1))
+          none)))
+
 abbrev pub read_misc : ℕ → Reader Instr
 read_misc op rest =
     cond (eqb op 0x41) (read_sleb rest >>= λ v. some (const (vi32 (v.0 % two32)), v.1))
@@ -395,7 +433,8 @@ read_misc op rest =
           (cond (leb 4 sub.0 && leb sub.0 7)
             (some (i64_trunc_sat_f (cond (leb sub.0 5) binary32 binary64) (eqb (sub.0 % 2) 0), sub.1))
             none)))))
-      none)))))))))))
+      (cond (eqb op 0xfe) (read_atomic rest)
+      none))))))))))))
 
 -- The instruction after an opcode with no nested code. `callee` says what a `call` stands for.
 abbrev pub read_flat : (callee : ℕ → Option Instr) → (op : ℕ) → Reader Instr
@@ -467,20 +506,69 @@ abbrev pub ascii : String → List ℕ
 ascii []ˢ = []
 ascii (c ∷ˢ rest) = code c ∷ ascii rest
 
--- The modeled host call that an import stands for: `wasi_snapshot_preview1`'s calls, and
+-- The WASI preview 1 calls that the backend's `wasi.rt` imports, by name, in its order. The nine
+-- with a host model have their own `HostCall`, and the rest are `other_call` with the parameter
+-- types of `wasi.rt`'s table.
+abbrev pub wasi_imports : List (String × HostCall)
+wasi_imports = [
+    ("args_get", args_get),
+    ("args_sizes_get", args_sizes_get),
+    ("environ_get", environ_get),
+    ("environ_sizes_get", environ_sizes_get),
+    ("clock_res_get", other_call [ t_i32, t_i32 ]),
+    ("clock_time_get", clock_time_get),
+    ("fd_advise", other_call [ t_i32, t_i64, t_i64, t_i32 ]),
+    ("fd_allocate", other_call [ t_i32, t_i64, t_i64 ]),
+    ("fd_close", other_call [ t_i32 ]),
+    ("fd_datasync", other_call [ t_i32 ]),
+    ("fd_fdstat_get", other_call [ t_i32, t_i32 ]),
+    ("fd_fdstat_set_flags", other_call [ t_i32, t_i32 ]),
+    ("fd_fdstat_set_rights", other_call [ t_i32, t_i64, t_i64 ]),
+    ("fd_filestat_get", other_call [ t_i32, t_i32 ]),
+    ("fd_filestat_set_size", other_call [ t_i32, t_i64 ]),
+    ("fd_filestat_set_times", other_call [ t_i32, t_i64, t_i64, t_i32 ]),
+    ("fd_pread", other_call [ t_i32, t_i32, t_i32, t_i64, t_i32 ]),
+    ("fd_prestat_get", other_call [ t_i32, t_i32 ]),
+    ("fd_prestat_dir_name", other_call [ t_i32, t_i32, t_i32 ]),
+    ("fd_pwrite", other_call [ t_i32, t_i32, t_i32, t_i64, t_i32 ]),
+    ("fd_read", other_call [ t_i32, t_i32, t_i32, t_i32 ]),
+    ("fd_readdir", other_call [ t_i32, t_i32, t_i32, t_i64, t_i32 ]),
+    ("fd_renumber", other_call [ t_i32, t_i32 ]),
+    ("fd_seek", other_call [ t_i32, t_i64, t_i32, t_i32 ]),
+    ("fd_sync", other_call [ t_i32 ]),
+    ("fd_tell", other_call [ t_i32, t_i32 ]),
+    ("fd_write", fd_write),
+    ("path_create_directory", other_call [ t_i32, t_i32, t_i32 ]),
+    ("path_filestat_get", other_call [ t_i32, t_i32, t_i32, t_i32, t_i32 ]),
+    ("path_filestat_set_times", other_call [ t_i32, t_i32, t_i32, t_i32, t_i64, t_i64, t_i32 ]),
+    ("path_link", other_call [ t_i32, t_i32, t_i32, t_i32, t_i32, t_i32, t_i32 ]),
+    ("path_open", other_call [ t_i32, t_i32, t_i32, t_i32, t_i32, t_i64, t_i64, t_i32, t_i32 ]),
+    ("path_readlink", other_call [ t_i32, t_i32, t_i32, t_i32, t_i32, t_i32 ]),
+    ("path_remove_directory", other_call [ t_i32, t_i32, t_i32 ]),
+    ("path_rename", other_call [ t_i32, t_i32, t_i32, t_i32, t_i32, t_i32 ]),
+    ("path_symlink", other_call [ t_i32, t_i32, t_i32, t_i32, t_i32 ]),
+    ("path_unlink_file", other_call [ t_i32, t_i32, t_i32 ]),
+    ("poll_oneoff", poll_oneoff),
+    ("proc_exit", proc_exit),
+    ("proc_raise", other_call [ t_i32 ]),
+    ("random_get", random_get),
+    ("sched_yield", other_call []),
+    ("sock_accept", other_call [ t_i32, t_i32, t_i32 ]),
+    ("sock_recv", other_call [ t_i32, t_i32, t_i32, t_i32, t_i32, t_i32 ]),
+    ("sock_send", other_call [ t_i32, t_i32, t_i32, t_i32, t_i32 ]),
+    ("sock_shutdown", other_call [ t_i32, t_i32 ])
+  ]
+
+abbrev pub find_import : List ℕ → List (String × HostCall) → Option HostCall
+find_import name [] = none
+find_import name (entry ∷ rest) =
+    cond (same_bytes name (ascii entry.0)) (some entry.1) (find_import name rest)
+
+-- The host call that an import stands for: one of `wasi_snapshot_preview1`'s calls, or
 -- `thread-spawn` of `wasi`.
 abbrev pub host_of : (from name : List ℕ) → Option HostCall
 host_of from name =
-    cond (same_bytes from (ascii "wasi_snapshot_preview1"))
-      (cond (same_bytes name (ascii "proc_exit")) (some proc_exit)
-      (cond (same_bytes name (ascii "args_sizes_get")) (some args_sizes_get)
-      (cond (same_bytes name (ascii "args_get")) (some args_get)
-      (cond (same_bytes name (ascii "environ_sizes_get")) (some environ_sizes_get)
-      (cond (same_bytes name (ascii "environ_get")) (some environ_get)
-      (cond (same_bytes name (ascii "fd_write")) (some fd_write)
-      (cond (same_bytes name (ascii "clock_time_get")) (some clock_time_get)
-      (cond (same_bytes name (ascii "random_get")) (some random_get)
-      (cond (same_bytes name (ascii "poll_oneoff")) (some poll_oneoff) none)))))))))
+    cond (same_bytes from (ascii "wasi_snapshot_preview1")) (find_import name wasi_imports)
       (cond (same_bytes from (ascii "wasi") && same_bytes name (ascii "thread-spawn"))
         (some thread_spawn) none)
 

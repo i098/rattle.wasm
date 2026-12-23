@@ -13,7 +13,8 @@ and the x86-64 and Linux layers.
   move the format's whole bit pattern.
 - `Syntax`: the structured instructions, functions, modules, traps, outcomes, WASI host calls
   and the external events `wrote` (an fd_write's four operands and the bytes its iovecs held)
-  and `proc_exit_event`. The modeled host calls use
+  and `proc_exit_event`. `HostCall` names nine WASI calls and `thread_spawn`, and `other_call`
+  stands for each other call the backend imports, by its parameter types. The host calls use
   the WASI preview 1 signatures from `library/std/src/os/wasi.rt`: `i32` pointers even on
   wasm64, an `i32` errno return, and no return for `proc_exit`.
 - `Encoding`: the binary form of the modeled instructions. `uleb` and `sleb` are LEB128 with
@@ -30,6 +31,13 @@ and the x86-64 and Linux layers.
   host call's declared parameters before pushing its result; `fd_write(fd, iovs, iovs_len,
   nwritten)` reads the iovec array, writes the byte count to `nwritten`, records `wrote` with
   its operands and bytes, and pushes errno 0.
+- Atomics: `atomic op lane offset` is each 0xfe load, store, read-modify-write (add, sub, and,
+  or, xor, xchg) and cmpxchg, in its i32, i64 and zero-extended narrow forms;
+  `atomic_notify`, `atomic_wait32` and `atomic_fence` are the others the backend emits. The
+  model runs one thread, so an atomic access is a plain access that also traps with
+  `trap_unaligned_atomic` (mapped to `crashed`) at an address that is not a multiple of its
+  width. `notify` wakes none; `wait32` gives 1 when the word differs, 2 when a time-out is
+  given, and with no time-out stays at the instruction for ever.
 - `Refinement`: `IsCompiledFrom source m` states that `source` was compiled for `wasm64` with
   `wasi_calls` as its system calls, that
   its `main` has the expected signature, and that `m` is executable for it. `RunsAs` requires
@@ -50,17 +58,19 @@ and the x86-64 and Linux layers.
   bodies still as bytes, and `binary_bytes` writes them in the order the format requires, as the
   backend's `module.rt` does.
 - `Decoding`: reads bytes back. `read_binary` reads a `Binary`. `decode` reads a `Module`: it reads
-  each body's instructions, maps calls to a modeled host import to `host` and other calls past
+  each body's instructions, maps calls to a host import to `host` and other calls past
   the imports, and takes `start` from the `_start` export. It also reads `memory.init`, `data.drop` and
   `call_indirect`, the types, the passive data segment, and the table with the element
-  segment's functions from slot 1 on. It gives `none` for an import outside the ten modeled
-  host calls, a module with no `_start` export, a table that holds a host import or is too
+  segment's functions from slot 1 on. `host_of` maps each of the 47 imports in the backend's
+  `wasi.rt` table (`wasi_imports` and `wasi`'s `thread-spawn`). It gives `none` for any other
+  import, a module with no `_start` export, a table that holds a host import or is too
   small for its elements, or an instruction that `Syntax` does not model.
 - `Proofs/Decoding`: `read_binary-binary_bytes`, that `read_binary` reads back each `Binary`
   whose counts and sizes fit a u64, and `decode-binary_bytes`, that `decode` then gives its
   `module_of`. `small-fits` gives that `Fits` from what a writer knows: that all the bytes are
   fewer than 2^64, and `Values`, that each number in the `Binary` is below 2^64.
 - `Proofs/Code`: `code-reads`, that `read_code` reads back each code that `EncodesCode` writes,
+  atomics included,
   up to the end byte after it, with fuel twice its length. It needs each LEB128 number below
   2^64, an opcode for each load and store width, and a callee for each `call` index.
 - `Proofs/Modules`: `module_of-some`, that `module_of` gives a module for a `Binary` with
@@ -226,18 +236,18 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   lowering emits. `compile_program`'s bytes are the `binary_bytes` of a `Binary` that has
   `Fits`, so `decode` gives that `Binary`'s `module_of`, and `decode-some` gives a module when
   the `Binary` also has `Decodes`. No proof yet shows `Decodes` for it: `compile_program` does
-  not yet state that its bodies are encoded code, and a program that uses atomics or a WASI call
-  outside the ten modeled ones has no `Decodes` at all.
+  not yet state that its bodies are encoded code. The syntax has every instruction and import
+  that a threaded program or one calling `fd_read` needs, so `Decodes` can hold for it.
 - Of the twelve modules that the backend's tests write, `read_binary` reads all
   twelve and every function body decodes. `decode` gives a `Module` for the one module with a
   `_start` export; the other eleven are library modules, which export their functions by name
   and have no entry point.
-- The model covers a subset of Wasm that the backend can emit. Threads and atomics, SIMD
+- The model covers a subset of Wasm that the backend can emit. More than one thread, SIMD
   instructions and some control instructions such as br_table are not modeled. Block, loop and
   if frames have no result arity: values leave them through locals or memory, not the stack.
 - `step_host` models only `proc_exit` and `fd_write`. The other modeled WASI calls pop their
   declared parameters and return ENOSYS (52); `thread_spawn` returns its signed negative errno
-  (-52). Calls outside the ten modeled names are not in the syntax yet. `fd_write` traps on an
+  (-52). Each `other_call` pops its parameters and returns ENOSYS as well. `fd_write` traps on an
   out-of-bounds iovec or `nwritten` pointer instead of returning EFAULT, and does not model
   descriptor errors or partial writes.
 - `wasi_calls` sees each guest pointer as a number, since `wasi.rt` passes pointers to the

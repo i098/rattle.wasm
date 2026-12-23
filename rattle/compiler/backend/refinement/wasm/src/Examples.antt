@@ -4,7 +4,7 @@
 -- Executable tests of the WebAssembly machine model: concrete modules step to their expected
 -- outcomes and visible events.
 
-from RattleWasm.Decoding use ascii, decode, read_code
+from RattleWasm.Decoding use ascii, decode, read_code, wasi_imports
 from RattleWasm.Encoding use Encodes, const_bytes, sleb, uleb
 from RattleWasm.Machine use run_for, starting, trace_of
 from RattleWasm.Memory use Memory, empty, write_bytes, zeroed
@@ -15,13 +15,16 @@ from RattleWasm.Syntax use
     load_i32, load_i64, local_get, local_set, local_tee, loop, memory_copy, memory_fill, proc_exit,
     proc_exit_event, return, returned, store_f, store_i64, thread_spawn, trapped, unreachable,
     trap_div_zero, trap_out_of_bounds, trap_stack_underflow, trap_type, wrote, Instr, b_lt_s,
-    f_unop, fu_neg, i64_extend_s, i64_trunc_sat_f
+    f_unop, fu_neg, i64_extend_s, i64_trunc_sat_f, HostCall, other_call, i32_eqz, a_cmpxchg,
+    a_load, a_rmw, a_store, at_i32, at_i64, at_i64_8, atomic, atomic_fence, atomic_notify,
+    atomic_wait32, rmw_add, trap_unaligned_atomic
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌
 from RattleIeee.Float use binary32, binary64
-from RattleWasm.Values use t_i32, t_i64, vf32, vf64, vi32, vi64
-from std.Bool use false, true
+from RattleWasm.Values use t_i32, t_i64, two64, vf32, vf64, vi32, vi64
+from native.List use length
+from std.Bool use Bool, false, true
 from Prim.Native.String use String
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
@@ -923,15 +926,16 @@ encodes_block =
 -- ## Decoding: module bytes as the backend writes them
 
 -- One function `_start` that calls an import with four i32 zeros, drops the errno and returns;
--- a memory of one page and one global, the stack pointer at 65536. The import's name has to be
--- 8 bytes long, as `fd_write` is.
+-- a memory of one page and one global, the stack pointer at 65536. The import's name is shorter
+-- than 100 bytes.
 abbrev pub module_calling : String → List ℕ
 module_calling name =
     [ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 ]
     -- types: (i32 i32 i32 i32) → (i32), then () → ()
     ++ [ 0x01, 0x0c, 0x02, 0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x00 ]
     -- imports: wasi_snapshot_preview1 fd_write, of type 0
-    ++ [ 0x02, 0x23, 0x01, 22 ] ++ ascii "wasi_snapshot_preview1" ++ [ 8 ] ++ ascii name
+    ++ [ 0x02, 27 + length (ascii name), 0x01, 22 ] ++ ascii "wasi_snapshot_preview1"
+    ++ [ length (ascii name) ] ++ ascii name
     ++ [ 0x00, 0x00 ]
     -- functions: one, of type 1
     ++ [ 0x03, 0x02, 0x01, 0x01 ]
@@ -971,9 +975,10 @@ pub run_small_module :
       ≡ some returned
 run_small_module = refl
 
--- A call to an import that the model has no host call for is not decoded.
-pub decode_unknown_import : decode (module_calling "fd_close") ≡ none
+-- An import that is no WASI call is not decoded.
+pub decode_unknown_import : decode (module_calling "fd_bogus") ≡ none
 decode_unknown_import = refl
+
 
 
 
@@ -998,6 +1003,28 @@ fill_f64_module =
 abbrev pub first_body : Option Module → Option Code
 first_body none = none
 first_body (some m) = elim m.funcs [ [] ↦ none | f ∷ _ ↦ some f.body ]
+
+abbrev pub decodes : List ℕ → Bool
+decodes bytes = elim (decode bytes) [ some _ ↦ true | none ↦ false ]
+
+-- `fd_read`, a WASI call with no host model, decodes as its signature, four i32s.
+pub decode_fd_read :
+    first_body (decode (module_calling "fd_read")) ≡ some (code_of [ const (vi32 0), const (vi32 0),
+      const (vi32 0), const (vi32 0), host (other_call [ t_i32, t_i32, t_i32, t_i32 ]), drop ])
+decode_fd_read = refl
+
+-- It pops its four operands and gives ENOSYS, which the body drops, so the module returns.
+pub run_fd_read :
+    elim (decode (module_calling "fd_read")) [ some m ↦ (run_for 20 m (starting m)).outcome | none ↦ none ]
+      ≡ some returned
+run_fd_read = refl
+
+-- Every call of the backend's `wasi.rt` table decodes. `fd_seek` takes an i64 as its second
+-- operand, so its module does not run, but it decodes.
+pub decode_each_wasi_call :
+    map (λ (entry : String × HostCall). decodes (module_calling entry.0)) wasi_imports
+      ≡ map (λ _. true) wasi_imports
+decode_each_wasi_call = refl
 
 -- The body's first stores and loads: the f64 parameter goes to the frame, and comes back.
 pub decode_fill_f64 :
@@ -1205,3 +1232,95 @@ pub reads_backend_ops :
         i64_extend_s 8, i64_trunc_sat_f binary64 false, i64_reinterpret_f64,
         if_i32 (code_of [ const (vi32 1) ]) (code_of [ const (vi32 0) ]) ], 0x0b), [])
 reads_backend_ops = refl
+
+-- The runtime's free-list lock: a loop of `i32.atomic.rmw.cmpxchg` on the word at 72, then its
+-- unlock with `i32.atomic.store`, `i64.atomic.load` and `.store`, an `i64.atomic.rmw8.add_u`,
+-- `memory.atomic.notify`, `memory.atomic.wait32` and `atomic.fence`, as the backend writes them.
+pub reads_backend_atomics :
+    read_code no_callee 80 [ 0x03, 0x40, 0x42, 0xc8, 0x00, 0x41, 0x00, 0x41, 0x01,
+      0xfe, 0x48, 0x02, 0x00, 0x45, 0x45, 0x0d, 0x00, 0x0b,
+      0x42, 0xc8, 0x00, 0x41, 0x00, 0xfe, 0x17, 0x02, 0x00,
+      0xfe, 0x11, 0x03, 0x08, 0xfe, 0x18, 0x03, 0x00, 0xfe, 0x22, 0x00, 0x00,
+      0xfe, 0x00, 0x02, 0x00, 0xfe, 0x01, 0x02, 0x00, 0xfe, 0x03, 0x00, 0x0b ]
+      ≡ some ((code_of [
+        loop (code_of [ const (vi64 72), const (vi32 0), const (vi32 1),
+          atomic a_cmpxchg at_i32 0, i32_eqz, i32_eqz, br_if 0 ]),
+        const (vi64 72), const (vi32 0), atomic a_store at_i32 0,
+        atomic a_load at_i64 8, atomic a_store at_i64 0, atomic (a_rmw rmw_add) at_i64_8 0,
+        atomic_notify 0, atomic_wait32 0, atomic_fence ], 0x0b), [])
+reads_backend_atomics = refl
+
+-- An atomic access with another alignment than its width's is not read.
+pub misaligned_atomic_unread :
+    read_code no_callee 10 [ 0xfe, 0x48, 0x03, 0x00, 0x0b ] ≡ none
+misaligned_atomic_unread = refl
+
+-- ## Running atomics on one thread
+
+abbrev pub atomics_module : (address : ℕ) → Module
+atomics_module address = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [
+        -- The lock word is 0: the exchange gives 0 and stores 1.
+        const (vi64 address), const (vi32 0), const (vi32 1), atomic a_cmpxchg at_i32 0,
+        -- It is now 1, so a second exchange gives 1 and changes nothing.
+        const (vi64 address), const (vi32 0), const (vi32 7), atomic a_cmpxchg at_i32 0,
+        -- Adding 5 to its low byte gives the old 1, and the word becomes 6.
+        const (vi64 address), const (vi64 5), atomic (a_rmw rmw_add) at_i64_8 0,
+        const (vi64 address), atomic a_load at_i32 0,
+        -- No thread waits, so `notify` wakes none; the word is not 9, so `wait32` gives 1.
+        const (vi64 address), const (vi32 1), atomic_notify 0,
+        const (vi64 address), const (vi32 9), const (vi64 0), atomic_wait32 0,
+        atomic_fence,
+      ];
+    },
+  ];
+  globals = [];
+  memory = zeroed 1;
+  start = 0;
+  types = [];
+  table = [];
+  datas = [];
+}
+
+pub atomics_run :
+    (run_for 30 (atomics_module 8) (starting (atomics_module 8))).stack
+      ≡ [ vi32 1, vi32 0, vi32 6, vi64 1, vi32 1, vi32 0 ]
+atomics_run = refl
+
+pub unaligned_atomic_traps :
+    (run_for 5 (atomics_module 6) (starting (atomics_module 6))).outcome
+      ≡ some (trapped trap_unaligned_atomic)
+unaligned_atomic_traps = refl
+
+-- A wait on the expected word, with this time-out in nanoseconds.
+abbrev pub wait_module : (timeout : ℕ) → Module
+wait_module timeout = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of [ const (vi64 0), const (vi32 0), const (vi64 timeout), atomic_wait32 0 ];
+    },
+  ];
+  globals = [];
+  memory = zeroed 1;
+  start = 0;
+  types = [];
+  table = [];
+  datas = [];
+}
+
+-- With no time-out (a negative one) no thread can wake it, so it never returns.
+pub wait_forever_stays :
+    (run_for 40 (wait_module (two64 - 1)) (starting (wait_module (two64 - 1)))).outcome ≡ none
+wait_forever_stays = refl
+
+-- With a time-out it gives 2, timed out.
+pub wait_timed_out : (run_for 4 (wait_module 10) (starting (wait_module 10))).stack ≡ [ vi32 2 ]
+wait_timed_out = refl

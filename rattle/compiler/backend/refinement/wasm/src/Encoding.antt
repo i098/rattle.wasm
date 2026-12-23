@@ -5,9 +5,12 @@
 -- memory arguments. `Encodes` says which byte lists stand for an instruction, so a statement about
 -- the bytes that the backend writes becomes one about the code that the machine runs.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
 from RattleIeee.Float use Format, binary32, binary64
 from RattleWasm.Syntax use
+    AtomicOp, Lane, a_cmpxchg, a_load, a_rmw, a_store, at_i32, at_i32_16, at_i32_8, at_i64,
+    at_i64_16, at_i64_32, at_i64_8, atomic, atomic_fence, atomic_notify, atomic_wait32, rmw_add,
+    rmw_and, rmw_or, rmw_sub, rmw_xchg, rmw_xor,
     BinOp, Code, FBinOp, FRel, FUnOp, Instr, b_add, b_and, b_div_s, b_div_u, b_eq, b_ge_s, b_ge_u,
     b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u, b_mul, b_ne, b_or, b_rem_s, b_rem_u, b_rotl,
     b_rotr, b_shl, b_shr_s, b_shr_u, b_sub, b_xor, block, br, br_if, call, call_indirect, ccons, cnil,
@@ -219,6 +222,63 @@ abbrev pub store_f_code : Format → ℕ
 store_f_code binary32 = 0x38
 store_f_code binary64 = 0x39
 
+-- ## Atomics
+
+-- The width in bytes of an atomic access, and whether it is the i64 form.
+abbrev pub lane_width : Lane → ℕ
+lane_width at_i32 = 4
+lane_width at_i64 = 8
+lane_width at_i32_8 = 1
+lane_width at_i32_16 = 2
+lane_width at_i64_8 = 1
+lane_width at_i64_16 = 2
+lane_width at_i64_32 = 4
+
+abbrev pub lane_wide : Lane → Bool
+lane_wide at_i32 = false
+lane_wide at_i64 = true
+lane_wide at_i32_8 = false
+lane_wide at_i32_16 = false
+lane_wide at_i64_8 = true
+lane_wide at_i64_16 = true
+lane_wide at_i64_32 = true
+
+-- The natural alignment, as a power of two: the only one that wasm allows an atomic access.
+abbrev pub lane_align : Lane → ℕ
+lane_align at_i32 = 2
+lane_align at_i64 = 3
+lane_align at_i32_8 = 0
+lane_align at_i32_16 = 1
+lane_align at_i64_8 = 0
+lane_align at_i64_16 = 1
+lane_align at_i64_32 = 2
+
+-- A lane's place within its group of seven opcodes.
+abbrev pub lane_index : Lane → ℕ
+lane_index at_i32 = 0
+lane_index at_i64 = 1
+lane_index at_i32_8 = 2
+lane_index at_i32_16 = 3
+lane_index at_i64_8 = 4
+lane_index at_i64_16 = 5
+lane_index at_i64_32 = 6
+
+-- The group of an operation: its full-width i32 opcode is 0x10 plus seven times the group.
+abbrev pub atomic_group : AtomicOp → ℕ
+atomic_group a_load = 0
+atomic_group a_store = 1
+atomic_group (a_rmw rmw_add) = 2
+atomic_group (a_rmw rmw_sub) = 3
+atomic_group (a_rmw rmw_and) = 4
+atomic_group (a_rmw rmw_or) = 5
+atomic_group (a_rmw rmw_xor) = 6
+atomic_group (a_rmw rmw_xchg) = 7
+atomic_group a_cmpxchg = 8
+
+-- The index after the 0xfe prefix is 0x10 plus this code.
+abbrev pub atomic_code : AtomicOp → Lane → ℕ
+atomic_code op lane = 7 * atomic_group op + lane_index lane
+
 -- A memory argument: the alignment as a power of two, then the offset. Memory64 writes the
 -- offset as a u64. The alignment is a hint that changes no result, so any one up to the width's
 -- is allowed.
@@ -309,6 +369,11 @@ abbrev mutual
   Encodes bytes memory_grow = bytes ≡ [ 0x40, 0x00 ]
   Encodes bytes memory_fill = bytes ≡ 0xfc ∷ uleb 0x0b ++ uleb 0
   Encodes bytes memory_copy = bytes ≡ 0xfc ∷ uleb 0x0a ++ uleb 0 ++ uleb 0
+  Encodes bytes (atomic op lane offset) =
+      bytes ≡ 0xfe ∷ uleb (0x10 + atomic_code op lane) ++ memarg (lane_align lane) offset
+  Encodes bytes (atomic_notify offset) = bytes ≡ 0xfe ∷ uleb 0x00 ++ memarg 2 offset
+  Encodes bytes (atomic_wait32 offset) = bytes ≡ 0xfe ∷ uleb 0x01 ++ memarg 2 offset
+  Encodes bytes atomic_fence = bytes ≡ [ 0xfe, 0x03, 0x00 ]
   Encodes bytes (host _) = (index : ℕ) × Calls bytes index
   Encodes bytes (call index) = Calls bytes index
   Encodes bytes (call_indirect type) = bytes ≡ 0x11 ∷ uleb type ++ uleb 0
