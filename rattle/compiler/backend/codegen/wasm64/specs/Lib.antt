@@ -10,7 +10,7 @@ from RattleWasm.Binary use
     valtype_code
 from Rattle.mir.types use
     operator-BinaryOp as BinaryOp, operator-Mode as Mode, operator-Rounding as Rounding,
-    operator-UnaryOp as UnaryOp, ty-Format as MirFormat, ty-IntTy as IntTy
+    operator-UnaryOp as UnaryOp, operator-WideOp as WideOp, ty-Format as MirFormat, ty-IntTy as IntTy
 from Rattle.wasm64_backend.types use F32, F64, I32, I64, abi-Scalar as Scalar, abi-ValType
 from Rattle.mir.specs.Meaning use int_ty_of
 from RattleLanguage.Value use width
@@ -21,15 +21,15 @@ from RattleWasm.Syntax use
     b_ne, b_or, b_shl, b_shr_u, cnil, code_of, BinOp, FRel, f_compare, fr_eq, fr_ge, fr_gt, fr_le,
     fr_lt, fr_ne, const, i64_binop, i64_extend_s, if_else, load_f, load_i64, local_get, local_tee, store_f,
     store_i64, b_div_s, b_div_u, b_rem_s, b_rem_u, drop, i32_binop, local_set, b_mul, b_sub, b_xor, b_shr_s,
-    i64_eqz, if_i32, select, FUnOp, f_unop, f_binop, fu_abs, fu_neg, fu_ceil, fu_floor, fu_trunc,
+    i64_eqz, i32_eqz, if_i32, loop, br_if, select, FUnOp, f_unop, f_binop, fu_abs, fu_neg, fu_ceil, fu_floor, fu_trunc,
     fu_nearest, fu_sqrt, fb_sub, fb_add, fb_copysign, i64_clz, i64_ctz, i64_popcnt, i64_extend_i32_u,
     f64_promote_f32, f32_demote_f64, b_rotl, b_rotr, FBinOp, fb_mul, fb_div, i64_trunc_f, i64_trunc_sat_f,
     f_convert_i64, i32_reinterpret_f32, i64_reinterpret_f64, f32_reinterpret_i32, f64_reinterpret_i64, i32_wrap_i64
 from RattleWasm.Values use ValType, t_f32, t_f64, t_i32, t_i64, vf32, vf64, vi32, vi64
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, append-nil, append_assoc, ◌++◌, ◌∷◌
-from std.Logic use inr, ◌⊎◌
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -108,6 +108,38 @@ emits_if {a} {b} {c} {d} {body} opened inner closed =
         appends_then a {b = c} {c = d} ([ 0x04, 0x40 ] ++ inner.0) [ 0x0b ] inside closed in
     emits_cons {a = a} {b = d} {c = d} {first = if_else (code_of body) cnil} {rest = []}
       (_, (inner.0, [], inner.1, refl, inr (refl, refl)), whole)
+      (emits_nil d)
+
+-- An `if` with an `else` branch, around code the lowering emits between its three ends.
+pub emits_if_else : {a b c d e f : List ℕ} {taken other : List Instr}
+    → Appends a b [ 0x04, 0x40 ] → Emits b c taken → Appends c d [ 0x05 ] → Emits d e other
+    → Appends e f [ 0x0b ] → Emits a f [ if_else (code_of taken) (code_of other) ]
+unfolding Emits
+emits_if_else {a} {b} {c} {d} {e} {f} {taken} {other} opened first split second closed =
+    let inside : Appends a c ([ 0x04, 0x40 ] ++ first.0) =
+        appends_then a {b = b} {c = c} [ 0x04, 0x40 ] first.0 opened first.2 in
+    let other_side : Appends c e ([ 0x05 ] ++ second.0) =
+        appends_then c {b = d} {c = e} [ 0x05 ] second.0 split second.2 in
+    let both : Appends a e (([ 0x04, 0x40 ] ++ first.0) ++ ([ 0x05 ] ++ second.0)) =
+        appends_then a {b = c} {c = e} ([ 0x04, 0x40 ] ++ first.0) ([ 0x05 ] ++ second.0) inside other_side in
+    let whole : Appends a f ((([ 0x04, 0x40 ] ++ first.0) ++ ([ 0x05 ] ++ second.0)) ++ [ 0x0b ]) =
+        appends_then a {b = e} {c = f} (([ 0x04, 0x40 ] ++ first.0) ++ ([ 0x05 ] ++ second.0)) [ 0x0b ] both closed in
+    emits_cons {a = a} {b = f} {c = f} {first = if_else (code_of taken) (code_of other)} {rest = []}
+      (_, (first.0, second.0, first.1, second.1, inl refl), whole)
+      (emits_nil f)
+
+-- A `loop` around code the lowering emits between its two ends.
+pub emits_loop : {a b c d : List ℕ} {body : List Instr}
+    → Appends a b [ 0x03, 0x40 ] → Emits b c body → Appends c d [ 0x0b ]
+    → Emits a d [ loop (code_of body) ]
+unfolding Emits
+emits_loop {a} {b} {c} {d} {body} opened inner closed =
+    let inside : Appends a c ([ 0x03, 0x40 ] ++ inner.0) =
+        appends_then a {b = b} {c = c} [ 0x03, 0x40 ] inner.0 opened inner.2 in
+    let whole : Appends a d (([ 0x03, 0x40 ] ++ inner.0) ++ [ 0x0b ]) =
+        appends_then a {b = c} {c = d} ([ 0x03, 0x40 ] ++ inner.0) [ 0x0b ] inside closed in
+    emits_cons {a = a} {b = d} {c = d} {first = loop (code_of body)} {rest = []}
+      (_, (inner.0, inner.1, refl), whole)
       (emits_nil d)
 
 -- An `if` with an i32 result and both branches, around code the lowering emits between its ends.
@@ -1082,8 +1114,140 @@ widen_code scalar low high =
     local_tee low ∷ (cond (signed_scalar scalar) [ const (vi64 63), i64_binop b_shr_s ] [ drop, const (vi64 0) ]
       ++ [ local_set high ])
 
+-- An `i64` temporary `index` places past `tmp_f64 + 1`, as `extra` numbers it.
+abbrev pub extra_at : (tmp_f64 index : ℕ) → ℕ
+extra_at tmp_f64 index = ((tmp_f64 + 1) % 2 ^ 32 + index) % 2 ^ 32
+
 -- An operand set into `(low, high)` as a 128-bit value: its halves, or a scalar widened by its sign.
 abbrev pub Widens : (frame low high : ℕ) → (old new : List ℕ) → Type 0
 Widens frame low high old new =
     EmitsPieces frame old new [ piece_halves low high ]
     ⊎ ((scalar : Scalar) × EmitsPieces frame old new [ piece_operand, piece_code (widen_code scalar low high) ])
+
+-- Whether `(al, ah) < (bl, bh)` as an `i32`.
+abbrev pub wide_less_code : (signed : Bool) (al ah bl bh : ℕ) → List Instr
+wide_less_code signed al ah bl bh =
+    [ local_get ah, local_get bh, i64_binop (cond signed b_lt_s b_lt_u),
+      local_get ah, local_get bh, i64_binop b_eq,
+      local_get al, local_get bl, i64_binop b_lt_u,
+      i32_binop b_and, i32_binop b_or ]
+
+-- The comparison tail of a 128-bit compare after both operands are loaded into `(al, ah)` and `(bl, bh)`.
+abbrev pub wide_compare_tail : BinaryOp → (signed : Bool) (al ah bl bh : ℕ) → Option (List Instr)
+wide_compare_tail BinaryOp.Eq _ al ah bl bh =
+    some [ local_get al, local_get bl, i64_binop b_eq, local_get ah, local_get bh, i64_binop b_eq,
+           i32_binop b_and, i64_extend_i32_u ]
+wide_compare_tail BinaryOp.Ne _ al ah bl bh =
+    some [ local_get al, local_get bl, i64_binop b_ne, local_get ah, local_get bh, i64_binop b_ne,
+           i32_binop b_or, i64_extend_i32_u ]
+wide_compare_tail BinaryOp.Lt signed al ah bl bh =
+    some (wide_less_code signed al ah bl bh ++ [ i64_extend_i32_u ])
+wide_compare_tail BinaryOp.Gt signed al ah bl bh =
+    some (wide_less_code signed bl bh al ah ++ [ i64_extend_i32_u ])
+wide_compare_tail BinaryOp.Le signed al ah bl bh =
+    some (wide_less_code signed bl bh al ah ++ [ i32_eqz, i64_extend_i32_u ])
+wide_compare_tail BinaryOp.Ge signed al ah bl bh =
+    some (wide_less_code signed al ah bl bh ++ [ i32_eqz, i64_extend_i32_u ])
+wide_compare_tail _ _ _ _ _ _ = none
+
+abbrev pub wide_compare_code : BinaryOp → (signed : Bool) (al ah bl bh : ℕ) → Option (List Piece)
+wide_compare_code op signed al ah bl bh =
+    option_map (λ tail. [ piece_halves al ah, piece_halves bl bh, piece_code tail ])
+      (wide_compare_tail op signed al ah bl bh)
+
+-- Stores an `i64` local to the field at `offset` past `local`'s frame slot.
+abbrev pub StoresField : (frame offset : ℕ) (scalar : Scalar) (value : ℕ) → (old new : List ℕ) → Type 0
+StoresField frame offset scalar value old new =
+    (slot : ℕ) × (middle : List ℕ)
+      × Emits old middle (frame_address frame slot ++ cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ] ++ [ local_get value ])
+      × AddsSome middle new (scalar_store scalar 0)
+
+-- Stores one half of a 128-bit value at `at` past `local`'s frame slot using memarg offset 0.
+abbrev pub store_half_at : (frame slot at from : ℕ) → List Instr
+store_half_at frame slot at from =
+    frame_address frame slot ++ cond (eqb at 0) [] [ const (vi64 at), i64_binop b_add ]
+      ++ [ local_get from, store_i64 8 0 ]
+
+abbrev pub StoresHalvesField : (frame offset low high : ℕ) → (old new : List ℕ) → Type 0
+StoresHalvesField frame offset low high old new =
+    (first second : ℕ)
+      × Emits old new (store_half_at frame first offset low ++ store_half_at frame second ((offset + 8) % 2 ^ 64) high)
+
+-- Pushes whether the 64-bit product `r` of `a` and `b` overflowed, as an `i32`.
+abbrev pub mul_overflows_code : (signed : Bool) (a b r : ℕ) → List Instr
+mul_overflows_code signed a b r =
+    let check = [ local_get b, i64_eqz,
+                  if_i32 (code_of [ const (vi32 0) ])
+                    (code_of [ local_get r, local_get b, i64_binop (cond signed b_div_s b_div_u),
+                               local_get a, i64_binop b_ne ]) ] in
+    cond signed
+      [ local_get a, const (vi64 0x8000_0000_0000_0000), i64_binop b_eq,
+        local_get b, const (vi64 0xffff_ffff_ffff_ffff), i64_binop b_eq, i32_binop b_and,
+        local_get b, const (vi64 0x8000_0000_0000_0000), i64_binop b_eq,
+        local_get a, const (vi64 0xffff_ffff_ffff_ffff), i64_binop b_eq, i32_binop b_and,
+        i32_binop b_or,
+        if_i32 (code_of [ const (vi32 1) ]) (code_of check) ]
+      check
+
+-- A 64-bit sum or difference with optional carry or borrow.
+abbrev pub wide_add_sub_pieces : (add signed has_carry : Bool) (a b low high c before : ℕ) → List Piece
+wide_add_sub_pieces add signed has_carry a b low high c before =
+    let op = cond add b_add b_sub in
+    let first = [ local_get a, local_get b, i64_binop op, local_set low,
+                  local_get (cond add low a), local_get (cond add a b), i64_binop b_lt_u,
+                  i64_extend_i32_u, local_set high ] in
+    let tail = cond signed
+          [ local_get a, local_get (cond add low b), i64_binop b_xor,
+            local_get (cond add b a), local_get low, i64_binop b_xor,
+            i64_binop b_and, const (vi64 63), i64_binop b_shr_u, local_set high ] [] in
+    cond has_carry
+      [ piece_code first, piece_operand,
+        piece_code ([ local_set c, local_get low, local_tee before, local_get c, i64_binop op, local_set low,
+                      local_get high, local_get (cond add low before), local_get (cond add before c),
+                      i64_binop b_lt_u, i64_extend_i32_u, i64_binop b_or, local_set high ] ++ tail) ]
+      [ piece_code (first ++ tail) ]
+
+abbrev pub is_strict_mode : Mode → Bool
+is_strict_mode Mode.Strict = true
+is_strict_mode _ = false
+
+abbrev pub is_overflowing_add : WideOp → Bool
+is_overflowing_add WideOp.OverflowingAdd = true
+is_overflowing_add _ = false
+
+-- A shift amount loaded into `amount`, possibly using `high` as a spare when the operand is 128-bit.
+abbrev pub LoadsShiftAmount : (frame amount high : ℕ) (strict : Bool) → (old new : List ℕ) → Type 0
+LoadsShiftAmount frame amount high strict old new =
+    EmitsPieces frame old new [ piece_operand, piece_code [ local_set amount ] ]
+    ⊎ EmitsPieces frame old new
+        (piece_halves amount high ∷ cond strict
+          [ piece_code [ local_get amount, const (vi64 0xffff_ffff_ffff_ffff), local_get high, i64_eqz, select, local_set amount ] ]
+          [])
+
+abbrev pub wide_shift_guard : Mode → (n : ℕ) → List Instr → Option (List Instr)
+wide_shift_guard Mode.Strict n rest = some ([ local_get n, const (vi64 128), i64_binop b_ge_u ] ++ trap_code ++ rest)
+wide_shift_guard Mode.Wrapping n rest = some ([ local_get n, const (vi64 127), i64_binop b_and, local_set n ] ++ rest)
+wide_shift_guard _ _ _ = none
+
+-- A 128-bit shift of `(al, ah)` by `n` into `(rl, rh)`.
+abbrev pub wide_shift_code : (left signed : Bool) → Mode → (al ah n rl rh : ℕ) → Option (List Instr)
+wide_shift_code left signed mode al ah n rl rh =
+    let from = cond left al ah in
+    let to = cond left ah al in
+    let r_from = cond left rl rh in
+    let r_to = cond left rh rl in
+    let shift = cond left b_shl (cond signed b_shr_s b_shr_u) in
+    let back = cond left b_shr_u b_shl in
+    let to_shift = cond left b_shl b_shr_u in
+    let body =
+        [ local_get n, const (vi64 64), i64_binop b_lt_u,
+          if_else
+            (code_of [ local_get to, local_get n, i64_binop to_shift,
+                       local_get from, const (vi64 64), local_get n, i64_binop b_sub, i64_binop back,
+                       const (vi64 0), local_get n, i32_wrap_i64, select, i64_binop b_or, local_set r_to,
+                       local_get from, local_get n, i64_binop shift, local_set r_from ])
+            (code_of ([ local_get from, local_get n, const (vi64 64), i64_binop b_sub, i64_binop shift,
+                        local_set r_to ]
+                      ++ cond (not left && signed) [ local_get from, const (vi64 63), i64_binop b_shr_s ] [ const (vi64 0) ]
+                      ++ [ local_set r_from ])) ] in
+    wide_shift_guard mode n body

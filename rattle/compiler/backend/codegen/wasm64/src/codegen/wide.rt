@@ -12,7 +12,7 @@ impl<'a> Codegen<'a> {
             i64_binop, i64_extend_i32_u, local_get, local_set, local_tee
     };
     ghost { from std.List use List, ◌++◌, ◌∷◌ };
-    ghost { from std.Bool use Bool, cond };
+    ghost { from std.Bool use Bool, cond, false, true };
     ghost { from RattleWasm.Syntax use Instr, i64_clz, i64_ctz, i64_popcnt };
     ghost { from RattleGenerated.Prelude use ℕ };
     ghost { from RattleLemmas.Results use OnOk };
@@ -427,7 +427,16 @@ impl<'a> Codegen<'a> {
         signed: bool,
         left: Operand,
         right: Operand,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((pieces : List specs.Piece)
+              × (specs.wide_compare_code op signed self.old.tmp_i64.field-0 (specs.tmp_at self.old.tmp_i64.field-0 1)
+                  (specs.tmp_at self.old.tmp_i64.field-0 2) (specs.tmp_at self.old.tmp_i64.field-0 3) ≡ Some pieces)
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out pieces)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         let (al, ah, bl, bh) = (self.tmp_i64, self.tmp(1), self.tmp(2), self.tmp(3));
         self.load_halves(left, al, ah)?;
         self.load_halves(right, bl, bh)?;
@@ -476,7 +485,7 @@ impl<'a> Codegen<'a> {
         match op {
             BinaryOp::Shl(mode) | BinaryOp::Shr(mode) => {
                 self.load_shift_amount(right, mode, bl)?;
-                self.emit_wide_shift(op, mode, signed, al, ah, bl, rl, rh)?;
+                self.emit_wide_shift(matches!(op, BinaryOp::Shl(_)), mode, signed, al, ah, bl, rl, rh)?;
                 self.store_halves(local, rl, rh);
                 return Ok(());
             }
@@ -897,7 +906,14 @@ impl<'a> Codegen<'a> {
         operand: Operand,
         mode: Mode,
         amount: I64Local,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.LoadsShiftAmount self.old.frame_local.field-0 amount.field-0
+              (specs.extra_at self.old.tmp_f64.field-0 2) (specs.is_strict_mode mode) self.old.out self.new.out)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out; extra_i64 = self.new.extra_i64 }) }
+    {
         let wide = match operand {
             Operand::Copy(local) => matches!(self.local_info(local)?.kind, ValueKind::Fixed),
             Operand::Constant(ty, _) => self.wide_signed(ty).is_some(),
@@ -926,7 +942,7 @@ impl<'a> Codegen<'a> {
     /// A 128-bit shift of `(al, ah)` by `n` into `(rl, rh)`.
     pub(super) fn emit_wide_shift(
         &mut self,
-        op: BinaryOp,
+        left: bool,
         mode: Mode,
         signed: bool,
         al: I64Local,
@@ -934,7 +950,15 @@ impl<'a> Codegen<'a> {
         n: I64Local,
         rl: I64Local,
         rh: I64Local,
-    ) -> Result<(), Refusal> {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((code : List Instr)
+              × (specs.wide_shift_code left signed mode al.field-0 ah.field-0 n.field-0 rl.field-0 rh.field-0 ≡ Some code)
+              × specs.Emits self.old.out self.new.out code)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
+    {
         match mode {
             Mode::Strict => {
                 self.local_get(n);
@@ -950,7 +974,6 @@ impl<'a> Codegen<'a> {
             }
             _ => return Err(Refusal::lacks("saturating 128-bit shift")),
         }
-        let left = matches!(op, BinaryOp::Shl(_));
         // Toward the high half: the moving half `from` and the half it fills `to`.
         let (from, to, r_from, r_to) = if left { (al, ah, rl, rh) } else { (ah, al, rh, rl) };
         let shift = if left {
@@ -1019,7 +1042,11 @@ impl<'a> Codegen<'a> {
     }
 
     /// Stores the `i64` in `value` to the field at `offset` of `local`.
-    pub(super) fn store_field(&mut self, local: Local, offset: u64, scalar: Scalar, value: I64Local) {
+    pub(super) fn store_field(&mut self, local: Local, offset: u64, scalar: Scalar, value: I64Local)
+        ensures out { specs.StoresField self.old.frame_local.field-0 offset scalar value.field-0 self.old.out self.new.out }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         self.local_address(local);
         if offset != 0 {
             self.i64_const(offset);
@@ -1079,20 +1106,34 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    /// Stores the two halves of a 128-bit value into the field at `offset` of `local`.
-    pub(super) fn store_halves_field(&mut self, local: Local, offset: u64, low: I64Local, high: I64Local) {
-        for (from, extra) in [(low, 0u64), (high, 8u64)] {
-            self.local_address(local);
-            let at = offset.wrapping_add(extra);
-            if at != 0 {
-                self.i64_const(at);
-                self.op(0x7c);
-            }
-            self.local_get(from);
-            self.op(0x37);
-            self.out.u32(3);
-            self.out.u64(0);
+    /// Stores one half of a 128-bit value to the field at `at` of `local`.
+    pub(super) fn store_half_at(&mut self, local: Local, at: u64, from: I64Local)
+        ensures out {
+            (slot : ℕ) × specs.Emits self.old.out self.new.out
+              (specs.store_half_at self.old.frame_local.field-0 slot at from.field-0)
         }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.local_address(local);
+        if at != 0 {
+            self.i64_const(at);
+            self.op(0x7c);
+        }
+        self.local_get(from);
+        self.op(0x37);
+        self.uleb32(3);
+        self.uleb64(0);
+    }
+
+    /// Stores the two halves of a 128-bit value into the field at `offset` of `local`.
+    pub(super) fn store_halves_field(&mut self, local: Local, offset: u64, low: I64Local, high: I64Local)
+        ensures out { specs.StoresHalvesField self.old.frame_local.field-0 offset low.field-0 high.field-0 self.old.out self.new.out }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.store_half_at(local, offset, low);
+        self.store_half_at(local, offset.wrapping_add(8), high);
     }
 
     /// Multiplies two 128-bit integers into `(rl, rh)`, with `overflow` set to whether the full
@@ -1446,7 +1487,7 @@ impl<'a> Codegen<'a> {
         } else {
             match op {
                 WideOp::OverflowingAdd | WideOp::OverflowingSub => {
-                    self.emit_wide_add_sub(op, signed, third, a, b, low, high)?
+                    self.emit_wide_add_sub(op == WideOp::OverflowingAdd, signed, third, a, b, low, high)?
                 }
                 WideOp::OverflowingMul => {
                     self.local_get(a);
@@ -1469,15 +1510,27 @@ impl<'a> Codegen<'a> {
     /// overflowed.
     pub(super) fn emit_wide_add_sub(
         &mut self,
-        op: WideOp,
+        add: bool,
         signed: bool,
         carry: Option<Operand>,
         a: I64Local,
         b: I64Local,
         low: I64Local,
         high: I64Local,
-    ) -> Result<(), Refusal> {
-        let (opcode, first_overflows) = if op == WideOp::OverflowingAdd {
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((has_carry : Bool)
+              × (((carry_op : _) × (carry ≡ Some carry_op) × (has_carry ≡ true))
+                ⊎ ((carry ≡ None) × (has_carry ≡ false)))
+              × specs.EmitsPieces self.old.frame_local.field-0 self.old.out self.new.out
+                  (specs.wide_add_sub_pieces add signed has_carry
+                    a.field-0 b.field-0 low.field-0 high.field-0
+                    (specs.extra_at self.old.tmp_f64.field-0 0) (specs.extra_at self.old.tmp_f64.field-0 1)))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out; extra_i64 = self.new.extra_i64 }) }
+    {
+        let (opcode, first_overflows) = if add {
             (0x7c, (low, a))
         } else {
             (0x7d, (a, b))
@@ -1504,7 +1557,7 @@ impl<'a> Codegen<'a> {
             self.op(opcode);
             self.local_set(low);
             self.local_get(high);
-            if op == WideOp::OverflowingAdd {
+            if add {
                 self.local_get(low);
                 self.local_get(before);
             } else {
@@ -1521,13 +1574,13 @@ impl<'a> Codegen<'a> {
             // difference when they differ and the result's sign is not `a`'s. A carry of one
             // cannot change either.
             self.local_get(a);
-            if op == WideOp::OverflowingAdd {
+            if add {
                 self.local_get(low);
             } else {
                 self.local_get(b);
             }
             self.op(0x85);
-            if op == WideOp::OverflowingAdd {
+            if add {
                 self.local_get(b);
             } else {
                 self.local_get(a);
@@ -1543,7 +1596,11 @@ impl<'a> Codegen<'a> {
     }
 
     /// Pushes whether the 64-bit product `r` of `a` and `b` overflowed, as an `i32`.
-    pub(super) fn push_mul_overflows(&mut self, signed: bool, a: I64Local, b: I64Local, r: I64Local) {
+    pub(super) fn push_mul_overflows(&mut self, signed: bool, a: I64Local, b: I64Local, r: I64Local)
+        ensures out { specs.Emits self.old.out self.new.out (specs.mul_overflows_code signed a.field-0 b.field-0 r.field-0) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
         if signed {
             let min = Self::min_bits(Scalar::Signed(IntTy::I64), 64);
             // `MIN * -1` overflows, and would also trap the division below.
