@@ -1,0 +1,71 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whole bodies: the runs of a body's statements put together, and the joins of `block`.
+--
+-- A statement's code runs inside the control frames that its enclosing blocks, loops and `if`s
+-- have open, and those frames differ from one place in the function to the next. So a body's run
+-- is stated for every list of outer frames, with one count of steps: that is what lets a `block`
+-- put a frame of its own outside the body and still use the body's run.
+
+from Prim.Native.Nat use suc, ◌+◌
+from RattleWasm.Control use exec_block_exit, exec_block_run, inner_frames
+from RattleWasm.Execution use Executes, executes_append
+from RattleWasm.Machine use Frame, State
+from RattleWasm.Syntax use Instr, Module, block, br, code_of
+from native.List use length
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, ◌≡◌
+
+-- `code` takes `s` to `t` under any outer frames `fs`, and leaves `inner` open inside them: `[]`
+-- for code that runs to its end, and the frames between a `br` and its target for code that
+-- stops at an exit. The count of steps does not depend on the outer frames.
+pub record RunsUnder (m : Module) (code : List Instr) (s t : State) (inner : List Frame) : Type 0 where
+  pub run : (fs : List Frame)
+      → Executes m code (record s { frames = fs }) (record t { frames = inner ++ fs })
+  pub counts : (fs gs : List Frame) → (run fs).steps ≡ (run gs).steps
+
+pub runs_nil : (m : Module) (s : State) → RunsUnder m [] s s []
+runs_nil m s = record {
+  run = λ fs. record { steps = 0; lands = λ rest. refl };
+  counts = λ _ _. refl;
+}
+
+-- A body's run is its first statement's run, which ends where it started in the frames, and then
+-- the rest's run.
+pub runs_then : {m : Module} {xs ys : List Instr} {s t u : State} {inner : List Frame}
+    → RunsUnder m xs s t [] → RunsUnder m ys t u inner → RunsUnder m (xs ++ ys) s u inner
+unfolding executes_append
+runs_then first second = record {
+  run = λ fs. executes_append (first.run fs) (second.run fs);
+  counts = λ fs gs. omega only (first.counts fs gs, second.counts fs gs);
+}
+
+-- MIR's `block body` whose body runs to its end: the backend's `block` reaches the body's end
+-- state on the entry stack.
+pub block_runs : {m : Module} {body : List Instr} {s t : State}
+    → RunsUnder m body s t []
+    → RunsUnder m [ block (code_of body) ] s (record t { stack = s.stack }) []
+unfolding exec_block_run
+block_runs {m} {body} {s} {t} inside = record {
+  run = λ fs.
+    exec_block_run m (record s { frames = fs }) t body (λ gs. inside.run gs) (λ gs. inside.counts gs fs);
+  counts = λ fs gs. ap (λ n. suc (n + 1)) (inside.counts fs gs);
+}
+
+-- MIR's `block body` whose body leaves by `exit 0`: the body's code up to the exit leaves
+-- `inner` open inside the block, and the backend's `br` past them reaches the code after the
+-- block on the entry stack. What follows the `br` in the block never runs.
+pub block_exits : {m : Module} {body after : List Instr} {s t : State} {inner : List Frame}
+    → inner_frames inner ≡ true
+    → RunsUnder m body s t inner
+    → RunsUnder m [ block (code_of (body ++ br (length inner) ∷ after)) ] s
+        (record t { stack = s.stack }) []
+unfolding exec_block_exit
+block_exits {m} {body} {after} {s} {t} {inner} framed inside = record {
+  run = λ fs.
+    exec_block_exit m (record s { frames = fs }) t body inner after framed (λ gs. inside.run gs)
+      (λ gs. inside.counts gs fs);
+  counts = λ fs gs. ap (λ n. suc (n + 1)) (inside.counts fs gs);
+}
