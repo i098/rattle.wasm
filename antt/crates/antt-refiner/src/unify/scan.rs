@@ -89,7 +89,7 @@ impl Found {
         }
     }
 
-    fn value(&mut self, c: &mut C, inverse: &Inverse, (v, ty, d, at): (Val, Val, u32, At)) {
+    fn value<'c, 'a, 'h>(&mut self, c: &mut C<'c, 'a, 'h>, inverse: &Inverse, (v, ty, d, at): (Val, Val, u32, At)) {
         let (mut v, mut layers) = (c.open(v), 0);
         loop {
             if !c.offends(&inverse.ren, v, d) || !self.seen.insert((v, at)) {
@@ -114,7 +114,7 @@ impl Found {
         let whole = at != At::InCases || c.blocker(v) == inverse.ren.occurs;
         let at = if whole { at } else { At::Read };
         let ty = c.force(ty);
-        let typed = |c: &C, kinds: &[Kind]| c.kind_of(ty).is_some_and(|it| kinds.contains(&it));
+        let typed = |c: &C<'c, 'a, 'h>, kinds: &[Kind]| c.kind_of(ty).is_some_and(|it| kinds.contains(&it));
         match c.view(v) {
             _ if v.neutral() => {
                 let ty = c.type_of(v).some().or(ty.some());
@@ -206,12 +206,12 @@ impl Found {
         self.rigid.is_some() || self.stays
     }
 
-    fn not_followed(&mut self, c: &mut C, inverse: &Inverse, [v, ty]: [Val; 2], d: u32, at: At) {
+    fn not_followed<'c, 'a, 'h>(&mut self, c: &mut C<'c, 'a, 'h>, inverse: &Inverse, [v, ty]: [Val; 2], d: u32, at: At) {
         let mut ren = inverse.ren.clone();
         while let Err(stop) = c.read_at(&ren, v, ty, d) {
             let path = Vec::from_iter(c.path(stop));
             let last = *path.last().expect("what offends");
-            let whole = |c: &C, it| matches!(c.kind_of(it), Some(Kind::Blank | Kind::App));
+            let whole = |c: &C<'c, 'a, 'h>, it| matches!(c.kind_of(it), Some(Kind::Blank | Kind::App));
             let taken_apart = |&it: &Val| c.blocker(it) == ren.occurs && !whole(c, it);
             if let (Why::Occurs, Some(it)) = (stop.why, path.into_iter().rfind(taken_apart)) {
                 self.projected |= c.kind(it) == Kind::Proj;

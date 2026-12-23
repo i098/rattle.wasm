@@ -1441,7 +1441,7 @@ impl Builder<'_> {
             && !args.is_empty()
         {
             *all = [before, args].concat();
-            (f, args) = (g, all);
+            (f, args) = (g, &all[..]);
         }
         while !args.is_empty() {
             let (now, later) = args.split_at(args.len().min(room(f)));

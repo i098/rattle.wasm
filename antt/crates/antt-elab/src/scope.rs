@@ -2845,11 +2845,17 @@ macro_rules! shared_names {
         while let Some(Scoped { ast, kind, .. }) = todo.pop() {
             for tm in ast.$terms() {
                 $passes(&*tm);
+                // (the length is asked in the arm, not in a guard: blaze's borrow check refuses a guard on a
+                // binding of `terms_mut`'s terms, E0503)
                 match tm {
                     Tm::Head(Head::Con(cs))
                     | Tm::OpApp {
                         op: Head::Con(cs), ..
-                    } if cs.len() > 1 => found.push(cs),
+                    } => {
+                        if cs.len() > 1 {
+                            found.push(cs)
+                        }
+                    }
                     Tm::Elim { cases, .. } => {
                         for Case { con, pats, .. } in cases {
                             heads.push(con);

@@ -118,7 +118,7 @@ pub(super) fn next<S: Sem>(
             Entry::Variable(variable) if !variable.sort.is_pretype() => variable,
             _ => return Err(at_a_pretype(s, st, alive, slot, entry)),
         };
-        let some = |which: fn(&_) -> bool| alive.iter().any(|a| a.open_at(slot).any(which));
+        let some = |which: fn(&Pat<S::T>) -> bool| alive.iter().any(|a| a.open_at(slot).any(which));
         let split = match by_the_first {
             false => in_every(slot),
             true => {

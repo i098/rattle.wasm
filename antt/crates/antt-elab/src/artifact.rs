@@ -608,7 +608,7 @@ pub fn led_into(exports: &ModuleExports) -> Vec<(&ModuleExports, bool)> {
             met.push((&**set, whole));
         }
         let Some((next, _)) = met.get(at) else { break };
-        (t, at) = (next, at + 1);
+        (t, at) = (*next, at + 1);
     }
     met
 }

@@ -395,7 +395,7 @@ impl<'a, 't> Scoper<'a, 't> {
             let Some((line, it)) = named.into_iter().flatten().find(brings) else {
                 break;
             };
-            (u, leaf) = (line, it);
+            (u, leaf) = (*line, it);
         }
         Ok(Some(applied))
     }
@@ -416,7 +416,7 @@ impl<'a, 't> Scoper<'a, 't> {
         // (`ℓ + m + n …` may be longer than the stack is deep)
         let (mut base, mut up) = (l, Some(0u32));
         while let cst::Level::Plus(a, _, n) = base {
-            (base, up) = (a, up.and_then(|up| up.checked_add(number(*n))));
+            (base, up) = (&**a, up.and_then(|up| up.checked_add(number(*n))));
         }
         let at = self.span(cst::level_toks(base).0);
         self.probe(at)?;

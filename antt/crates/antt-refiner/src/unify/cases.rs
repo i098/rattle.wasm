@@ -246,8 +246,8 @@ impl Question {
 }
 
 /// `share`: if it is less than a question may take, a no is not noted.
-pub fn invert(
-    c: &mut C,
+pub fn invert<'c, 'a, 'h>(
+    c: &mut C<'c, 'a, 'h>,
     j: Judgment,
     stuck: Val,
     [rigid, met]: [Val; 2],
@@ -280,7 +280,7 @@ pub fn invert(
         .filter(open)
         .cloned();
     // (the run for words computes what the run that decides has left to the kernel, and gets no further for it)
-    let lasting = |c: &mut C| text_of(c, j.cx.depth, rigid).map(|t| c.keep_term(t));
+    let lasting = |c: &mut C<'c, 'a, 'h>| text_of(c, j.cx.depth, rigid).map(|t| c.keep_term(t));
     let met_before = in_vain.is_none() && !c.host.unifier.at_the_bound.is_empty();
     let known = met_before.then(|| lasting(c)).flatten();
     let known = known.filter(|it| c.host.unifier.at_the_bound.contains(it));

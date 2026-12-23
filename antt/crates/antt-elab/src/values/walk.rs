@@ -1074,7 +1074,7 @@ impl<'h> Reader<'_, 'h> {
                         let At::Layer(further, _) = round else {
                             return None;
                         };
-                        (round, k) = (further, k + 1);
+                        (round, k) = (*further, k + 1);
                     }
                 });
                 Tm::ExtLam(made.unwrap_or_else(|| self.name(own)), body)
