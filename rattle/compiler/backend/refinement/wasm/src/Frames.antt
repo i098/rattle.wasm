@@ -1,0 +1,280 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Call frames on the wasm stack. The stack grows down from global 0: a callee's prologue puts its
+-- frame below the caller's frame pointer, writes its homes and its arguments' copies only there,
+-- and MIR's stack blocks are slots of the frame that allocates them. These lemmas give the two
+-- premises of `callee_keeps`, and the prologue's copy of an argument passed by address.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Expressions use Locals, update
+from RattleLanguage.Bytes use Bytes, range
+from RattleLanguage.MemoryOp use allocate_stack
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use Local
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Value use BlockId, Pointer, Value, uninit
+from RattleMemory.Memory use
+    Block, Memory as MirMemory, has_address, is_clear_of, new_block, perform_memory, pointer_into, stack,
+    store_bytes
+from RattleMemory.Result use done, impossible
+from RattleWasm.Calls use aligned_frame, callee_keeps
+from RattleWasm.Execution use Executes, exec_const, exec_local_get, exec_memory_copy, executes_append, executes_cons, executes_to
+from RattleWasm.Machine use State
+from RattleWasm.Matching use Home, Homes, Matches
+from RattleWasm.Memory use Memory, bytes_in, copy, in_bounds, load_le, store_le
+from RattleWasm.PointerValues use load_le_shift
+from RattleWasm.Pointers use before_store, store_found
+from RattleWasm.Proofs.Memory use copy_outside, copy_pages, copy_reads, store_le_outside, store_le_pages
+from RattleWasm.Simulation use address_code, push_address
+from RattleWasm.Syntax use Module, const, local_get, memory_copy
+from RattleWasm.Values use two64, vi64
+from RattleWasm.WideSimulation use WideMatches, wide_matches_write, wide_suits, wide_word
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Writes inside a frame
+
+-- Linear memory changed only in `[low, high)`, as `callee_keeps` asks of a callee with the
+-- caller's frame pointer as `high`.
+pub record FrameWrites (low high : ℕ) (old new : Memory) : Type 0 where
+  pub pages : new.pages ≡ old.pages
+  pub outside : (a : ℕ) → (not (ltb a low) && ltb a high) ≡ false → new.read a ≡ old.read a
+
+pub frame_writes_same : (low high : ℕ) (mem : Memory) → FrameWrites low high mem mem
+frame_writes_same low high mem = record { pages = refl; outside = λ a _. refl }
+
+pub frame_writes_then : {low high : ℕ} {a b c : Memory}
+    → FrameWrites low high a b → FrameWrites low high b c → FrameWrites low high a c
+frame_writes_then first second = record {
+  pages = second.pages ∙ first.pages;
+  outside = λ i out. second.outside i out ∙ first.outside i out;
+}
+
+-- A write in a smaller range is a write in a larger one, such as the callee's whole frame.
+pub frame_writes_widen : {low high : ℕ} {a b : Memory} (low' high' : ℕ)
+    → low' ≤ low → high ≤ high' → FrameWrites low high a b → FrameWrites low' high' a b
+frame_writes_widen low' high' lower higher writes = record {
+  pages = writes.pages;
+  outside = λ i out. writes.outside i (grind_qf (out, lower, higher));
+}
+
+-- A store of `size` bytes inside `[low, high)`, such as a home's store in the callee's frame.
+pub frame_writes_store : (low high size value : ℕ) (mem : Memory) (start : ℕ)
+    → low ≤ start → start + size ≤ high
+    → FrameWrites low high mem (store_le size value mem start)
+frame_writes_store low high size value mem start lower higher = record {
+  pages = store_le_pages size value mem start;
+  outside = λ a out. store_le_outside size value mem start a (grind_qf (out, lower, higher));
+}
+
+-- A `memory.copy` to `size` bytes inside `[low, high)`, such as an argument's copy or a 128-bit load.
+pub frame_writes_copy : (low high : ℕ) (mem : Memory) (dest source size : ℕ)
+    → low ≤ dest → dest + size ≤ high
+    → FrameWrites low high mem (copy mem dest source size)
+frame_writes_copy low high mem dest source size lower higher = record {
+  pages = copy_pages mem dest source size;
+  outside = λ a out. copy_outside mem dest source size a (grind_qf (out, lower, higher));
+}
+
+-- The callee's frame is below the caller's frame pointer: `aligned_prologue` makes the callee's
+-- frame pointer `(pointer - size) / 2 ^ k * 2 ^ k` from the caller's stack pointer `pointer`, which
+-- is the caller's frame pointer while its body runs. A home that ends within the frame size ends
+-- at or below `pointer`.
+pub callee_home_below : (pointer size k offset width : ℕ)
+    → size ≤ pointer → offset + width ≤ size
+    → (pointer - size) / 2 ^ k * 2 ^ k + offset + width ≤ pointer
+callee_home_below pointer size k offset width fits inside =
+    let rounded = (aligned_frame pointer size k).0 in
+    omega (rounded, fits, inside)
+
+-- ## MIR's blocks and the frame
+
+-- No MIR block has a byte in `[low, frame)`, as `callee_keeps` asks of the caller's blocks.
+abbrev pub ClearBelow : (low frame : ℕ) → MirMemory → Type 0
+ClearBelow low frame memory =
+    (id : BlockId) (block : Block) (a : ℕ) → get_elem? memory id ≡ some block → has_address block a ≡ true
+    → (not (ltb a low) && ltb a frame) ≡ false
+
+-- A callee that changed linear memory only in `[low, frame)`, below the caller's frame pointer,
+-- keeps the caller's match when MIR's blocks are clear of that range.
+pub callee_frame_keeps : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (s t : State) (low : ℕ)
+    → (matched : Matches homes frame_local locals memory s)
+    → get_elem? t.locals frame_local ≡ get_elem? s.locals frame_local
+    → get_elem? t.globals 0 ≡ some (vi64 matched.frame)
+    → FrameWrites low matched.frame s.mem t.mem
+    → ClearBelow low matched.frame memory
+    → Matches homes frame_local locals memory t
+callee_frame_keeps s t low matched same_frame pointer writes clear =
+    callee_keeps s t low matched same_frame pointer writes.pages writes.outside clear
+
+impossible_not_done : {A : Type 0} (a : A) → impossible ≡ done a → ⊥
+impossible_not_done a same = subst (λ r. elim r [ done _ ↦ ⊥ | _ ↦ Unit ]) same tt
+
+done_injective : {A : Type 0} {a b : A} → done a ≡ done b → a ≡ b
+done_injective {a = a} same = ap (λ r. elim r [ done x ↦ x | _ ↦ a ]) same
+
+-- The stack block that MIR's `StorageLive` makes, at the address the machine chose.
+abbrev pub stack_block : (address size : ℕ) → Block
+stack_block address size = new_block stack (range address size) λ _. uninit
+
+-- A defined stack allocation adds one block at the chosen address, after every other block.
+pub allocated : (target : Target) (size align address : ℕ) (memory : MirMemory) (p : Pointer)
+    (after : MirMemory)
+    → perform_memory target (allocate_stack size align) address memory ≡ done (p, after)
+    → (after ≡ memory ++ [ stack_block address size ]) × (p ≡ pointer_into (length memory) address)
+allocated target size align address memory p after performed =
+    by_tests (ltb 0 address && eqb (address % align) 0) (ltb (address + size) (address_space target))
+      (all (is_clear_of (range address size)) memory) refl refl refl
+  where
+    by_tests : (first second third : Bool)
+        → (ltb 0 address && eqb (address % align) 0) ≡ first
+        → ltb (address + size) (address_space target) ≡ second
+        → all (is_clear_of (range address size)) memory ≡ third
+        → (after ≡ memory ++ [ stack_block address size ]) × (p ≡ pointer_into (length memory) address)
+    by_tests true true true is_first is_second is_third =
+        let same = done_injective (rw (is_first, is_second, is_third) at performed) in
+        (sym (ap (λ r. r.1) same), sym (ap (λ r. r.0) same))
+    by_tests false _ _ is_first _ _ = absurd (impossible_not_done (p, after) (rw is_first at performed))
+    by_tests true false _ is_first is_second _ =
+        absurd (impossible_not_done (p, after) (rw (is_first, is_second) at performed))
+    by_tests true true false is_first is_second is_third =
+        absurd (impossible_not_done (p, after) (rw (is_first, is_second, is_third) at performed))
+
+get_appended : (memory : MirMemory) (id : BlockId) (new : Block)
+    → get_elem? (memory ++ [ new ]) id ≡ cond (eqb id (length memory)) (some new) (get_elem? memory id)
+get_appended [] zero _ = refl
+get_appended (_ ∷ rest) (suc id) new = grind_qf only (get_appended rest id new)
+get_appended _ _ _ = grind_qf
+
+-- A block of the memory after an allocation is a block from before it or the new block.
+pub appended_block : (memory : MirMemory) (new : Block) (id : BlockId) (block : Block)
+    → get_elem? (memory ++ [ new ]) id ≡ some block
+    → (get_elem? memory id ≡ some block) ⊎ (block ≡ new)
+appended_block memory new id block at = by_id (eqb id (length memory)) refl
+  where
+    by_id : (b : Bool) → eqb id (length memory) ≡ b → (get_elem? memory id ≡ some block) ⊎ (block ≡ new)
+    by_id true is_new =
+        inr (sym (some-injective new block (sym (rw is_new at (get_appended memory id new)) ∙ at)))
+    by_id false is_old = inl (sym (rw is_old at (get_appended memory id new)) ∙ at)
+
+-- The backend's `WithStorage` points its local at a slot `offset` bytes past the frame pointer, so
+-- the machine's choice for MIR's stack block is that slot's address. The new block is then in the
+-- frame, at or above the frame pointer, and every callee's writes, below the frame pointer, miss
+-- it: the caller's blocks stay clear of `[low, frame)`.
+pub allocate_keeps_clear : (low frame : ℕ) (target : Target) (size align offset : ℕ) (memory : MirMemory)
+    (p : Pointer) (after : MirMemory)
+    → ClearBelow low frame memory
+    → perform_memory target (allocate_stack size align) (frame + offset) memory ≡ done (p, after)
+    → ClearBelow low frame after
+allocate_keeps_clear low frame target size align offset memory p after clear performed id block a at has =
+    let added = allocated target size align (frame + offset) memory p after performed in
+    elim (appended_block memory (stack_block (frame + offset) size) id block (rw added.0 at at)) [
+      | inl old ↦ clear id block a old has
+      | inr is_new ↦ grind_qf (rw is_new at has)
+    ]
+
+-- A stack allocation at a frame slot keeps the match: the slot is in linear memory and apart from
+-- every home, as the backend places storage after the frame's locals, and its bytes are
+-- uninitialized, which any byte in linear memory encodes. The pointer MIR gets is the slot's address,
+-- which `emit_with_storage` stores in the local's home.
+pub matches_allocate : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory} {s : State}
+    (target : Target) (size align offset : ℕ) (p : Pointer) (after : MirMemory)
+    → (matched : Matches homes frame_local locals memory s)
+    → perform_memory target (allocate_stack size align) (matched.frame + offset) memory ≡ done (p, after)
+    → matched.frame + offset + size ≤ bytes_in s.mem
+    → ((local : Local) (home : Home) → homes local ≡ some home
+        → (offset + size ≤ home.offset) ⊎ (home.offset + home.width ≤ offset))
+    → (p.address ≡ matched.frame + offset) × Matches homes frame_local locals after s
+matches_allocate {homes} {frame_local} {locals} {memory} {s} target size align offset p after matched performed
+    fits apart =
+  let frame = matched.frame in
+  let slot = stack_block (frame + offset) size in
+  let added = allocated target size align (frame + offset) memory p after performed in
+  let which : (id : BlockId) (block : Block) → get_elem? after id ≡ some block
+      → (get_elem? memory id ≡ some block) ⊎ (block ≡ slot) =
+    λ id block at. appended_block memory slot id block (rw added.0 at at) in
+  (ap (λ q. q.address) added.1, record {
+    frame = frame;
+    frame_is = matched.frame_is;
+    stack_pointer = matched.stack_pointer;
+    apart = matched.apart;
+    lives = matched.lives;
+    holds = matched.holds;
+    bytes = λ id block a at has. elim (which id block at) [
+      | inl old ↦ matched.bytes id block a old has
+      | inr is_new ↦ rw is_new tt
+    ];
+    in_memory = λ id block a at has. elim (which id block at) [
+      | inl old ↦ matched.in_memory id block a old has
+      | inr is_new ↦ grind_qf (rw is_new at has, fits)
+    ];
+    private = λ id block a local home at home_at has. elim (which id block at) [
+      | inl old ↦ matched.private id block a local home old home_at has
+      | inr is_new ↦ elim (apart local home home_at) [
+        | inl below ↦ grind_qf (rw is_new at has, below)
+        | inr above ↦ grind_qf (rw is_new at has, above)
+      ]
+    ];
+  })
+
+-- A store through a pointer keeps the blocks clear of `[low, frame)`: it changes only the contents
+-- of the block it found.
+pub store_keeps_clear : (low frame : ℕ) (memory after : MirMemory) (pointer : Pointer) (size align : ℕ)
+    (new : Bytes)
+    → 0 < size
+    → ClearBelow low frame memory
+    → store_bytes memory pointer size align new ≡ done after
+    → ClearBelow low frame after
+store_keeps_clear low frame memory after pointer size align new some_bytes clear stored id block a at has =
+    let found = store_found memory after pointer size align new some_bytes stored in
+    let before = before_store memory pointer size new found.0 id block (rw found.1 at at) in
+    clear id before.0 a before.1 (sym (before.2 a) ∙ has)
+
+-- ## Arguments passed by address
+
+-- The prologue's copy of an argument passed by address: the backend pushes the parameter's home
+-- address, the address in the parameter's wasm local and the size, then `memory.copy` copies the
+-- caller's bytes into the callee's frame.
+pub copy_argument : (m : Module) (s : State) (frame_local param frame offset source size : ℕ)
+    → get_elem? s.locals frame_local ≡ some (vi64 frame)
+    → get_elem? s.locals param ≡ some (vi64 source)
+    → frame + offset < two64
+    → (in_bounds s.mem (frame + offset) size && in_bounds s.mem source size) ≡ true
+    → Executes m (address_code frame_local offset ++ [ local_get param, const (vi64 size), memory_copy ]) s
+        (record s { mem = copy s.mem (frame + offset) source size })
+copy_argument m s frame_local param frame offset source size found_frame found_param small fits =
+    let pushed = record s { stack = vi64 (frame + offset) ∷ s.stack } in
+    executes_append (push_address m s frame_local frame offset found_frame small)
+      (executes_cons (exec_local_get m pushed param (vi64 source) found_param)
+        (executes_cons (exec_const m _ (vi64 size))
+          (executes_to refl (exec_memory_copy m _ (frame + offset) source size s.stack refl fits))))
+
+-- The copy reads, at the parameter's home, the number the caller's bytes read as.
+pub argument_reads : (mem : Memory) (dest source size : ℕ)
+    → load_le size (copy mem dest source size) dest ≡ load_le size mem source
+argument_reads mem dest source size =
+    load_le_shift size (copy mem dest source size) mem dest source
+      (λ i below. copy_reads mem dest source size i below)
+
+-- A 128-bit argument: when the caller's 16 bytes hold the value, the copy matches the callee's MIR
+-- state where the parameter holds it.
+pub wide_argument : {homes wide : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    {s : State} (target : Local) (home : Home) (value : Value) (source : ℕ)
+    → (w : WideMatches homes wide frame_local locals memory s)
+    → wide target ≡ some home
+    → wide_suits value ≡ true
+    → load_le 16 s.mem source ≡ wide_word value
+    → WideMatches homes wide frame_local (update locals target value) memory
+        (record s { mem = copy s.mem (w.matched.frame + home.offset) source 16 })
+wide_argument {s = s} target home value source w at suited holds =
+    let dest = w.matched.frame + home.offset in
+    wide_matches_write target home value (copy s.mem dest source 16) w at suited (copy_pages s.mem dest source 16)
+      (λ a outside. copy_outside s.mem dest source 16 a (grind_qf (outside)))
+      (argument_reads s.mem dest source 16 ∙ holds)

@@ -21,7 +21,7 @@ from RattleWasm.Execution use
     executes_cons, executes_to, loaded_i64
 from RattleWasm.Machine use State, eval_i64, overflows
 from RattleWasm.Proofs.Memory use
-    load_le_store_apart, mod_mul_split, store_le_outside, store_le_pages, store_le_read_back
+    load_le_same, mod_mul_split, store_le_outside, store_le_pages, store_le_read_back
 from RattleWasm.Simulation use address_code, push_address
 from RattleWasm.Syntax use BinOp, Instr, Module, b_add, b_lt_u, b_sub, cnil, i64_binop, i64_extend_i32_u, load_i64, local_get, local_set, store_i64
 from RattleWasm.Matching use Home, Homes, Matches, in_home
@@ -469,19 +469,31 @@ wide_bitwise f ty a b wide bounded =
 
 -- ## What keeps the match
 
--- A store of 16 bytes at a wide home that ends below 2 ^ 64 leaves every other home's bytes alone.
-pub wide_matches_store : {homes wide : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
-    {s : State} (target : Local) (home : Home) (value : Value)
+-- A byte outside a range of `width` bytes from `start` that lies wholly before or after a wide
+-- home is not in that home.
+outside_home : (frame : ℕ) (home : Home) (start width i : ℕ)
+    → (start + width ≤ frame + home.offset) ⊎ (frame + home.offset + 16 ≤ start)
+    → start ≤ i → i < start + width
+    → in_home frame (record home { width = 16 }) i ≡ false
+outside_home frame home start width i apart low high = elim apart [
+  | inl below ↦ grind_qf (below, high)
+  | inr above ↦ grind_qf (above, low)
+]
+
+-- A write that changes linear memory only inside a wide home, and leaves there the 16 bytes of
+-- `value`, matches the MIR state where the home's local holds `value`.
+pub wide_matches_write : {homes wide : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    {s : State} (target : Local) (home : Home) (value : Value) (mem : Memory)
     → (w : WideMatches homes wide frame_local locals memory s)
     → wide target ≡ some home
     → wide_suits value ≡ true
-    → WideMatches homes wide frame_local (update locals target value) memory
-        (record s { mem = store_le 16 (wide_word value) s.mem (w.matched.frame + home.offset) })
-wide_matches_store {homes} {wide} {frame_local} {locals} {memory} {s} target home value w at suited =
+    → mem.pages ≡ s.mem.pages
+    → ((a : ℕ) → in_home w.matched.frame (record home { width = 16 }) a ≡ false → mem.read a ≡ s.mem.read a)
+    → load_le 16 mem (w.matched.frame + home.offset) ≡ wide_word value
+    → WideMatches homes wide frame_local (update locals target value) memory (record s { mem = mem })
+wide_matches_write {homes} {wide} {frame_local} {locals} {memory} {s} target home value mem w at suited pages
+    outside written =
   let frame : ℕ = w.matched.frame in
-  let start : ℕ = frame + home.offset in
-  let new_mem = store_le 16 (wide_word value) s.mem start in
-  let pages : new_mem.pages ≡ s.mem.pages = store_le_pages 16 (wide_word value) s.mem start in
   let scalar_other : (local : Local) (other : Home) → homes local ≡ some other → eqb local target ≡ false =
     λ local other found. not_target local other found (eqb local target) refl in
   let kept_locals : (local : Local) → eqb local target ≡ false
@@ -500,18 +512,18 @@ wide_matches_store {homes} {wide} {frame_local} {locals} {memory} {s} target hom
           sym (kept_locals local (scalar_other local other found)) ∙ has in
         let old = w.matched.holds local other held found has' in
         let apart :
-            (frame + other.offset + other.width ≤ start) ⊎ (start + 16 ≤ frame + other.offset) =
+            (frame + other.offset + other.width ≤ frame + home.offset)
+            ⊎ (frame + home.offset + 16 ≤ frame + other.offset) =
           elim (w.apart_scalar target local home other at found) [
           | inl below ↦ inr (omega)
           | inr above ↦ inl (omega)
         ] in
-        (old.0, load_le_store_apart other.width 16 (wide_word value) s.mem (frame + other.offset)
-          start apart ∙ old.1);
+        (old.0, load_le_same other.width s.mem mem (frame + other.offset)
+          (λ i low high. outside i (outside_home frame home (frame + other.offset) other.width i apart low high))
+          ∙ old.1);
       bytes = λ id block address in_memory inside.
-        let kept : new_mem.read address ≡ s.mem.read address =
-          store_le_outside 16 (wide_word value) s.mem start address
-            (w.private id block address target home in_memory at inside) in
-        rw kept (w.matched.bytes id block address in_memory inside);
+        rw (outside address (w.private id block address target home in_memory at inside))
+          (w.matched.bytes id block address in_memory inside);
       in_memory = λ id block address found inside. rw pages (w.matched.in_memory id block address found inside);
       private = w.matched.private;
     };
@@ -531,18 +543,14 @@ wide_matches_store {homes} {wide} {frame_local} {locals} {memory} {s} target hom
       absurd (none-ne-some other (sym (w.one_kind target home at) ∙ ap homes (sym same) ∙ found))
     wide_holds : (local : Local) (other : Home) (held : Value) → wide local ≡ some other
         → update locals target value local ≡ some held → (same : Bool) → eqb local target ≡ same
-        → (wide_suits held ≡ true)
-          × (load_le 16 (store_le 16 (wide_word value) s.mem (w.matched.frame + home.offset))
-              (w.matched.frame + other.offset) ≡ wide_word held)
+        → (wide_suits held ≡ true) × (load_le 16 mem (w.matched.frame + other.offset) ≡ wide_word held)
     wide_holds local other held found has true is_target =
       let same_local : local ≡ target = (eqb-eq-true_iff local target).0 is_target in
       let same_home : other ≡ home = some-injective other home (sym found ∙ ap wide same_local ∙ at) in
       let has' : some value ≡ some held =
         subst (λ b. cond b (some value) (locals local) ≡ some held) is_target has in
       let same_value : held ≡ value = sym (some-injective value held has') in
-      let back = store_le_read_back 16 (wide_word value) s.mem (w.matched.frame + home.offset) in
-      let small : wide_word value % 2 ^ (8 * 16) ≡ wide_word value = grind_qf (wide_word-lt value) in
-      rw (same_home, same_value) (suited, back ∙ small)
+      rw (same_home, same_value) (suited, written)
     wide_holds local other held found has false not_target =
       let has' : locals local ≡ some held =
         subst (λ b. cond b (some value) (locals local) ≡ some held) not_target has in
@@ -554,8 +562,26 @@ wide_matches_store {homes} {wide} {frame_local} {locals} {memory} {s} target hom
           | inl below ↦ inl (omega)
           | inr above ↦ inr (omega)
         ] in
-      (old.0, load_le_store_apart 16 16 (wide_word value) s.mem
-        (w.matched.frame + other.offset) (w.matched.frame + home.offset) apart ∙ old.1)
+      (old.0, load_le_same 16 s.mem mem (w.matched.frame + other.offset)
+        (λ i low high. outside i (outside_home w.matched.frame home (w.matched.frame + other.offset) 16 i apart low high))
+        ∙ old.1)
+
+-- A store of 16 bytes at a wide home that ends below 2 ^ 64 leaves every other home's bytes alone.
+pub wide_matches_store : {homes wide : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    {s : State} (target : Local) (home : Home) (value : Value)
+    → (w : WideMatches homes wide frame_local locals memory s)
+    → wide target ≡ some home
+    → wide_suits value ≡ true
+    → WideMatches homes wide frame_local (update locals target value) memory
+        (record s { mem = store_le 16 (wide_word value) s.mem (w.matched.frame + home.offset) })
+wide_matches_store {s = s} target home value w at suited =
+  let start : ℕ = w.matched.frame + home.offset in
+  let back = store_le_read_back 16 (wide_word value) s.mem start in
+  let small : wide_word value % 2 ^ (8 * 16) ≡ wide_word value = grind_qf (wide_word-lt value) in
+  wide_matches_write target home value (store_le 16 (wide_word value) s.mem start) w at suited
+    (store_le_pages 16 (wide_word value) s.mem start)
+    (λ a out. store_le_outside 16 (wide_word value) s.mem start a out)
+    (back ∙ small)
 
 -- A state that agrees on the frame pointer, the stack pointer and linear memory matches alike.
 abbrev pub wide_matches_keep : {homes wide : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}

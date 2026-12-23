@@ -1,0 +1,323 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Float and 128-bit loads and stores through pointers. A float goes through a pointer with one
+-- `f32.load`/`f64.load` or `f32.store`/`f64.store` of its pattern. A 128-bit integer has no wasm
+-- scalar: the backend loads one into its local's 16-byte home with `memory.copy` from the place's
+-- address, and stores one with `memory.copy` from the home or, for a constant, with the two i64
+-- stores of `store_wide_constant`. Each simulates MIR's load or store of the same bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from RattleDenotation.Expressions use Locals, update
+from RattleIeee.Float use Format, binary32, binary64
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes, digits, number_bytes, read_number
+from RattleLanguage.Floats use float_size
+from RattleLanguage.Proofs.Value use fits-from_bits, to_bits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use IntTy, Local
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use Pointer, from_bits, int, no_provenance, to_bits, width
+from RattleMemory.Memory use Memory as MirMemory, load_bytes, store_bytes
+from RattleMemory.Proofs.Memory use Disjoint
+from RattleMemory.Result use done
+from RattleWasm.Encoding use float_bytes
+from RattleWasm.Execution use Executes, exec_load_f, exec_memory_copy, exec_store_f, get_elem?-set_other
+from RattleWasm.Machine use State, vfloat
+from RattleWasm.Matching use Home, Homes, Matches, in_home, matches_keep
+from RattleWasm.Memory use Memory, copy, load_byte, load_le, store_le
+from RattleWasm.Pointers use
+    Found, WritesAs, access_after_load, access_in_bounds, before_store, digit, digits_are, load_reads,
+    loaded_holds, matches_write_through, store_found, store_le_writes, stored_block, stored_byte,
+    home_unwritten, written, written_has
+from RattleWasm.Proofs.Memory use copy_outside, copy_pages, copy_reads, load_le_same
+from RattleWasm.Syntax use Module, load_f, memory_copy, store_f
+from RattleWasm.Values use Val, two64, vi64
+from RattleWasm.WideMore use store_wide_constant_code, store_wide_constant_run
+from RattleWasm.WideSimulation use WideMatches, load_le_lt, wide_matches_keep, wide_matches_write, wide_suits, wide_word
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?, length, set
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes and the numbers they read as
+
+-- Two runs of `size` bytes that agree byte for byte read as the same little-endian number.
+pub load_le_shift : (size : ℕ) (a b : Memory) (x y : ℕ)
+    → ((i : ℕ) → i < size → load_byte a (x + i) ≡ load_byte b (y + i))
+    → load_le size a x ≡ load_le size b y
+load_le_shift zero a b x y same = refl
+load_le_shift (suc size) a b x y same =
+    let at_zero : (k : ℕ) → k + 0 ≡ k = λ k. omega in
+    let first : load_byte a x ≡ load_byte b y = rw (at_zero x, at_zero y) at (same 0 (omega)) in
+    let shift : (k i : ℕ) → k + 1 + i ≡ k + suc i = λ k i. omega in
+    let rest = load_le_shift size a b (x + 1) (y + 1)
+      (λ i below. rw (shift x i, shift y i) (same (suc i) (omega (below)))) in
+    rw (first, rest) refl
+
+-- Byte `i` of a little-endian number in memory is the number's digit `i`.
+pub load_le_digit : (size : ℕ) (mem : Memory) (address n : ℕ) → load_le size mem address ≡ n
+    → (i : ℕ) → i < size → load_byte mem (address + i) ≡ digit n i
+load_le_digit zero mem address n is i below = absurd (omega (below))
+load_le_digit (suc size) mem address n is zero below =
+    let byte : load_byte mem address < 256 = grind_qf in
+    let at_zero : address + 0 ≡ address = omega in
+    rw at_zero (grind only (is, byte))
+load_le_digit (suc size) mem address n is (suc i) below =
+    let byte : load_byte mem address < 256 = grind_qf in
+    let high : load_le size mem (address + 1) ≡ n / 256 = grind only (is, byte) in
+    let shift : address + 1 + i ≡ address + suc i = omega in
+    rw shift at (load_le_digit size mem (address + 1) (n / 256) high i (omega (below)))
+
+-- MIR's float size is wasm's: 4 bytes for `f32`, 8 for `f64`.
+pub float_size_is : (f : Format) → float_size f ≡ float_bytes f
+float_size_is binary32 = refl
+float_size_is binary64 = refl
+
+word_is_bits : (ty : IntTy) (n : ℤ) → width ty ≡ 128 → wide_word (int ty n) ≡ to_bits ty n
+word_is_bits ty n wide = rw wide refl
+
+float_bytes-pos : (f : Format) → 0 < float_bytes f
+float_bytes-pos binary32 = omega
+float_bytes-pos binary64 = omega
+
+-- ## Floats through a pointer
+
+-- A float load through a pointer: with the pointer's address on the stack, `f32.load` or
+-- `f64.load` pushes the pattern that MIR's load reads. MIR's float and `maybe_nan` layouts both
+-- read the pattern with `read_number`.
+pub load_float : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (f : Format) (pointer : Pointer) (align : ℕ) (bytes : Bytes) (bits : ℕ)
+    (below : List Val)
+    → Matches homes frame_local locals memory s
+    → s.stack ≡ vi64 pointer.address ∷ below
+    → load_bytes memory pointer (float_size f) align ≡ done bytes
+    → read_number little_endian (float_size f) bytes ≡ some bits
+    → Executes m [ load_f f 0 ] s (record s { stack = vfloat f bits ∷ below })
+load_float {memory = memory} m s f pointer align bytes bits below matched top loaded read =
+    let size = float_bytes f in
+    let loaded' : load_bytes memory pointer size align ≡ done bytes = rw (float_size_is f) at loaded in
+    let read' : read_number little_endian size bytes ≡ some bits = rw (float_size_is f) at read in
+    let held = loaded_holds pointer size align bytes matched loaded' in
+    let value : load_le size s.mem pointer.address ≡ bits =
+      load_reads size bytes s.mem pointer.address bits held read' in
+    let some_bytes : 0 < size = float_bytes-pos f in
+    let found = access_after_load memory pointer size align bytes some_bytes loaded' in
+    let fits = access_in_bounds pointer size found matched some_bytes in
+    let at_zero : pointer.address + 0 ≡ pointer.address = omega in
+    let ran = exec_load_f m s f 0 pointer.address below top (rw at_zero fits) in
+    rw (at_zero, value) at ran
+
+-- A float store through a pointer: with the pointer's address and the pattern on the stack,
+-- `f32.store` or `f64.store` leaves linear memory matching MIR's memory after MIR's store of the
+-- pattern's bytes, which MIR's float layouts encode with `number_bytes`.
+pub store_float : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory after : MirMemory}
+    (m : Module) (s : State) (f : Format) (bits : ℕ) (pointer : Pointer) (align : ℕ) (below : List Val)
+    → Matches homes frame_local locals memory s
+    → Disjoint memory
+    → bits < 256 ^ float_size f
+    → s.stack ≡ vfloat f bits ∷ vi64 pointer.address ∷ below
+    → store_bytes memory pointer (float_size f) align
+        (number_bytes little_endian (float_size f) bits no_provenance) ≡ done after
+    → (t : State) × Executes m [ store_f f 0 ] s t × (t.stack ≡ below)
+        × Matches homes frame_local locals after t
+store_float {memory = memory} {after = after} m s f bits pointer align below matched disjoint small top stored =
+    let size = float_bytes f in
+    let stored' : store_bytes memory pointer size align (digits bits no_provenance) ≡ done after =
+      rw (float_size_is f) at stored in
+    let small' : bits < 256 ^ size = rw (float_size_is f) at small in
+    let some_bytes : 0 < size = float_bytes-pos f in
+    let at = store_found memory after pointer size align (digits bits no_provenance) some_bytes stored' in
+    let fits = access_in_bounds pointer size at.0 matched some_bytes in
+    let at_zero : pointer.address + 0 ≡ pointer.address = omega in
+    let ran = exec_store_f m s f 0 pointer.address bits below top (rw at_zero fits) in
+    let new_mem = store_le size bits s.mem pointer.address in
+    let matched_after = matches_write_through memory pointer size (digits bits no_provenance) at.0 matched
+      disjoint (store_le_writes memory pointer size bits no_provenance at.0 s.mem small') in
+    (record s { stack = below; mem = new_mem }, rw at_zero at ran, refl,
+      rw at.1 (matches_keep {s = record s { mem = new_mem }} {t = record s { stack = below; mem = new_mem }}
+        matched_after refl refl refl))
+
+-- ## 128-bit integers through a pointer
+
+-- A store through a pointer keeps the 128-bit homes as `matches_write_through` keeps the scalar
+-- ones: the found block has every written byte, and no MIR block has a byte of a home.
+pub wide_write_through : {homes wide : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    {s : State} {mem : Memory} (pointer : Pointer) (size : ℕ) (new : Bytes)
+    (found : Found memory pointer size)
+    → (w : WideMatches homes wide frame_local locals memory s)
+    → Disjoint memory
+    → WritesAs memory pointer size new found s.mem mem
+    → WideMatches homes wide frame_local locals (set memory found.id (stored_block memory pointer size new found))
+        (record s { mem = mem })
+wide_write_through {homes} {wide} {frame_local} {locals} {memory} {s} {mem} pointer size new found w disjoint
+    writes =
+  let after = set memory found.id (stored_block memory pointer size new found) in
+  let frame = w.matched.frame in
+  record {
+    matched = record {
+      frame = frame;
+      frame_is = w.matched.frame_is;
+      stack_pointer = w.matched.stack_pointer;
+      apart = w.matched.apart;
+      lives = λ local home at. let old = w.matched.lives local home at in (old.0, rw writes.pages old.1, old.2);
+      holds = λ local home value at has.
+        let old = w.matched.holds local home value at has in
+        (old.0, load_le_same home.width s.mem mem (frame + home.offset)
+          (λ i low high. writes.outside i
+            (home_unwritten memory pointer size new found w.matched local home i at (grind_qf (low, high))))
+          ∙ old.1);
+      bytes = λ id block a at has.
+        let before = before_store memory pointer size new found id block at in
+        stored_byte memory pointer size new found w.matched disjoint writes id block a at before
+          (sym (before.2 a) ∙ has);
+      in_memory = λ id block a at has.
+        let before = before_store memory pointer size new found id block at in
+        rw writes.pages (w.matched.in_memory id before.0 a before.1 (sym (before.2 a) ∙ has));
+      private = λ id block a local home at home_at has.
+        let before = before_store memory pointer size new found id block at in
+        w.matched.private id before.0 a local home before.1 home_at (sym (before.2 a) ∙ has);
+    };
+    one_kind = w.one_kind;
+    lives = λ local home at. let old = w.lives local home at in (rw writes.pages old.0, old.1);
+    holds = λ local home value at has.
+      let old = w.holds local home value at has in
+      (old.0, load_le_same 16 s.mem mem (frame + home.offset)
+        (λ i low high. writes.outside i (unwritten local home i at (grind_qf (low, high)) (written pointer size i) refl))
+        ∙ old.1);
+    apart_scalar = w.apart_scalar;
+    apart_wide = w.apart_wide;
+    private = λ id block a local home at home_at has.
+      let before = before_store memory pointer size new found id block at in
+      w.private id before.0 a local home before.1 home_at (sym (before.2 a) ∙ has);
+  }
+  where
+    unwritten : (local : Local) (home : Home) (a : ℕ) → wide local ≡ some home
+        → in_home w.matched.frame (record home { width = 16 }) a ≡ true
+        → (b : Bool) → written pointer size a ≡ b → written pointer size a ≡ false
+    unwritten local home a at in_it false is = is
+    unwritten local home a at in_it true is =
+        absurd (false≢true (sym (w.private found.id found.block a local home found.at at
+          (written_has memory pointer size new found a is)) ∙ in_it))
+
+-- A 128-bit load through a pointer into a local: with the home's address, the place's address and
+-- 16 on the stack, `memory.copy` leaves in the home the integer that MIR's load decodes, as
+-- `assign_fixed` emits it for `Rvalue::Load`.
+pub load_wide : {homes wide : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (target : Local) (home : Home) (ty : IntTy) (pointer : Pointer)
+    (align : ℕ) (bytes : Bytes) (bits : ℕ) (below : List Val)
+    → (w : WideMatches homes wide frame_local locals memory s)
+    → wide target ≡ some home
+    → width ty ≡ 128
+    → s.stack ≡ vi64 16 ∷ vi64 pointer.address ∷ vi64 (w.matched.frame + home.offset) ∷ below
+    → load_bytes memory pointer 16 align ≡ done bytes
+    → read_number little_endian 16 bytes ≡ some bits
+    → (t : State) × Executes m [ memory_copy ] s t × (t.stack ≡ below)
+        × WideMatches homes wide frame_local (update locals target (int ty (from_bits ty bits))) memory t
+load_wide {memory = memory} m s target home ty pointer align bytes bits below w at wide top loaded read =
+    let dest = w.matched.frame + home.offset in
+    let held = loaded_holds pointer 16 align bytes w.matched loaded in
+    let value : load_le 16 s.mem pointer.address ≡ bits = load_reads 16 bytes s.mem pointer.address bits held read in
+    let found = access_after_load memory pointer 16 align bytes (omega) loaded in
+    let source_fits = access_in_bounds pointer 16 found w.matched (omega) in
+    let dest_fits = (w.lives target home at).0 in
+    let ran = exec_memory_copy m s dest pointer.address 16 below top (rw (dest_fits, source_fits) refl) in
+    let new_mem = copy s.mem dest pointer.address 16 in
+    let copied : load_le 16 new_mem dest ≡ load_le 16 s.mem pointer.address =
+      load_le_shift 16 new_mem s.mem dest pointer.address
+        (λ i below. copy_reads s.mem dest pointer.address 16 i below) in
+    let small : bits < 2 ^ width ty = rw (wide, ← value) (load_le_lt 16 s.mem pointer.address) in
+    let v = int ty (from_bits ty bits) in
+    let word : wide_word v ≡ bits = word_is_bits ty (from_bits ty bits) wide ∙ to_bits-from_bits ty bits small in
+    let w128 : eqb (width ty) 128 ≡ true = rw wide refl in
+    let suited : wide_suits v ≡ true = grind_qf (fits-from_bits ty bits small, w128) in
+    let written = wide_matches_write target home v new_mem w at suited
+      (copy_pages s.mem dest pointer.address 16)
+      (λ a outside. copy_outside s.mem dest pointer.address 16 a outside)
+      (copied ∙ value ∙ sym word) in
+    (record s { stack = below; mem = new_mem }, ran, refl,
+      wide_matches_keep {s = record s { mem = new_mem }} {t = record s { stack = below; mem = new_mem }}
+        written refl refl refl)
+
+-- A 128-bit store through a pointer from a local: with the place's address, the home's address
+-- and 16 on the stack, `memory.copy` leaves linear memory matching MIR's memory after MIR stores
+-- the integer's 16 bytes, as `Statement::Store` emits it for a copied 128-bit local.
+pub store_wide : {homes wide : Homes} {frame_local : ℕ} {locals : Locals} {memory after : MirMemory}
+    (m : Module) (s : State) (source : Local) (home : Home) (ty : IntTy) (k : ℤ) (pointer : Pointer)
+    (align : ℕ) (below : List Val)
+    → (w : WideMatches homes wide frame_local locals memory s)
+    → Disjoint memory
+    → wide source ≡ some home
+    → locals source ≡ some (int ty k)
+    → s.stack ≡ vi64 16 ∷ vi64 (w.matched.frame + home.offset) ∷ vi64 pointer.address ∷ below
+    → store_bytes memory pointer 16 align (number_bytes little_endian 16 (to_bits ty k) no_provenance)
+        ≡ done after
+    → (t : State) × Executes m [ memory_copy ] s t × (t.stack ≡ below)
+        × WideMatches homes wide frame_local locals after t
+store_wide {memory = memory} {after = after} m s source home ty k pointer align below w disjoint at has top stored =
+    let from = w.matched.frame + home.offset in
+    let held = w.holds source home (int ty k) at has in
+    let w128 : eqb (width ty) 128 ≡ true = grind_qf (held.0) in
+    let wide : width ty ≡ 128 = (eqb-eq-true_iff (width ty) 128).0 w128 in
+    let word : wide_word (int ty k) ≡ to_bits ty k = rw wide refl in
+    let bits = to_bits ty k in
+    let found = store_found memory after pointer 16 align (digits bits no_provenance) (omega) stored in
+    let dest_fits = access_in_bounds pointer 16 found.0 w.matched (omega) in
+    let source_fits = (w.lives source home at).0 in
+    let ran = exec_memory_copy m s pointer.address from 16 below top (rw (dest_fits, source_fits) refl) in
+    let new_mem = copy s.mem pointer.address from 16 in
+    let writes : WritesAs memory pointer 16 (digits bits no_provenance) found.0 s.mem new_mem = record {
+      pages = copy_pages s.mem pointer.address from 16;
+      outside = λ a outside. copy_outside s.mem pointer.address from 16 a outside;
+      inside = λ i below.
+        rw (digits_are bits no_provenance i)
+          (copy_reads s.mem pointer.address from 16 i below
+            ∙ load_le_digit 16 s.mem from bits (held.1 ∙ word) i below);
+    } in
+    let matched_after = wide_write_through pointer 16 (digits bits no_provenance) found.0 w disjoint writes in
+    (record s { stack = below; mem = new_mem }, ran, refl,
+      rw found.1 (wide_matches_keep {s = record s { mem = new_mem }} {t = record s { stack = below; mem = new_mem }}
+        matched_after refl refl refl))
+
+-- A 128-bit constant stored through a pointer: with the place's address on the stack,
+-- `store_wide_constant` leaves linear memory matching MIR's memory after MIR stores the
+-- constant's 16 bytes. Its three scratch wasm locals are not the frame pointer's.
+pub store_wide_constant_through : {homes wide : Homes} {frame_local : ℕ} {locals : Locals}
+    {memory after : MirMemory}
+    (m : Module) (s : State) (ty : IntTy) (k : ℤ) (pointer : Pointer) (align address low high : ℕ)
+    (below : List Val)
+    → WideMatches homes wide frame_local locals memory s
+    → Disjoint memory
+    → width ty ≡ 128
+    → s.stack ≡ vi64 pointer.address ∷ below
+    → address < length s.locals → low < length s.locals → high < length s.locals
+    → eqb low address ≡ false → eqb high address ≡ false → eqb high low ≡ false
+    → eqb address frame_local ≡ false → eqb low frame_local ≡ false → eqb high frame_local ≡ false
+    → store_bytes memory pointer 16 align (number_bytes little_endian 16 (to_bits ty k) no_provenance)
+        ≡ done after
+    → (t : State) × Executes m (store_wide_constant_code (to_bits ty k) address low high) s t
+        × (t.stack ≡ below) × WideMatches homes wide frame_local locals after t
+store_wide_constant_through {frame_local = frame_local} {memory = memory} {after = after} m s ty k pointer align
+    address low high below w disjoint wide top a_in l_in h_in d1 d2 d3 fa fl fh stored =
+    let bits = to_bits ty k in
+    let small : bits < 2 ^ width ty = to_bits-lt ty k in
+    let small_word : bits < two64 * two64 = grind_qf (small, wide) in
+    let small_bytes : bits < 256 ^ 16 = grind_qf (small, wide) in
+    let found = store_found memory after pointer 16 align (digits bits no_provenance) (omega) stored in
+    let fits = access_in_bounds pointer 16 found.0 w.matched (omega) in
+    let ran = store_wide_constant_run m s bits address low high pointer.address below top small_word fits
+      a_in l_in h_in d1 d2 d3 in
+    let new_mem = store_le 16 bits s.mem pointer.address in
+    let new_locals = set (set (set s.locals address (vi64 pointer.address)) low (vi64 (bits % two64))) high
+      (vi64 (bits / two64)) in
+    let matched_after = wide_write_through pointer 16 (digits bits no_provenance) found.0 w disjoint
+      (store_le_writes memory pointer 16 bits no_provenance found.0 s.mem small_bytes) in
+    let same_frame : get_elem? new_locals frame_local ≡ get_elem? s.locals frame_local =
+      get_elem?-set_other _ high frame_local _ fh
+      ∙ get_elem?-set_other _ low frame_local _ fl
+      ∙ get_elem?-set_other _ address frame_local _ fa in
+    (record s { locals = new_locals; stack = below; mem = new_mem }, ran, refl,
+      rw found.1 (wide_matches_keep {s = record s { mem = new_mem }}
+        {t = record s { locals = new_locals; stack = below; mem = new_mem }}
+        matched_after same_frame refl refl))
