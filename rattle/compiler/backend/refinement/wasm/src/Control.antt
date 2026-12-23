@@ -6,15 +6,15 @@
 -- linear memory, so a matching state stays matching (`matches_keep`); what each lemma shows is the
 -- code and control frames that the run reaches, which is where the MIR statement's flow goes.
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from RattleBehavior.Behavior use overflowed, status_for
 from RattleLanguage.Syntax use AbortKind, heap_overflow, stack_overflow, table_overflow, type_overflow, user_abort
-from RattleWasm.Execution use prepend, with_code
-from RattleWasm.Machine use Frame, State, do_branch, frame_block, frame_function, frame_loop, run_for, trap_state
+from RattleWasm.Execution use Executes, prepend, prepend_append, prepend_nil, run_for_add, with_code
+from RattleWasm.Machine use Frame, State, do_branch, frame_block, frame_function, frame_loop, run_for, step, trap_state
 from RattleWasm.Memory use max_pages
 from RattleWasm.Refinement use outcome_status_of
 from RattleWasm.Syntax use
-    BinOp, Code, Instr, Module, b_eq, b_ne, block, br, ccons, cnil, const, drop, i64_binop,
+    BinOp, Code, Instr, Module, b_eq, b_ne, block, br, ccons, cnil, code_of, const, drop, i64_binop,
     if_else, load_i64, local_get, loop, trap_out_of_bounds, trap_unreachable, trapped, unreachable
 from RattleWasm.Values use Val, vi64
 from native.Bool use eqb, leb
@@ -197,3 +197,71 @@ switch_key_test m s scratch bits key body rest found = by_key (eqb bits key) ref
                 frames = frame_block s.stack rest ∷ s.frames; outcome = none }
     by_key true is_key = rw (found, is_key) refl
     by_key false not_key = rw (found, not_key) refl
+
+-- ## A whole block
+
+-- MIR's `block body` that runs to its end: the backend's `block` around the body's code, which
+-- takes `s` to `t` whatever frames are open outside it, reaches `t` with the entry stack and
+-- frames back. The body runs under a frame that holds the code after the block, so `run` must hold
+-- under every frame list, with one count of steps.
+pub exec_block_run : (m : Module) (s t : State) (body : List Instr)
+    → (run : (fs : List Frame) → Executes m body (record s { frames = fs }) (record t { frames = fs }))
+    → ((fs : List Frame) → (run fs).steps ≡ (run s.frames).steps)
+    → Executes m [ block (code_of body) ] s (record t { stack = s.stack; frames = s.frames })
+exec_block_run m s t body run counts =
+  let n : ℕ = (run s.frames).steps in
+  record {
+  steps = suc (n + 1);
+  lands = λ rest.
+    let fs : List Frame = frame_block s.stack rest ∷ s.frames in
+    let start : State = with_code (record s { frames = fs }) (prepend body cnil) in
+    let entered : step m (with_code s (prepend [ block (code_of body) ] rest)) ≡ start =
+      rw (prepend_nil body) refl in
+    ap (run_for (n + 1) m) entered ∙ run_for_add n 1 m start
+      ∙ ap (run_for 1 m) (ap (λ k. run_for k m start) (sym (counts fs)) ∙ (run fs).lands cnil);
+}
+
+-- MIR's `block body` whose body leaves by `exit 0`: the body's code up to the exit takes `s` to
+-- `t`, and the backend's `br` with the count of frames that the body has open inside the block
+-- reaches the code after the block, on the entry stack.
+pub exec_block_exit : (m : Module) (s t : State) (body : List Instr) (inner : List Frame) (after : List Instr)
+    → inner_frames inner ≡ true
+    → (run : (fs : List Frame) → Executes m body (record s { frames = fs }) (record t { frames = inner ++ fs }))
+    → ((fs : List Frame) → (run fs).steps ≡ (run s.frames).steps)
+    → Executes m [ block (code_of (body ++ br (length inner) ∷ after)) ] s
+        (record t { stack = s.stack; frames = s.frames })
+exec_block_exit m s t body inner after inside run counts =
+  let n : ℕ = (run s.frames).steps in
+  record {
+  steps = suc (n + 1);
+  lands = λ rest.
+    let fs : List Frame = frame_block s.stack rest ∷ s.frames in
+    let tail : Code = prepend (br (length inner) ∷ after) cnil in
+    let start : State = with_code (record s { frames = fs }) (prepend body tail) in
+    let entered : step m (with_code s (prepend [ block (code_of (body ++ br (length inner) ∷ after)) ] rest)) ≡ start =
+      rw (← prepend_append body (br (length inner) ∷ after) cnil, prepend_nil (body ++ br (length inner) ∷ after)) refl in
+    let reached : run_for n m start ≡ with_code (record t { frames = inner ++ fs }) tail =
+      ap (λ k. run_for k m start) (sym (counts fs)) ∙ (run fs).lands tail in
+    ap (run_for (n + 1) m) entered ∙ run_for_add n 1 m start
+      ∙ ap (run_for 1 m) reached
+      ∙ branch_to_block (record t { code = prepend after cnil; frames = inner ++ fs; outcome = none })
+          inner s.stack rest s.frames inside;
+}
+
+-- One pass of MIR's `loop body` that runs to its end: the body's code takes `s` to `t`, and the
+-- backend's closing `br 0` starts the body again on the entry stack, under the same loop frame.
+pub loop_pass : (m : Module) (s t : State) (body : List Instr) (entry : List Val) (after : Code)
+    → (run : Executes m body s t)
+    → s.frames ≡ frame_loop entry (code_of (body ++ [ br 0 ])) after ∷ t.frames
+    → t.frames ≡ s.frames
+    → run_for (run.steps + 1) m (with_code s (code_of (body ++ [ br 0 ])))
+        ≡ record t { stack = entry; code = code_of (body ++ [ br 0 ]); outcome = none }
+loop_pass m s t body entry after run framed kept =
+    let split : code_of (body ++ [ br 0 ]) ≡ prepend body (ccons (br 0) cnil) =
+      sym (prepend_nil (body ++ [ br 0 ])) ∙ prepend_append body [ br 0 ] cnil in
+    let reached = ap (run_for 1 m) (ap (λ c. run_for run.steps m (with_code s c)) split ∙ run.lands (ccons (br 0) cnil)) in
+    let looped : t.frames ≡ frame_loop entry (code_of (body ++ [ br 0 ])) after ∷ t.frames = kept ∙ framed in
+    run_for_add run.steps 1 m (with_code s (code_of (body ++ [ br 0 ])))
+      ∙ reached
+      ∙ loop_again m t entry (code_of (body ++ [ br 0 ])) after t.frames cnil looped
+      ∙ ap (λ fs. record t { stack = entry; code = code_of (body ++ [ br 0 ]); frames = fs; outcome = none }) (sym looped)

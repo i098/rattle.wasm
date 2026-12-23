@@ -99,17 +99,27 @@ and the x86-64 and Linux layers.
 - `Control`: terminators. `unreachable` and the overflow trap (a load from the last address)
   give the exit status of a user abort and of each other abort kind; entering and leaving
   blocks and loops; `br` to a block's end or a loop's start through frames that hold no
-  function frame; the condition test of `Cond` and the key test of a switch arm.
+  function frame; the condition test of `Cond` and the key test of a switch arm. It joins these
+  into one step of a whole MIR `block`, one that runs to its end (`exec_block_run`) or leaves by
+  `exit 0` (`exec_block_exit`), and one pass of a `loop` body that goes round again (`loop_pass`).
 - `Pointers`: places through a pointer. A field or element projection adds its offset to the
   address on the stack. A scalar integer load through a pointer reads the value that MIR's
   `load_bytes` reads, and a store writes linear memory so that it matches MIR's memory after
   MIR's `store_bytes`, given that MIR's blocks do not overlap (`Disjoint`). `Matches` now also
-  says that each address of a MIR block is inside linear memory, so such a load cannot trap.
+  says that each address of a MIR block is inside linear memory, so such a load cannot trap. An
+  aggregate copy through pointers (`copy_through`), `memory.copy` with the destination, source and
+  size on the stack, matches MIR's load of the source's bytes and store of them at the destination,
+  even where the two overlap. Each store rests on `WritesAs`, how a wasm write holds the bytes MIR
+  wrote.
 - `Calls`: `call` enters the callee with its arguments in order as its first locals and a
-  function frame that keeps the caller's locals, stack and code; the prologue (frame alignment
-  1) saves the stack pointer and moves it down by the frame size; `return` goes through the open
-  blocks and loops, puts back the saved stack pointer and gives the result word to the caller;
-  and the caller's match comes back when the callee kept the caller's homes and MIR's blocks.
+  function frame that keeps the caller's locals, stack and code; the prologue saves the stack
+  pointer and moves it down by the frame size, and `aligned_prologue` also rounds it down to the
+  frame alignment with the backend's mask, as `emit_prologue` does; `return` goes through the open
+  blocks and loops, puts back the saved stack pointer and gives the result word to the caller; a
+  result passed by a hidden address is copied there before a `return` with no word
+  (`copy_result`, `return_nothing`); and the caller's match comes back when the callee kept the
+  caller's homes and MIR's blocks, which holds for a callee that writes linear memory only below
+  the caller's frame pointer and outside MIR's blocks (`callee_keeps`).
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
@@ -125,11 +135,14 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 
 - `Simulation`, `Lowerings`, `Control`, `Pointers` and `Calls` prove only the lowerings above.
   Saturating `*` on 64-bit integers, which needs an `if` with a result, has no simulation lemma
-  yet. Places through pointers cover scalar integers only: float, wide and aggregate copies
-  through a pointer (`memory.copy`) are not proved. Calls cover one result word: results passed
-  by a hidden address, a prologue that aligns the frame down, and the proof that a callee keeps
-  the caller's homes and blocks (which `caller_matches` takes as premises) are not proved. No
-  lemma yet joins the per-terminator steps into one step of a whole MIR block. `Lowerings` states its own
+  yet. Loads and stores through pointers cover scalar integers and aggregate copies; float and
+  wide loads and stores through a pointer are not proved. `callee_keeps` takes as premises that
+  the callee wrote only below the caller's frame pointer and that no MIR block of the caller lies
+  there; no proof yet shows that a callee's own code keeps to that, or that MIR's stack blocks
+  come from the wasm stack. A call's aggregate arguments, which the prologue copies into the
+  callee's frame, have no lemma yet. The block lemmas take the body's run as a premise for every
+  outer frame list; no lemma yet builds that run from a whole MIR body by induction, nor joins a
+  `Cond`, a `switch` or a `return` inside the body. `Lowerings` states its own
   instruction lists, which follow `codegen/arith.rt`; no proof yet ties them to that file.
 - Floats: a value that may be a NaN (`any_nan`, `maybe_nan`) has no home, so its lowerings have
   no lemma. `min`, `max`, `copysign`, negation, absolute value, rounding with ties away from
