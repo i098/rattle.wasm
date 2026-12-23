@@ -69,13 +69,13 @@ abort_overflow_status table_overflow _ = refl
 -- `block` enters its body with a block frame that resumes `rest` on the entry stack.
 pub enter_block : (m : Module) (s : State) (body rest : Code)
     → run_for 1 m (with_code s (ccons (block body) rest))
-        ≡ record s { code = body; frames = frame_block s.stack rest ∷ s.frames; outcome = none }
+        ≡ record s { code = body; frames = frame_block s.stack 0 rest ∷ s.frames; outcome = none }
 enter_block m s body rest = refl
 
 -- A body that runs to its end leaves the block where it was entered: MIR's `after_block` of a
 -- normal flow.
 pub leave_block : (m : Module) (s : State) (entry : List Val) (after : Code) (outer : List Frame)
-    → s.frames ≡ frame_block entry after ∷ outer
+    → s.frames ≡ frame_block entry 0 after ∷ outer
     → run_for 1 m (with_code s cnil) ≡ record s { stack = entry; code = after; frames = outer; outcome = none }
 leave_block m s entry after outer framed = rw framed refl
 
@@ -99,7 +99,7 @@ loop_again m s entry body after outer rest framed = rw framed refl
 -- block frames of `if`.
 abbrev pub inner_frames : List Frame → Bool
 inner_frames [] = true
-inner_frames (frame_block _ _ ∷ rest) = inner_frames rest
+inner_frames (frame_block _ _ _ ∷ rest) = inner_frames rest
 inner_frames (frame_loop _ _ _ ∷ rest) = inner_frames rest
 inner_frames (frame_function _ _ _ _ ∷ _) = false
 
@@ -109,10 +109,10 @@ inner_frames (frame_function _ _ _ _ ∷ _) = false
 pub branch_to_block : (s : State) (inner : List Frame) (entry : List Val) (after : Code)
     (outer : List Frame)
     → inner_frames inner ≡ true
-    → do_branch s (length inner) (inner ++ frame_block entry after ∷ outer)
+    → do_branch s (length inner) (inner ++ frame_block entry 0 after ∷ outer)
         ≡ record s { stack = entry; code = after; frames = outer }
 branch_to_block s [] entry after outer _ = refl
-branch_to_block s (frame_block _ _ ∷ rest) entry after outer inside =
+branch_to_block s (frame_block _ _ _ ∷ rest) entry after outer inside =
     branch_to_block s rest entry after outer inside
 branch_to_block s (frame_loop _ _ _ ∷ rest) entry after outer inside =
     branch_to_block s rest entry after outer inside
@@ -127,7 +127,7 @@ pub branch_to_loop : (s : State) (inner : List Frame) (entry : List Val) (body a
     → do_branch s (length inner) (inner ++ frame_loop entry body after ∷ outer)
         ≡ record s { stack = entry; code = body; frames = frame_loop entry body after ∷ outer }
 branch_to_loop s [] entry body after outer _ = refl
-branch_to_loop s (frame_block _ _ ∷ rest) entry body after outer inside =
+branch_to_loop s (frame_block _ _ _ ∷ rest) entry body after outer inside =
     branch_to_loop s rest entry body after outer inside
 branch_to_loop s (frame_loop _ _ _ ∷ rest) entry body after outer inside =
     branch_to_loop s rest entry body after outer inside
@@ -136,13 +136,13 @@ branch_to_loop s (frame_function _ _ _ _ ∷ _) entry body after outer inside =
 
 pub exit_block : (m : Module) (s : State) (inner : List Frame) (entry : List Val) (after : Code)
     (outer : List Frame) (rest : Code)
-    → s.frames ≡ inner ++ frame_block entry after ∷ outer
+    → s.frames ≡ inner ++ frame_block entry 0 after ∷ outer
     → inner_frames inner ≡ true
     → run_for 1 m (with_code s (ccons (br (length inner)) rest))
         ≡ record s { stack = entry; code = after; frames = outer; outcome = none }
 exit_block m s inner entry after outer rest framed inside =
     rw framed
-      (branch_to_block (record s { code = rest; frames = inner ++ frame_block entry after ∷ outer; outcome = none })
+      (branch_to_block (record s { code = rest; frames = inner ++ frame_block entry 0 after ∷ outer; outcome = none })
         inner entry after outer inside)
 
 pub exit_loop : (m : Module) (s : State) (inner : List Frame) (entry : List Val) (body after : Code)
@@ -168,7 +168,7 @@ pub cond_enters : (m : Module) (s : State) (holds : Bool) (below : List Val) (on
         (with_code s (ccons (const (vi64 0)) (ccons (i64_binop b_ne) (ccons (if_else on_true on_false) rest))))
         ≡ record s {
             stack = below; code = cond holds on_true on_false;
-            frames = frame_block below rest ∷ s.frames; outcome = none }
+            frames = frame_block below 0 rest ∷ s.frames; outcome = none }
 cond_enters m s true below on_true on_false rest top = rw top refl
 cond_enters m s false below on_true on_false rest top = rw top refl
 
@@ -184,7 +184,7 @@ pub switch_key_test : (m : Module) (s : State) (scratch bits key : ℕ) (body re
             (ccons (if_else body cnil) rest)))))
         ≡ record s {
             code = cond (eqb bits key) body cnil;
-            frames = frame_block s.stack rest ∷ s.frames; outcome = none }
+            frames = frame_block s.stack 0 rest ∷ s.frames; outcome = none }
 switch_key_test m s scratch bits key body rest found = by_key (eqb bits key) refl
   where
     by_key : (same : Bool) → eqb bits key ≡ same
@@ -194,7 +194,7 @@ switch_key_test m s scratch bits key body rest found = by_key (eqb bits key) ref
                 (ccons (if_else body cnil) rest)))))
             ≡ record s {
                 code = cond same body cnil;
-                frames = frame_block s.stack rest ∷ s.frames; outcome = none }
+                frames = frame_block s.stack 0 rest ∷ s.frames; outcome = none }
     by_key true is_key = rw (found, is_key) refl
     by_key false not_key = rw (found, not_key) refl
 
@@ -213,7 +213,7 @@ exec_block_run m s t body run counts =
   record {
   steps = suc (n + 1);
   lands = λ rest.
-    let fs : List Frame = frame_block s.stack rest ∷ s.frames in
+    let fs : List Frame = frame_block s.stack 0 rest ∷ s.frames in
     let start : State = with_code (record s { frames = fs }) (prepend body cnil) in
     let entered : step m (with_code s (prepend [ block (code_of body) ] rest)) ≡ start =
       rw (prepend_nil body) refl in
@@ -235,7 +235,7 @@ exec_block_exit m s t body inner after inside run counts =
   record {
   steps = suc (n + 1);
   lands = λ rest.
-    let fs : List Frame = frame_block s.stack rest ∷ s.frames in
+    let fs : List Frame = frame_block s.stack 0 rest ∷ s.frames in
     let tail : Code = prepend (br (length inner) ∷ after) cnil in
     let start : State = with_code (record s { frames = fs }) (prepend body tail) in
     let entered : step m (with_code s (prepend [ block (code_of (body ++ br (length inner) ∷ after)) ] rest)) ≡ start =
