@@ -60,7 +60,11 @@ library to the front end's logic.
   `PushesOperand` and `LoadsHalves`. `emit_unary`, `emit_binary`, `emit_scalar_rvalue` and the
   `assign_wide` lowerings give it with their list of operands. `emit_statement` states, for an
   assignment of such an rvalue into a scalar local, `AssignsScalar`: the target's home address,
-  the rvalue's pieces and the store. For every other statement, rvalue and target it states only
+  the rvalue's pieces and the store. For an exit it states a `br`, for an abort or an
+  unreachable statement the `unreachable` or trapping load it emits, and for a block, a loop and a
+  `Cond` the bytes that open and close the wasm `block`, `loop` or `if`, around the `EmitsBody` of
+  each inner body. `emit_body` states `EmitsBody`: each statement's code, one after another, as
+  MIR's `body_of` reads the statements. For every other statement, rvalue and target it states only
   `Grows`: the code it emits starts with the code before it.
 - Each lowering that `emit_statement` reaches, and `emit_body`, states that its output only grows
   (`grows`), and that it keeps the frame pointer's local, the locals' list and the first

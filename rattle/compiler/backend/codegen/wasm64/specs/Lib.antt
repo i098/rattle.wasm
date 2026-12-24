@@ -22,7 +22,9 @@ from Rattle.mir.types use rvalue-Operand as Operand
 from Rattle.mir.types use rvalue-Rvalue as Rvalue-variants
 from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue
 from Rattle.mir.specs.Types.BodyStatement use Statement
-from Rattle.mir.types use body-Statement as Statement-variants
+from Rattle.mir.types use body-Statement as Statement-variants, body-AbortKind as AbortKind
+from Rattle.mir.specs.Bodies use Body as MirBody, TakesStatement, body_of as mir_body_of
+from RattleLanguage.Syntax use skip
 from RattleGenerated.Prelude use ⊤
 from native.List use get_elem?
 from Rattle.mir.specs.Meaning use int_ty_of
@@ -37,7 +39,8 @@ from RattleWasm.Syntax use
     i64_eqz, i32_eqz, if_i32, loop, br_if, select, FUnOp, f_unop, f_binop, fu_abs, fu_neg, fu_ceil, fu_floor, fu_trunc,
     fu_nearest, fu_sqrt, fb_sub, fb_add, fb_copysign, i64_clz, i64_ctz, i64_popcnt, i64_extend_i32_u,
     f64_promote_f32, f32_demote_f64, b_rotl, b_rotr, FBinOp, fb_mul, fb_div, i64_trunc_f, i64_trunc_sat_f,
-    f_convert_i64, i32_reinterpret_f32, i64_reinterpret_f64, f32_reinterpret_i32, f64_reinterpret_i64, i32_wrap_i64
+    f_convert_i64, i32_reinterpret_f32, i64_reinterpret_f64, f32_reinterpret_i32, f64_reinterpret_i64, i32_wrap_i64,
+    br, unreachable
 from RattleWasm.Values use ValType, t_f32, t_f64, t_i32, t_i64, vf32, vf64, vi32, vi64
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -1739,11 +1742,103 @@ AssignsKind frame locals tmp x target (ValueKind.Scalar scalar) rvalue old new =
     AssignsScalar frame locals tmp x target scalar rvalue old new
 AssignsKind _ _ _ _ _ _ _ old new = Grows old new
 
--- What `emit_statement` emits for one statement. An assignment's lowering follows its target's
--- kind; for the other statements, only that the code grows at the end.
-abbrev pub EmitsStatement : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → Statement
+-- The code `trap_overflow` emits: a load from the last address, which traps.
+abbrev pub trap_load : List Instr
+trap_load = [ const (vi64 0xffff_ffff_ffff_ffff), load_i64 8 false 0, drop ]
+
+-- What `emit_statement` emits for a statement that holds no body. A label has no lowering, so
+-- `emit_statement` refuses it and no code stands for it. A block, loop or `Cond` holds bodies,
+-- which `EmitsBody` below states. For the other statements, only that the code grows at the end.
+abbrev pub EmitsLeaf : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → Statement
     → (old new : List ℕ) → Type 0
-EmitsStatement frame locals tmp x (Statement-variants.Assign target rvalue) old new =
+EmitsLeaf frame locals tmp x (Statement-variants.Assign target rvalue) old new =
     (info : LocalInfo) × (get_elem? locals target ≡ some info)
       × AssignsKind frame locals tmp x target info.kind rvalue old new
-EmitsStatement _ _ _ _ _ old new = Grows old new
+-- `depth` counts the wasm blocks, loops and ifs that the branch leaves.
+EmitsLeaf _ _ _ _ (Statement-variants.Exit _) old new = (depth : ℕ) × Adds old new (br depth)
+EmitsLeaf _ _ _ _ (Statement-variants.Abort AbortKind.UserAbort) old new = Adds old new unreachable
+EmitsLeaf _ _ _ _ (Statement-variants.Abort _) old new = Emits old new trap_load
+EmitsLeaf _ _ _ _ Statement-variants.Unreachable old new = Adds old new unreachable
+EmitsLeaf _ _ _ _ (Statement-variants.Label _) _ _ = false ≡ true
+EmitsLeaf _ _ _ _ (Statement-variants.Block _) _ _ = false ≡ true
+EmitsLeaf _ _ _ _ (Statement-variants.Loop _) _ _ = false ≡ true
+EmitsLeaf _ _ _ _ (Statement-variants.Cond _ _ _) _ _ = false ≡ true
+EmitsLeaf _ _ _ _ _ old new = Grows old new
+
+-- What `emit_body` emits for a body: each statement's code, one after another. A block, a loop
+-- and a `Cond` put their bodies' code between the bytes that open and close a wasm `block`,
+-- `loop` or `if`; a loop ends its body with a branch back to its top.
+pub data EmitsBody (frame : ℕ) (locals : List LocalInfo) (tmp x : ℕ) : MirBody → (old new : List ℕ) → Type 0 where
+  body_end : {body : MirBody} {old : List ℕ}
+      → mir_body_of body ≡ skip → EmitsBody frame locals tmp x body old old
+  body_leaf : {body rest : MirBody} {first : Statement} {old mid new : List ℕ}
+      → TakesStatement body (some first) rest
+      → EmitsLeaf frame locals tmp x first old mid
+      → EmitsBody frame locals tmp x rest mid new
+      → EmitsBody frame locals tmp x body old new
+  body_block : {body rest inner : MirBody} {old a b c new : List ℕ}
+      → TakesStatement body (some (Statement-variants.Block inner)) rest
+      → Appends old a [ 0x02, 0x40 ] → EmitsBody frame locals tmp x inner a b → Appends b c [ 0x0b ]
+      → EmitsBody frame locals tmp x rest c new
+      → EmitsBody frame locals tmp x body old new
+  body_loop : {body rest inner : MirBody} {old a b c new : List ℕ}
+      → TakesStatement body (some (Statement-variants.Loop inner)) rest
+      → Appends old a [ 0x03, 0x40 ] → EmitsBody frame locals tmp x inner a b
+      → Appends b c [ 0x0c, 0x00, 0x0b ]
+      → EmitsBody frame locals tmp x rest c new
+      → EmitsBody frame locals tmp x body old new
+  body_cond : {body rest yes_body no_body : MirBody} {condition : Operand}
+      {old a b c d e f g h new : List ℕ}
+      → TakesStatement body (some (Statement-variants.Cond condition yes_body no_body)) rest
+      → PushesOperand frame locals condition old a
+      → Adds a b (const (vi64 0)) → Adds b c (i64_binop b_ne) → Appends c d [ 0x04, 0x40 ]
+      → EmitsBody frame locals tmp x yes_body d e → Appends e f [ 0x05 ]
+      → EmitsBody frame locals tmp x no_body f g → Appends g h [ 0x0b ]
+      → EmitsBody frame locals tmp x rest h new
+      → EmitsBody frame locals tmp x body old new
+
+-- What `emit_statement` emits for one statement. `frame` is the frame pointer's local, `tmp` the
+-- first `i64` temporary and `x` the scratch `f64` local.
+abbrev pub EmitsStatement : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → Statement
+    → (old new : List ℕ) → Type 0
+EmitsStatement frame locals tmp x (Statement-variants.Block body) old new =
+    (a b : List ℕ) × Appends old a [ 0x02, 0x40 ] × EmitsBody frame locals tmp x body a b
+      × Appends b new [ 0x0b ]
+EmitsStatement frame locals tmp x (Statement-variants.Loop body) old new =
+    (a b : List ℕ) × Appends old a [ 0x03, 0x40 ] × EmitsBody frame locals tmp x body a b
+      × Appends b new [ 0x0c, 0x00, 0x0b ]
+EmitsStatement frame locals tmp x (Statement-variants.Cond condition yes_body no_body) old new =
+    (a b c d e f g : List ℕ) × PushesOperand frame locals condition old a
+      × Adds a b (const (vi64 0)) × Adds b c (i64_binop b_ne) × Appends c d [ 0x04, 0x40 ]
+      × EmitsBody frame locals tmp x yes_body d e × Appends e f [ 0x05 ]
+      × EmitsBody frame locals tmp x no_body f g × Appends g new [ 0x0b ]
+EmitsStatement frame locals tmp x statement old new = EmitsLeaf frame locals tmp x statement old new
+
+-- A statement's code, then the rest of the body's.
+pub emits_body_step : {frame tmp x : ℕ} {locals : List LocalInfo} {body rest : MirBody} (first : Statement)
+    {old mid new : List ℕ}
+    → TakesStatement body (some first) rest
+    → EmitsStatement frame locals tmp x first old mid
+    → EmitsBody frame locals tmp x rest mid new
+    → EmitsBody frame locals tmp x body old new
+emits_body_step (Statement-variants.Block _) taken (_, _, opened, inner, closed) rest =
+    body_block taken opened inner closed rest
+emits_body_step (Statement-variants.Loop _) taken (_, _, opened, inner, closed) rest =
+    body_loop taken opened inner closed rest
+emits_body_step (Statement-variants.Cond _ _ _) taken
+    (_, _, _, _, _, _, _, push, zero, ne, opened, yes_code, split, no_code, closed) rest =
+    body_cond taken push zero ne opened yes_code split no_code closed rest
+emits_body_step (Statement-variants.Assign v0 v1) taken leaf rest = body_leaf {first = Statement-variants.Assign v0 v1} taken leaf rest
+emits_body_step (Statement-variants.Store v0 v1) taken leaf rest = body_leaf {first = Statement-variants.Store v0 v1} taken leaf rest
+emits_body_step (Statement-variants.Vector v0 v1) taken leaf rest = body_leaf {first = Statement-variants.Vector v0 v1} taken leaf rest
+emits_body_step (Statement-variants.Bulk v0 v1 v2) taken leaf rest = body_leaf {first = Statement-variants.Bulk v0 v1 v2} taken leaf rest
+emits_body_step (Statement-variants.Call v0 v1 v2) taken leaf rest = body_leaf {first = Statement-variants.Call v0 v1 v2} taken leaf rest
+emits_body_step (Statement-variants.ReadConstant v0 v1 v2 v3) taken leaf rest = body_leaf {first = Statement-variants.ReadConstant v0 v1 v2 v3} taken leaf rest
+emits_body_step (Statement-variants.WithStorage v0 v1 v2) taken leaf rest = body_leaf {first = Statement-variants.WithStorage v0 v1 v2} taken leaf rest
+emits_body_step (Statement-variants.WithWitness v0 v1 v2 v3 v4) taken leaf rest = body_leaf {first = Statement-variants.WithWitness v0 v1 v2 v3 v4} taken leaf rest
+emits_body_step (Statement-variants.Switch v0 v1 v2) taken leaf rest = body_leaf {first = Statement-variants.Switch v0 v1 v2} taken leaf rest
+emits_body_step (Statement-variants.Exit v0) taken leaf rest = body_leaf {first = Statement-variants.Exit v0} taken leaf rest
+emits_body_step (Statement-variants.Return v0) taken leaf rest = body_leaf {first = Statement-variants.Return v0} taken leaf rest
+emits_body_step (Statement-variants.Label v0) taken leaf rest = body_leaf {first = Statement-variants.Label v0} taken leaf rest
+emits_body_step (Statement-variants.Abort v0) taken leaf rest = body_leaf {first = Statement-variants.Abort v0} taken leaf rest
+emits_body_step Statement-variants.Unreachable taken leaf rest = body_leaf {first = Statement-variants.Unreachable} taken leaf rest
