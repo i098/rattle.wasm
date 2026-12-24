@@ -596,27 +596,6 @@ cond_returns {m} holds {on_true} {on_false} {s} {t} {below} {count} top chosen =
         ∙ r.1);
 }
 
--- The backend's return of a word, as a `ReturnsUnder`: what `body_returns_word` runs, from the code
--- before the return, through `return`, to the caller.
-pub returns_word : {m : Module} {pre : List Instr} {s t : State} {inner : List Frame}
-    (sp_local saved word : ℕ) (after : List Instr)
-    → RunsUnder m pre s t inner
-    → get_elem? t.locals sp_local ≡ some (vi64 saved)
-    → ltb 0 (length t.globals) ≡ true
-    → t.stack ≡ []
-    → inner_frames inner ≡ true
-    → ReturnsUnder m (pre ++ local_get sp_local ∷ global_set 0 ∷ const (vi64 word) ∷ return ∷ after) s
-        (record t { stack = [ vi64 word ]; globals = set t.globals 0 (vi64 saved) }) 1
-returns_word {m} {pre} {s} {t} {inner} sp_local saved word after run found has_global empty framed = record {
-  leaves = λ between caller_locals caller_stack caller_code outer rest outside.
-    let fs : List Frame = between ++ frame_function 1 caller_locals caller_stack caller_code ∷ outer in
-    ((run.run fs).steps + 4,
-      ap (λ c. run_for ((run.run fs).steps + 4) m (with_code (record s { frames = fs }) c))
-          (prepend_append pre (local_get sp_local ∷ global_set 0 ∷ const (vi64 word) ∷ return ∷ after) rest)
-        ∙ body_returns_word sp_local saved word caller_locals caller_stack caller_code (prepend after rest) between
-            outer run found has_global empty (inner_frames-append inner between framed outside));
-}
-
 -- ## Switch arms that hit
 
 -- The keys of one arm, each a `key_test` around the arm's body, as the backend writes them: a key
@@ -816,7 +795,7 @@ turn_exits {m} {body} {s} {t} entry exit = record {
       ∙ exit.leaves [] (frame_loop entry (loop_code body) rest) fs (ccons (br 0) cnil) refl refl;
 }
 
-unfoldable pub turns_then : {m : Module} {body : List Instr} {entry : List Val} {s t u : State}
+pub turns_then : {m : Module} {body : List Instr} {entry : List Val} {s t u : State}
     → Turns m body entry s t → Turns m body entry t u → Turns m body entry s u
 turns_then {m} {body} {entry} {s} {t} {u} first second = record {
   steps = first.steps + second.steps;
@@ -946,29 +925,6 @@ TurnsLast m body entry s fuel =
 pub turns_start : {m : Module} {body : List Instr} {entry : List Val} (s : State) → TurnsLast m body entry s 0
 turns_start s rest fs = (0, omega, refl)
 
--- One pass, run to its end or left by `exit 0`, is at least one step.
-pub runs_last : {m : Module} {body : List Instr} {s t : State} {fuel : ℕ} (entry : List Val)
-    → RunsUnder m body s t []
-    → TurnsLast m body entry (record t { stack = entry }) fuel
-    → TurnsLast m body entry s (suc fuel)
-unfolding turn_runs
-runs_last {m} {body} {s} {t} {fuel} entry pass later rest fs =
-    let r = later rest fs in
-    let turn = turn_runs {m = m} {body = body} {s = s} {t = t} entry pass in
-    (turn.steps + r.0, omega r.1,
-      ap outcome_of (run_for_add turn.steps r.0 m _ ∙ ap (run_for r.0 m) (turn.lands rest fs)) ∙ r.2)
-
-pub exits_last : {m : Module} {body : List Instr} {s t : State} {fuel : ℕ} (entry : List Val)
-    → ExitsUnder m body s t 0
-    → TurnsLast m body entry (record t { stack = entry }) fuel
-    → TurnsLast m body entry s (suc fuel)
-unfolding turn_exits
-exits_last {m} {body} {s} {t} {fuel} entry exit later rest fs =
-    let r = later rest fs in
-    let turn = turn_exits {m = m} {body = body} {s = s} {t = t} entry exit in
-    (turn.steps + r.0, omega (r.1, exit.moves),
-      ap outcome_of (run_for_add turn.steps r.0 m _ ∙ ap (run_for r.0 m) (turn.lands rest fs)) ∙ r.2)
-
 -- A pass that lasts: the body's own run has not stopped.
 pub body_last : {m : Module} {body : List Instr} {s : State} {fuel : ℕ} (entry : List Val)
     → Lasts m body s fuel → TurnsLast m body entry s fuel
@@ -994,13 +950,6 @@ pub turn_exits_moves : {m : Module} {body : List Instr} {s t : State} (entry : L
     (exit : ExitsUnder m body s t 0) → 0 < (turn_exits {m = m} {body = body} entry exit).steps
 unfolding turn_exits
 turn_exits_moves entry exit = exit.moves
-
-pub turns_last : {m : Module} {body : List Instr} {entry : List Val} {s t : State} {fuel : ℕ}
-    → Turns m body entry s t → TurnsLast m body entry t fuel → TurnsLast m body entry s fuel
-turns_last {m} {body} {entry} {s} {t} {fuel} turns later rest fs =
-    let r = later rest fs in
-    (turns.steps + r.0, omega r.1,
-      ap outcome_of (run_for_add turns.steps r.0 m _ ∙ ap (run_for r.0 m) (turns.lands rest fs)) ∙ r.2)
 
 -- A pass that takes steps counts towards a run that lasts.
 pub turns_last_more : {m : Module} {body : List Instr} {entry : List Val} {s t : State} {fuel : ℕ}
