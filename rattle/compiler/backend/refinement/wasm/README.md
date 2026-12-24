@@ -125,7 +125,8 @@ and the x86-64 and Linux layers.
 - `WideMore`: more 128-bit lowerings on `WideMatches` homes. A 128-bit constant's four
   instructions store its 16 bytes; the whole bitwise statement; the six comparisons, signed and
   unsigned; strict add and subtract, which do not trap where MIR defines the result, and
-  saturating add and subtract with their overflow tests and bounds; and the casts from a 128-bit
+  saturating add and subtract with their overflow tests and bounds; strict add and subtract of an
+  input whose result does not fit, which run to the out-of-bounds trap; and the casts from a 128-bit
   integer to one of at most 64 bits, between two 128-bit types, and to 128 bits from a narrower
   integer.
 - `WideArith`: 128-bit shifts, multiplication and division. Left and right shifts, signed and
@@ -134,7 +135,12 @@ and the x86-64 and Linux layers.
   product fits, saturating `u128` and `i128` multiplication, and signed `emit_wide_mul_128`'s
   wrapped product and overflow flag, the two fields of `i128` `OverflowingMul`; a 128-pass
   long division on 64-bit halves that gives the quotient and remainder, with the zero-divisor
-  and `MIN / -1` checks, for wrapping and strict `/` and `%`. `Execution` gains `exec_loop`, a
+  and `MIN / -1` checks, for wrapping and strict `/` and `%`. `u128` `OverflowingMul` has its own
+  lemma for the wrapped product and the overflow flag. Strict shifts and strict multiplication
+  of an input that MIR leaves undefined run to the out-of-bounds trap. A shift by a scalar count
+  (`wide_shl_scalar_assign`, `wide_shr_scalar_assign`) takes the count from the operand's push,
+  and `int_local_pushes` and `exec_const` give that push for a copied integer local and for a
+  constant. `Execution` gains `exec_loop`, a
   loop whose body ends in `br_if 0`, and step counts for the instruction lemmas that an `if` or
   a loop body needs.
 - `Control`: terminators. `unreachable` and the overflow trap (a load from the last address)
@@ -261,14 +267,19 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `bool`, so these have no code to prove.
 - 128-bit integers: the backend refuses casts between 128-bit integers and floats, saturating
   casts to 128 bits, `any_nan`-mode add and subtract, saturating shifts and saturating division
-  and remainder, so these have no lemma. For `OverflowingMul`, as for `OverflowingAdd` and
-  `OverflowingSub`, a lemma gives the two field values; no lemma stores them into the
-  aggregate's fields. Strict add, subtract and
-  multiply are proved where MIR defines the result, and the trap tests separately; no lemma
-  joins an overflowing input to its trap. The scalar operand of a 128-bit shift count and of a
-  cast to 128 bits is a premise, not joined to `emit_operand_scalar`, and the result locals'
-  disjointness from the operand temporaries is a premise. `WideArith` states its instruction
-  lists following the backend's `wide.rt`; no proof ties them to what `wide.rt` emits.
+  and remainder, so these have no lemma. `WideOverflowing` gives `OverflowingAdd` and
+  `OverflowingSub` their wrapped result and overflow flag, and stores them, and the two fields
+  of `OverflowingMul`, into the aggregate's 16-byte and 1-byte fields; no state relation holds
+  aggregate locals yet, so no lemma says the MIR aggregate local holds them. A strict add,
+  subtract, shift or multiply whose MIR result is undefined runs to the out-of-bounds trap,
+  which gives the exit status of an `overflowed` abort, not a `panicked` one. The push of a
+  128-bit shift's scalar count and of a cast's narrower operand is joined to a copied integer
+  local's home and to a constant (`int_local_pushes`, `exec_const`), and
+  `proofs/Ties.antt` ties `scalar_load` to that load; no lemma yet unfolds `PushesOperand` into
+  that code, since it gives the load's instructions only through `AddsAll` and `AddsSome`. The
+  result locals' disjointness from the operand temporaries is a premise. `proofs/Ties.antt`
+  ties `WideArith`'s instruction lists, the overflowing add, subtract and multiply pieces, and
+  their field stores to what the specs say `wide.rt` emits.
 - `Lowerings`, `FloatSimulation` and `WideSimulation` state their own instruction lists. The
   backend's `proofs/Ties.antt` proves each list equal to the code that the backend's specs say
   `emit_binary`, `emit_unary` and `assign_wide_binary` emit, through `int_ty_of`,

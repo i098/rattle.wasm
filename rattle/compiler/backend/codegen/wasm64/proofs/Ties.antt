@@ -16,6 +16,9 @@ use Rattle.mir.specs.Meaning as meaning
 use RattleWasm.Lowerings as lw
 use RattleWasm.FloatSimulation as fsim
 use RattleWasm.WideSimulation as wsim
+use RattleWasm.WideMore as wm
+use RattleWasm.WideArith as wa
+use RattleWasm.WideOverflowing as wo
 from Rattle.wasm64_backend.specs use
     Piece, binary_code, frame_address, load_half, on_both, piece_code, piece_halves, piece_operand,
     piece_store, scalar_load, scalar_store, store_half, unary_code, wide_binary_code
@@ -26,16 +29,17 @@ from Rattle.mir.specs.Meaning use binary_op_of, int_ty_of, unary_op_of
 from Rattle.wasm64_backend.types use abi-Scalar as Scalar
 from RattleLanguage.Value use is_signed, width
 from RattleWasm.Simulation use address_code
+from RattleWasm.Values use vi64
 from RattleWasm.Syntax use
-    BinOp, FBinOp, FRel, FUnOp, Instr, b_add, b_and, b_div_s, b_div_u, b_or, b_rem_s, b_rem_u, b_sub, b_xor,
+    BinOp, FBinOp, FRel, FUnOp, Instr, b_add, b_and, b_div_s, b_div_u, b_or, b_rem_s, b_rem_u, b_sub, b_xor, const,
     f_binop, f_compare, f_unop, fb_add, fb_div, fb_mul, fb_sub, fu_ceil, fu_floor, fu_nearest, fu_sqrt,
-    fu_trunc, i64_binop, i64_extend_i32_u, load_f, load_i64, local_get, local_set, store_f, store_i64
-from Prim.Native.Nat use ℕ
-from native.Bool use leb, ltb
+    fu_trunc, i64_binop, i64_eqz, i64_extend_i32_u, load_f, load_i64, local_get, local_set, select, store_f, store_i64
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, false≢true, not, true
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some, some-injective
-from std.Path use ap₂, refl, sym, ◌≡◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
 
 -- The scalar `scalar_of` in `abi.rt` gives an integer type, by its sign.
 abbrev pub int_scalar : IntTy → Scalar
@@ -484,3 +488,224 @@ wide_bitwise_tie BinaryOp.BitAnd code signed al ah bl bh rl rh base picks = rw (
 wide_bitwise_tie BinaryOp.BitOr code signed al ah bl bh rl rh base picks = rw (sym (some-injective _ _ picks)) refl
 wide_bitwise_tie BinaryOp.BitXor code signed al ah bl bh rl rh base picks = rw (sym (some-injective _ _ picks)) refl
 wide_bitwise_tie op code signed al ah bl bh rl rh base picks = absurd (none-ne-some code picks)
+
+-- ## 128-bit compares, shifts, multiplication, division and casts
+
+-- `WideMore.wide_compare` runs `compare_body` and `i64.extend_i32_u` after both operands' halves.
+pub wide_compare_tie : (op : BinaryOp) (signed : Bool) (al ah bl bh : ℕ)
+    → wm.is_compare (binary_op_of op) ≡ true
+    → specs.wide_compare_code op signed al ah bl bh
+      ≡ some [ piece_halves al ah, piece_halves bl bh,
+               piece_code (wm.compare_body (binary_op_of op) signed al ah bl bh ++ [ i64_extend_i32_u ]) ]
+wide_compare_tie BinaryOp.Eq signed al ah bl bh c = refl
+wide_compare_tie BinaryOp.Ne signed al ah bl bh c = refl
+wide_compare_tie BinaryOp.Lt signed al ah bl bh c = refl
+wide_compare_tie BinaryOp.Gt signed al ah bl bh c = refl
+wide_compare_tie BinaryOp.Le signed al ah bl bh c = refl
+wide_compare_tie BinaryOp.Ge signed al ah bl bh c = refl
+wide_compare_tie op signed al ah bl bh c = absurd (false≢true c)
+
+-- A shift's code: `WideArith`'s count check (strict traps at 128 or more, wrapping masks by 127)
+-- and its two arms, `<<` when `left`, `>>` (arithmetic when `signed`) otherwise. Saturating and
+-- `any_nan` shifts have no code.
+pub wide_shift_tie : (left signed : Bool) (mode : Mode) (al ah n rl rh : ℕ) (code : List Instr)
+    → specs.wide_shift_code left signed mode al ah n rl rh ≡ some code
+    → code ≡ cond left (wa.shl_code (specs.is_strict_mode mode) al ah n rl rh)
+               (wa.shr_code (specs.is_strict_mode mode) signed al ah n rl rh)
+wide_shift_tie true signed Mode.Strict al ah n rl rh code picks = sym (some-injective _ _ picks)
+wide_shift_tie true signed Mode.Wrapping al ah n rl rh code picks = sym (some-injective _ _ picks)
+wide_shift_tie false true Mode.Strict al ah n rl rh code picks = sym (some-injective _ _ picks)
+wide_shift_tie false false Mode.Strict al ah n rl rh code picks = sym (some-injective _ _ picks)
+wide_shift_tie false true Mode.Wrapping al ah n rl rh code picks = sym (some-injective _ _ picks)
+wide_shift_tie false false Mode.Wrapping al ah n rl rh code picks = sym (some-injective _ _ picks)
+wide_shift_tie left signed mode al ah n rl rh code picks = absurd (none-ne-some code picks)
+
+-- In strict mode a 128-bit count's low half becomes all ones when its high half is not zero.
+pub shift_amount_tie : (amount high : ℕ)
+    → [ local_get amount, const (vi64 0xffff_ffff_ffff_ffff), local_get high, i64_eqz, select, local_set amount ]
+      ≡ wa.saturate_count_code amount high
+shift_amount_tie amount high = refl
+
+-- `extra(k)` past the frame's float temporaries, as `wide.rt` numbers its scratch locals.
+abbrev pub extra : (base k : ℕ) → ℕ
+extra base k = specs.extra_at base k
+
+pub wide_mul_wrapping_tie : (signed : Bool) (al ah bl bh rl rh base : ℕ)
+    → wide_binary_code (BinaryOp.Mul Mode.Wrapping) signed al ah bl bh rl rh base
+      ≡ some (around_halves al ah bl bh rl rh
+          (wa.mul_wrapping_code al ah bl bh rl rh (extra base 0) (extra base 1) (extra base 2) (extra base 3)))
+wide_mul_wrapping_tie signed al ah bl bh rl rh base = refl
+
+pub wide_mul_strict_tie : (signed : Bool) (al ah bl bh rl rh base : ℕ)
+    → wide_binary_code (BinaryOp.Mul Mode.Strict) signed al ah bl bh rl rh base
+      ≡ some (around_halves al ah bl bh rl rh
+          (wa.mul_strict_code signed al ah bl bh rl rh (extra base 6) (extra base 7) (extra base 8) (extra base 9)
+            (extra base 0) (extra base 1) (extra base 2) (extra base 3)))
+wide_mul_strict_tie true al ah bl bh rl rh base = refl
+wide_mul_strict_tie false al ah bl bh rl rh base = refl
+
+-- `emit_wide_mul_128`, unsigned and signed: the code of saturating multiplication and of `OverflowingMul`.
+pub wide_mul_128_unsigned_tie : (al ah bl bh rl rh overflow base : ℕ)
+    → specs.wide_mul_128_code false al ah bl bh rl rh overflow base
+      ≡ wa.mul_128_u_code al ah bl bh rl rh overflow (extra base 0) (extra base 1) (extra base 2) (extra base 3)
+          (extra base 4) (extra base 5) (extra base 6) (extra base 7) (extra base 8) (extra base 9) (extra base 10)
+wide_mul_128_unsigned_tie al ah bl bh rl rh overflow base = refl
+
+pub wide_mul_128_signed_tie : (al ah bl bh rl rh overflow base : ℕ)
+    → specs.wide_mul_128_code true al ah bl bh rl rh overflow base
+      ≡ wa.mul_128_s_code al ah bl bh rl rh overflow (extra base 0) (extra base 1) (extra base 2) (extra base 3)
+          (extra base 4) (extra base 5) (extra base 6) (extra base 7) (extra base 8) (extra base 9) (extra base 10)
+          (extra base 11) (extra base 12) (extra base 13) (extra base 14) (extra base 15)
+wide_mul_128_signed_tie al ah bl bh rl rh overflow base = refl
+
+pub wide_mul_saturating_unsigned_tie : (al ah bl bh rl rh base : ℕ)
+    → wide_binary_code (BinaryOp.Mul Mode.Saturating) false al ah bl bh rl rh base
+      ≡ some (around_halves al ah bl bh rl rh
+          (wa.mul_128_u_code al ah bl bh (extra base 23) (extra base 24) (extra base 22) (extra base 0) (extra base 1)
+              (extra base 2) (extra base 3) (extra base 4) (extra base 5) (extra base 6) (extra base 7) (extra base 8) (extra base 9)
+              (extra base 10)
+            ++ wa.sat_u128_clamp_code (extra base 23) (extra base 24) (extra base 22) rl rh))
+wide_mul_saturating_unsigned_tie al ah bl bh rl rh base = refl
+
+pub wide_mul_saturating_signed_tie : (al ah bl bh rl rh base : ℕ)
+    → wide_binary_code (BinaryOp.Mul Mode.Saturating) true al ah bl bh rl rh base
+      ≡ some (around_halves al ah bl bh rl rh
+          (wa.mul_128_s_code al ah bl bh (extra base 23) (extra base 24) (extra base 22) (extra base 0) (extra base 1)
+              (extra base 2) (extra base 3) (extra base 4) (extra base 5) (extra base 6) (extra base 7) (extra base 8) (extra base 9)
+              (extra base 10) (extra base 11) (extra base 12) (extra base 13) (extra base 14) (extra base 15)
+            ++ wa.sat_i128_clamp_code ah bh (extra base 23) (extra base 24) (extra base 22) rl rh))
+wide_mul_saturating_signed_tie al ah bl bh rl rh base = refl
+
+-- `emit_wide_div_rem` for each of `/` and `%`, wrapping or strict, signed or not.
+pub div_rem_code_tie : (divides strict signed : Bool) (al ah bl bh rl rh base : ℕ)
+    → specs.wide_div_rem_code divides strict signed al ah bl bh rl rh base
+      ≡ wa.wide_div_rem_code divides strict signed al ah bl bh rl rh
+          (extra base 6) (extra base 7) (extra base 8) (extra base 9) (extra base 10) (extra base 11)
+div_rem_code_tie true true true al ah bl bh rl rh base = refl
+div_rem_code_tie true true false al ah bl bh rl rh base = refl
+div_rem_code_tie true false true al ah bl bh rl rh base = refl
+div_rem_code_tie true false false al ah bl bh rl rh base = refl
+div_rem_code_tie false true true al ah bl bh rl rh base = refl
+div_rem_code_tie false true false al ah bl bh rl rh base = refl
+div_rem_code_tie false false true al ah bl bh rl rh base = refl
+div_rem_code_tie false false false al ah bl bh rl rh base = refl
+
+-- MIR's `/` when `divides` and `%` otherwise, strict when `strict`.
+abbrev pub wide_div_rem_op : (divides strict : Bool) → BinaryOp
+wide_div_rem_op true true = BinaryOp.Div Mode.Strict
+wide_div_rem_op true false = BinaryOp.Div Mode.Wrapping
+wide_div_rem_op false true = BinaryOp.Rem Mode.Strict
+wide_div_rem_op false false = BinaryOp.Rem Mode.Wrapping
+
+pub wide_div_rem_tie : (divides strict signed : Bool) (al ah bl bh rl rh base : ℕ)
+    → wide_binary_code (wide_div_rem_op divides strict) signed al ah bl bh rl rh base
+      ≡ some (around_halves al ah bl bh rl rh
+          (wa.wide_div_rem_code divides strict signed al ah bl bh rl rh
+            (extra base 6) (extra base 7) (extra base 8) (extra base 9) (extra base 10) (extra base 11)))
+wide_div_rem_tie true true signed al ah bl bh rl rh base =
+    ap (λ c. some (around_halves al ah bl bh rl rh c)) (div_rem_code_tie true true signed al ah bl bh rl rh base)
+wide_div_rem_tie true false signed al ah bl bh rl rh base =
+    ap (λ c. some (around_halves al ah bl bh rl rh c)) (div_rem_code_tie true false signed al ah bl bh rl rh base)
+wide_div_rem_tie false true signed al ah bl bh rl rh base =
+    ap (λ c. some (around_halves al ah bl bh rl rh c)) (div_rem_code_tie false true signed al ah bl bh rl rh base)
+wide_div_rem_tie false false signed al ah bl bh rl rh base =
+    ap (λ c. some (around_halves al ah bl bh rl rh c)) (div_rem_code_tie false false signed al ah bl bh rl rh base)
+
+-- MIR's `+` when `add` and `-` otherwise, in `mode`.
+abbrev pub add_sub_in : Bool → Mode → BinaryOp
+add_sub_in true mode = BinaryOp.Add mode
+add_sub_in false mode = BinaryOp.Sub mode
+
+-- Strict `+` and `-`: the wrapping add or subtract, `WideMore`'s overflow test and `trap_if`.
+pub wide_strict_add_sub_tie : (add signed : Bool) (al ah bl bh rl rh base : ℕ)
+    → wide_binary_code (add_sub_in add Mode.Strict) signed al ah bl bh rl rh base
+      ≡ some (around_halves al ah bl bh rl rh
+          (wsim.add_sub_code add al ah bl bh rl rh
+            ++ (wm.check_code signed add al ah bl bh rl rh ++ specs.trap_code)))
+wide_strict_add_sub_tie true true al ah bl bh rl rh base = refl
+wide_strict_add_sub_tie true false al ah bl bh rl rh base = refl
+wide_strict_add_sub_tie false true al ah bl bh rl rh base = refl
+wide_strict_add_sub_tie false false al ah bl bh rl rh base = refl
+
+-- Saturating `+` and `-`: the test kept in `extra(20)`, then the bound on an overflow.
+pub wide_saturating_add_sub_tie : (add signed : Bool) (al ah bl bh rl rh base : ℕ)
+    → wide_binary_code (add_sub_in add Mode.Saturating) signed al ah bl bh rl rh base
+      ≡ some (around_halves al ah bl bh rl rh
+          (wsim.add_sub_code add al ah bl bh rl rh
+            ++ (wm.check_code signed add al ah bl bh rl rh
+              ++ wm.sat_tail_code signed add ah rl rh (extra base 20))))
+wide_saturating_add_sub_tie true true al ah bl bh rl rh base = refl
+wide_saturating_add_sub_tie true false al ah bl bh rl rh base = refl
+wide_saturating_add_sub_tie false true al ah bl bh rl rh base = refl
+wide_saturating_add_sub_tie false false al ah bl bh rl rh base = refl
+
+-- `StoresHalvesField` emits the two 8-byte stores `WideSimulation`'s `field_store_code` runs.
+pub store_halves_field_tie : (frame first second offset low high : ℕ)
+    → specs.store_half_at frame first offset low ++ specs.store_half_at frame second ((offset + 8) % 2 ^ 64) high
+      ≡ wsim.field_store_code frame first offset low 8
+        ++ wsim.field_store_code frame second ((offset + 8) % 2 ^ 64) high 8
+store_halves_field_tie frame first second offset low high =
+    ap₂ (λ x y. x ++ y)
+      (append_assoc (frame_address frame first) _ _)
+      (append_assoc (frame_address frame second) _ _)
+
+-- `StoresField` of a `bool`: its code, then its one-byte store, is `field_store_code`'s.
+pub store_bool_field_tie : (frame slot offset value : ℕ)
+    → (frame_address frame slot ++ cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ] ++ [ local_get value ])
+        ++ [ store_i64 1 0 ]
+      ≡ wsim.field_store_code frame slot offset value 1
+store_bool_field_tie frame slot offset value = by_tests (eqb slot 0) (eqb offset 0) refl refl
+  where
+    by_tests : (z o : Bool) → eqb slot 0 ≡ z → eqb offset 0 ≡ o
+      → (frame_address frame slot ++ cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ] ++ [ local_get value ])
+          ++ [ store_i64 1 0 ]
+        ≡ wsim.field_store_code frame slot offset value 1
+    by_tests true true ez eo = rw (ez, eo) refl
+    by_tests true false ez eo = rw (ez, eo) refl
+    by_tests false true ez eo = rw (ez, eo) refl
+    by_tests false false ez eo = rw (ez, eo) refl
+
+-- `OverflowingAdd` and `OverflowingSub` on 128 bits: after the carry operand (or `0`) is pushed,
+-- the tail is the one `WideOverflowing` runs, on the scratch locals `extra(26)` to `extra(28)`.
+pub wide_128_overflowing_tie : (add signed has_carry : Bool) (al ah bl bh rl rh overflow base : ℕ)
+    → specs.wide_128_overflowing_pieces add signed has_carry al ah bl bh rl rh overflow base
+      ≡ cond has_carry
+          [ piece_operand,
+            piece_code (wo.overflowing_tail_code add signed al ah bl bh rl rh overflow
+              (extra base 26) (extra base 27) (extra base 28)) ]
+          [ piece_code (const (vi64 0)
+              ∷ wo.overflowing_tail_code add signed al ah bl bh rl rh overflow
+                  (extra base 26) (extra base 27) (extra base 28)) ]
+wide_128_overflowing_tie true true true al ah bl bh rl rh overflow base = refl
+wide_128_overflowing_tie true true false al ah bl bh rl rh overflow base = refl
+wide_128_overflowing_tie true false true al ah bl bh rl rh overflow base = refl
+wide_128_overflowing_tie true false false al ah bl bh rl rh overflow base = refl
+wide_128_overflowing_tie false true true al ah bl bh rl rh overflow base = refl
+wide_128_overflowing_tie false true false al ah bl bh rl rh overflow base = refl
+wide_128_overflowing_tie false false true al ah bl bh rl rh overflow base = refl
+wide_128_overflowing_tie false false false al ah bl bh rl rh overflow base = refl
+
+-- A cast to 128 bits widens the scalar operand's i64 by the scalar's sign.
+pub widen_tie : (scalar : Scalar) (low high : ℕ)
+    → specs.widen_code scalar low high ≡ wm.widen_code (specs.signed_scalar scalar) low high
+widen_tie Scalar.Bool low high = refl
+widen_tie (Scalar.Signed t) low high = refl
+widen_tie (Scalar.Unsigned t) low high = refl
+widen_tie (Scalar.Float f) low high = refl
+
+-- The load `PushesOperand` gives a copied integer scalar of at most 64 bits is the one
+-- `load_local` runs (`wa.int_local_pushes`) for a home `int_bytes` wide, signed by its kind.
+-- 128-bit integers have no scalar load.
+pub int_operand_load_tie : (t : IntTy) → leb (specs.int_bytes t) 8 ≡ true
+    → scalar_load (int_scalar t) 0 ≡ some (load_i64 (specs.int_bytes t) (specs.signed_scalar (int_scalar t)) 0)
+int_operand_load_tie IntTy.U8 small = refl
+int_operand_load_tie IntTy.U16 small = refl
+int_operand_load_tie IntTy.U32 small = refl
+int_operand_load_tie IntTy.U64 small = refl
+int_operand_load_tie IntTy.U128 small = absurd (false≢true small)
+int_operand_load_tie IntTy.I8 small = refl
+int_operand_load_tie IntTy.I16 small = refl
+int_operand_load_tie IntTy.I32 small = refl
+int_operand_load_tie IntTy.I64 small = refl
+int_operand_load_tie IntTy.I128 small = absurd (false≢true small)
+

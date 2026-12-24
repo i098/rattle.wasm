@@ -4,18 +4,19 @@
 -- Simulation for the wasm64 backend's integer comparison, canonicalizing, division, strict and
 -- saturating lowerings: on the i64s of MIR's operands, the code each one emits computes the i64 of MIR's result.
 
-from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, modulo, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌, ◌%ℤ◌
 from RattleLanguage.Operators use binary_value, clamp, comparison, wrap
 from RattleLanguage.Proofs.Value use eqb_IntTy_refl
 from RattleLanguage.Syntax use BinaryOp, IntTy, add, mul, sub, div, rem, strict, saturating, eq, ge, gt, le, lt, ne, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128
 from RattleLanguage.Value use Value, bool, fits, int, is_signed, max_value, min_value, width
-from RattleWasm.Execution use Executes, exec_i64_eqz, exec_if_i32, exec_if_run, get_elem?-set_other, vi64_cond, length_set_inside, exec_select, exec_local_set, get_elem?-set_same, executes_append, exec_i32_binop, exec_if_skip, exec_const, exec_local_get, exec_i64_extend_s, executes_nil, exec_i64_binop, exec_i64_extend_i32_u, executes_cons, executes_to
-from RattleWasm.Machine use Frame, State, eval_i64, overflows
+from RattleWasm.Execution use Executes, prepend, with_code, exec_i64_eqz, exec_if_i32, exec_if_run, get_elem?-set_other, vi64_cond, length_set_inside, exec_select, exec_local_set, get_elem?-set_same, executes_append, exec_i32_binop, exec_if_skip, exec_const, exec_local_get, exec_i64_extend_s, executes_nil, exec_i64_binop, exec_i64_extend_i32_u, executes_cons, executes_to
+from RattleWasm.Machine use Frame, State, eval_i64, overflows, run_for
+from RattleWasm.Memory use max_pages
 from RattleWasm.Matching use word_of
 from RattleWasm.Syntax use
     BinOp, Module, b_shr_s, b_ne, b_xor, b_add, b_mul, b_sub, b_or, b_div_s, b_div_u, b_rem_s, b_rem_u, b_eq, b_ge_s, b_ge_u, b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u, b_ne, cnil,
-    b_and, code_of, const, drop, i32_binop, i64_binop, i64_eqz, i64_extend_i32_u, i64_extend_s, if_else, if_i32, Instr, load_i64, local_get, local_set, select
+    Code, trap_out_of_bounds, trapped, b_and, code_of, const, drop, i32_binop, i64_binop, i64_eqz, i64_extend_i32_u, i64_extend_s, if_else, if_i32, Instr, load_i64, local_get, local_set, select
 from RattleWasm.Values use Val, i64_eqz as eqz_value, i64_ne, i64_mul, shr_s_in, div_s_in, div_s_overflows, i32_and, i32_or, i64_div_u, below_s, i64_and, i64_xor, i64_eq, two64, vi32, vi64
 from RattleWasm.Words use min_minus_one, overflow_flag_s, saturating_product_s_word, product_div_safe_word, saturating_product_u_word, by_minus_one, minus_one_word, saturating_difference_word, saturating_sum_word, mul_back_s_word, mul_min_word, zero_s_word, zero_word, mul_back_u_word, carry_clamp_word, floor_sub_word, difference_sign_word, sum_sign_word, no_borrow_word, no_carry_word, clamp_fits, difference_fits_s, product_fits_s, product_fits_u, sum_fits_s, sum_fits_u, clamp_s_word, clamp_u_word, add_word, mul_word, sub_word, in_range_s_word, in_range_u_word, rem_fits, min_by_minus_one_word, div_s_safe_word, div_s_word, div_u_word, nonzero_word, rem_s_word, rem_u_word, below_s_word, below_u_word, equal_word, extend_word, mask_word, wide_word, wrap_fits
 from native.Bool use eqb, leb, ltb
@@ -285,6 +286,15 @@ divides _ _ code ty x y sign w fx fy nz q picks = absurd (none-ne-some code pick
 -- The `trap_if` code: when the i32 on the stack is not 0, a load from the last address traps.
 abbrev pub trap_code : List Instr
 trap_code = [ if_else (code_of [ const (vi64 0xffff_ffff_ffff_ffff), load_i64 8 false 0, drop ]) cnil ]
+
+-- With a flag other than 0 on the stack, `trap_code` stops the machine: the load reaches past
+-- every memory, which has at most `max_pages` pages.
+pub trap_code_traps : (m : Module) (s : State) (flag : ℕ) (below : List Val) (rest : Code)
+    → s.stack ≡ vi32 flag ∷ below → eqb flag 0 ≡ false → s.mem.pages ≤ max_pages
+    → (run_for 3 m (with_code s (prepend trap_code rest))).outcome ≡ some (trapped trap_out_of_bounds)
+trap_code_traps m s flag below rest top nonzero small =
+  let beyond : leb (18446744073709551615 + 0 + 8) (s.mem.pages * 65536) ≡ false = grind_qf (small) in
+  rw (top, nonzero, beyond) refl
 
 -- The check `emit_strict_div_rem` emits before a signed division: it traps on `MIN / -1`.
 abbrev pub min_by_minus_one : IntTy → (a b : ℕ) → List Instr

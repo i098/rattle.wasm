@@ -21,14 +21,15 @@ from RattleMemory.Memory use Memory as MirMemory
 from RattleWasm.Execution use
     exec_local_tee, exec_const, exec_local_set, exec_if_run, exec_if_skip, exec_if_then, exec_if_else, exec_drop, exec_const_counted, exec_local_set_counted,
     Executes, exec_const, exec_i32_binop, exec_i32_eqz, exec_i64_binop, exec_i64_extend_i32_u, exec_local_get, exec_local_set, exec_store_i64,
-    executes_append, executes_cons, executes_to, get_elem?-set_other
-from RattleWasm.Machine use State, eval_i32, eval_i64, overflows
+    executes_append, executes_cons, executes_then_stops, executes_to, get_elem?-set_other, prepend,
+    prepend_append, with_code
+from RattleWasm.Machine use State, eval_i32, eval_i64, overflows, run_for
 from RattleWasm.Matching use Home, Homes, word_of
-from RattleWasm.Lowerings use trap_code
-from RattleWasm.Memory use in_bounds, store_le
+from RattleWasm.Lowerings use trap_code, trap_code_traps
+from RattleWasm.Memory use in_bounds, max_pages, store_le
 from RattleWasm.Syntax use
     if_else, code_of, drop, local_tee, b_shr_s,
-    BinOp, Instr, Module, b_and, b_eq, b_lt_s, b_lt_u, b_ne, b_or, b_xor, cnil, const, i32_binop, i32_eqz, i64_binop,
+    BinOp, Code, Instr, Module, trap_out_of_bounds, trapped, b_and, b_eq, b_lt_s, b_lt_u, b_ne, b_or, b_xor, cnil, const, i32_binop, i32_eqz, i64_binop,
     i64_extend_i32_u, local_get, local_set, store_i64
 from RattleWasm.Values use Val, shr_s_in, below_s, i32_and, i32_eqz as i32_eqz_value, i32_or, i64_and, i64_eq, i64_lt_u, i64_or, i64_xor, two64, vi32, vi64
 from RattleWasm.WideSimulation use
@@ -58,7 +59,7 @@ set1 {l} i v inside = get_elem?-set-same l i v inside
 
 -- ## Constants
 
-word_is_bits : (ty : IntTy) (n : ℤ) → width ty ≡ 128 → modulo n (two64 * two64) ≡ to_bits ty n
+pub word_is_bits : (ty : IntTy) (n : ℤ) → width ty ≡ 128 → modulo n (two64 * two64) ≡ to_bits ty n
 word_is_bits ty n wide = rw wide refl
 
 -- A 128-bit constant's halves, as `load_halves` splits a `WideConstant`'s bits: the low 64 bits
@@ -1094,6 +1095,69 @@ wide_strict_add_sub m s add ty a b v target left right home left_home right_home
   ( last.0,
     executes_append pre.1 (executes_append test (executes_append skipped last.1)),
     last.2 )
+
+-- Where MIR's strict sum or difference is undefined, it leaves the type.
+strict_none_fit : (add : Bool) (ty : IntTy) (a b : ℤ)
+    → binary_value (add_sub_op add strict) (int ty a) (int ty b) ≡ none
+    → fits ty (cond add (a +ℤ b) (a -ℤ b)) ≡ false
+strict_none_fit add ty a b undefined = by_fit (fits ty (cond add (a +ℤ b) (a -ℤ b))) refl
+  where
+    by_fit : (f : Bool) → fits ty (cond add (a +ℤ b) (a -ℤ b)) ≡ f
+        → fits ty (cond add (a +ℤ b) (a -ℤ b)) ≡ false
+    by_fit false e = e
+    by_fit true e =
+      absurd (none-ne-some (int ty (cond add (a +ℤ b) (a -ℤ b)))
+        (sym undefined ∙ opened_strict add ty a b ∙ rw e refl))
+
+-- `target = left + right` or `left - right`, strict, on 128-bit locals, where MIR leaves the
+-- result undefined: the test pushes 1 and `trap_code` stops the machine before the store, with
+-- the out-of-bounds trap that every non-user abort shows.
+pub wide_strict_add_sub_traps : {homes wide : Homes} {frame_local : ℕ} {locals : Locals}
+    {memory : MirMemory}
+    (m : Module) (s : State) (add : Bool) (ty : IntTy) (a b : ℤ)
+    (left right : Local) (left_home right_home : Home) (al ah bl bh rl rh : ℕ) (after : List Instr)
+    → (w : WideMatches homes wide frame_local locals memory s)
+    → binary_value (add_sub_op add strict) (int ty a) (int ty b) ≡ none
+    → width ty ≡ 128
+    → wide left ≡ some left_home → locals left ≡ some (int ty a)
+    → wide right ≡ some right_home → locals right ≡ some (int ty b)
+    → apart7 frame_local al ah bl bh rl rh ≡ true → apart_rh al ah bl bh rh ≡ true
+    → al < length s.locals → ah < length s.locals → bl < length s.locals
+    → bh < length s.locals → rl < length s.locals → rh < length s.locals
+    → s.mem.pages ≤ max_pages
+    → (n : ℕ) × ((rest : Code)
+        → (run_for n m (with_code s (prepend
+            (load_halves_code frame_local left_home.offset al ah
+              ++ (load_halves_code frame_local right_home.offset bl bh
+                ++ add_sub_code add al ah bl bh rl rh)
+              ++ (check_code (is_signed ty) add al ah bl bh rl rh ++ (trap_code ++ after))) rest))).outcome
+          ≡ some (trapped trap_out_of_bounds))
+wide_strict_add_sub_traps m s add ty a b left right left_home right_home al ah bl bh rl rh after
+    w undefined wide lat la rat rb apart d_rh al_in ah_in bl_in bh_in rl_in rh_in small =
+  let x = wide_word (int ty a) in
+  let y = wide_word (int ty b) in
+  let r = result_word add ty a b in
+  let fa : fits ty a ≡ true = grind_qf ((w.holds left left_home (int ty a) lat la).0) in
+  let fb : fits ty b ≡ true = grind_qf ((w.holds right right_home (int ty b) rat rb).0) in
+  let pre = add_sub_prefix m s add ty a b left right left_home right_home al ah bl bh rl rh w wide
+    lat la rat rb apart al_in ah_in bl_in bh_in rl_in rh_in d_rh in
+  let d = pre.0 in
+  let s6 = record s { locals = d.locals' } in
+  let bx : x < two64 * two64 = wide_word-lt (int ty a) in
+  let by : y < two64 * two64 = wide_word-lt (int ty b) in
+  let br : r < two64 * two64 = wide_word-lt (int ty (wrap ty (cond add (a +ℤ b) (a -ℤ b)))) in
+  let raised : check_flag (is_signed ty) add x y r ≡ true =
+    overflow_flag add ty a b wide fa fb ∙ rw (strict_none_fit add ty a b undefined) refl in
+  let test = run_check m s6 (is_signed ty) add al ah bl bh rl rh x y r bx by br
+    d.at_al d.at_ah d.at_bl d.at_bh d.at_rl d.at_rh in
+  let t = record s6 { stack = vi32 (cond (check_flag (is_signed ty) add x y r) 1 0) ∷ s.stack } in
+  let nonzero : eqb (cond (check_flag (is_signed ty) add x y r) 1 0) 0 ≡ false = rw raised refl in
+  ( pre.1.steps + (test.steps + 3),
+    λ rest.
+      executes_then_stops rest (test.steps + 3) (trapped trap_out_of_bounds) pre.1
+        (executes_then_stops rest 3 (trapped trap_out_of_bounds) test
+          (ap (λ c. (run_for 3 m (with_code t c)).outcome) (prepend_append trap_code after rest)
+            ∙ trap_code_traps m t _ s.stack (prepend after rest) refl nonzero small)) )
 
 -- ## Saturating add and subtract
 

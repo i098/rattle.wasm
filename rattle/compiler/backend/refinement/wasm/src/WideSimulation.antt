@@ -18,12 +18,12 @@ from RattleLanguage.Value use Value, fits, int, to_bits, width
 from RattleMemory.Memory use Block, has_address, Memory as MirMemory
 from RattleWasm.Execution use
     Executes, exec_i64_binop, get_elem?-set_other, get_elem?-set_same, exec_i64_extend_i32_u, exec_load_i64, exec_local_get, exec_local_set, exec_store_i64, executes_append,
-    executes_cons, executes_to, loaded_i64
-from RattleWasm.Machine use State, eval_i64, overflows
+    exec_const, executes_cons, executes_nil, executes_to, loaded_i64
+from RattleWasm.Machine use State, eval_i64, overflows, valid_width
 from RattleWasm.Proofs.Memory use
-    load_le_same, mod_mul_split, store_le_outside, store_le_pages, store_le_read_back
+    load_le_same, load_le_store_apart, mod_mul_split, store_le_outside, store_le_pages, store_le_read_back
 from RattleWasm.Simulation use address_code, push_address
-from RattleWasm.Syntax use BinOp, Instr, Module, b_add, b_lt_u, b_sub, cnil, i64_binop, i64_extend_i32_u, load_i64, local_get, local_set, store_i64
+from RattleWasm.Syntax use BinOp, Instr, Module, b_add, b_lt_u, b_sub, cnil, const, i64_binop, i64_extend_i32_u, load_i64, local_get, local_set, store_i64
 from RattleWasm.Matching use Home, Homes, Matches, in_home
 from RattleWasm.Memory use in_bounds, Memory, load_byte, load_le, store_byte, store_le
 from native.Nat use add-zero, div-div-eq-div-mul, pow-add, suc-add, zero-add
@@ -286,6 +286,105 @@ store_wide_local m s frame_local frame offset low high lv hv found low_is high_i
     rw (add-zero start) (halves_store lv hv s.mem start small) in
   executes_to (ap (λ mm. record s { mem = mm; code = cnil; outcome = none }) whole)
     (executes_append first second)
+
+-- ## Stores into an aggregate's fields
+
+-- The code that `store_half_at` and `store_field` emit: the slot's address, `at` added unless it
+-- is 0, the value, and a store of `width` bytes with memarg offset 0. A field's offset is added
+-- to the address, not given as the memarg, so its sum has to stay below `2 ^ 64`.
+abbrev pub field_store_code : (frame_local slot at from width : ℕ) → List Instr
+field_store_code frame_local slot at from width =
+    address_code frame_local slot
+      ++ (cond (eqb at 0) [] [ const (vi64 at), i64_binop b_add ] ++ [ local_get from, store_i64 width 0 ])
+
+pub field_store_run : (m : Module) (s : State) (frame_local frame slot at from value width : ℕ)
+    → get_elem? s.locals frame_local ≡ some (vi64 frame)
+    → get_elem? s.locals from ≡ some (vi64 value)
+    → frame + slot + at < two64
+    → (valid_width width && in_bounds s.mem (frame + slot + at) width) ≡ true
+    → Executes m (field_store_code frame_local slot at from width) s
+        (record s { mem = store_le width value s.mem (frame + slot + at) })
+field_store_run m s frame_local frame slot at from value width found has small fits =
+  let base : ℕ = frame + slot in
+  let pushed = push_address m s frame_local frame slot found (omega only (small)) in
+  let t = record s { stack = vi64 (base + at) ∷ s.stack } in
+  let zero_at : base + at + 0 ≡ base + at = omega in
+  let stored = executes_cons (exec_local_get m t from (vi64 value) has)
+    (executes_to (ap (λ a. record s { mem = store_le width value s.mem a; code = cnil; outcome = none }) zero_at)
+      (exec_store_i64 m (record t { stack = vi64 value ∷ t.stack }) width 0 (base + at) value s.stack refl
+        (rw zero_at fits))) in
+  executes_append pushed (executes_append (by_at (eqb at 0) refl) stored)
+  where
+    by_at : (z : Bool) → eqb at 0 ≡ z
+        → Executes m (cond (eqb at 0) [] [ const (vi64 at), i64_binop b_add ])
+            (record s { stack = vi64 (frame + slot) ∷ s.stack })
+            (record s { stack = vi64 (frame + slot + at) ∷ s.stack })
+    by_at true e =
+      let same : frame + slot ≡ frame + slot + at = grind_qf (e) in
+      rw e (executes_to (ap (λ n. record s { stack = vi64 n ∷ s.stack; code = cnil; outcome = none }) same)
+        (executes_nil m (record s { stack = vi64 (frame + slot) ∷ s.stack })))
+    by_at false e =
+      let wrapped : (frame + slot + at) % two64 ≡ frame + slot + at = grind_qf (small) in
+      rw e (executes_cons (exec_const m _ (vi64 at))
+        (executes_to (ap (λ n. record s { stack = vi64 n ∷ s.stack; code = cnil; outcome = none }) wrapped)
+          (exec_i64_binop m _ b_add (frame + slot) at _ s.stack refl refl refl)))
+
+-- The two halves of an overflowing operation's 128-bit field, then its one-byte flag field, as
+-- `assign_wide_128` ends with `store_halves_field` and `store_field`. Both halves address one
+-- slot; the high half's offset wraps as the backend's `wrapping_add` does.
+abbrev pub overflowing_fields_code : (frame_local slot offset flag_slot flag_offset low high flag : ℕ)
+    → List Instr
+overflowing_fields_code frame_local slot offset flag_slot flag_offset low high flag =
+    (field_store_code frame_local slot offset low 8
+      ++ field_store_code frame_local slot ((offset + 8) % two64) high 8)
+      ++ field_store_code frame_local flag_slot flag_offset flag 1
+
+-- The stores leave the 128-bit field reading the halves' number and the flag field reading the
+-- flag's low byte, where the two fields do not overlap.
+pub overflowing_fields_run : (m : Module) (s : State)
+    (frame_local frame slot offset flag_slot flag_offset low high flag lv hv fv : ℕ)
+    → get_elem? s.locals frame_local ≡ some (vi64 frame)
+    → get_elem? s.locals low ≡ some (vi64 lv)
+    → get_elem? s.locals high ≡ some (vi64 hv)
+    → get_elem? s.locals flag ≡ some (vi64 fv)
+    → lv < two64 → hv < two64
+    → frame + slot + offset + 16 ≤ two64 → frame + flag_slot + flag_offset < two64
+    → in_bounds s.mem (frame + slot + offset) 16 ≡ true
+    → in_bounds s.mem (frame + flag_slot + flag_offset) 1 ≡ true
+    → (frame + slot + offset + 16 ≤ frame + flag_slot + flag_offset)
+      ⊎ (frame + flag_slot + flag_offset + 1 ≤ frame + slot + offset)
+    → let mem = store_le 1 fv (store_le 16 (joined lv hv) s.mem (frame + slot + offset))
+          (frame + flag_slot + flag_offset) in
+      Executes m (overflowing_fields_code frame_local slot offset flag_slot flag_offset low high flag) s
+          (record s { mem = mem })
+        × (load_le 16 mem (frame + slot + offset) ≡ joined lv hv)
+        × (load_le 1 mem (frame + flag_slot + flag_offset) ≡ fv % 256)
+overflowing_fields_run m s frame_local frame slot offset flag_slot flag_offset low high flag lv hv fv
+    found low_is high_is flag_is low_small high_small top flag_top fits flag_fits apart =
+  let start : ℕ = frame + slot + offset in
+  let at_flag : ℕ = frame + flag_slot + flag_offset in
+  let mem1 = store_le 8 lv s.mem start in
+  let mem2 = store_le 16 (joined lv hv) s.mem start in
+  let first = field_store_run m s frame_local frame slot offset low lv 8 found low_is
+    (omega only (top)) (grind_qf (fits)) in
+  let s1 = record s { mem = mem1 } in
+  let high_at : frame + slot + (offset + 8) % two64 ≡ start + 8 = grind_qf (top) in
+  let second = field_store_run m s1 frame_local frame slot ((offset + 8) % two64) high hv 8 found high_is
+    (rw high_at (omega only (top)))
+    (rw (high_at, store_le_pages 8 lv s.mem start) (grind_qf (fits))) in
+  let whole : store_le 8 hv mem1 (frame + slot + (offset + 8) % two64) ≡ mem2 =
+    ap (λ a. store_le 8 hv mem1 a) high_at ∙ halves_store lv hv s.mem start low_small in
+  let s2 = record s { mem = mem2 } in
+  let halves = executes_to (ap (λ mm. record s { mem = mm; code = cnil; outcome = none }) whole)
+    (executes_append first second) in
+  let third = field_store_run m s2 frame_local frame flag_slot flag_offset flag fv 1 found flag_is flag_top
+    (rw (store_le_pages 16 (joined lv hv) s.mem start) (grind_qf (flag_fits))) in
+  let small16 : joined lv hv % 2 ^ (8 * 16) ≡ joined lv hv = grind_qf (low_small, high_small) in
+  let kept : load_le 16 (store_le 1 fv mem2 at_flag) start ≡ load_le 16 mem2 start =
+    load_le_store_apart 16 1 fv mem2 start at_flag apart in
+  ( executes_append halves third,
+    kept ∙ store_le_read_back 16 (joined lv hv) s.mem start ∙ small16,
+    store_le_read_back 1 fv mem2 at_flag ∙ grind_qf )
 
 -- ## What MIR computes on 128-bit integers
 
