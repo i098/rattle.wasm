@@ -1,0 +1,243 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads a linked body back as `RattleWasm` code, so that the linker gives only bodies that
+//! `RattleWasm.Decoding` reads. The lowerings state what they emit only for some of their code,
+//! so this check at link time, and not a proof about them, is what shows each body is code.
+//!
+//! Each number is read loosely, written again by `Emit` and compared with the bytes it came
+//! from, so a number is taken only in the one form that `RattleWasm.Encoding` writes.
+
+use crate::encode::Emit;
+use crate::module::ModuleFunction;
+
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use OnTrue };
+ghost { from RattleWasm.Encoding use sleb, uleb };
+ghost { from RattleWasm.Proofs.Modules use IsCode };
+ghost { from Rattle.wasm64_backend.specs.Check use AllCode, CodeThen, InstrThen, Memarg };
+ghost { from std.List use map };
+
+/// What follows each opcode: 0 for one this check does not take, 1 nothing, 2 an index, 3 a
+/// memory argument, 5 a block type and nested code, 6 to 9 an i32, i64, f32
+/// or f64 constant, 10 a zero byte, 11 a type index and a zero byte, 12 and 13 a prefixed
+/// instruction after 0xfc or 0xfe.
+const CLASSES: [u8; 256] = [
+    1, 1, 5, 5, 5, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 1, 2, 11, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0,
+    0, 2, 2, 2, 2, 2, 0, 0, 0, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    10, 10, 6, 7, 8, 9, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1,
+    1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12,
+    0, 13, 0,
+];
+
+/// The largest alignment, as a power of two, of each load or store opcode: that of its width.
+const ALIGNS: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 2, 3, 0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 2, 3, 2, 3, 0, 1, 0, 1, 2, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// The alignment, as a power of two, of each atomic lane in the order of its opcodes.
+const LANE_ALIGNS: [u64; 7] = [2, 3, 0, 1, 0, 1, 2];
+
+/// The number in the LEB128 bytes at the start of `bytes`, sign-extended if `signed`. Bytes
+/// that are no such number give some number too, whose encoding then differs from them.
+fn leb_value(bytes: &[u8], signed: bool) -> u64 {
+    let mut value: u64 = 0;
+    let mut shift: u32 = 0;
+    for &byte in bytes {
+        value |= ((byte & 0x7f) as u64).wrapping_shl(shift);
+        shift = shift.wrapping_add(7);
+        if byte < 0x80 {
+            if signed && (byte & 0x40) != 0 && shift < 64 {
+                value |= u64::MAX << shift;
+            }
+            return value;
+        }
+    }
+    value
+}
+
+fn take_uleb<'a>(bytes: &'a [u8]) -> Option<(u64, &'a [u8])>
+    ensures { IfSome result λ it. (it.0 < 2 ^ 64) × (bytes.now ≡ uleb it.0 ++ it.1.now) }
+{
+    let value = leb_value(bytes, false);
+    let mut encoded = Emit::new();
+    encoded.u64(value);
+    let rest = bytes.strip_prefix(encoded.bytes())?;
+    Some((value, rest))
+}
+
+fn take_sleb<'a>(bytes: &'a [u8]) -> Option<(u64, &'a [u8])>
+    ensures { IfSome result λ it. (it.0 < 2 ^ 64) × (bytes.now ≡ sleb it.0 ++ it.1.now) }
+{
+    let value = leb_value(bytes, true);
+    let mut encoded = Emit::new();
+    encoded.i64_bits(value);
+    let rest = bytes.strip_prefix(encoded.bytes())?;
+    Some((value, rest))
+}
+
+/// A memory argument whose alignment is from `low` to `high`.
+fn take_memarg<'a>(bytes: &'a [u8], low: u64, high: u64) -> Option<&'a [u8]>
+    ensures { IfSome result λ rest. Memarg low high bytes.now rest.now }
+{
+    let (align, after) = take_uleb(bytes)?;
+    if align < low || align > high {
+        return None;
+    }
+    Some(take_uleb(after)?.1)
+}
+
+/// One instruction with no nested code, after its opcode `op`.
+fn check_flat<'a>(op: u8, bytes: &'a [u8]) -> Option<&'a [u8]>
+    ensures { IfSome result λ rest. InstrThen (op ∷ bytes.now) rest.now }
+{
+    let class = CLASSES[op as usize];
+    if class == 1 {
+        return Some(bytes);
+    }
+    if class == 2 {
+        return Some(take_uleb(bytes)?.1);
+    }
+    if class == 3 {
+        return take_memarg(bytes, 0, ALIGNS[op as usize] as u64);
+    }
+    if class == 6 {
+        let (bits, rest) = take_sleb(bytes)?;
+        if bits < 0x8000_0000 || bits >= 0xffff_ffff_8000_0000 {
+            return Some(rest);
+        }
+        return None;
+    }
+    if class == 7 {
+        return Some(take_sleb(bytes)?.1);
+    }
+    if class == 8 {
+        return Some(bytes.split_first_chunk::<4>()?.1);
+    }
+    if class == 9 {
+        return Some(bytes.split_first_chunk::<8>()?.1);
+    }
+    if class == 10 {
+        return bytes.strip_prefix(&[0x00]);
+    }
+    if class == 11 {
+        return take_uleb(bytes)?.1.strip_prefix(&[0x00]);
+    }
+    if class == 12 {
+        return check_misc(bytes);
+    }
+    if class == 13 {
+        return check_atomic(bytes);
+    }
+    None
+}
+
+/// What follows the 0xfc prefix.
+fn check_misc<'a>(bytes: &'a [u8]) -> Option<&'a [u8]>
+    ensures { IfSome result λ rest. InstrThen (0xfc ∷ bytes.now) rest.now }
+{
+    let (sub, after) = take_uleb(bytes)?;
+    if 4 <= sub && sub <= 7 {
+        return Some(after);
+    }
+    if sub == 8 {
+        return take_uleb(after)?.1.strip_prefix(&[0x00]);
+    }
+    if sub == 9 {
+        return Some(take_uleb(after)?.1);
+    }
+    if sub == 10 {
+        return after.strip_prefix(&[0x00, 0x00]);
+    }
+    if sub == 11 {
+        return after.strip_prefix(&[0x00]);
+    }
+    None
+}
+
+/// What follows the 0xfe prefix.
+fn check_atomic<'a>(bytes: &'a [u8]) -> Option<&'a [u8]>
+    ensures { IfSome result λ rest. InstrThen (0xfe ∷ bytes.now) rest.now }
+{
+    let (sub, after) = take_uleb(bytes)?;
+    if sub == 0x03 {
+        return after.strip_prefix(&[0x00]);
+    }
+    if sub == 0x00 || sub == 0x01 {
+        return take_memarg(after, 2, 2);
+    }
+    if 0x10 <= sub && sub < 0x10 + 63 {
+        let align = LANE_ALIGNS[((sub - 0x10) % 7) as usize];
+        return take_memarg(after, align, align);
+    }
+    None
+}
+
+/// A block, loop or if after its opcode `op`: a block type, then its code to `end`.
+fn check_nested<'a>(op: u8, bytes: &'a [u8]) -> Option<&'a [u8]>
+    ensures { IfSome result λ rest. InstrThen (op ∷ bytes.now) rest.now }
+{
+    let (&kind, body) = bytes.split_first()?;
+    let (last, after) = check_code(body)?;
+    if kind == 0x40 && last == 0x0b && (op == 0x02 || op == 0x03 || op == 0x04) {
+        return Some(after);
+    }
+    if op != 0x04 || (kind != 0x40 && kind != 0x7f) || last != 0x05 {
+        return None;
+    }
+    let (end, rest) = check_code(after)?;
+    if end != 0x0b {
+        return None;
+    }
+    Some(rest)
+}
+
+/// Instructions up to an `end` or `else` byte, which it gives with the bytes after it.
+fn check_code<'a>(bytes: &'a [u8]) -> Option<(u8, &'a [u8])>
+    ensures { IfSome result λ it. CodeThen bytes.now it.0 it.1.now }
+{
+    let mut rest = bytes;
+    while let Some((&op, after)) = rest.split_first() {
+        if op == 0x0b || op == 0x05 {
+            return Some((op, after));
+        }
+        rest = if op == 0x02 || op == 0x03 || op == 0x04 {
+            check_nested(op, after)?
+        } else {
+            check_flat(op, after)?
+        };
+    }
+    None
+}
+
+/// Whether `code` is a function body that `RattleWasm.Decoding` reads: instructions, then
+/// `end` as its last byte.
+pub fn is_body(code: &[u8]) -> bool
+    ensures { OnTrue result (IsCode code.now) }
+{
+    match check_code(code) {
+        Some((last, rest)) => last == 0x0b && rest.is_empty(),
+        None => false,
+    }
+}
+
+/// Whether each function's code is a body that `is_body` takes.
+pub fn all_bodies(functions: &[ModuleFunction]) -> bool
+    ensures { OnTrue result (AllCode (map (λ f. specs.body_of f.locals f.code) functions.now)) }
+{
+    match functions.split_first() {
+        Some((first, rest)) => is_body(&first.code) && all_bodies(rest),
+        None => true,
+    }
+}
