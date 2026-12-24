@@ -17,6 +17,7 @@ ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Results use IfOk, OnOk };
 ghost { from native.List use get_elem? };
 ghost { from Rattle.layout.specs.Internal.Functions use IsCurrent };
+ghost { from RattleWasm.Values use sign_extend_low };
 
 use crate::abi::{self, MAX_LOCAL, Passing, Scalar, Signature, TyInfo, ValType, ValueKind};
 use crate::encode::Emit;
@@ -120,7 +121,9 @@ fn align_up(value: u64, align: u64) -> Result<u64, Refusal> {
 }
 
 /// The low `width` bits of `bits`; a width of 0 keeps none.
-fn mask_bits(bits: u64, width: u32) -> u64 {
+fn mask_bits(bits: u64, width: u32) -> u64
+    ensures { result ≡ bits % 2 ^ width }
+{
     if width >= 64 {
         bits
     } else if width == 0 {
@@ -139,7 +142,10 @@ fn tag_bits(size: u64) -> Result<u32, Refusal> {
 }
 
 /// `masked` sign-extended from bit `width - 1`; a width of 0 gives 0.
-fn sign_extend_bits(masked: u64, width: u32) -> u64 {
+fn sign_extend_bits(masked: u64, width: u32) -> u64
+    requires { masked < 2 ^ width }
+    ensures { result ≡ sign_extend_low width masked }
+{
     if width >= 64 {
         masked
     } else if width == 0 {
@@ -794,7 +800,7 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_scalar_constant(&mut self, scalar: Scalar, bits: u64)
-        ensures out { specs.PushesConstant scalar self.old.out self.new.out }
+        ensures out { specs.PushesConstant scalar bits self.old.out self.new.out }
         ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
@@ -952,7 +958,9 @@ impl<'a> Codegen<'a> {
         self.layouts.shape(ty)
     }
 
-    fn ty_info_active(&self, ty: Ty) -> Result<TyInfo, Refusal> {
+    fn ty_info_active(&self, ty: Ty) -> Result<TyInfo, Refusal>
+        ensures { IfOk result λ it. specs.KindOfTy ty it.kind }
+    {
         abi::ty_info(ty, self.active_layouts())
     }
 
@@ -1008,7 +1016,9 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn scalar_kind_of_ty(&self, ty: Ty) -> Result<Scalar, Refusal> {
+    fn scalar_kind_of_ty(&self, ty: Ty) -> Result<Scalar, Refusal>
+        ensures { IfOk result λ it. specs.ScalarOfTy ty it }
+    {
         let info = self.ty_info_active(ty)?;
         match info.kind {
             ValueKind::Scalar(scalar) => Ok(scalar),

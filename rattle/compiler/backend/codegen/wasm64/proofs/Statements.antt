@@ -15,10 +15,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod Statements ⦃this_target : ThisTarget⦄ where
 
 from Rattle.wasm64_backend.specs use
-    AddsAll, AddsSome, AssignsScalar, Emits, EmitsPieces, Piece, PushesOperand, binary_code, emits_append,
-    emits_cons, emits_nil, on_both, tmp_at, wide_compare_code,
+    AddsAll, AddsSome, AssignsScalar, BinaryPick, Emits, EmitsPieces, Piece, PushesOperand, binary_code, emits_append,
+    emits_cons, emits_nil, on_both, tmp_at,
     emits_of_adds_all, format_of, frame_address, offset_or_zero, scalar_bytes, scalar_load,
-    scalar_store, signed_scalar
+    scalar_of, scalar_store, signed_scalar
 from Rattle.wasm64_backend.types use abi-Scalar as Scalar, abi-ValueKind as ValueKind, codegen-LocalInfo as LocalInfo
 from Rattle.mir.types use
     operator-BinaryOp as BinaryOp, rvalue-Operand as Operand, rvalue-Rvalue as Rvalue-variants, ty-IntTy as IntTy,
@@ -332,11 +332,26 @@ copy_statement context types values target source value ty has typed fits =
 
 -- ## Binary rvalues on two copied locals
 
--- The lowering `emit_binary` states it picked for `op`: a 128-bit compare or a scalar lowering.
-abbrev pub BinaryPick : BinaryOp → (tmp : ℕ) → List Piece → Type 0
-BinaryPick op tmp pieces =
-    ((signed : Bool) × (wide_compare_code op signed tmp (tmp_at tmp 1) (tmp_at tmp 2) (tmp_at tmp 3) ≡ some pieces))
-      ⊎ ((scalar : Scalar) × (binary_code op scalar tmp (tmp_at tmp 1) (tmp_at tmp 2) ≡ some pieces))
+-- On a type with a scalar, the lowering `emit_binary` picks is that scalar's.
+pub pick_scalar : {op : BinaryOp} {ty : MirTy} {tmp : ℕ} {pieces : List Piece} (scalar : Scalar)
+    → scalar_of ty ≡ some scalar → BinaryPick op ty tmp pieces
+    → binary_code op scalar tmp (tmp_at tmp 1) (tmp_at tmp 2) ≡ some pieces
+pick_scalar scalar is (inl (_, never, _)) = absurd (none-ne-some scalar (sym never ∙ is))
+pick_scalar {op = op} {tmp = tmp} {pieces = pieces} scalar is (inr (picked, tie, code)) =
+    subst (λ s. binary_code op s tmp (tmp_at tmp 1) (tmp_at tmp 2) ≡ some pieces) (tie scalar is) code
+
+-- An integer type of at most 64 bits has the scalar of its sign.
+pub int_scalar_of : (t : IntTy) → leb (width (int_ty_of t)) 64 ≡ true → scalar_of (MirTy.Int t) ≡ some (ties.int_scalar t)
+int_scalar_of IntTy.U8 _ = refl
+int_scalar_of IntTy.U16 _ = refl
+int_scalar_of IntTy.U32 _ = refl
+int_scalar_of IntTy.U64 _ = refl
+int_scalar_of IntTy.I8 _ = refl
+int_scalar_of IntTy.I16 _ = refl
+int_scalar_of IntTy.I32 _ = refl
+int_scalar_of IntTy.I64 _ = refl
+int_scalar_of IntTy.U128 w = absurd (false≢true w)
+int_scalar_of IntTy.I128 w = absurd (false≢true w)
 
 -- A lowering that loads both operands, then runs `tail` on them: the bytes stand for both loads
 -- and `tail`, and the loads push the left value, then the right one.
@@ -378,7 +393,7 @@ pub binary_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory
     → values left ≡ some a
     → get_elem? locals right ≡ some right_info → right_info.kind ≡ ValueKind.Scalar right_scalar
     → values right ≡ some b
-    → ((pieces : List Piece) → BinaryPick op tmp pieces → pieces ≡ on_both tail)
+    → ((pieces : List Piece) → BinaryPick op ty tmp pieces → pieces ≡ on_both tail)
     → ((below : List Val)
         → Executes m tail (record s { stack = value_val b ∷ value_val a ∷ below })
             (record s { stack = value_val result ∷ below }))
@@ -405,13 +420,12 @@ binary_assign_runs {homes = homes} {frame = frame} {values = values} {memory = m
 -- ## Strict float arithmetic
 
 -- `target = left op right` for MIR's strict float `+`, `-`, `*` or `/` on two copied float locals
--- of one format. `emit_binary` states only that it picked some lowering whose code is its bytes;
--- `picks` is the premise that the pick is this one, which its scalar's tie to the operands' type
--- would give. Where MIR's operation gives a value, the statement's code runs to a state that
+-- of one format, on the operation type of that format. `emit_binary` picks the lowering of that
+-- type's scalar. Where MIR's operation gives a value, the statement's code runs to a state that
 -- matches the MIR state where `target` holds it.
 pub float_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
     {locals : List LocalInfo} {old new : List ℕ}
-    (m : Module) (s : State) (tmp x : ℕ) (op : BinaryOp) (ty : MirTy) (format : MirFormat) (fop : FBinOp)
+    (m : Module) (s : State) (tmp x : ℕ) (op : BinaryOp) (format : MirFormat) (fop : FBinOp)
     (target left right : ℕ) (target_info left_info right_info : LocalInfo) (a b : ℕ) (result : Value)
     → (matched : Matches homes frame values memory s) → HomesFit locals homes values
     → ties.float_binop_of op ≡ some fop
@@ -420,37 +434,34 @@ pub float_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory 
     → values left ≡ some (float (format_of format) a)
     → get_elem? locals right ≡ some right_info → right_info.kind ≡ ValueKind.Scalar (Scalar.Float format)
     → values right ≡ some (float (format_of format) b)
-    → ((pieces : List Piece) → BinaryPick op tmp pieces
-        → binary_code op (Scalar.Float format) tmp (tmp_at tmp 1) (tmp_at tmp 2) ≡ some pieces)
     → binary_value (binary_op_of op) (float (format_of format) a) (float (format_of format) b) ≡ some result
     → suits (home_of target_info (Scalar.Float format)) result ≡ true
     → AssignsScalar frame locals tmp x target (Scalar.Float format)
-        (Rvalue-variants.Binary op ty (Operand.Copy left) (Operand.Copy right)) old new
+        (Rvalue-variants.Binary op (MirTy.Float format) (Operand.Copy left) (Operand.Copy right)) old new
     → (code : List Instr) × Emits old new code × (t : State) × Executes m code s t
       × Matches homes frame (update values target result) memory t
-float_assign_runs {homes = homes} {frame = frame} {values = values} m s tmp x op ty format fop target left right
-    target_info left_info right_info a b result matched fit names tf tk lf lk la rf rk rb picks gives suited assigns =
+float_assign_runs {homes = homes} {frame = frame} {values = values} m s tmp x op format fop target left right
+    target_info left_info right_info a b result matched fit names tf tk lf lk la rf rk rb gives suited assigns =
   let f = format_of format in
   let tie = ties.float_binop_tie op format fop tmp (tmp_at tmp 1) (tmp_at tmp 2) names in
   let is_result : result ≡ float f (f_binop_bits f fop a b) = strict_float_value f fop (binary_op_of op) a b result tie.0 gives in
-  let shape : (pieces : List Piece) → BinaryPick op tmp pieces → pieces ≡ on_both [ f_binop f fop ] =
-    λ pieces pick. some-injective _ _ (sym (picks pieces pick) ∙ tie.1) in
+  let shape : (pieces : List Piece) → BinaryPick op (MirTy.Float format) tmp pieces → pieces ≡ on_both [ f_binop f fop ] =
+    λ pieces pick. some-injective _ _ (sym (pick_scalar {ty = MirTy.Float format} (Scalar.Float format) refl pick) ∙ tie.1) in
   let computes : (below : List Val)
       → Executes m [ f_binop f fop ] (record s { stack = value_val (float f b) ∷ value_val (float f a) ∷ below })
           (record s { stack = value_val result ∷ below }) =
     λ below. rw is_result (exec_f_binop m _ f fop a b below refl) in
-  binary_assign_runs m s tmp x op ty [ f_binop f fop ] target left right target_info left_info right_info
+  binary_assign_runs m s tmp x op (MirTy.Float format) [ f_binop f fop ] target left right target_info left_info right_info
     (Scalar.Float format) (Scalar.Float format) (Scalar.Float format) (float f a) (float f b) result matched fit
     tf tk lf lk la rf rk rb shape computes suited (rw is_result refl) assigns
 
 -- ## Integer compares
 
 -- `target = left op right` for one of MIR's six compares on two copied integer locals of one type
--- of at most 64 bits, into a boolean local. As for `float_assign_runs`, `picks` is the premise that
--- `emit_binary` picked the scalar of the operands' type.
+-- of at most 64 bits, on that integer type, into a boolean local.
 pub compare_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
     {locals : List LocalInfo} {old new : List ℕ}
-    (m : Module) (s : State) (tmp x : ℕ) (op : BinaryOp) (ty : MirTy) (t : IntTy) (code : BinOp)
+    (m : Module) (s : State) (tmp x : ℕ) (op : BinaryOp) (t : IntTy) (code : BinOp)
     (target left right : ℕ) (target_info left_info right_info : LocalInfo) (a b : ℤ) (result : Value)
     → (matched : Matches homes frame values memory s) → HomesFit locals homes values
     → lw.compare_op (is_signed (int_ty_of t)) (binary_op_of op) ≡ some code
@@ -460,27 +471,25 @@ pub compare_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memor
     → values left ≡ some (int (int_ty_of t) a)
     → get_elem? locals right ≡ some right_info → right_info.kind ≡ ValueKind.Scalar (ties.int_scalar t)
     → values right ≡ some (int (int_ty_of t) b)
-    → ((pieces : List Piece) → BinaryPick op tmp pieces
-        → binary_code op (ties.int_scalar t) tmp (tmp_at tmp 1) (tmp_at tmp 2) ≡ some pieces)
     → binary_value (binary_op_of op) (int (int_ty_of t) a) (int (int_ty_of t) b) ≡ some result
     → suits (home_of target_info Scalar.Bool) result ≡ true
     → value_format result ≡ none
     → AssignsScalar frame locals tmp x target Scalar.Bool
-        (Rvalue-variants.Binary op ty (Operand.Copy left) (Operand.Copy right)) old new
+        (Rvalue-variants.Binary op (MirTy.Int t) (Operand.Copy left) (Operand.Copy right)) old new
     → (code : List Instr) × Emits old new code × (u : State) × Executes m code s u
       × Matches homes frame (update values target result) memory u
-compare_assign_runs m s tmp x op ty t code target left right target_info left_info right_info a b result matched fit
-    names w fa fb tf tk lf lk la rf rk rb picks gives suited plain assigns =
+compare_assign_runs m s tmp x op t code target left right target_info left_info right_info a b result matched fit
+    names w fa fb tf tk lf lk la rf rk rb gives suited plain assigns =
   let tie = ties.compare_tie op t code tmp (tmp_at tmp 1) (tmp_at tmp 2) names in
-  let shape : (pieces : List Piece) → BinaryPick op tmp pieces → pieces ≡ on_both [ i64_binop code, i64_extend_i32_u ] =
-    λ pieces pick. some-injective _ _ (sym (picks pieces pick) ∙ tie) in
+  let shape : (pieces : List Piece) → BinaryPick op (MirTy.Int t) tmp pieces → pieces ≡ on_both [ i64_binop code, i64_extend_i32_u ] =
+    λ pieces pick. some-injective _ _ (sym (pick_scalar {ty = MirTy.Int t} (ties.int_scalar t) (int_scalar_of t w) pick) ∙ tie) in
   let computes : (below : List Val)
       → Executes m [ i64_binop code, i64_extend_i32_u ]
           (record s { stack = value_val (int (int_ty_of t) b) ∷ value_val (int (int_ty_of t) a) ∷ below })
           (record s { stack = value_val result ∷ below }) =
     λ below. rw plain (lw.compare_lowering m _ (is_signed (int_ty_of t)) (binary_op_of op) code (int_ty_of t) a b result
       below refl w fa fb names gives refl) in
-  binary_assign_runs m s tmp x op ty [ i64_binop code, i64_extend_i32_u ] target left right target_info left_info
+  binary_assign_runs m s tmp x op (MirTy.Int t) [ i64_binop code, i64_extend_i32_u ] target left right target_info left_info
     right_info Scalar.Bool (ties.int_scalar t) (ties.int_scalar t) (int (int_ty_of t) a) (int (int_ty_of t) b) result
     matched fit tf tk lf lk la rf rk rb shape computes suited plain assigns
 
