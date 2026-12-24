@@ -262,6 +262,13 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   statement, a block, a loop and a `Cond`, and only that the code grows for the other
   statements. The run `Induction` builds is a `RunsUnder`, not a `RunsWithin`, so it does not
   carry `FrameWrites` yet.
+  The wasm64 backend's `proofs/Statements` runs some leaves from the bytes `emit_statement`
+  states: a scalar assignment of a copy, of a strict float `+`, `-`, `*` or `/` and of an integer
+  compare on copied locals, with MIR's run of a copy and of a binary statement on locals. Each
+  run takes as premises the `Home` each `LocalInfo` stands for, that a value has its local's kind
+  and, for a binary rvalue, that `emit_binary` picked the scalar of the operands' type, which its
+  spec leaves free. Other binary and unary lowerings, constant operands and 128-bit compares into
+  a scalar have no statement run yet.
 - Floats: `min` and `max` have no lowering (the backend refuses them), and no lemma relates
   `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero, a
   strict rounding cast from a `maybe_nan` value to a float with its trap on NaN, and rounding

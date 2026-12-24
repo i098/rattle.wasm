@@ -1,0 +1,514 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Runs of whole scalar assignments from the bytes `emit_statement` states. `AssignsScalar` names
+-- the bytes of the target's home address, the rvalue's code and the store; each lemma here finds
+-- the instructions those bytes stand for and runs them, through the operand loads and stores of
+-- `RattleWasm.Simulation` and `FloatSimulation`, to a state that matches the MIR state where the
+-- target holds the value. MIR's own run of the statement gives the same locals.
+--
+-- The specs name each local's `LocalInfo`, and the simulation lemmas a `Home`. Nothing in the
+-- generator states which `Home` a `LocalInfo` stands for, or that a MIR value has its local's
+-- kind, so `HomesFit` takes both as premises.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Statements ⦃this_target : ThisTarget⦄ where
+
+from Rattle.wasm64_backend.specs use
+    AddsAll, AddsSome, AssignsScalar, Emits, EmitsPieces, Piece, PushesOperand, binary_code, emits_append,
+    emits_cons, emits_nil, on_both, tmp_at, wide_compare_code,
+    emits_of_adds_all, format_of, frame_address, home_offset, offset_or_zero, scalar_bytes, scalar_load,
+    scalar_store, signed_scalar
+from Rattle.wasm64_backend.types use abi-Scalar as Scalar, abi-ValueKind as ValueKind, codegen-LocalInfo as LocalInfo
+from Rattle.mir.types use
+    operator-BinaryOp as BinaryOp, rvalue-Operand as Operand, rvalue-Rvalue as Rvalue-variants, ty-IntTy as IntTy,
+    ty-Format as MirFormat, ty-Ty as MirTy
+from Rattle.mir.specs.Meaning use binary_op_of, int_ty_of, rvalue_of, ty_of
+use RattleWasm.Lowerings as lw
+use Rattle.wasm64_backend.crate.proofs.Ties as ties
+from RattleDenotation.Context use Context, gives, has_type
+from RattleDenotation.Denotation use finish_with, normally, run_statement
+from RattleDenotation.Expressions use Locals, gives_in, update
+from RattleIeee.Float use Format
+from RattleLanguage.Syntax use Mode, Ty, any_nan, assign, saturating, strict, wrapping
+from RattleLanguage.Value use Value, fits, is_signed, width, aggregate, any_bytes, bool, float, int, maybe_nan, ptr, unit
+from RattleMemory.Memory use Memory as MirMemory
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use pure
+from RattleLanguage.Operators use binary_mode, binary_value
+from RattleWasm.Execution use Executes, exec_f_binop, executes_append
+from RattleWasm.FloatSimulation use strict_float_value
+from RattleWasm.Floats use f_binop_bits
+from RattleWasm.FloatSimulation use assign_float, load_float_local
+from RattleWasm.Machine use State, valid_width, vfloat
+from RattleWasm.Matching use Home, Homes, Matches, matches_keep, suits, word_of
+from RattleWasm.Simulation use assign_scalar, load_local
+from RattleWasm.Syntax use BinOp, FBinOp, Instr, i64_binop, i64_extend_i32_u, Module, f_binop, load_f, load_i64, store_f, store_i64
+from RattleWasm.Values use Val, vi64
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use leb
+from native.List use get_elem?
+from RattleIntegers.Integer use ℤ
+from std.Bool use Bool, false, false≢true, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Homes and values
+
+-- The home `emit_operand_scalar` loads a scalar local from: the local's frame offset, its
+-- scalar's width, and the sign `scalar_load` extends by.
+abbrev pub home_of : LocalInfo → Scalar → Home
+home_of info scalar = record { offset = info.offset; width = scalar_bytes scalar; signed = signed_scalar scalar }
+
+-- The float format a scalar lives in as a wasm value; an integer or a boolean lives in an i64.
+abbrev pub scalar_format : Scalar → Option Format
+scalar_format (Scalar.Float format) = some (format_of format)
+scalar_format _ = none
+
+abbrev pub value_format : Value → Option Format
+value_format (float format _) = some format
+value_format _ = none
+
+abbrev pub push_val : Option Format → ℕ → Val
+push_val (some format) n = vfloat format n
+push_val none n = vi64 n
+
+-- The wasm value that holds a MIR scalar: a float's pattern in its format, else the i64 `word_of`.
+abbrev pub value_val : Value → Val
+value_val value = push_val (value_format value) (word_of value)
+
+-- Each scalar local of the generator's list has the home `home_of` names, and the value MIR holds
+-- there is a float exactly when the local's scalar is, in the same format.
+pub record HomesFit (locals : List LocalInfo) (homes : Homes) (values : Locals) : Type 0 where
+  pub home_is : (local : ℕ) (info : LocalInfo) (scalar : Scalar)
+      → get_elem? locals local ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+      → homes local ≡ some (home_of info scalar)
+  pub kind_is : (local : ℕ) (info : LocalInfo) (scalar : Scalar) (value : Value)
+      → get_elem? locals local ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+      → values local ≡ some value
+      → value_format value ≡ scalar_format scalar
+
+float_value : (value : Value) (format : Format) → value_format value ≡ some format
+    → value ≡ float format (word_of value)
+float_value (float g bits) format same = ap (λ h. float h bits) (some-injective g format same)
+float_value unit format same = absurd (none-ne-some format same)
+float_value (bool _) format same = absurd (none-ne-some format same)
+float_value (int _ _) format same = absurd (none-ne-some format same)
+float_value (maybe_nan _ _) format same = absurd (none-ne-some format same)
+float_value (ptr _) format same = absurd (none-ne-some format same)
+float_value (any_bytes _ _) format same = absurd (none-ne-some format same)
+float_value (aggregate _ _ _) format same = absurd (none-ne-some format same)
+
+-- A home of a valid width is never a 128-bit integer's, so its scalar has a load and a store.
+int_load : (scalar : Scalar) → scalar_format scalar ≡ none → valid_width (scalar_bytes scalar) ≡ true
+    → scalar_load scalar 0 ≡ some (load_i64 (scalar_bytes scalar) (signed_scalar scalar) 0)
+int_load Scalar.Bool plain fits = refl
+int_load (Scalar.Signed IntTy.U8) plain fits = refl
+int_load (Scalar.Signed IntTy.U16) plain fits = refl
+int_load (Scalar.Signed IntTy.U32) plain fits = refl
+int_load (Scalar.Signed IntTy.U64) plain fits = refl
+int_load (Scalar.Signed IntTy.U128) plain fits = absurd (false≢true fits)
+int_load (Scalar.Signed IntTy.I8) plain fits = refl
+int_load (Scalar.Signed IntTy.I16) plain fits = refl
+int_load (Scalar.Signed IntTy.I32) plain fits = refl
+int_load (Scalar.Signed IntTy.I64) plain fits = refl
+int_load (Scalar.Signed IntTy.I128) plain fits = absurd (false≢true fits)
+int_load (Scalar.Unsigned IntTy.U8) plain fits = refl
+int_load (Scalar.Unsigned IntTy.U16) plain fits = refl
+int_load (Scalar.Unsigned IntTy.U32) plain fits = refl
+int_load (Scalar.Unsigned IntTy.U64) plain fits = refl
+int_load (Scalar.Unsigned IntTy.U128) plain fits = absurd (false≢true fits)
+int_load (Scalar.Unsigned IntTy.I8) plain fits = refl
+int_load (Scalar.Unsigned IntTy.I16) plain fits = refl
+int_load (Scalar.Unsigned IntTy.I32) plain fits = refl
+int_load (Scalar.Unsigned IntTy.I64) plain fits = refl
+int_load (Scalar.Unsigned IntTy.I128) plain fits = absurd (false≢true fits)
+int_load (Scalar.Float format) plain fits = absurd (none-ne-some _ (sym plain))
+
+int_store : (scalar : Scalar) → scalar_format scalar ≡ none → valid_width (scalar_bytes scalar) ≡ true
+    → scalar_store scalar 0 ≡ some (store_i64 (scalar_bytes scalar) 0)
+int_store Scalar.Bool plain fits = refl
+int_store (Scalar.Signed IntTy.U8) plain fits = refl
+int_store (Scalar.Signed IntTy.U16) plain fits = refl
+int_store (Scalar.Signed IntTy.U32) plain fits = refl
+int_store (Scalar.Signed IntTy.U64) plain fits = refl
+int_store (Scalar.Signed IntTy.U128) plain fits = absurd (false≢true fits)
+int_store (Scalar.Signed IntTy.I8) plain fits = refl
+int_store (Scalar.Signed IntTy.I16) plain fits = refl
+int_store (Scalar.Signed IntTy.I32) plain fits = refl
+int_store (Scalar.Signed IntTy.I64) plain fits = refl
+int_store (Scalar.Signed IntTy.I128) plain fits = absurd (false≢true fits)
+int_store (Scalar.Unsigned IntTy.U8) plain fits = refl
+int_store (Scalar.Unsigned IntTy.U16) plain fits = refl
+int_store (Scalar.Unsigned IntTy.U32) plain fits = refl
+int_store (Scalar.Unsigned IntTy.U64) plain fits = refl
+int_store (Scalar.Unsigned IntTy.U128) plain fits = absurd (false≢true fits)
+int_store (Scalar.Unsigned IntTy.I8) plain fits = refl
+int_store (Scalar.Unsigned IntTy.I16) plain fits = refl
+int_store (Scalar.Unsigned IntTy.I32) plain fits = refl
+int_store (Scalar.Unsigned IntTy.I64) plain fits = refl
+int_store (Scalar.Unsigned IntTy.I128) plain fits = absurd (false≢true fits)
+int_store (Scalar.Float format) plain fits = absurd (none-ne-some _ (sym plain))
+
+-- ## Copying a local
+
+int_copy : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory} {locals : List LocalInfo}
+    {old middle new : List ℕ}
+    (m : Module) (s : State) (source : ℕ) (info : LocalInfo) (scalar : Scalar) (value : Value)
+    → Matches homes frame values memory s → HomesFit locals homes values
+    → get_elem? locals source ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+    → values source ≡ some value → scalar_format scalar ≡ none
+    → AddsAll old middle (frame_address frame info.offset) → AddsSome middle new (scalar_load scalar 0)
+    → (code : List Instr) × Emits old new code
+      × Executes m code s (record s { stack = value_val value ∷ s.stack })
+int_copy {frame = frame} {middle = middle} {new = new} m s source info scalar value matched fit found kind has plain address load =
+  let at = fit.home_is source info scalar found kind in
+  let lives = matched.lives source (home_of info scalar) at in
+  let plain_value : value_format value ≡ none = fit.kind_is source info scalar value found kind has ∙ plain in
+  let loads = subst (λ o. AddsSome middle new o) (int_load scalar plain lives.0) load in
+  ( frame_address frame info.offset ++ [ load_i64 (scalar_bytes scalar) (signed_scalar scalar) 0 ]
+  , emits_append (frame_address frame info.offset) (emits_of_adds_all _ address)
+      (emits_cons {first = load_i64 (scalar_bytes scalar) (signed_scalar scalar) 0} loads (emits_nil _))
+  , rw plain_value (load_local m s source (home_of info scalar) value matched at has) )
+
+copy_load : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory} {locals : List LocalInfo}
+    {old middle new : List ℕ}
+    (m : Module) (s : State) (source : ℕ) (info : LocalInfo) (scalar : Scalar) (value : Value)
+    → Matches homes frame values memory s → HomesFit locals homes values
+    → get_elem? locals source ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+    → values source ≡ some value
+    → AddsAll old middle (frame_address frame info.offset) → AddsSome middle new (scalar_load scalar 0)
+    → (code : List Instr) × Emits old new code
+      × Executes m code s (record s { stack = value_val value ∷ s.stack })
+copy_load {frame = frame} m s source info (Scalar.Float format) value matched fit found kind has address load =
+  let at = fit.home_is source info (Scalar.Float format) found kind in
+  let is_format = fit.kind_is source info (Scalar.Float format) value found kind has in
+  let is_float = float_value value (format_of format) is_format in
+  let run = load_float_local m s source (home_of info (Scalar.Float format)) (format_of format) (word_of value)
+    matched at (has ∙ ap some is_float) in
+  ( frame_address frame info.offset ++ [ load_f (format_of format) 0 ]
+  , emits_append (frame_address frame info.offset) (emits_of_adds_all _ address) (emits_cons load (emits_nil _))
+  , rw is_format run )
+copy_load m s source info Scalar.Bool value matched fit found kind has address load =
+  int_copy m s source info Scalar.Bool value matched fit found kind has refl address load
+copy_load m s source info (Scalar.Signed t) value matched fit found kind has address load =
+  int_copy m s source info (Scalar.Signed t) value matched fit found kind has refl address load
+copy_load m s source info (Scalar.Unsigned t) value matched fit found kind has address load =
+  int_copy m s source info (Scalar.Unsigned t) value matched fit found kind has refl address load
+
+-- Copying a scalar local, as `PushesOperand` names its bytes, pushes the wasm value of the MIR
+-- value the local holds and changes nothing else.
+pub copy_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory} {locals : List LocalInfo}
+    {old new : List ℕ}
+    (m : Module) (s : State) (source : ℕ) (info : LocalInfo) (scalar : Scalar) (value : Value)
+    → Matches homes frame values memory s → HomesFit locals homes values
+    → get_elem? locals source ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+    → values source ≡ some value
+    → PushesOperand frame locals (Operand.Copy source) old new
+    → (code : List Instr) × Emits old new code
+      × Executes m code s (record s { stack = value_val value ∷ s.stack })
+copy_runs {frame = frame} {old = old} {new = new} m s source info scalar value matched fit found kind has
+    (named, named_is, loaded, at, shape, middle, address, load) =
+  let same : named ≡ info = some-injective named info (sym named_is ∙ found) in
+  let address_is = subst (λ i. AddsAll old middle (frame_address frame i.offset)) same address in
+  elim shape [
+    | inl scalar_shape ↦
+        let kinds : ValueKind.Scalar loaded ≡ ValueKind.Scalar scalar =
+          sym scalar_shape.0 ∙ ap (λ i. i.kind) same ∙ kind in
+        let loaded_is : loaded ≡ scalar = cc only (kinds) in
+        let load_is = subst (λ k. AddsSome middle new (scalar_load k 0)) loaded_is
+          (subst (λ a. AddsSome middle new (scalar_load loaded a)) scalar_shape.1 load) in
+        copy_load m s source info scalar value matched fit found kind has address_is load_is
+    | inr fixed ↦ absurd (cc only (sym fixed ∙ ap (λ i. i.kind) same ∙ kind)) ]
+
+-- ## Whole assignments
+
+int_assign : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory} {locals : List LocalInfo}
+    {old mid1 mid2 new : List ℕ}
+    (m : Module) (s : State) (target : ℕ) (info : LocalInfo) (scalar : Scalar) (value : Value)
+    (rvalue : List Instr)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals target ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+    → suits (home_of info scalar) value ≡ true
+    → value_format value ≡ scalar_format scalar → scalar_format scalar ≡ none
+    → AddsAll old mid1 (frame_address frame info.offset)
+    → Emits mid1 mid2 rvalue
+    → Executes m rvalue (record s { stack = vi64 (matched.frame + info.offset) ∷ s.stack })
+        (record s { stack = value_val value ∷ vi64 (matched.frame + info.offset) ∷ s.stack })
+    → AddsSome mid2 new (scalar_store scalar 0)
+    → (code : List Instr) × Emits old new code × (t : State) × Executes m code s t
+      × Matches homes frame (update values target value) memory t
+int_assign {frame = frame} {mid2 = mid2} {new = new} m s target info scalar value rvalue matched fit found kind suited
+    is_format plain address emitted computes store =
+  let at = fit.home_is target info scalar found kind in
+  let lives = matched.lives target (home_of info scalar) at in
+  let stores = subst (λ o. AddsSome mid2 new o) (int_store scalar plain lives.0) store in
+  let pushes = subst
+    (λ o. Executes m rvalue (record s { stack = vi64 (matched.frame + info.offset) ∷ s.stack })
+      (record s { stack = push_val o (word_of value) ∷ vi64 (matched.frame + info.offset) ∷ s.stack }))
+    (is_format ∙ plain) computes in
+  let done = assign_scalar m s target (home_of info scalar) value rvalue matched at suited pushes in
+  ( frame_address frame info.offset ++ (rvalue ++ [ store_i64 (scalar_bytes scalar) 0 ])
+  , emits_append (frame_address frame info.offset) (emits_of_adds_all _ address)
+      (emits_append rvalue emitted (emits_cons {first = store_i64 (scalar_bytes scalar) 0} stores (emits_nil _)))
+  , done.0, done.1, done.2 )
+
+join_assign : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory} {locals : List LocalInfo}
+    {old mid1 mid2 new : List ℕ}
+    (m : Module) (s : State) (target : ℕ) (info : LocalInfo) (scalar : Scalar) (value : Value)
+    (rvalue : List Instr)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals target ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+    → suits (home_of info scalar) value ≡ true
+    → value_format value ≡ scalar_format scalar
+    → AddsAll old mid1 (frame_address frame info.offset)
+    → Emits mid1 mid2 rvalue
+    → Executes m rvalue (record s { stack = vi64 (matched.frame + info.offset) ∷ s.stack })
+        (record s { stack = value_val value ∷ vi64 (matched.frame + info.offset) ∷ s.stack })
+    → AddsSome mid2 new (scalar_store scalar 0)
+    → (code : List Instr) × Emits old new code × (t : State) × Executes m code s t
+      × Matches homes frame (update values target value) memory t
+join_assign {homes = homes} {frame = frame} {values = values} {memory = memory} m s target info
+    (Scalar.Float format) value rvalue matched fit found kind suited is_format address emitted computes store =
+  let home = home_of info (Scalar.Float format) in
+  let at = fit.home_is target info (Scalar.Float format) found kind in
+  let is_float = float_value value (format_of format) is_format in
+  let pushes = subst
+    (λ o. Executes m rvalue (record s { stack = vi64 (matched.frame + info.offset) ∷ s.stack })
+      (record s { stack = push_val o (word_of value) ∷ vi64 (matched.frame + info.offset) ∷ s.stack }))
+    is_format computes in
+  let done = assign_float m s target home (format_of format) (word_of value) rvalue matched at
+    (subst (λ v. suits home v ≡ true) is_float suited) pushes in
+  ( frame_address frame info.offset ++ (rvalue ++ [ store_f (format_of format) 0 ])
+  , emits_append (frame_address frame info.offset) (emits_of_adds_all _ address) (emits_append rvalue emitted (emits_cons store (emits_nil _)))
+  , done.0, done.1
+  , subst (λ v. Matches homes frame (update values target v) memory done.0) (sym is_float) done.2 )
+join_assign m s target info Scalar.Bool value rvalue matched fit found kind suited is_format address emitted computes store =
+  int_assign m s target info Scalar.Bool value rvalue matched fit found kind suited is_format refl address emitted computes store
+join_assign m s target info (Scalar.Signed t) value rvalue matched fit found kind suited is_format address emitted computes store =
+  int_assign m s target info (Scalar.Signed t) value rvalue matched fit found kind suited is_format refl address emitted computes store
+join_assign m s target info (Scalar.Unsigned t) value rvalue matched fit found kind suited is_format address emitted computes store =
+  int_assign m s target info (Scalar.Unsigned t) value rvalue matched fit found kind suited is_format refl address emitted computes store
+
+-- An assignment `target = copy source` between scalar locals, as `AssignsScalar` names its bytes:
+-- the instructions those bytes stand for run to a state that matches the MIR state where `target`
+-- holds the source's value.
+pub copy_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tmp x target source : ℕ) (target_info source_info : LocalInfo)
+    (target_scalar source_scalar : Scalar) (value : Value)
+    → Matches homes frame values memory s → HomesFit locals homes values
+    → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar target_scalar
+    → get_elem? locals source ≡ some source_info → source_info.kind ≡ ValueKind.Scalar source_scalar
+    → values source ≡ some value
+    → suits (home_of target_info target_scalar) value ≡ true
+    → value_format value ≡ scalar_format target_scalar
+    → AssignsScalar frame locals tmp x target target_scalar (Rvalue-variants.Operand (Operand.Copy source)) old new
+    → (code : List Instr) × Emits old new code × (t : State) × Executes m code s t
+      × Matches homes frame (update values target value) memory t
+copy_assign_runs {frame = frame} {locals = locals} {old = old} m s tmp x target source target_info source_info
+    target_scalar source_scalar value matched fit target_found target_kind source_found source_kind has suited
+    is_format (mid1, mid2, address, pushes, store) =
+  let pushed = record s { stack = vi64 (matched.frame + target_info.offset) ∷ s.stack } in
+  let operand = copy_runs m pushed source source_info source_scalar value (matches_keep matched refl refl refl)
+    fit source_found source_kind has pushes in
+  join_assign m s target target_info target_scalar value operand.0 matched fit target_found target_kind suited
+    is_format (subst (λ o. AddsAll old mid1 (frame_address frame (offset_or_zero o))) target_found address)
+    operand.1 operand.2 store
+
+-- ## MIR's run of the statement
+
+-- MIR's `target = copy source` writes the source's value to `target` and goes on normally, when
+-- the value has the target's type.
+pub copy_statement : (context : Context) (types : List Ty) (values : Locals) (target source : ℕ)
+    (value : Value) (ty : Ty)
+    → values source ≡ some value → get_elem? types target ≡ some ty → has_type context value ty ≡ true
+    → run_statement context types (assign target (rvalue_of (Rvalue-variants.Operand (Operand.Copy source)))) values
+      ≡ pure (normally (update values target value))
+copy_statement context types values target source value ty has typed fits =
+  rw has (pure-bind value (finish_with context types values target) ∙ rw (typed, fits) refl)
+
+-- ## Binary rvalues on two copied locals
+
+-- The lowering `emit_binary` states it picked for `op`: a 128-bit compare or a scalar lowering.
+abbrev pub BinaryPick : BinaryOp → (tmp : ℕ) → List Piece → Type 0
+BinaryPick op tmp pieces =
+    ((signed : Bool) × (wide_compare_code op signed tmp (tmp_at tmp 1) (tmp_at tmp 2) (tmp_at tmp 3) ≡ some pieces))
+      ⊎ ((scalar : Scalar) × (binary_code op scalar tmp (tmp_at tmp 1) (tmp_at tmp 2) ≡ some pieces))
+
+-- A lowering that loads both operands, then runs `tail` on them: the bytes stand for both loads
+-- and `tail`, and the loads push the left value, then the right one.
+pub on_both_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tail : List Instr) (left right : ℕ) (left_info right_info : LocalInfo)
+    (left_scalar right_scalar : Scalar) (a b : Value)
+    → Matches homes frame values memory s → HomesFit locals homes values
+    → get_elem? locals left ≡ some left_info → left_info.kind ≡ ValueKind.Scalar left_scalar
+    → values left ≡ some a
+    → get_elem? locals right ≡ some right_info → right_info.kind ≡ ValueKind.Scalar right_scalar
+    → values right ≡ some b
+    → EmitsPieces frame locals [ Operand.Copy left, Operand.Copy right ] old new (on_both tail)
+    → (loads : List Instr) × Emits old new (loads ++ tail)
+      × Executes m loads s (record s { stack = value_val b ∷ value_val a ∷ s.stack })
+on_both_runs {homes = homes} {frame = frame} {values = values} {memory = memory} m s tail left right
+    left_info right_info left_scalar right_scalar a b matched fit lf lk la rf rk rb
+    (m1, pushes_left, (m2, pushes_right, (m3, emitted, ends))) =
+  let first = copy_runs m s left left_info left_scalar a matched fit lf lk la pushes_left in
+  let pushed = record s { stack = value_val a ∷ s.stack } in
+  let still : Matches homes frame values memory pushed = matches_keep matched refl refl refl in
+  let second = copy_runs m pushed right right_info right_scalar b still fit rf rk rb pushes_right in
+  ( first.0 ++ second.0
+  , rw (append_assoc first.0 second.0 tail)
+      (emits_append first.0 first.1 (emits_append second.0 second.1 (subst (λ n. Emits m2 n tail) (sym ends) emitted)))
+  , executes_append first.2 second.2 )
+
+-- `target = left op right` on two copied scalar locals, for a lowering whose pieces load both
+-- operands and run `tail`: when `tail` turns the two pushed values into the wasm value of MIR's
+-- result, the statement's code runs to a state that matches the MIR state where `target` holds it.
+pub binary_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tmp x : ℕ) (op : BinaryOp) (ty : MirTy) (tail : List Instr)
+    (target left right : ℕ) (target_info left_info right_info : LocalInfo)
+    (target_scalar left_scalar right_scalar : Scalar) (a b result : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar target_scalar
+    → get_elem? locals left ≡ some left_info → left_info.kind ≡ ValueKind.Scalar left_scalar
+    → values left ≡ some a
+    → get_elem? locals right ≡ some right_info → right_info.kind ≡ ValueKind.Scalar right_scalar
+    → values right ≡ some b
+    → ((pieces : List Piece) → BinaryPick op tmp pieces → pieces ≡ on_both tail)
+    → ((below : List Val)
+        → Executes m tail (record s { stack = value_val b ∷ value_val a ∷ below })
+            (record s { stack = value_val result ∷ below }))
+    → suits (home_of target_info target_scalar) result ≡ true
+    → value_format result ≡ scalar_format target_scalar
+    → AssignsScalar frame locals tmp x target target_scalar
+        (Rvalue-variants.Binary op ty (Operand.Copy left) (Operand.Copy right)) old new
+    → (code : List Instr) × Emits old new code × (t : State) × Executes m code s t
+      × Matches homes frame (update values target result) memory t
+binary_assign_runs {homes = homes} {frame = frame} {values = values} {memory = memory} {locals = locals}
+    {old = old} m s tmp x op ty tail target left right target_info left_info right_info target_scalar
+    left_scalar right_scalar a b result matched fit tf tk lf lk la rf rk rb picks computes suited is_format
+    (mid1, mid2, address, (pieces, pick, emitted), store) =
+  let pushed = record s { stack = vi64 (matched.frame + target_info.offset) ∷ s.stack } in
+  let still : Matches homes frame values memory pushed = matches_keep matched refl refl refl in
+  let shaped = subst (λ p. EmitsPieces frame locals [ Operand.Copy left, Operand.Copy right ] mid1 mid2 p)
+    (picks pieces pick) emitted in
+  let loaded = on_both_runs m pushed tail left right left_info right_info left_scalar right_scalar a b
+    still fit lf lk la rf rk rb shaped in
+  join_assign m s target target_info target_scalar result (loaded.0 ++ tail) matched fit tf tk suited
+    is_format (subst (λ o. AddsAll old mid1 (frame_address frame (offset_or_zero o))) tf address)
+    loaded.1 (executes_append loaded.2 (computes (vi64 (matched.frame + target_info.offset) ∷ s.stack))) store
+
+-- ## Strict float arithmetic
+
+-- `target = left op right` for MIR's strict float `+`, `-`, `*` or `/` on two copied float locals
+-- of one format. `emit_binary` states only that it picked some lowering whose code is its bytes;
+-- `picks` is the premise that the pick is this one, which its scalar's tie to the operands' type
+-- would give. Where MIR's operation gives a value, the statement's code runs to a state that
+-- matches the MIR state where `target` holds it.
+pub float_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tmp x : ℕ) (op : BinaryOp) (ty : MirTy) (format : MirFormat) (fop : FBinOp)
+    (target left right : ℕ) (target_info left_info right_info : LocalInfo) (a b : ℕ) (result : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → ties.float_binop_of op ≡ some fop
+    → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar (Scalar.Float format)
+    → get_elem? locals left ≡ some left_info → left_info.kind ≡ ValueKind.Scalar (Scalar.Float format)
+    → values left ≡ some (float (format_of format) a)
+    → get_elem? locals right ≡ some right_info → right_info.kind ≡ ValueKind.Scalar (Scalar.Float format)
+    → values right ≡ some (float (format_of format) b)
+    → ((pieces : List Piece) → BinaryPick op tmp pieces
+        → binary_code op (Scalar.Float format) tmp (tmp_at tmp 1) (tmp_at tmp 2) ≡ some pieces)
+    → binary_value (binary_op_of op) (float (format_of format) a) (float (format_of format) b) ≡ some result
+    → suits (home_of target_info (Scalar.Float format)) result ≡ true
+    → AssignsScalar frame locals tmp x target (Scalar.Float format)
+        (Rvalue-variants.Binary op ty (Operand.Copy left) (Operand.Copy right)) old new
+    → (code : List Instr) × Emits old new code × (t : State) × Executes m code s t
+      × Matches homes frame (update values target result) memory t
+float_assign_runs {homes = homes} {frame = frame} {values = values} m s tmp x op ty format fop target left right
+    target_info left_info right_info a b result matched fit names tf tk lf lk la rf rk rb picks gives suited assigns =
+  let f = format_of format in
+  let tie = ties.float_binop_tie op format fop tmp (tmp_at tmp 1) (tmp_at tmp 2) names in
+  let is_result : result ≡ float f (f_binop_bits f fop a b) = strict_float_value f fop (binary_op_of op) a b result tie.0 gives in
+  let shape : (pieces : List Piece) → BinaryPick op tmp pieces → pieces ≡ on_both [ f_binop f fop ] =
+    λ pieces pick. some-injective _ _ (sym (picks pieces pick) ∙ tie.1) in
+  let computes : (below : List Val)
+      → Executes m [ f_binop f fop ] (record s { stack = value_val (float f b) ∷ value_val (float f a) ∷ below })
+          (record s { stack = value_val result ∷ below }) =
+    λ below. rw is_result (exec_f_binop m _ f fop a b below refl) in
+  binary_assign_runs m s tmp x op ty [ f_binop f fop ] target left right target_info left_info right_info
+    (Scalar.Float format) (Scalar.Float format) (Scalar.Float format) (float f a) (float f b) result matched fit
+    tf tk lf lk la rf rk rb shape computes suited (rw is_result refl) assigns
+
+-- ## Integer compares
+
+-- `target = left op right` for one of MIR's six compares on two copied integer locals of one type
+-- of at most 64 bits, into a boolean local. As for `float_assign_runs`, `picks` is the premise that
+-- `emit_binary` picked the scalar of the operands' type.
+pub compare_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tmp x : ℕ) (op : BinaryOp) (ty : MirTy) (t : IntTy) (code : BinOp)
+    (target left right : ℕ) (target_info left_info right_info : LocalInfo) (a b : ℤ) (result : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → lw.compare_op (is_signed (int_ty_of t)) (binary_op_of op) ≡ some code
+    → leb (width (int_ty_of t)) 64 ≡ true → fits (int_ty_of t) a ≡ true → fits (int_ty_of t) b ≡ true
+    → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar Scalar.Bool
+    → get_elem? locals left ≡ some left_info → left_info.kind ≡ ValueKind.Scalar (ties.int_scalar t)
+    → values left ≡ some (int (int_ty_of t) a)
+    → get_elem? locals right ≡ some right_info → right_info.kind ≡ ValueKind.Scalar (ties.int_scalar t)
+    → values right ≡ some (int (int_ty_of t) b)
+    → ((pieces : List Piece) → BinaryPick op tmp pieces
+        → binary_code op (ties.int_scalar t) tmp (tmp_at tmp 1) (tmp_at tmp 2) ≡ some pieces)
+    → binary_value (binary_op_of op) (int (int_ty_of t) a) (int (int_ty_of t) b) ≡ some result
+    → suits (home_of target_info Scalar.Bool) result ≡ true
+    → value_format result ≡ none
+    → AssignsScalar frame locals tmp x target Scalar.Bool
+        (Rvalue-variants.Binary op ty (Operand.Copy left) (Operand.Copy right)) old new
+    → (code : List Instr) × Emits old new code × (u : State) × Executes m code s u
+      × Matches homes frame (update values target result) memory u
+compare_assign_runs m s tmp x op ty t code target left right target_info left_info right_info a b result matched fit
+    names w fa fb tf tk lf lk la rf rk rb picks gives suited plain assigns =
+  let tie = ties.compare_tie op t code tmp (tmp_at tmp 1) (tmp_at tmp 2) names in
+  let shape : (pieces : List Piece) → BinaryPick op tmp pieces → pieces ≡ on_both [ i64_binop code, i64_extend_i32_u ] =
+    λ pieces pick. some-injective _ _ (sym (picks pieces pick) ∙ tie) in
+  let computes : (below : List Val)
+      → Executes m [ i64_binop code, i64_extend_i32_u ]
+          (record s { stack = value_val (int (int_ty_of t) b) ∷ value_val (int (int_ty_of t) a) ∷ below })
+          (record s { stack = value_val result ∷ below }) =
+    λ below. rw plain (lw.compare_lowering m _ (is_signed (int_ty_of t)) (binary_op_of op) code (int_ty_of t) a b result
+      below refl w fa fb names gives refl) in
+  binary_assign_runs m s tmp x op ty [ i64_binop code, i64_extend_i32_u ] target left right target_info left_info
+    right_info Scalar.Bool (ties.int_scalar t) (ties.int_scalar t) (int (int_ty_of t) a) (int (int_ty_of t) b) result
+    matched fit tf tk lf lk la rf rk rb shape computes suited plain assigns
+
+-- ## MIR's binary statement
+
+-- A mode other than `any_nan`, where MIR gives the operation's value itself.
+abbrev pub keeps_value : Mode → Bool
+keeps_value any_nan = false
+keeps_value _ = true
+
+gives_kept : (mode : Mode) (value : Value) → keeps_value mode ≡ true → gives_in mode value ≡ gives value
+gives_kept strict value kept = refl
+gives_kept wrapping value kept = refl
+gives_kept saturating value kept = refl
+gives_kept any_nan value kept = absurd (false≢true kept)
+
+-- MIR's `target = left op right` on two locals writes the operation's value to `target` and goes on
+-- normally, when the left value has the operation's type, the operation gives a value in a mode
+-- other than `any_nan`, and the value has the target's type.
+pub binary_statement : (context : Context) (types : List Ty) (values : Locals) (target left right : ℕ)
+    (op : BinaryOp) (ty : MirTy) (a b result : Value) (target_ty : Ty)
+    → values left ≡ some a → has_type context a (ty_of ty) ≡ true → values right ≡ some b
+    → binary_value (binary_op_of op) a b ≡ some result → keeps_value (binary_mode (binary_op_of op)) ≡ true
+    → get_elem? types target ≡ some target_ty → has_type context result target_ty ≡ true
+    → run_statement context types
+        (assign target (rvalue_of (Rvalue-variants.Binary op ty (Operand.Copy left) (Operand.Copy right)))) values
+      ≡ pure (normally (update values target result))
+binary_statement context types values target left right op ty a b result target_ty
+    la typed rb gives kept target_typed fits =
+  rw (la, typed, rb, gives, gives_kept (binary_mode (binary_op_of op)) result kept)
+    (pure-bind result (finish_with context types values target) ∙ rw (target_typed, fits) refl)
