@@ -1,0 +1,378 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `check.rt` reads only bytes that `RattleWasm.Encoding` writes.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Check ⦃this_target : ThisTarget⦄ where
+
+use Rattle.wasm64_backend.crate.needs as goal
+from Rattle.goal_lemmas.specs.Bridge use usual
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
+from native.List use take-append-drop
+from RattleWasm.Encoding use memarg, uleb
+from std.List use append_assoc, ◌++◌
+from std.Path use ◌≡◌, ◌∙◌, refl, sym, subst, ap
+from std.Option use none, some
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌, ◌^◌, ◌-◌, ◌%◌
+from RattleWasm.Proofs.Decoding use Small
+from RattleGenerated.Prelude use inl, inr
+from std.Bool use Bool, true
+from native.Bool use all_below, eqb
+from std.Bool use not, ◌||◌
+from std.Logic use ◌⊎◌
+from RattleLemmas.Tests use OneOf, is_one_of
+from RattleWasm.Encoding use sleb
+from std.List use List, [], ◌∷◌
+from native.List use get_elem?, get_or
+use Rattle.goal_lemmas.specs.Bridge {0} as bridge
+from Rattle.wasm64_backend.specs.TheConstants use check-ALIGNS as ALIGNS, check-CLASSES as CLASSES, check-LANE_ALIGNS as LANE_ALIGNS
+from Rattle.wasm64_backend.specs.Check use CodedThen, CodeThen, InstrThen, IsInstr, Memarg
+from RattleLemmas.Options use IfSome
+from Rattle.core.specs.Sequences.Slice use Gets
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from native.List use drop, length, take
+from std.Option use Option
+use Rattle.wasm64_backend.crate.proofs.Instructions as instr
+
+
+
+pub check-take_sleb-returns {𝓁} : goal.check-take_sleb-returns-goal {𝓁}
+check-take_sleb-returns known = grind (usual, same_if_list_eq, take-append-drop)
+
+pub check-take_memarg-returns {𝓁} : goal.check-take_memarg-returns-goal {𝓁}
+check-take_memarg-returns known =
+    let align = known.in_ok-align.field-0 in
+    let offset = known.in_ok-take_uleb.field-0 in
+    let first : known.args.bytes.now ≡ uleb align.0 ++ align.1.now =
+        grind (usual, known.take_uleb-align.ensures.value, known.in_ok-align.is) in
+    let second : align.1.now ≡ uleb offset.0 ++ offset.1.now =
+        grind (usual, known.take_uleb.ensures.value, known.in_ok-take_uleb.is) in
+    (align.0, offset.0, known.if-align-low.is, known.if-align-high.is, known.ranges-value-field-0-2.value-field-0,
+      grind (first, second, append_assoc))
+
+
+-- The one opcode of class `k`, which computing checks.
+single : (k a op : ℕ) → all_below 256 (λ o. not (eqb (get_or CLASSES o 0) k) || is_one_of [ a ] o) ≡ true
+    → op < 2 ^ 8 → get_or CLASSES op 0 ≡ k → op ≡ a
+single k a op checked below is = instr.in_class CLASSES k [ a ] checked op below is
+
+-- `==` on `u8` is equality.
+u8_same : (x y : ℕ) → is_eq (nat_cmp x y) ≡ true → x ≡ y
+u8_same x y is = grind (is)
+
+-- The class of `op` in `CLASSES`, read by `check_flat`.
+class_is : (op class : ℕ) → get_elem? CLASSES op ≡ some class → get_or CLASSES op 0 ≡ class
+class_is op class is = bridge.element_is CLASSES op class 0 is
+
+pub check-check_flat-returns-then-class-eq1 {𝓁} : goal.check-check_flat-returns-then-class-eq1-goal {𝓁}
+check-check_flat-returns-then-class-eq1 known =
+    let op = known.args.op in
+    ([ op ], refl, instr.plain_class CLASSES refl op known.ranges.op
+      (class_is op _ known.element-value.is ∙ known.if-class-eq1.is))
+
+pub check-check_flat-returns-then-class-eq2 {𝓁} : goal.check-check_flat-returns-then-class-eq2-goal {𝓁}
+check-check_flat-returns-then-class-eq2 known =
+    let op = known.args.op in
+    let found = known.in_ok-take_uleb.field-0 in
+    let read : known.args.bytes.now ≡ uleb found.0 ++ found.1.now =
+        grind (usual, known.take_uleb.ensures.value, known.in_ok-take_uleb.is) in
+    let which = instr.in_class CLASSES 2 [ 0x0c, 0x0d, 0x10, 0x20, 0x21, 0x22, 0x23, 0x24 ] refl op known.ranges.op
+        (class_is op _ known.element-value.is ∙ known.if-class-eq2.is) in
+    (op ∷ uleb found.0, ap (λ b. op ∷ b) read,
+      instr.indexed op found.0 which known.ranges-value-field-0.value-field-0)
+
+
+pub check-check_flat-returns-then-class-eq3 {𝓁} : goal.check-check_flat-returns-then-class-eq3-goal {𝓁}
+check-check_flat-returns-then-class-eq3 known =
+    let op = known.args.op in
+    let top = known.element-value-2.value in
+    let sound = instr.access_class CLASSES ALIGNS refl op known.ranges.op
+        (class_is op _ known.element-value.is ∙ known.if-class-eq3.is) in
+    let aligned : get_or ALIGNS op 0 ≡ top = bridge.element_is ALIGNS op top 0 known.element-value-2.is in
+    elim known.take_memarg.result as (λ r. IfSome r (λ rest. Memarg 0 top known.args.bytes.now rest.now)
+      → IfSome r (λ rest. InstrThen (op ∷ known.args.bytes.now) rest.now)) [
+      | none ↦ λ _. tt
+      | some rest ↦ λ m.
+          let fits = sound m.0 m.1 (subst (λ t. m.0 ≤ t) (sym aligned) m.3) m.4 in
+          (op ∷ memarg m.0 m.1, ap (λ b. op ∷ b) m.5, (instr.access_instr op m.1, fits.0, fits.1))
+    ] known.take_memarg.ensures.value
+
+pub check-check_flat-returns-then-bits-ge18446744071562067968 {𝓁} :
+    goal.check-check_flat-returns-then-bits-ge18446744071562067968-goal {𝓁}
+check-check_flat-returns-then-bits-ge18446744071562067968 known =
+    let op = known.args.op in
+    let found = known.in_ok-bits.field-0 in
+    let read : known.args.bytes.now ≡ sleb found.0 ++ found.1.now =
+        grind (usual, known.take_sleb-bits.ensures.value, known.in_ok-bits.is) in
+    let is_op : op ≡ 0x41 = single 6 0x41 op refl known.ranges.op
+        (class_is op _ known.element-value.is ∙ known.if-class-eq6.is) in
+    let fits : (found.0 < 0x80000000) ⊎ (0xffffffff80000000 ≤ found.0) = elim known.after-if-bits-lt2147483648-then-class-eq6.branch [
+        | inl way ↦ inl way.if-bits-lt2147483648.is
+        | inr way ↦ inr way.if-bits-ge18446744071562067968.is
+      ] in
+    (op ∷ sleb found.0, ap (λ b. op ∷ b) read,
+      subst (λ o. IsInstr (o ∷ sleb found.0)) (sym is_op) (instr.i32-const found.0 known.ranges-value-field-0.value-field-0 fits))
+
+pub check-check_flat-returns-then-class-eq7 {𝓁} : goal.check-check_flat-returns-then-class-eq7-goal {𝓁}
+check-check_flat-returns-then-class-eq7 known =
+    let op = known.args.op in
+    let found = known.in_ok-take_sleb.field-0 in
+    let read : known.args.bytes.now ≡ sleb found.0 ++ found.1.now =
+        grind (usual, known.take_sleb.ensures.value, known.in_ok-take_sleb.is) in
+    let is_op : op ≡ 0x42 = single 7 0x42 op refl known.ranges.op
+        (class_is op _ known.element-value.is ∙ known.if-class-eq7.is) in
+    (op ∷ sleb found.0, ap (λ b. op ∷ b) read,
+      subst (λ o. IsInstr (o ∷ sleb found.0)) (sym is_op) (instr.i64-const found.0 known.ranges-value-field-0.value-field-0))
+
+pub check-check_flat-returns-then-class-eq8 {𝓁} : goal.check-check_flat-returns-then-class-eq8-goal {𝓁}
+check-check_flat-returns-then-class-eq8 known =
+    let op = known.args.op in
+    let found = known.in_ok-split_first_chunk.field-0 in
+    let read : known.args.bytes.now ≡ found.0.now ++ found.1.now =
+        grind (usual, known.split_first_chunk.ensures.value, known.in_ok-split_first_chunk.is, take-append-drop) in
+    let is_op : op ≡ 0x43 = single 8 0x43 op refl known.ranges.op
+        (class_is op _ known.element-value.is ∙ known.if-class-eq8.is) in
+    (op ∷ found.0.now, ap (λ b. op ∷ b) read,
+      subst (λ o. IsInstr (o ∷ found.0.now)) (sym is_op)
+        (instr.f32-chunk found.0.now known.ranges-value-field-0.value-field-0-length
+          (λ i x at. known.ranges-value-field-0.value-field-0-items i x at)))
+
+pub check-check_flat-returns-then-class-eq9 {𝓁} : goal.check-check_flat-returns-then-class-eq9-goal {𝓁}
+check-check_flat-returns-then-class-eq9 known =
+    let op = known.args.op in
+    let found = known.in_ok-split_first_chunk-2.field-0 in
+    let read : known.args.bytes.now ≡ found.0.now ++ found.1.now =
+        grind (usual, known.split_first_chunk-then-class-eq9.ensures.value, known.in_ok-split_first_chunk-2.is,
+          take-append-drop) in
+    let is_op : op ≡ 0x44 = single 9 0x44 op refl known.ranges.op
+        (class_is op _ known.element-value.is ∙ known.if-class-eq9.is) in
+    (op ∷ found.0.now, ap (λ b. op ∷ b) read,
+      subst (λ o. IsInstr (o ∷ found.0.now)) (sym is_op)
+        (instr.f64-chunk found.0.now known.ranges-value-field-0.value-field-0-length
+          (λ i x at. known.ranges-value-field-0.value-field-0-items i x at)))
+
+-- What `strip_prefix` found: `bytes` is `prefix` and then the rest it gave.
+mod _ {A : Type 0} where
+  pub stripped : (eq : ℕ → ℕ → Bool) (bytes prefix : List ℕ) (r : Option A) (now : A → List ℕ)
+      → ((x y : ℕ) → eq x y ≡ true → x ≡ y)
+      → Gets (length prefix ≤ length bytes × (list_eq eq (take (length prefix) bytes) prefix ≡ true))
+          (λ rest. now rest ≡ drop (length prefix) bytes) r
+      → (Fact : A → Type 0) → ((rest : A) → bytes ≡ prefix ++ now rest → Fact rest) → IfSome r Fact
+  stripped eq bytes prefix none now _ _ _ _ = tt
+  stripped eq bytes prefix (some rest) now same got Fact make =
+      let head = same_if_list_eq eq (take (length prefix) bytes) prefix got.0.1 same in
+      make rest (sym (take-append-drop (length prefix) bytes) ∙ grind (head, got.1))
+
+pub check-check_flat-returns-then-class-eq10 {𝓁} : goal.check-check_flat-returns-then-class-eq10-goal {𝓁}
+check-check_flat-returns-then-class-eq10 known =
+    let op = known.args.op in
+    let size : OneOf [ 0x3f, 0x40 ] op = instr.in_class CLASSES 10 [ 0x3f, 0x40 ] refl op known.ranges.op
+        (class_is op _ known.element-value.is ∙ known.if-class-eq10.is) in
+    stripped _ known.args.bytes.now [ 0x00 ] known.strip_prefix.result (λ rest. rest.now) u8_same
+      known.strip_prefix.ensures.value _
+      (λ rest read. ([ op, 0x00 ], ap (λ b. op ∷ b) read, instr.size_or_grow op size))
+
+pub check-check_flat-returns-then-class-eq11 {𝓁} : goal.check-check_flat-returns-then-class-eq11-goal {𝓁}
+check-check_flat-returns-then-class-eq11 known =
+    let op = known.args.op in
+    let is_op : op ≡ 0x11 = single 11 0x11 op refl known.ranges.op
+        (class_is op _ known.element-value.is ∙ known.if-class-eq11.is) in
+    let found = known.in_ok-take_uleb-2.field-0 in
+    let read : known.args.bytes.now ≡ uleb found.0 ++ found.1.now =
+        grind (usual, known.take_uleb-then-class-eq11.ensures.value, known.in_ok-take_uleb-2.is) in
+    stripped _ found.1.now [ 0x00 ] known.strip_prefix-then-class-eq11.result (λ rest. rest.now) u8_same
+      known.strip_prefix-then-class-eq11.ensures.value _
+      (λ rest tail. (op ∷ uleb found.0 ++ [ 0x00 ], grind (read, tail, append_assoc),
+        subst (λ o. IsInstr (o ∷ uleb found.0 ++ [ 0x00 ])) (sym is_op)
+          (instr.indirect found.0 known.ranges-value-field-0.value-field-0)))
+
+-- `0xfc` and `0xfe` are the only opcodes of their classes.
+prefixed : {A : Type 0} (k a : ℕ) → all_below 256 (λ o. not (eqb (get_or CLASSES o 0) k) || is_one_of [ a ] o) ≡ true
+    → (op : ℕ) → op < 2 ^ 8 → get_or CLASSES op 0 ≡ k → (now : A → List ℕ) (r : Option A) (bytes : List ℕ)
+    → IfSome r (λ rest. InstrThen (a ∷ bytes) (now rest)) → IfSome r (λ rest. InstrThen (op ∷ bytes) (now rest))
+prefixed k a checked op below is now r bytes made =
+    subst (λ o. IfSome r (λ rest. InstrThen (o ∷ bytes) (now rest))) (sym (single k a op checked below is)) made
+
+pub check-check_flat-returns-then-class-eq12 {𝓁} : goal.check-check_flat-returns-then-class-eq12-goal {𝓁}
+check-check_flat-returns-then-class-eq12 known =
+    prefixed 12 0xfc refl known.args.op known.ranges.op
+      (class_is known.args.op _ known.element-value.is ∙ known.if-class-eq12.is)
+      (λ rest. rest.now) known.check_misc.result known.args.bytes.now known.check_misc.ensures.value
+
+pub check-check_flat-returns-then-class-eq13 {𝓁} : goal.check-check_flat-returns-then-class-eq13-goal {𝓁}
+check-check_flat-returns-then-class-eq13 known =
+    prefixed 13 0xfe refl known.args.op known.ranges.op
+      (class_is known.args.op _ known.element-value.is ∙ known.if-class-eq13.is)
+      (λ rest. rest.now) known.check_atomic.result known.args.bytes.now known.check_atomic.ensures.value
+
+pub check-check_misc-returns-then-sub-le7 {𝓁} : goal.check-check_misc-returns-then-sub-le7-goal {𝓁}
+check-check_misc-returns-then-sub-le7 known =
+    let sub = known.in_ok-sub.field-0 in
+    let read : known.args.bytes.now ≡ uleb sub.0 ++ sub.1.now =
+        grind (usual, known.take_uleb-sub.ensures.value, known.in_ok-sub.is) in
+    (0xfc ∷ uleb sub.0, ap (λ b. 0xfc ∷ b) read, instr.trunc_sat sub.0 known.if-sub.is known.if-sub-le7.is)
+
+pub check-check_misc-returns-then-sub-eq8 {𝓁} : goal.check-check_misc-returns-then-sub-eq8-goal {𝓁}
+check-check_misc-returns-then-sub-eq8 known =
+    let sub = known.in_ok-sub.field-0 in
+    let read : known.args.bytes.now ≡ uleb sub.0 ++ sub.1.now =
+        grind (usual, known.take_uleb-sub.ensures.value, known.in_ok-sub.is) in
+    let segment = known.in_ok-take_uleb.field-0 in
+    let next : sub.1.now ≡ uleb segment.0 ++ segment.1.now =
+        grind (usual, known.take_uleb.ensures.value, known.in_ok-take_uleb.is) in
+    let made = subst (λ s. IsInstr (0xfc ∷ uleb s ++ uleb segment.0 ++ [ 0x00 ])) (sym known.if-sub-eq8.is)
+        (instr.mem_init segment.0 known.ranges-value-field-0-2.value-field-0) in
+    stripped _ segment.1.now [ 0x00 ] known.strip_prefix.result (λ rest. rest.now) u8_same
+      known.strip_prefix.ensures.value _
+      (λ rest tail. (0xfc ∷ uleb sub.0 ++ uleb segment.0 ++ [ 0x00 ], grind (read, next, tail, append_assoc), made))
+
+pub check-check_misc-returns-then-sub-eq9 {𝓁} : goal.check-check_misc-returns-then-sub-eq9-goal {𝓁}
+check-check_misc-returns-then-sub-eq9 known =
+    let sub = known.in_ok-sub.field-0 in
+    let read : known.args.bytes.now ≡ uleb sub.0 ++ sub.1.now =
+        grind (usual, known.take_uleb-sub.ensures.value, known.in_ok-sub.is) in
+    let segment = known.in_ok-take_uleb-2.field-0 in
+    let next : sub.1.now ≡ uleb segment.0 ++ segment.1.now =
+        grind (usual, known.take_uleb-then-sub-eq9.ensures.value, known.in_ok-take_uleb-2.is) in
+    (0xfc ∷ uleb sub.0 ++ uleb segment.0, grind (read, next, append_assoc),
+      subst (λ s. IsInstr (0xfc ∷ uleb s ++ uleb segment.0)) (sym known.if-sub-eq9.is)
+        (instr.mem_drop segment.0 known.ranges-value-field-0-2.value-field-0))
+
+pub check-check_misc-returns-then-sub-eq10 {𝓁} : goal.check-check_misc-returns-then-sub-eq10-goal {𝓁}
+check-check_misc-returns-then-sub-eq10 known =
+    let sub = known.in_ok-sub.field-0 in
+    let read : known.args.bytes.now ≡ uleb sub.0 ++ sub.1.now =
+        grind (usual, known.take_uleb-sub.ensures.value, known.in_ok-sub.is) in
+    let is : uleb sub.0 ≡ [ 0x0a ] = ap uleb known.if-sub-eq10.is in
+    stripped _ sub.1.now [ 0x00, 0x00 ] known.strip_prefix-then-sub-eq10.result (λ rest. rest.now) u8_same
+      known.strip_prefix-then-sub-eq10.ensures.value _
+      (λ rest tail. ([ 0xfc, 0x0a, 0x00, 0x00 ], grind (read, is, tail), instr.mem_copy))
+
+pub check-check_misc-returns-then-sub-eq11 {𝓁} : goal.check-check_misc-returns-then-sub-eq11-goal {𝓁}
+check-check_misc-returns-then-sub-eq11 known =
+    let sub = known.in_ok-sub.field-0 in
+    let read : known.args.bytes.now ≡ uleb sub.0 ++ sub.1.now =
+        grind (usual, known.take_uleb-sub.ensures.value, known.in_ok-sub.is) in
+    let is : uleb sub.0 ≡ [ 0x0b ] = ap uleb known.if-sub-eq11.is in
+    stripped _ sub.1.now [ 0x00 ] known.strip_prefix-then-sub-eq11.result (λ rest. rest.now) u8_same
+      known.strip_prefix-then-sub-eq11.ensures.value _
+      (λ rest tail. ([ 0xfc, 0x0b, 0x00 ], grind (read, is, tail), instr.mem_fill))
+
+pub check-check_atomic-returns-then-sub-eq3 {𝓁} : goal.check-check_atomic-returns-then-sub-eq3-goal {𝓁}
+check-check_atomic-returns-then-sub-eq3 known =
+    let sub = known.in_ok-sub.field-0 in
+    let read : known.args.bytes.now ≡ uleb sub.0 ++ sub.1.now =
+        grind (usual, known.take_uleb-sub.ensures.value, known.in_ok-sub.is) in
+    let is : uleb sub.0 ≡ [ 0x03 ] = ap uleb known.if-sub-eq3.is in
+    stripped _ sub.1.now [ 0x00 ] known.strip_prefix.result (λ rest. rest.now) u8_same
+      known.strip_prefix.ensures.value _
+      (λ rest tail. ([ 0xfe, 0x03, 0x00 ], grind (read, is, tail), instr.fence))
+
+-- An atomic access: `0xfe`, its sub-opcode and a memarg the checker read.
+atomic_then : {A : Type 0} (sub align : ℕ) (bytes after : List ℕ) → bytes ≡ uleb sub ++ after
+    → ((offset : ℕ) → Small offset → IsInstr (0xfe ∷ uleb sub ++ memarg align offset))
+    → (now : A → List ℕ) (r : Option A) → IfSome r (λ rest. Memarg align align after (now rest))
+    → IfSome r (λ rest. InstrThen (0xfe ∷ bytes) (now rest))
+atomic_then sub align bytes after read made now none _ = tt
+atomic_then sub align bytes after read made now (some rest) m =
+    let same : align ≡ m.0 = omega (m.2, m.3) in
+    (0xfe ∷ uleb sub ++ memarg m.0 m.1,
+      ap (λ b. 0xfe ∷ b) (read ∙ ap (λ t. uleb sub ++ t) m.5 ∙ sym (append_assoc (uleb sub) (memarg m.0 m.1) (now rest))),
+      subst (λ a. IsInstr (0xfe ∷ uleb sub ++ memarg a m.1)) same (made m.1 m.4))
+
+pub check-check_atomic-returns-then-sub-eq1 {𝓁} : goal.check-check_atomic-returns-then-sub-eq1-goal {𝓁}
+check-check_atomic-returns-then-sub-eq1 known =
+    let sub = known.in_ok-sub.field-0 in
+    let which : (sub.0 ≡ 0) ⊎ (sub.0 ≡ 1) = elim known.after-if-sub-eq0-2.branch [
+        | inl way ↦ inl way.if-sub-eq0.is
+        | inr way ↦ inr way.if-sub-eq1.is
+      ] in
+    atomic_then sub.0 2 known.args.bytes.now sub.1.now
+      (grind (usual, known.take_uleb-sub.ensures.value, known.in_ok-sub.is))
+      (λ offset small. instr.notify_or_wait sub.0 offset which small)
+      (λ rest. rest.now) known.take_memarg.result known.take_memarg.ensures.value
+
+pub check-check_atomic-returns-then-sub {𝓁} : goal.check-check_atomic-returns-then-sub-goal {𝓁}
+check-check_atomic-returns-then-sub known =
+    let sub = known.in_ok-sub.field-0 in
+    let lane : get_or LANE_ALIGNS ((sub.0 - 16) % 7) 0 ≡ known.element-value.value =
+        bridge.element_is LANE_ALIGNS _ _ 0 known.element-value.is in
+    atomic_then sub.0 known.element-value.value known.args.bytes.now sub.1.now
+      (grind (usual, known.take_uleb-sub.ensures.value, known.in_ok-sub.is))
+      (λ offset small. subst (λ a. IsInstr (0xfe ∷ uleb sub.0 ++ memarg a offset)) lane
+        (instr.atomic-op sub.0 offset known.if-sub.is known.if-sub-then-sub.is small))
+      (λ rest. rest.now) known.take_memarg-then-sub.result known.take_memarg-then-sub.ensures.value
+
+-- After a block type `kind` that `split_first` took off `bytes`.
+nested_after : (op kind : ℕ) (bytes body rest : List ℕ) → bytes ≡ kind ∷ body
+    → InstrThen (op ∷ kind ∷ body) rest → InstrThen (op ∷ bytes) rest
+nested_after op kind bytes body rest split made = subst (λ b. InstrThen (op ∷ b) rest) (sym split) made
+
+pub check-check_nested-returns-then-op-eq4 {𝓁} : goal.check-check_nested-returns-then-op-eq4-goal {𝓁}
+check-check_nested-returns-then-op-eq4 known =
+    let op = known.args.op in
+    let kind = known.in_ok-kind.field-0 in
+    let last = known.in_ok-last.field-0 in
+    let split : known.args.bytes.now ≡ kind.0.now ∷ kind.1.now =
+        grind (usual, known.split_first-kind.ensures.value, known.in_ok-kind.is) in
+    let code : CodeThen kind.1.now 0x0b last.1.now =
+        subst (λ l. CodeThen kind.1.now l last.1.now) known.if-last-eq11.is
+          (grind (usual, known.check_code-last.ensures.value, known.in_ok-last.is)) in
+    let typed : InstrThen (op ∷ 0x40 ∷ kind.1.now) last.1.now = elim known.after-if-op-eq2.branch [
+        | inl way ↦ elim way.after-if-op-eq2-then-last-eq11.branch [
+            | inl w ↦ subst (λ o. InstrThen (o ∷ 0x40 ∷ kind.1.now) last.1.now) (sym w.if-op-eq2.is)
+                (instr.nested-block kind.1.now last.1.now code)
+            | inr w ↦ subst (λ o. InstrThen (o ∷ 0x40 ∷ kind.1.now) last.1.now) (sym w.if-op-eq3.is)
+                (instr.nested-loop kind.1.now last.1.now code)
+          ]
+        | inr way ↦ subst (λ o. InstrThen (o ∷ 0x40 ∷ kind.1.now) last.1.now) (sym way.if-op-eq4.is)
+            (instr.nested-if kind.1.now last.1.now code)
+      ] in
+    nested_after op kind.0.now known.args.bytes.now kind.1.now last.1.now split
+      (subst (λ k. InstrThen (op ∷ k ∷ kind.1.now) last.1.now) (sym known.if-kind-eq64.is) typed)
+
+pub check-check_nested-returns {𝓁} : goal.check-check_nested-returns-goal {𝓁}
+check-check_nested-returns known =
+    let op = known.args.op in
+    let kind = known.in_ok-kind.field-0 in
+    let last = known.in_ok-last.field-0 in
+    let end = known.in_ok-end.field-0 in
+    let split : known.args.bytes.now ≡ kind.0.now ∷ kind.1.now =
+        grind (usual, known.split_first-kind.ensures.value, known.in_ok-kind.is) in
+    let first : CodeThen kind.1.now 0x05 last.1.now =
+        subst (λ l. CodeThen kind.1.now l last.1.now) known.if-last-ne5.is
+          (grind (usual, known.check_code-last.ensures.value, known.in_ok-last.is)) in
+    let second : CodeThen last.1.now 0x0b end.1.now =
+        subst (λ l. CodeThen last.1.now l end.1.now) known.if-end-ne11.is
+          (grind (usual, known.check_code-end.ensures.value, known.in_ok-end.is)) in
+    let type : (kind.0.now ≡ 0x40) ⊎ (kind.0.now ≡ 0x7f) = elim known.not-then-kind-ne64.branch [
+        | inl way ↦ inl way.if-kind-ne64.is
+        | inr way ↦ inr way.if-kind-ne127.is
+      ] in
+    nested_after op kind.0.now known.args.bytes.now kind.1.now end.1.now split
+      (subst (λ o. InstrThen (o ∷ kind.0.now ∷ kind.1.now) end.1.now) (sym known.if-op-ne4.is)
+        (instr.nested-if_else kind.0.now type kind.1.now last.1.now end.1.now first second))
+
+-- The checked code grows by the instruction at the front of `rest`.
+coded_step : (bytes rest next : List ℕ) → CodedThen bytes rest → InstrThen rest next → CodedThen bytes next
+coded_step bytes rest next (inner, whole, coded) (head, front, one) =
+    (inner ++ head, whole ∙ ap (λ r. inner ++ r) front ∙ sym (append_assoc inner head next),
+      instr.coded-snoc inner head coded one)
+
+pub check-check_code-loop-rest-init {𝓁} : goal.check-check_code-loop-rest-init-goal {𝓁}
+check-check_code-loop-rest-init known = ([], refl, instr.coded-nil)
+
+pub check-check_code-loop-rest-preserved {𝓁} : goal.check-check_code-loop-rest-preserved-goal {𝓁}
+check-check_code-loop-rest-preserved known =
+    let front = known.in-Some.field-0 in
+    let split : known.loop-rest.rest.now ≡ front.0.now ∷ front.1.now =
+        grind (usual, known.split_first.ensures.value, known.in-Some.is) in
+    let before : CodedThen known.args.bytes.now (front.0.now ∷ front.1.now) =
+        subst (λ r. CodedThen known.args.bytes.now r) split known.loop-rest.invariant in
+    let next : InstrThen (front.0.now ∷ front.1.now) known.after-if-op-eq2.value.now =
+        elim known.after-if-op-eq2.branch [
+          | inl way ↦ grind (usual, way.check_nested-rest.ensures.value, way.in_ok-rest.is, way.value-is)
+          | inr way ↦ grind (usual, way.check_flat-rest.ensures.value, way.in_ok-rest-2.is, way.value-is)
+        ] in
+    coded_step known.args.bytes.now (front.0.now ∷ front.1.now) known.after-if-op-eq2.value.now before next

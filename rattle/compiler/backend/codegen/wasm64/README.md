@@ -103,6 +103,13 @@ Malformed call sites and duplicate or memory-colliding export names are refused 
 The resulting module is assembled by `module::assemble_module_with_imports` with the memory64 flags
 and stack global unchanged.
 
+Before it assembles the module, `link_with_data` runs `check::is_body` on every function body and
+refuses the link with `LinkError::Malformed` when one fails. `is_body` is proved to accept only
+instructions followed by `end`, in canonical LEB128, so a successful link ensures
+`AreFuncs b.types b.funcs b.bodies` as well as `Fits b`. That the generator writes such bodies is
+checked at link time; it is not proved, so a backend bug shows up as a `Malformed` link, not as a
+failed proof.
+
 `Options::import_shared_memory` imports a shared memory64 memory from the wasi-threads host as
 `wasi` `memory` instead of defining one. A shared memory needs a maximum page count, and the
 memory section is omitted so the imported memory is the module's only one. wasmtime's wasi-threads

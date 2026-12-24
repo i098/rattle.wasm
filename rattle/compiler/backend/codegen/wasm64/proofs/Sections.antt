@@ -10,7 +10,7 @@ use Rattle.wasm64_backend.crate.needs as goal
 from Rattle.goal_lemmas.specs.Bridge use usual
 from RattleGenerated.Prelude use inl, inr
 from RattleWasm.Binary use
-    Binary, Import, binary_bytes, data_bytes, elements_bytes, flatten-map-cons, flatten-map-nil, import_bytes,
+    Binary, Body, Import, binary_bytes, data_bytes, elements_bytes, flatten-map-cons, flatten-map-nil, import_bytes,
     limits_bytes, optional_section, section, table_bytes, vec
 from RattleWasm.Encoding use uleb
 from RattleWasm.Values use two64
@@ -18,16 +18,18 @@ from RattleWasm.Proofs.Decoding use
     Every, ExportValues, FitsLimits, Given, ImportValues, Small, Values, every_at, every_append, every_of_zip_with, small-fits
 from Rattle.wasm64_backend.types use abi-ValType
 from native.Nat use min-le_right
-from Prim.Native.Nat use min, ℕ, ◌+◌, ◌-◌, ◌^◌, ◌<◌
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌-◌, ◌^◌, ◌<◌, ◌≤◌, ◌%◌
 from native.List use length
 from std.Bool use Bool, cond, false, true
 from std.List use map
 from std.Option use Option, none, some
 use Rattle.wasm64_backend.specs as specs
 from RattleWasm.Proofs.Encoding use uleb-last
-from native.List use length-append, length-map, length-zip_with
+from Rattle.wasm64_backend.specs.Check use AllCode, Below, Typed, are_funcs
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length-append, length-map, length-zip_with
 from std.List use List, [], append-nil, append_assoc, zip_with, ◌++◌, ◌∷◌
-from std.Path use refl, ◌≡◌
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+from native.Nat use le_refl
 
 mod _ {A B C : Type 0} (f : A → B → C) where
   pub zip_with-cons : (x : A) (xs : List A) (y : B) (ys : List B)
@@ -143,6 +145,19 @@ mod _ {A B : Type 0} {P : B → Type 0} (f : A → B) where
   pub every-map : (xs : List A) → Every (λ x. P (f x)) xs → Every P (map f xs)
   every-map [] _ = tt
   every-map (x ∷ xs) e = (e.0, every-map xs e.1)
+
+-- Type indices that are all in range, one for each function, make `Typed`.
+pub typed-of : {F : Type 0} (table : List (List abi-ValType × List abi-ValType)) (ids : List ℕ) (fs : List F)
+    {body : F → Body} → length ids ≡ length fs → Below ids (length table)
+    → Typed (map specs.functype table) ids (map body fs)
+typed-of table [] [] _ _ = tt
+typed-of table [] (_ ∷ _) same _ = absurd (grind (same))
+typed-of table (_ ∷ _) [] same _ = absurd (grind (same))
+typed-of table (t ∷ ts) (f ∷ fs) {body = body} same below =
+    let lt : t < length table = below 0 t refl in
+    ((get_or (map specs.functype table) t ([], []),
+        get_elem?-eq-get_or (map specs.functype table) ([], []) (omega (lt, length-map table specs.functype))),
+      typed-of table ts fs {body = body} (omega same) (λ k u at. below (suc k) u at))
 
 -- The assembler writes a section for each optional field exactly when the `Binary` built here
 -- holds it, so each optional section is shown on its own, with the field that leads to it.
@@ -276,4 +291,74 @@ module-assemble_module_with_data-returns known =
         bodies = every-map (λ f. specs.body_of f.locals f.code) known.args.functions.now
           (every_at known.args.functions.now (λ i f at. runs-small none f.locals tt))
       } in
-    (b, bytes, refl, small-fits b small values)
+    let after = known.loop-i-2.invariant in
+    let types_are : known.deref-3.result.now ≡ known.loop-i-2.type_table = grind (usual, known.deref-3.ensures.value) in
+    let ids_are : known.deref-4.result.now ≡ known.loop-i-2.type_indices = grind (usual, known.deref-4.ensures.value) in
+    let same : length known.deref-4.result.now ≡ length known.args.functions.now =
+      grind (usual, ids_are, after.0, known.loop-i-2-test.is, known.loop-i-2.is-between, known.len-4.ensures.value) in
+    (b, bytes, refl, small-fits b small values,
+      typed-of known.deref-3.result.now known.deref-4.result.now known.args.functions.now same
+        (rw (ids_are, types_are) after.1))
+
+-- Pushing an index below `m` keeps every index below `m`.
+pub below-push : (ids : List ℕ) (n m t : ℕ) → Below ids n → n ≤ m → t < m → Below (ids ++ [ t ]) m
+below-push [] n m t _ _ lt zero u at = grind (at, lt)
+below-push [] n m t _ _ _ (suc k) u at = absurd (grind (at))
+below-push (x ∷ xs) n m t old le lt zero u at = omega (old 0 u at, le)
+below-push (x ∷ xs) n m t old le lt (suc k) u at =
+    below-push xs n m t (λ j v a. old (suc j) v a) le lt k u at
+
+pub module-assemble_module_with_data-loop-i-2-preserved {𝓁} :
+    goal.module-assemble_module_with_data-loop-i-2-preserved-goal {𝓁}
+module-assemble_module_with_data-loop-i-2-preserved known =
+    let table = known.loop-i-2.type_table in
+    let ids = known.loop-i-2.type_indices in
+    let old = known.loop-i-2.invariant in
+    elim known.match-found-2.branch [
+      | inl way ↦
+          let at : way.in-Some-found-2.field-0 < length table =
+              elim known.after-loop-t-2.branch [
+                | inl w ↦ grind (usual, w.loop-t-2-test.is, known.len-5.ensures.value, w.found-is,
+                    way.in-Some-found-2.is, w.to_index-then-eq.ensures.value, w.in_ok-to_index-2.is)
+                | inr w ↦ absurd (grind (w.found-is, way.in-Some-found-2.is))
+              ] in
+          let pushed : known.match-found-2.type_indices ≡ ids ++ [ way.in-Some-found-2.field-0 ] =
+              way.type_indices-is ∙ way.push-in-Some.ensures.value in
+          let same : known.match-found-2.type_table ≡ table = way.type_table-is in
+          (grind (usual, old.0, known.loop-i-2-test.is, known.len-4.range, known.len-4.ensures.value, pushed, length-append),
+            subst (λ i. Below i (length known.match-found-2.type_table)) (sym pushed)
+              (subst (λ tb. Below (ids ++ [ way.in-Some-found-2.field-0 ]) (length tb)) (sym same)
+                (below-push ids (length table) (length table) _ old.1 (le_refl _) at)))
+      | inr way ↦
+          let next = way.in_ok-next-2.field-0 in
+          let is_len : next ≡ length table = grind (usual, way.to_index-next-in-None.ensures.value,
+              way.in_ok-next-2.is, way.len-in-None-2.ensures.value) in
+          let pushed : known.match-found-2.type_indices ≡ ids ++ [ next ] =
+              way.type_indices-is ∙ way.push-in-None-4.ensures.value in
+          let longer : length known.match-found-2.type_table ≡ length table + 1 =
+              grind (way.type_table-is, way.push-in-None-3.ensures.value, length-append) in
+          (grind (usual, old.0, known.loop-i-2-test.is, known.len-4.range, known.len-4.ensures.value, pushed, length-append),
+            subst (λ i. Below i (length known.match-found-2.type_table)) (sym pushed)
+              (below-push ids (length table) _ next old.1 (omega longer) (omega (longer, is_len))))
+    ]
+
+pub link-link_with_data-returns {𝓁} : goal.link-link_with_data-returns-goal {𝓁}
+link-link_with_data-returns known =
+    let code : AllCode (map (λ f. specs.body_of f.locals f.code) known.deref-8.result.now) =
+        rw known.if-not-all_bodies.is at known.all_bodies.ensures.value in
+    elim known.match-assemble_module_with_data.branch [
+      | inl way ↦
+          let made = rw way.in-Ok.is at known.assemble_module_with_data.ensures.value in
+          let same : known.deref-9.result.now ≡ known.deref-8.result.now =
+            grind (usual, known.deref-8.ensures.value, known.deref-9.ensures.value) in
+          rw way.value-2-is
+            (made.0, made.1, made.3,
+              are_funcs made.0.types made.0.funcs made.0.bodies made.4
+                (rw (made.2, same) code))
+      | inr way ↦
+          rw way.value-2-is
+            (elim way.match-assemble_module_with_data-in-Err.branch [
+              | inl w ↦ rw w.value-is tt
+              | inr w ↦ rw w.value-is tt
+            ])
+    ]

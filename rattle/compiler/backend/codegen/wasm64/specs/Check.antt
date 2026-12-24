@@ -1,0 +1,66 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `check.rt` finds at the start of a body's bytes: instructions that `EncodesCode` writes,
+-- with each number small enough for `RattleWasm.Decoding`, and the bytes after them.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleWasm.Encoding use Encodes, EncodesCode, memarg
+from RattleWasm.Proofs.Code use FitsCode, FitsInstr
+from RattleWasm.Proofs.Decoding use Small
+from RattleWasm.Syntax use Code, Instr
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+from RattleWasm.Binary use Body, FuncType
+from RattleWasm.Proofs.Modules use AreFuncs, IsCode
+from native.List use get_elem?
+from std.Option use some
+
+-- Instructions, with each number small enough for the reader.
+abbrev pub Coded : List ℕ → Type 0
+Coded bytes = (c : Code) × (e : EncodesCode bytes c) × FitsCode bytes c e
+
+-- One instruction, with each number small enough for the reader.
+abbrev pub IsInstr : List ℕ → Type 0
+IsInstr bytes = (i : Instr) × (e : Encodes bytes i) × FitsInstr bytes i e
+
+-- `whole` starts with one instruction, and `rest` follows it.
+abbrev pub InstrThen : List ℕ → List ℕ → Type 0
+InstrThen whole rest = (head : List ℕ) × (whole ≡ head ++ rest) × IsInstr head
+
+-- `whole` starts with instructions, and `rest` follows them.
+abbrev pub CodedThen : List ℕ → List ℕ → Type 0
+CodedThen whole rest = (inner : List ℕ) × (whole ≡ inner ++ rest) × Coded inner
+
+-- `whole` starts with instructions, then the end or else byte `last`, and `rest` follows it.
+abbrev pub CodeThen : List ℕ → ℕ → List ℕ → Type 0
+CodeThen whole last rest = CodedThen whole (last ∷ rest)
+
+-- `whole` starts with a memory argument whose alignment is from `low` to `high`.
+abbrev pub Memarg : (low high : ℕ) → List ℕ → List ℕ → Type 0
+Memarg low high whole rest =
+    (align : ℕ) × (offset : ℕ) × (low ≤ align) × (align ≤ high) × Small offset
+      × (whole ≡ memarg align offset ++ rest)
+
+-- Each defined function's type index names a type, with one body for each: what `AreFuncs`
+-- asks beside each body being code.
+abbrev pub Typed : List FuncType → List ℕ → List Body → Type 0
+Typed types [] [] = Unit
+Typed types (t ∷ ts) (_ ∷ bodies) = ((f : FuncType) × (get_elem? types t ≡ some f)) × Typed types ts bodies
+Typed types _ _ = ⊥
+
+-- Every index in `ids` names an entry of a list of `n` entries.
+abbrev pub Below : List ℕ → ℕ → Type 0
+Below ids n = (k t : ℕ) → get_elem? ids k ≡ some t → t < n
+
+-- Each body is code and then `end`.
+abbrev pub AllCode : List Body → Type 0
+AllCode [] = Unit
+AllCode (body ∷ bodies) = IsCode body.code × AllCode bodies
+
+pub are_funcs : (types : List FuncType) (ts : List ℕ) (bodies : List Body)
+    → Typed types ts bodies → AllCode bodies → AreFuncs types ts bodies
+are_funcs types [] [] _ _ = tt
+are_funcs types (t ∷ ts) (body ∷ bodies) typed code = (typed.0, code.0, are_funcs types ts bodies typed.1 code.1)
+are_funcs types [] (_ ∷ _) typed _ = absurd typed
+are_funcs types (_ ∷ _) [] typed _ = absurd typed

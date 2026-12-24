@@ -1,0 +1,428 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each instruction that `check.rt` accepts is one that `RattleWasm.Encoding` writes, with each
+-- number small enough for `RattleWasm.Decoding`.
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌^◌, ◌≤◌, ◌+◌, ◌-◌, ◌%◌, ◌*◌, ◌/◌
+from RattleIeee.Float use Format, binary32, binary64
+from RattleWasm.Decoding use
+    binops, conversions, find_binop, find_binop_in, float_ops_of, load_of, lookup, plain_of, store_of
+from RattleWasm.Encoding use
+    Encodes, EncodesCode, atomic_code, i32_binop_code, i64_binop_code, lane_align, memarg, sign_extend32_64,
+    sleb, uleb
+from RattleWasm.Proofs.Code use FitsCode, FitsInstr
+from RattleWasm.Proofs.Decoding use Every, Small, every_append
+from RattleWasm.Syntax use
+    AtomicOp, BinOp, Code, Instr, Lane, a_cmpxchg, a_load, a_rmw, a_store, at_i32, at_i32_16, at_i32_8,
+    at_i64, at_i64_16, at_i64_32, at_i64_8, atomic, atomic_fence, atomic_notify, atomic_wait32, block, br,
+    br_if, call, call_indirect, ccons, cnil, const, data_drop, global_get, global_set, i32_binop, i64_binop,
+    i64_trunc_sat_f, if_else, if_i32, load_f, load_i32, load_i64, local_get, local_set, local_tee, loop,
+    memory_copy, memory_fill, memory_grow, memory_init, memory_size, rmw_add, rmw_and, rmw_or, rmw_sub,
+    rmw_xchg, rmw_xor, store_f, store_i32, store_i64
+from RattleWasm.Values use two32, two64, vf32, vf64, vi32, vi64
+from Rattle.wasm64_backend.specs.Check use Coded, CodeThen, InstrThen, IsInstr
+from native.Bool use all_below, eq_of_all_below, eqb, eqb-eq-true_iff, of_all_below
+from RattleLemmas.Tests use OneOf, is_one_of
+from RattleLemmas.Proofs.Tests use Passes_of_true, is_listed
+from native.List use drop, get_elem?, get_or, length
+from native.Nat use pow-le-pow_right
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## One-byte instructions
+
+abbrev pub Instred : List ℕ → Instr → Type 0
+Instred bytes i = (e : Encodes bytes i) × FitsInstr bytes i e
+
+mod _ {A : Type 0} where
+  pub cond-some : (b : Bool) (a : A) (o : Option A) (x : A) → cond b (some a) o ≡ some x
+      → ((b ≡ true) × (a ≡ x)) ⊎ ((b ≡ false) × (o ≡ some x))
+  cond-some true a o x is = inl (refl, grind_qf only (is))
+  cond-some false a o x is = inr (refl, is)
+
+-- An opcode found as `code`, for an instruction whose one byte is `code`.
+hit : (op code : ℕ) (j i : Instr) → Instred [ code ] j → eqb op code ≡ true → j ≡ i → Instred [ op ] i
+hit op code j i one same is =
+    subst (λ o. Instred [ o ] i) (sym ((eqb-eq-true_iff op code).0 same)) (subst (λ k. Instred [ code ] k) is one)
+
+pub lookup-sound : (op : ℕ) (xs : List (ℕ × Instr)) → Every (λ e. Instred [ e.0 ] e.1) xs
+    → (i : Instr) → lookup op xs ≡ some i → Instred [ op ] i
+lookup-sound op [] all i is = absurd (grind_qf only (is))
+lookup-sound op (x ∷ rest) all i is =
+    elim (cond-some (eqb op x.0) x.1 (lookup op rest) i is) [
+      | inl found ↦ hit op x.0 x.1 i all.0 found.0 found.1
+      | inr miss ↦ lookup-sound op rest all.1 i miss.1
+    ]
+
+pub binop-sound : (op : ℕ) (bs : List BinOp) (i : Instr) → find_binop_in op bs ≡ some i → Instred [ op ] i
+binop-sound op [] i is = absurd (grind_qf only (is))
+binop-sound op (b ∷ rest) i is =
+    elim (cond-some (eqb op (i32_binop_code b)) (i32_binop b) _ i is) [
+      | inl found ↦ hit op (i32_binop_code b) (i32_binop b) i (refl, tt) found.0 found.1
+      | inr miss ↦ elim (cond-some (eqb op (i64_binop_code b)) (i64_binop b) _ i miss.1) [
+          | inl found ↦ hit op (i64_binop_code b) (i64_binop b) i (refl, tt) found.0 found.1
+          | inr other ↦ binop-sound op rest i other.1
+        ]
+    ]
+
+abbrev OneByte : ℕ × Instr → Type 0
+OneByte e = Instred [ e.0 ] e.1
+
+every-float : (f : Format) → Every OneByte (float_ops_of f)
+every-float binary32 = grind_qf
+every-float binary64 = grind_qf
+
+abbrev other_conversions : List (ℕ × Instr)
+other_conversions = drop (length (float_ops_of binary32 ++ float_ops_of binary64)) conversions
+
+every-other : Every OneByte other_conversions
+every-other = grind_qf
+
+every-conversion : Every OneByte conversions
+every-conversion =
+    let split : conversions ≡ float_ops_of binary32 ++ (float_ops_of binary64 ++ other_conversions) = grind_qf in
+    subst (λ xs. Every OneByte xs) (sym split)
+      (every_append {P = OneByte} (float_ops_of binary32) (float_ops_of binary64 ++ other_conversions) (every-float binary32)
+        (every_append {P = OneByte} (float_ops_of binary64) other_conversions (every-float binary64) every-other))
+
+-- One test of `plain_of`: this opcode, or the tests after it.
+step : (op code : ℕ) (j i : Instr) (o : Option Instr) → Instred [ code ] j → (o ≡ some i → Instred [ op ] i)
+    → cond (eqb op code) (some j) o ≡ some i → Instred [ op ] i
+step op code j i o one rest is =
+    elim (cond-some (eqb op code) j o i is) [
+      | inl found ↦ hit op code j i one found.0 found.1
+      | inr miss ↦ rest miss.1
+    ]
+
+-- After the named opcodes: the binary operations, then the conversions.
+tail-sound : (op : ℕ) (i : Instr)
+    → elim (find_binop op) [ some instr ↦ some instr | none ↦ lookup op conversions ] ≡ some i
+    → Instred [ op ] i
+tail-sound op i = elim (find_binop op) as (λ f. f ≡ find_binop op → elim f [ some instr ↦ some instr | none ↦ lookup op conversions ] ≡ some i → Instred [ op ] i) [
+    | some j ↦ λ found is. binop-sound op binops i (grind_qf only (found, is))
+    | none ↦ λ _ is. lookup-sound op conversions every-conversion i is
+  ] refl
+
+pub plain-sound : (op : ℕ) (i : Instr) → plain_of op ≡ some i → Instred [ op ] i
+plain-sound op i =
+    step op 0x00 _ i _ (refl, tt) (step op 0x01 _ i _ (refl, tt) (step op 0x0f _ i _ (refl, tt)
+    (step op 0x1a _ i _ (refl, tt) (step op 0x1b _ i _ (refl, tt) (step op 0x45 _ i _ (refl, tt)
+    (step op 0x50 _ i _ (refl, tt) (step op 0xa7 _ i _ (refl, tt) (step op 0xac _ i _ (refl, tt)
+    (step op 0xad _ i _ (refl, tt) (step op 0x79 _ i _ (refl, tt) (step op 0x7a _ i _ (refl, tt)
+    (step op 0x7b _ i _ (refl, tt) (tail-sound op i)))))))))))))
+
+-- ## Instructions with immediates
+
+-- The indexed opcodes, 0x0c 0x0d 0x10 and 0x20 to 0x24.
+pub indexed : (op index : ℕ) → (op ≡ 0x0c) ⊎ (op ≡ 0x0d) ⊎ (op ≡ 0x10) ⊎ (op ≡ 0x20) ⊎ (op ≡ 0x21) ⊎ (op ≡ 0x22) ⊎ (op ≡ 0x23) ⊎ (op ≡ 0x24)
+    → Small index → IsInstr (op ∷ uleb index)
+indexed op index (inl e) small = subst (λ o. IsInstr (o ∷ uleb index)) (sym e) (br index, refl, small)
+indexed op index (inr (inl e)) small = subst (λ o. IsInstr (o ∷ uleb index)) (sym e) (br_if index, refl, small)
+indexed op index (inr (inr (inl e))) small = subst (λ o. IsInstr (o ∷ uleb index)) (sym e) (call index, refl, small)
+indexed op index (inr (inr (inr (inl e)))) small = subst (λ o. IsInstr (o ∷ uleb index)) (sym e) (local_get index, refl, small)
+indexed op index (inr (inr (inr (inr (inl e))))) small = subst (λ o. IsInstr (o ∷ uleb index)) (sym e) (local_set index, refl, small)
+indexed op index (inr (inr (inr (inr (inr (inl e)))))) small = subst (λ o. IsInstr (o ∷ uleb index)) (sym e) (local_tee index, refl, small)
+indexed op index (inr (inr (inr (inr (inr (inr (inl e))))))) small = subst (λ o. IsInstr (o ∷ uleb index)) (sym e) (global_get index, refl, small)
+indexed op index (inr (inr (inr (inr (inr (inr (inr e))))))) small = subst (λ o. IsInstr (o ∷ uleb index)) (sym e) (global_set index, refl, small)
+
+pub i64-const : (bits : ℕ) → bits < two64 → IsInstr (0x42 ∷ sleb bits)
+i64-const bits small = (const (vi64 bits), refl, small)
+
+-- An i32 constant: the sleb of a 64-bit pattern that is a sign-extended i32.
+pub i32-const : (bits : ℕ) → bits < two64 → (bits < 0x80000000) ⊎ (0xffffffff80000000 ≤ bits)
+    → IsInstr (0x41 ∷ sleb bits)
+i32-const bits small (inl low) =
+    let back : sign_extend32_64 bits ≡ bits = grind_qf (low) in
+    (const (vi32 bits), ap (λ b. 0x41 ∷ sleb b) (sym back), omega)
+i32-const bits small (inr high) =
+    let back : sign_extend32_64 (bits + two32 - two64) ≡ bits = grind_qf (high, small) in
+    (const (vi32 (bits + two32 - two64)), ap (λ b. 0x41 ∷ sleb b) (sym back), omega)
+
+pub f32-const : (b0 b1 b2 b3 : ℕ) → b0 < 256 → b1 < 256 → b2 < 256 → b3 < 256
+    → IsInstr (0x43 ∷ [ b0, b1, b2, b3 ])
+f32-const b0 b1 b2 b3 l0 l1 l2 l3 =
+    (const (vf32 (b0 + 256 * (b1 + 256 * (b2 + 256 * b3)))), grind_qf (l0, l1, l2, l3), tt)
+
+pub f64-const : (b0 b1 b2 b3 b4 b5 b6 b7 : ℕ) → b0 < 256 → b1 < 256 → b2 < 256 → b3 < 256 → b4 < 256
+    → b5 < 256 → b6 < 256 → b7 < 256 → IsInstr (0x44 ∷ [ b0, b1, b2, b3, b4, b5, b6, b7 ])
+f64-const b0 b1 b2 b3 b4 b5 b6 b7 l0 l1 l2 l3 l4 l5 l6 l7 =
+    (const (vf64 (b0 + 256 * (b1 + 256 * (b2 + 256 * (b3 + 256 * (b4 + 256 * (b5 + 256 * (b6 + 256 * b7)))))))),
+      grind_qf (l0, l1, l2, l3, l4, l5, l6, l7), tt)
+
+-- Each byte of a list, by its place, is below 256.
+abbrev pub Bytes : List ℕ → Type 0
+Bytes xs = (i x : ℕ) → get_elem? xs i ≡ some x → x < 256
+
+pub f32-chunk : (xs : List ℕ) → length xs ≡ 4 → Bytes xs → IsInstr (0x43 ∷ xs)
+f32-chunk [ b0, b1, b2, b3 ] _ each =
+    f32-const b0 b1 b2 b3 (each 0 b0 refl) (each 1 b1 refl) (each 2 b2 refl) (each 3 b3 refl)
+f32-chunk [] is _ = absurd (omega only is)
+f32-chunk [ _ ] is _ = absurd (omega only is)
+f32-chunk [ _, _ ] is _ = absurd (omega only is)
+f32-chunk [ _, _, _ ] is _ = absurd (omega only is)
+f32-chunk (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) is _ = absurd (omega only is)
+
+pub f64-chunk : (xs : List ℕ) → length xs ≡ 8 → Bytes xs → IsInstr (0x44 ∷ xs)
+f64-chunk [ b0, b1, b2, b3, b4, b5, b6, b7 ] _ each =
+    f64-const b0 b1 b2 b3 b4 b5 b6 b7 (each 0 b0 refl) (each 1 b1 refl) (each 2 b2 refl) (each 3 b3 refl)
+      (each 4 b4 refl) (each 5 b5 refl) (each 6 b6 refl) (each 7 b7 refl)
+f64-chunk [] is _ = absurd (omega only is)
+f64-chunk [ _ ] is _ = absurd (omega only is)
+f64-chunk [ _, _ ] is _ = absurd (omega only is)
+f64-chunk [ _, _, _ ] is _ = absurd (omega only is)
+f64-chunk [ _, _, _, _ ] is _ = absurd (omega only is)
+f64-chunk [ _, _, _, _, _ ] is _ = absurd (omega only is)
+f64-chunk [ _, _, _, _, _, _ ] is _ = absurd (omega only is)
+f64-chunk [ _, _, _, _, _, _, _ ] is _ = absurd (omega only is)
+f64-chunk (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) is _ = absurd (omega only is)
+
+-- After 0xfc: a saturating truncation, `memory.init`, `data.drop`, `memory.copy` or `memory.fill`.
+pub trunc_sat : (sub : ℕ) → 4 ≤ sub → sub ≤ 7 → IsInstr (0xfc ∷ uleb sub)
+trunc_sat sub low high =
+    let cases : (sub ≡ 4) ⊎ (sub ≡ 5) ⊎ (sub ≡ 6) ⊎ (sub ≡ 7) = omega in
+    elim cases [
+      | inl e ↦ subst (λ s. IsInstr (0xfc ∷ uleb s)) (sym e) (i64_trunc_sat_f binary32 true, refl, tt)
+      | inr (inl e) ↦ subst (λ s. IsInstr (0xfc ∷ uleb s)) (sym e) (i64_trunc_sat_f binary32 false, refl, tt)
+      | inr (inr (inl e)) ↦ subst (λ s. IsInstr (0xfc ∷ uleb s)) (sym e) (i64_trunc_sat_f binary64 true, refl, tt)
+      | inr (inr (inr e)) ↦ subst (λ s. IsInstr (0xfc ∷ uleb s)) (sym e) (i64_trunc_sat_f binary64 false, refl, tt)
+    ]
+
+pub mem_init : (segment : ℕ) → Small segment → IsInstr (0xfc ∷ uleb 8 ++ uleb segment ++ [ 0x00 ])
+mem_init segment small = (memory_init segment, refl, small)
+
+pub mem_drop : (segment : ℕ) → Small segment → IsInstr (0xfc ∷ uleb 9 ++ uleb segment)
+mem_drop segment small = (data_drop segment, refl, small)
+
+pub mem_copy : IsInstr [ 0xfc, 0x0a, 0x00, 0x00 ]
+mem_copy = (memory_copy, refl, tt)
+
+pub mem_fill : IsInstr [ 0xfc, 0x0b, 0x00 ]
+mem_fill = (memory_fill, refl, tt)
+
+pub fence : IsInstr [ 0xfe, 0x03, 0x00 ]
+fence = (atomic_fence, refl, tt)
+
+pub indirect : (type : ℕ) → Small type → IsInstr (0x11 ∷ uleb type ++ [ 0x00 ])
+indirect type small = (call_indirect type, refl, small)
+
+pub size_or_grow : (op : ℕ) → (op ≡ 0x3f) ⊎ (op ≡ 0x40) → IsInstr [ op, 0x00 ]
+size_or_grow op (inl e) = subst (λ o. IsInstr [ o, 0x00 ]) (sym e) (memory_size, refl, tt)
+size_or_grow op (inr e) = subst (λ o. IsInstr [ o, 0x00 ]) (sym e) (memory_grow, refl, tt)
+
+pub notify_or_wait : (sub offset : ℕ) → (sub ≡ 0) ⊎ (sub ≡ 1) → Small offset
+    → IsInstr (0xfe ∷ uleb sub ++ memarg 2 offset)
+notify_or_wait sub offset (inl e) small =
+    subst (λ s. IsInstr (0xfe ∷ uleb s ++ memarg 2 offset)) (sym e) (atomic_notify offset, refl, small)
+notify_or_wait sub offset (inr e) small =
+    subst (λ s. IsInstr (0xfe ∷ uleb s ++ memarg 2 offset)) (sym e) (atomic_wait32 offset, refl, small)
+
+abbrev pub op_at : ℕ → AtomicOp
+op_at n = cond (eqb n 0) a_load (cond (eqb n 1) a_store (cond (eqb n 2) (a_rmw rmw_add) (cond (eqb n 3) (a_rmw rmw_sub)
+    (cond (eqb n 4) (a_rmw rmw_and) (cond (eqb n 5) (a_rmw rmw_or) (cond (eqb n 6) (a_rmw rmw_xor)
+    (cond (eqb n 7) (a_rmw rmw_xchg) a_cmpxchg)))))))
+
+abbrev pub lane_at : ℕ → Lane
+lane_at n = cond (eqb n 0) at_i32 (cond (eqb n 1) at_i64 (cond (eqb n 2) at_i32_8 (cond (eqb n 3) at_i32_16
+    (cond (eqb n 4) at_i64_8 (cond (eqb n 5) at_i64_16 at_i64_32)))))
+
+-- The atomic access whose code is `code`, below 63, is at `code / 7` and `code % 7`.
+codes : (code : ℕ) → code < 63
+    → (0x10 + atomic_code (op_at (code / 7)) (lane_at (code % 7)) ≡ 0x10 + code)
+      × (lane_align (lane_at (code % 7)) ≡ get_or [ 2, 3, 0, 1, 0, 1, 2 ] (code % 7) 0)
+codes code below =
+    let a = eq_of_all_below 63 (λ c. atomic_code (op_at (c / 7)) (lane_at (c % 7))) (λ c. c) refl code below in
+    let b = eq_of_all_below 63 (λ c. lane_align (lane_at (c % 7))) (λ c. get_or [ 2, 3, 0, 1, 0, 1, 2 ] (c % 7) 0) refl code below in
+    (ap (λ x. 0x10 + x) a, b)
+
+pub atomic-op : (sub offset : ℕ) → 0x10 ≤ sub → sub < 0x10 + 63 → Small offset
+    → IsInstr (0xfe ∷ uleb sub ++ memarg (get_or [ 2, 3, 0, 1, 0, 1, 2 ] ((sub - 0x10) % 7) 0) offset)
+atomic-op sub offset low high small =
+    let c = codes (sub - 0x10) omega in
+    let back : 0x10 + (sub - 0x10) ≡ sub = omega in
+    let op = op_at ((sub - 0x10) / 7) in
+    let lane = lane_at ((sub - 0x10) % 7) in
+    (atomic op lane offset, grind_qf (c.0, c.1, back), small)
+
+-- ## Loads and stores
+
+-- The instruction of a load or store opcode with this offset.
+abbrev pub access_instr : ℕ → ℕ → Instr
+access_instr op offset =
+    elim (load_of op) [
+      | some l ↦ cond l.0 (load_i64 l.1 l.2 offset) (load_i32 l.1 l.2 offset)
+      | none ↦ elim (store_of op) [
+          | some s ↦ cond s.0 (store_i64 s.1 offset) (store_i32 s.1 offset)
+          | none ↦ cond (eqb op 0x2a) (load_f binary32 offset) (cond (eqb op 0x2b) (load_f binary64 offset)
+              (cond (eqb op 0x38) (store_f binary32 offset) (store_f binary64 offset)))
+        ]
+    ]
+
+abbrev pub Sound : ℕ → ℕ → Type 0
+Sound op top = (align offset : ℕ) → align ≤ top → Small offset
+    → (e : Encodes (op ∷ memarg align offset) (access_instr op offset)) × FitsInstr _ _ e
+
+pow-le : (a top : ℕ) → a ≤ top → 2 ^ a ≤ 2 ^ top
+pow-le a top h = pow-le-pow_right {n = 2} (omega) h
+
+-- Each load and store opcode, at the largest alignment `check.rt` takes for it.
+abbrev pub AccessOp : ℕ × ℕ → Type 0
+AccessOp row = Sound row.0 row.1
+
+a28 : Sound 0x28 2
+a28 a o h s = grind_qf (pow-le a 2 h, s)
+a29 : Sound 0x29 3
+a29 a o h s = grind_qf (pow-le a 3 h, s)
+a2a : Sound 0x2a 2
+a2a a o h s = grind_qf (pow-le a 2 h, s)
+a2b : Sound 0x2b 3
+a2b a o h s = grind_qf (pow-le a 3 h, s)
+a2c : Sound 0x2c 0
+a2c a o h s = grind_qf (pow-le a 0 h, s)
+a2d : Sound 0x2d 0
+a2d a o h s = grind_qf (pow-le a 0 h, s)
+a2e : Sound 0x2e 1
+a2e a o h s = grind_qf (pow-le a 1 h, s)
+a2f : Sound 0x2f 1
+a2f a o h s = grind_qf (pow-le a 1 h, s)
+a30 : Sound 0x30 0
+a30 a o h s = grind_qf (pow-le a 0 h, s)
+a31 : Sound 0x31 0
+a31 a o h s = grind_qf (pow-le a 0 h, s)
+a32 : Sound 0x32 1
+a32 a o h s = grind_qf (pow-le a 1 h, s)
+a33 : Sound 0x33 1
+a33 a o h s = grind_qf (pow-le a 1 h, s)
+a34 : Sound 0x34 2
+a34 a o h s = grind_qf (pow-le a 2 h, s)
+a35 : Sound 0x35 2
+a35 a o h s = grind_qf (pow-le a 2 h, s)
+a36 : Sound 0x36 2
+a36 a o h s = grind_qf (pow-le a 2 h, s)
+a37 : Sound 0x37 3
+a37 a o h s = grind_qf (pow-le a 3 h, s)
+a38 : Sound 0x38 2
+a38 a o h s = grind_qf (pow-le a 2 h, s)
+a39 : Sound 0x39 3
+a39 a o h s = grind_qf (pow-le a 3 h, s)
+a3a : Sound 0x3a 0
+a3a a o h s = grind_qf (pow-le a 0 h, s)
+a3b : Sound 0x3b 1
+a3b a o h s = grind_qf (pow-le a 1 h, s)
+a3c : Sound 0x3c 0
+a3c a o h s = grind_qf (pow-le a 0 h, s)
+a3d : Sound 0x3d 1
+a3d a o h s = grind_qf (pow-le a 1 h, s)
+a3e : Sound 0x3e 2
+a3e a o h s = grind_qf (pow-le a 2 h, s)
+
+abbrev pub access_rows : List (ℕ × ℕ)
+access_rows = [ (0x28, 2), (0x29, 3), (0x2a, 2), (0x2b, 3), (0x2c, 0), (0x2d, 0), (0x2e, 1), (0x2f, 1), (0x30, 0), (0x31, 0), (0x32, 1), (0x33, 1), (0x34, 2), (0x35, 2), (0x36, 2), (0x37, 3), (0x38, 2), (0x39, 3), (0x3a, 0), (0x3b, 1), (0x3c, 0), (0x3d, 1), (0x3e, 2) ]
+
+pub accesses : Every AccessOp access_rows
+accesses = (a28, (a29, (a2a, (a2b, (a2c, (a2d, (a2e, (a2f, (a30, (a31, (a32, (a33, (a34, (a35, (a36, (a37, (a38, (a39, (a3a, (a3b, (a3c, (a3d, (a3e, tt)))))))))))))))))))))))
+
+abbrev pub align_in : List (ℕ × ℕ) → ℕ → ℕ
+align_in [] _ = 0
+align_in (row ∷ rest) op = cond (eqb row.0 op) row.1 (align_in rest op)
+
+abbrev pub has_row : List (ℕ × ℕ) → ℕ → Bool
+has_row [] _ = false
+has_row (row ∷ rest) op = eqb row.0 op || has_row rest op
+
+pub access-at : (rows : List (ℕ × ℕ)) → Every AccessOp rows → (op : ℕ) → has_row rows op ≡ true
+    → Sound op (align_in rows op)
+access-at [] _ op never = absurd (grind_qf only (never))
+access-at (row ∷ rest) all op is =
+    elim (eqb row.0 op) as (λ b. b ≡ eqb row.0 op → Sound op (cond b row.1 (align_in rest op))) [
+      | true ↦ λ e. subst (λ o. Sound o row.1) ((eqb-eq-true_iff row.0 op).0 (sym e)) all.0
+      | false ↦ λ e. access-at rest all.1 op (grind_qf only (e, is))
+    ] refl
+
+-- ## Opcode tables
+
+-- A fact of each listed opcode holds of the one found.
+pub listed : (P : ℕ → Type 0) (ops : List ℕ) (op : ℕ) → Every P ops → OneOf ops op → P op
+listed P [] op _ never = absurd never
+listed P (a ∷ []) op all is = subst P (sym is) all.0
+listed P (a ∷ b ∷ rest) op all (inl e) = subst P (sym e) all.0
+listed P (a ∷ b ∷ rest) op all (inr more) = listed P (b ∷ rest) op all.1 more
+
+-- The opcodes of class `k` in `table` are among `ops`, which computing checks.
+pub in_class : (table : List ℕ) (k : ℕ) (ops : List ℕ)
+    → all_below 256 (λ op. not (eqb (get_or table op 0) k) || is_one_of ops op) ≡ true
+    → (op : ℕ) → op < 256 → get_or table op 0 ≡ k → OneOf ops op
+in_class table k ops checked op below is =
+    let row = of_all_below 256 (λ op. not (eqb (get_or table op 0) k) || is_one_of ops op) checked op below in
+    is_listed ops op (Passes_of_true _ (grind_qf (row, is)))
+
+abbrev has_plain : ℕ → Bool
+has_plain op = elim (plain_of op) [ some _ ↦ true | none ↦ false ]
+
+plain_found : (op : ℕ) → has_plain op ≡ true → (i : Instr) × (plain_of op ≡ some i)
+plain_found op =
+    elim (plain_of op) as (λ f. f ≡ plain_of op → elim f [ some _ ↦ true | none ↦ false ] ≡ true
+      → (i : Instr) × (plain_of op ≡ some i)) [
+      | some i ↦ λ e _. (i, sym e)
+      | none ↦ λ _ never. absurd (grind_qf only (never))
+    ] refl
+
+pub plain_class : (table : List ℕ) → all_below 256 (λ op. not (eqb (get_or table op 0) 1) || has_plain op) ≡ true
+    → (op : ℕ) → op < 256 → get_or table op 0 ≡ 1 → IsInstr [ op ]
+plain_class table checked op below is =
+    let row = of_all_below 256 (λ op. not (eqb (get_or table op 0) 1) || has_plain op) checked op below in
+    let found = plain_found op (grind_qf (row, is)) in
+    let sound = plain-sound op found.0 found.1 in
+    (found.0, sound.0, sound.1)
+
+pub access_class : (classes aligns : List ℕ)
+    → all_below 256 (λ op. not (eqb (get_or classes op 0) 3)
+        || (has_row access_rows op && eqb (get_or aligns op 0) (align_in access_rows op))) ≡ true
+    → (op : ℕ) → op < 256 → get_or classes op 0 ≡ 3 → Sound op (get_or aligns op 0)
+access_class classes aligns checked op below is =
+    let row = of_all_below 256 (λ op. not (eqb (get_or classes op 0) 3)
+        || (has_row access_rows op && eqb (get_or aligns op 0) (align_in access_rows op))) checked op below in
+    let tested : eqb (get_or aligns op 0) (align_in access_rows op) ≡ true = grind_qf (row, is) in
+    let same = (eqb-eq-true_iff (get_or aligns op 0) (align_in access_rows op)).0 tested in
+    subst (λ top. Sound op top) (sym same) (access-at access_rows accesses op (grind_qf (row, is)))
+
+-- ## Nested code
+
+abbrev pub csnoc : Code → Instr → Code
+csnoc cnil i = ccons i cnil
+csnoc (ccons f r) i = ccons f (csnoc r i)
+
+pub coded-nil : Coded []
+coded-nil = (cnil, refl, tt)
+
+pub coded-snoc : (inner head : List ℕ) → Coded inner → IsInstr head → Coded (inner ++ head)
+coded-snoc inner head (cnil, e, _) (i, ei, fi) =
+    (ccons i cnil, (head, [], ei, refl, grind (e, append-nil)), (fi, tt))
+coded-snoc inner head (ccons f r, e, fits) instr =
+    let rest = coded-snoc e.1 head (r, e.3, fits.1) instr in
+    (ccons f rest.0, (e.0, e.1 ++ head, e.2, rest.1, grind (e.4, append_assoc)), (fits.0, rest.2))
+
+pub nested-block : (body rest : List ℕ) → CodeThen body 0x0b rest → InstrThen (0x02 ∷ 0x40 ∷ body) rest
+nested-block body rest (inner, is, (c, e, fits)) =
+    (0x02 ∷ 0x40 ∷ inner ++ [ 0x0b ], grind (is, append_assoc), (block c, (inner, e, refl), fits))
+
+pub nested-loop : (body rest : List ℕ) → CodeThen body 0x0b rest → InstrThen (0x03 ∷ 0x40 ∷ body) rest
+nested-loop body rest (inner, is, (c, e, fits)) =
+    (0x03 ∷ 0x40 ∷ inner ++ [ 0x0b ], grind (is, append_assoc), (loop c, (inner, e, refl), fits))
+
+pub nested-if : (body rest : List ℕ) → CodeThen body 0x0b rest → InstrThen (0x04 ∷ 0x40 ∷ body) rest
+nested-if body rest (inner, is, (c, e, fits)) =
+    (0x04 ∷ 0x40 ∷ inner ++ [ 0x0b ], grind (is, append_assoc),
+      (if_else c cnil, (inner, [], e, refl, inr (refl, refl)), (fits, tt)))
+
+pub nested-if_else : (type : ℕ) → (type ≡ 0x40) ⊎ (type ≡ 0x7f) → (body middle rest : List ℕ)
+    → CodeThen body 0x05 middle → CodeThen middle 0x0b rest → InstrThen (0x04 ∷ type ∷ body) rest
+nested-if_else type (inl t) body middle rest (first, is1, (c1, e1, f1)) (second, is2, (c2, e2, f2)) =
+    (0x04 ∷ 0x40 ∷ first ++ 0x05 ∷ second ++ [ 0x0b ], grind (t, is1, is2, append_assoc),
+      (if_else c1 c2, (first, second, e1, e2, inl refl), (f1, f2)))
+nested-if_else type (inr t) body middle rest (first, is1, (c1, e1, f1)) (second, is2, (c2, e2, f2)) =
+    (0x04 ∷ 0x7f ∷ first ++ 0x05 ∷ second ++ [ 0x0b ], grind (t, is1, is2, append_assoc),
+      (if_i32 c1 c2, (first, second, e1, e2, refl), (f1, f2)))
