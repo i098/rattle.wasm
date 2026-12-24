@@ -1,0 +1,766 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- 128-bit `overflowing_add` and `overflowing_sub` (`OverflowingAdd`, `OverflowingSub`): the code
+-- that `emit_wide_128_overflowing_add_sub` emits after its carry or borrow operand is pushed, as
+-- `wide_128_overflowing_pieces` states it, gives MIR's wrapped result and overflow flag; and the
+-- stores of `assign_wide_128` put them into the aggregate's two fields.
+
+from Prim.Native.Nat use bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use modulo, negsuc, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-add, modulo-lt, modulo-sub
+from RattleLanguage.Value use fits, from_bits, int, is_signed, to_bits, width
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Proofs.Value use to_bits-from_bits, to_bits-lt
+from RattleWasm.Memory use in_bounds, load_le
+from std.Logic use ◌⊎◌
+from RattleLanguage.Syntax use IntTy, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128
+from RattleWasm.Values use i64_add, i64_lt_u, i64_or, i64_sub, two64
+from native.Bits use bit_or-lt-two-pow
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from native.List use get_elem?, length, length-set, set
+from RattleWasm.Execution use
+    Executes, exec_const, exec_drop, executes_append, executes_nil, exec_i64_binop, exec_i64_extend_i32_u, exec_local_get, exec_local_set, executes_cons,
+    get_elem?-set_other, get_elem?-set_same
+from RattleWasm.Machine use State
+from RattleWasm.Syntax use Instr, Module, b_add, b_and, b_lt_u, b_or, b_shr_s, b_sub, b_xor, const, drop, i64_binop, i64_extend_i32_u, local_get, local_set
+from RattleWasm.Values use Val, below_s, i64_and, i64_xor, shr_s_in, vi32, vi64
+from RattleWasm.WideArith use distinct
+from RattleWasm.WideMore use both_differ, high_sign, word_is_bits
+from RattleWasm.WideSimulation use joined, overflowing_fields_code, overflowing_fields_run, wide_word, wide_word-lt
+
+-- ## The halves' arithmetic with a carry or borrow in
+
+-- One 64-bit add with a carry `c` in (0 or 1), as the code does it in two adds: the sum, and the
+-- carry out, the or of whether the second add wrapped and whether the first did.
+pub add_carry : (a b c : ℕ) → a < two64 → b < two64 → c < 2
+    → let r1 = i64_add a b in
+      let r = i64_add r1 c in
+      (r ≡ (a + b + c) % two64)
+        × (i64_or (i64_lt_u r r1) (i64_lt_u r1 a) ≡ (a + b + c) / two64)
+add_carry a b c ba bb bc = (grind (ba, bb, bc), grind (ba, bb, bc))
+
+-- One 64-bit subtract with a borrow `c` in (0 or 1), as the code does it in two subtracts: the
+-- difference, and the borrow out, the or of whether the second subtract wrapped and whether the
+-- first did.
+pub sub_borrow : (a b c : ℕ) → a < two64 → b < two64 → c < 2
+    → let r1 = i64_sub a b in
+      let r = i64_sub r1 c in
+      (r ≡ (a + two64 + two64 - b - c) % two64)
+        × (i64_or (i64_lt_u r1 c) (i64_lt_u a b) ≡ cond (ltb a (b + c)) 1 0)
+sub_borrow a b c ba bb bc = (grind (ba, bb, bc), grind (ba, bb, bc))
+
+-- The two 64-bit steps chained: the halves and the carry out of a 128-bit add with a carry in.
+pub add_chain : (al ah bl bh c : ℕ) → al < two64 → ah < two64 → bl < two64 → bh < two64 → c < 2
+    → let lo = i64_add (i64_add al bl) c in
+      let k = i64_or (i64_lt_u lo (i64_add al bl)) (i64_lt_u (i64_add al bl) al) in
+      let h1 = i64_add ah bh in
+      let hi = i64_add h1 k in
+      (lo + two64 * hi ≡ (al + two64 * ah + (bl + two64 * bh) + c) % (two64 * two64))
+        × (i64_or (i64_lt_u hi h1) (i64_lt_u h1 ah)
+            ≡ (al + two64 * ah + (bl + two64 * bh) + c) / (two64 * two64))
+add_chain al ah bl bh c b1 b2 b3 b4 bc =
+  let low = add_carry al bl c b1 b3 bc in
+  let kb : (al + bl + c) / two64 < 2 = grind_qf (b1, b3, bc) in
+  let high = add_carry ah bh ((al + bl + c) / two64) b2 b4 kb in
+  let k = i64_or (i64_lt_u (i64_add (i64_add al bl) c) (i64_add al bl)) (i64_lt_u (i64_add al bl) al) in
+  let hi_is : i64_add (i64_add ah bh) k ≡ (ah + bh + (al + bl + c) / two64) % two64 =
+    ap (λ k. i64_add (i64_add ah bh) k) low.1 ∙ high.0 in
+  let uc_is : i64_or (i64_lt_u (i64_add (i64_add ah bh) k) (i64_add ah bh)) (i64_lt_u (i64_add ah bh) ah)
+      ≡ (ah + bh + (al + bl + c) / two64) / two64 =
+    ap (λ k. i64_or (i64_lt_u (i64_add (i64_add ah bh) k) (i64_add ah bh)) (i64_lt_u (i64_add ah bh) ah)) low.1
+      ∙ high.1 in
+  let lo_is : i64_add (i64_add al bl) c ≡ (al + bl + c) % two64 = low.0 in
+  ( grind only (lo_is, hi_is, b1, b2, b3, b4, bc),
+    uc_is ∙ grind (b1, b2, b3, b4, bc) )
+
+-- The same for a 128-bit subtract with a borrow in.
+pub sub_chain : (al ah bl bh c : ℕ) → al < two64 → ah < two64 → bl < two64 → bh < two64 → c < 2
+    → let lo = i64_sub (i64_sub al bl) c in
+      let k = i64_or (i64_lt_u (i64_sub al bl) c) (i64_lt_u al bl) in
+      let h1 = i64_sub ah bh in
+      let hi = i64_sub h1 k in
+      (lo + two64 * hi
+          ≡ (al + two64 * ah + two64 * two64 + two64 * two64 - (bl + two64 * bh) - c) % (two64 * two64))
+        × (i64_or (i64_lt_u h1 k) (i64_lt_u ah bh)
+            ≡ cond (ltb (al + two64 * ah) (bl + two64 * bh + c)) 1 0)
+sub_chain al ah bl bh c b1 b2 b3 b4 bc =
+  let low = sub_borrow al bl c b1 b3 bc in
+  let kv = cond (ltb al (bl + c)) 1 0 in
+  let kb : kv < 2 = grind_qf in
+  let high = sub_borrow ah bh kv b2 b4 kb in
+  let hi_is = ap (λ k. i64_sub (i64_sub ah bh) k) low.1 ∙ high.0 in
+  let uc_is = ap (λ k. i64_or (i64_lt_u (i64_sub ah bh) k) (i64_lt_u ah bh)) low.1 ∙ high.1 in
+  ( rw (low.0, hi_is) (grind (b1, b2, b3, b4, bc)),
+    rw uc_is (grind (b1, b2, b3, b4, bc)) )
+
+-- ## The code of one carry step
+
+-- One half of `wide_128_overflowing_pieces`' tail: `r = a op b`, its wrap test into `k`, then
+-- `r = r op c` through `before`, its wrap test, and the or of both tests left on the stack.
+abbrev pub carry_step_code : (add : Bool) (a b r k c before : ℕ) → List Instr
+carry_step_code add a b r k c before =
+    let op = cond add b_add b_sub in
+    [ local_get a, local_get b, i64_binop op, local_set r,
+      local_get (cond add r a), local_get (cond add a b), i64_binop b_lt_u, i64_extend_i32_u, local_set k,
+      local_get r, local_set before,
+      local_get before, local_get c, i64_binop op, local_set r,
+      local_get (cond add r before), local_get (cond add before c), i64_binop b_lt_u, i64_extend_i32_u,
+      local_get k, i64_binop b_or ]
+
+-- What the step leaves in `r`, and on the stack.
+abbrev pub step_result : (add : Bool) (av bv cv : ℕ) → ℕ
+step_result true av bv cv = i64_add (i64_add av bv) cv
+step_result false av bv cv = i64_sub (i64_sub av bv) cv
+
+abbrev pub step_out : (add : Bool) (av bv cv : ℕ) → ℕ
+step_out true av bv cv =
+    i64_or (i64_lt_u (i64_add (i64_add av bv) cv) (i64_add av bv)) (i64_lt_u (i64_add av bv) av)
+step_out false av bv cv = i64_or (i64_lt_u (i64_sub av bv) cv) (i64_lt_u av bv)
+
+pub carry_step_run : (m : Module) (s : State) (add : Bool) (a b r k c before av bv cv : ℕ)
+    → get_elem? s.locals a ≡ some (vi64 av) → get_elem? s.locals b ≡ some (vi64 bv)
+    → get_elem? s.locals c ≡ some (vi64 cv)
+    → ltb r (length s.locals) ≡ true → ltb k (length s.locals) ≡ true
+    → ltb before (length s.locals) ≡ true
+    → distinct [ r, k, before, a, b, c ] ≡ true
+    → (l_out : List Val)
+      × Executes m (carry_step_code add a b r k c before) s
+          (record s { locals = l_out; stack = vi64 (step_out add av bv cv) ∷ s.stack })
+      × (length l_out ≡ length s.locals)
+      × ((j : ℕ) → eqb r j ≡ false → eqb k j ≡ false → eqb before j ≡ false
+          → get_elem? l_out j ≡ get_elem? s.locals j)
+      × (get_elem? l_out r ≡ some (vi64 (step_result add av bv cv)))
+carry_step_run m s true a b r k c before av bv cv g_a g_b g_c i_r i_k i_be apart =
+  let st = s.stack in
+  let op = cond true b_add b_sub in
+  let r1 = cond true (i64_add av bv) (i64_sub av bv) in
+  let lt1 = cond true (i64_lt_u r1 av) (i64_lt_u av bv) in
+  let rv = step_result true av bv cv in
+  let l1 = set s.locals r (vi64 r1) in
+  let l2 = set l1 k (vi64 lt1) in
+  let l3 = set l2 before (vi64 r1) in
+  let l4 = set l3 r (vi64 rv) in
+  let len1 : length l1 ≡ length s.locals = length-set s.locals r _ in
+  let len2 : length l2 ≡ length s.locals = length-set l1 k _ ∙ len1 in
+  let len3 : length l3 ≡ length s.locals = length-set l2 before _ ∙ len2 in
+  let len4 : length l4 ≡ length s.locals = length-set l3 r _ ∙ len3 in
+  let ra : eqb r a ≡ false = grind_qf (apart) in
+  let rb : eqb r b ≡ false = grind_qf (apart) in
+  let rc : eqb r c ≡ false = grind_qf (apart) in
+  let rk : eqb r k ≡ false = grind_qf (apart) in
+  let rbe : eqb r before ≡ false = grind_qf (apart) in
+  let ka : eqb k a ≡ false = grind_qf (apart) in
+  let kb : eqb k b ≡ false = grind_qf (apart) in
+  let kc : eqb k c ≡ false = grind_qf (apart) in
+  let kr : eqb k r ≡ false = grind_qf (apart) in
+  let bec : eqb before c ≡ false = grind_qf (apart) in
+  let ber : eqb before r ≡ false = grind_qf (apart) in
+  let bek : eqb before k ≡ false = grind_qf (apart) in
+  let a1 : get_elem? l1 a ≡ some (vi64 av) = get_elem?-set_other _ r a _ ra ∙ g_a in
+  let b1 : get_elem? l1 b ≡ some (vi64 bv) = get_elem?-set_other _ r b _ rb ∙ g_b in
+  let r1_at : get_elem? l1 r ≡ some (vi64 r1) = get_elem?-set_same s.locals r _ i_r in
+  let r2 : get_elem? l2 r ≡ some (vi64 r1) = get_elem?-set_other _ k r _ kr ∙ r1_at in
+  let be3 : get_elem? l3 before ≡ some (vi64 r1) = get_elem?-set_same l2 before _ (rw len2 i_be) in
+  let c3 : get_elem? l3 c ≡ some (vi64 cv) =
+    get_elem?-set_other _ before c _ bec ∙ get_elem?-set_other _ k c _ kc ∙ get_elem?-set_other _ r c _ rc ∙ g_c in
+  let k4 : get_elem? l4 k ≡ some (vi64 lt1) =
+    get_elem?-set_other _ r k _ rk ∙ get_elem?-set_other _ before k _ bek
+      ∙ get_elem?-set_same l1 k _ (rw len1 i_k) in
+  let r4 : get_elem? l4 r ≡ some (vi64 rv) = get_elem?-set_same l3 r _ (rw len3 i_r) in
+  let be4 : get_elem? l4 before ≡ some (vi64 r1) = get_elem?-set_other _ r before _ rbe ∙ be3 in
+  let c4 : get_elem? l4 c ≡ some (vi64 cv) = get_elem?-set_other _ r c _ rc ∙ c3 in
+  let a4 : get_elem? l4 a ≡ some (vi64 av) =
+    get_elem?-set_other _ r a _ ra ∙ get_elem?-set_other _ before a _ (grind_qf (apart))
+      ∙ get_elem?-set_other _ k a _ ka ∙ a1 in
+  let keep : (j : ℕ) → eqb r j ≡ false → eqb k j ≡ false → eqb before j ≡ false
+      → get_elem? l4 j ≡ get_elem? s.locals j =
+    λ j dr dk dbe. get_elem?-set_other _ r j _ dr ∙ get_elem?-set_other _ before j _ dbe
+      ∙ get_elem?-set_other _ k j _ dk ∙ get_elem?-set_other _ r j _ dr in
+  let run =
+      let t1 = record s { locals = l1; stack = st } in
+      let t2 = record s { locals = l2; stack = st } in
+      let t3 = record s { locals = l3; stack = st } in
+      let t4 = record s { locals = l4; stack = st } in
+      let x1 = i64_add av bv in
+      let y1 = i64_lt_u x1 av in
+      let x2 = i64_add x1 cv in
+      let y2 = i64_lt_u x2 x1 in
+      executes_cons (exec_local_get m s a _ g_a)
+      (executes_cons (exec_local_get m (record s { stack = vi64 av ∷ st }) b _ g_b)
+      (executes_cons (exec_i64_binop m (record s { stack = vi64 bv ∷ vi64 av ∷ st }) b_add av bv _ st refl refl refl)
+      (executes_cons (exec_local_set m (record s { stack = vi64 x1 ∷ st }) r _ st refl i_r)
+      (executes_cons (exec_local_get m t1 r _ r1_at)
+      (executes_cons (exec_local_get m (record t1 { stack = vi64 x1 ∷ st }) a _ a1)
+      (executes_cons (exec_i64_binop m (record t1 { stack = vi64 av ∷ vi64 x1 ∷ st }) b_lt_u x1 av _ st refl refl refl)
+      (executes_cons (exec_i64_extend_i32_u m (record t1 { stack = vi32 y1 ∷ st }) y1 st refl)
+      (executes_cons (exec_local_set m (record t1 { stack = vi64 y1 ∷ st }) k _ st refl (rw len1 i_k))
+      (executes_cons (exec_local_get m t2 r _ r2)
+      (executes_cons (exec_local_set m (record t2 { stack = vi64 x1 ∷ st }) before _ st refl (rw len2 i_be))
+      (executes_cons (exec_local_get m t3 before _ be3)
+      (executes_cons (exec_local_get m (record t3 { stack = vi64 x1 ∷ st }) c _ c3)
+      (executes_cons (exec_i64_binop m (record t3 { stack = vi64 cv ∷ vi64 x1 ∷ st }) b_add x1 cv _ st refl refl refl)
+      (executes_cons (exec_local_set m (record t3 { stack = vi64 x2 ∷ st }) r _ st refl (rw len3 i_r))
+      (executes_cons (exec_local_get m t4 r _ r4)
+      (executes_cons (exec_local_get m (record t4 { stack = vi64 x2 ∷ st }) before _ be4)
+      (executes_cons (exec_i64_binop m (record t4 { stack = vi64 x1 ∷ vi64 x2 ∷ st }) b_lt_u x2 x1 _ st refl refl refl)
+      (executes_cons (exec_i64_extend_i32_u m (record t4 { stack = vi32 y2 ∷ st }) y2 st refl)
+      (executes_cons (exec_local_get m (record t4 { stack = vi64 y2 ∷ st }) k _ k4)
+        (exec_i64_binop m (record t4 { stack = vi64 y1 ∷ vi64 y2 ∷ st }) b_or y2 y1 _ st refl refl refl)))))))))))))))))))) in
+  ( l4, run, len4, keep, r4 )
+
+carry_step_run m s false a b r k c before av bv cv g_a g_b g_c i_r i_k i_be apart =
+  let st = s.stack in
+  let op = cond false b_add b_sub in
+  let r1 = cond false (i64_add av bv) (i64_sub av bv) in
+  let lt1 = cond false (i64_lt_u r1 av) (i64_lt_u av bv) in
+  let rv = step_result false av bv cv in
+  let l1 = set s.locals r (vi64 r1) in
+  let l2 = set l1 k (vi64 lt1) in
+  let l3 = set l2 before (vi64 r1) in
+  let l4 = set l3 r (vi64 rv) in
+  let len1 : length l1 ≡ length s.locals = length-set s.locals r _ in
+  let len2 : length l2 ≡ length s.locals = length-set l1 k _ ∙ len1 in
+  let len3 : length l3 ≡ length s.locals = length-set l2 before _ ∙ len2 in
+  let len4 : length l4 ≡ length s.locals = length-set l3 r _ ∙ len3 in
+  let ra : eqb r a ≡ false = grind_qf (apart) in
+  let rb : eqb r b ≡ false = grind_qf (apart) in
+  let rc : eqb r c ≡ false = grind_qf (apart) in
+  let rk : eqb r k ≡ false = grind_qf (apart) in
+  let rbe : eqb r before ≡ false = grind_qf (apart) in
+  let ka : eqb k a ≡ false = grind_qf (apart) in
+  let kb : eqb k b ≡ false = grind_qf (apart) in
+  let kc : eqb k c ≡ false = grind_qf (apart) in
+  let kr : eqb k r ≡ false = grind_qf (apart) in
+  let bec : eqb before c ≡ false = grind_qf (apart) in
+  let ber : eqb before r ≡ false = grind_qf (apart) in
+  let bek : eqb before k ≡ false = grind_qf (apart) in
+  let a1 : get_elem? l1 a ≡ some (vi64 av) = get_elem?-set_other _ r a _ ra ∙ g_a in
+  let b1 : get_elem? l1 b ≡ some (vi64 bv) = get_elem?-set_other _ r b _ rb ∙ g_b in
+  let r1_at : get_elem? l1 r ≡ some (vi64 r1) = get_elem?-set_same s.locals r _ i_r in
+  let r2 : get_elem? l2 r ≡ some (vi64 r1) = get_elem?-set_other _ k r _ kr ∙ r1_at in
+  let be3 : get_elem? l3 before ≡ some (vi64 r1) = get_elem?-set_same l2 before _ (rw len2 i_be) in
+  let c3 : get_elem? l3 c ≡ some (vi64 cv) =
+    get_elem?-set_other _ before c _ bec ∙ get_elem?-set_other _ k c _ kc ∙ get_elem?-set_other _ r c _ rc ∙ g_c in
+  let k4 : get_elem? l4 k ≡ some (vi64 lt1) =
+    get_elem?-set_other _ r k _ rk ∙ get_elem?-set_other _ before k _ bek
+      ∙ get_elem?-set_same l1 k _ (rw len1 i_k) in
+  let r4 : get_elem? l4 r ≡ some (vi64 rv) = get_elem?-set_same l3 r _ (rw len3 i_r) in
+  let be4 : get_elem? l4 before ≡ some (vi64 r1) = get_elem?-set_other _ r before _ rbe ∙ be3 in
+  let c4 : get_elem? l4 c ≡ some (vi64 cv) = get_elem?-set_other _ r c _ rc ∙ c3 in
+  let a4 : get_elem? l4 a ≡ some (vi64 av) =
+    get_elem?-set_other _ r a _ ra ∙ get_elem?-set_other _ before a _ (grind_qf (apart))
+      ∙ get_elem?-set_other _ k a _ ka ∙ a1 in
+  let keep : (j : ℕ) → eqb r j ≡ false → eqb k j ≡ false → eqb before j ≡ false
+      → get_elem? l4 j ≡ get_elem? s.locals j =
+    λ j dr dk dbe. get_elem?-set_other _ r j _ dr ∙ get_elem?-set_other _ before j _ dbe
+      ∙ get_elem?-set_other _ k j _ dk ∙ get_elem?-set_other _ r j _ dr in
+  let run =
+      let t1 = record s { locals = l1; stack = st } in
+      let t2 = record s { locals = l2; stack = st } in
+      let t3 = record s { locals = l3; stack = st } in
+      let t4 = record s { locals = l4; stack = st } in
+      let x1 = i64_sub av bv in
+      let y1 = i64_lt_u av bv in
+      let x2 = i64_sub x1 cv in
+      let y2 = i64_lt_u x1 cv in
+      executes_cons (exec_local_get m s a _ g_a)
+      (executes_cons (exec_local_get m (record s { stack = vi64 av ∷ st }) b _ g_b)
+      (executes_cons (exec_i64_binop m (record s { stack = vi64 bv ∷ vi64 av ∷ st }) b_sub av bv _ st refl refl refl)
+      (executes_cons (exec_local_set m (record s { stack = vi64 x1 ∷ st }) r _ st refl i_r)
+      (executes_cons (exec_local_get m t1 a _ a1)
+      (executes_cons (exec_local_get m (record t1 { stack = vi64 av ∷ st }) b _ b1)
+      (executes_cons (exec_i64_binop m (record t1 { stack = vi64 bv ∷ vi64 av ∷ st }) b_lt_u av bv _ st refl refl refl)
+      (executes_cons (exec_i64_extend_i32_u m (record t1 { stack = vi32 y1 ∷ st }) y1 st refl)
+      (executes_cons (exec_local_set m (record t1 { stack = vi64 y1 ∷ st }) k _ st refl (rw len1 i_k))
+      (executes_cons (exec_local_get m t2 r _ r2)
+      (executes_cons (exec_local_set m (record t2 { stack = vi64 x1 ∷ st }) before _ st refl (rw len2 i_be))
+      (executes_cons (exec_local_get m t3 before _ be3)
+      (executes_cons (exec_local_get m (record t3 { stack = vi64 x1 ∷ st }) c _ c3)
+      (executes_cons (exec_i64_binop m (record t3 { stack = vi64 cv ∷ vi64 x1 ∷ st }) b_sub x1 cv _ st refl refl refl)
+      (executes_cons (exec_local_set m (record t3 { stack = vi64 x2 ∷ st }) r _ st refl (rw len3 i_r))
+      (executes_cons (exec_local_get m t4 before _ be4)
+      (executes_cons (exec_local_get m (record t4 { stack = vi64 x1 ∷ st }) c _ c4)
+      (executes_cons (exec_i64_binop m (record t4 { stack = vi64 cv ∷ vi64 x1 ∷ st }) b_lt_u x1 cv _ st refl refl refl)
+      (executes_cons (exec_i64_extend_i32_u m (record t4 { stack = vi32 y2 ∷ st }) y2 st refl)
+      (executes_cons (exec_local_get m (record t4 { stack = vi64 y2 ∷ st }) k _ k4)
+        (exec_i64_binop m (record t4 { stack = vi64 y1 ∷ vi64 y2 ∷ st }) b_or y2 y1 _ st refl refl refl)))))))))))))))))))) in
+  ( l4, run, len4, keep, r4 )
+
+-- ## The signed overflow test
+
+-- `(n >> 63) & 1` on an i64 (arithmetic shift) is its sign digit, as 0 or 1.
+sign_digit : (n : ℕ) → n < two64 → i64_and (shr_s_in 64 n 63) 1 ≡ cond (below_s 64 n 0) 1 0
+sign_digit n small = grind_qf (small)
+
+-- ## What MIR computes, on the words
+
+-- With a carry `c` in, a `u128` sum leaves the type exactly when the 128-bit chain carries out.
+u128_add_carry : (a b : ℤ) (c : ℕ) → fits u128 a ≡ true → fits u128 b ≡ true → c < 2
+    → let x = modulo a (two64 * two64) in
+      let y = modulo b (two64 * two64) in
+      ((x + y + c) / (two64 * two64) ≡ cond {A = ℕ} (fits u128 (a +ℤ b +ℤ pos c)) 0 1)
+        × ((x + y + c) % (two64 * two64) ≡ modulo (a +ℤ b +ℤ pos c) (two64 * two64))
+u128_add_carry (pos a) (pos b) c fa fb bc = (grind (fa, fb, bc), grind (fa, fb, bc))
+u128_add_carry (pos a) (negsuc b) c fa fb bc = absurd (grind_qf (fb))
+u128_add_carry (negsuc a) b c fa fb bc = absurd (grind_qf (fa))
+
+-- With a borrow `c` in, a `u128` difference leaves the type exactly when `x < y + c`.
+u128_sub_borrow : (a b : ℤ) (c : ℕ) → fits u128 a ≡ true → fits u128 b ≡ true → c < 2
+    → let x = modulo a (two64 * two64) in
+      let y = modulo b (two64 * two64) in
+      (cond {A = ℕ} (ltb x (y + c)) 1 0 ≡ cond (fits u128 (a -ℤ b -ℤ pos c)) 0 1)
+        × ((x + two64 * two64 + two64 * two64 - y - c) % (two64 * two64)
+            ≡ modulo (a -ℤ b -ℤ pos c) (two64 * two64))
+u128_sub_borrow (pos a) (pos b) c fa fb bc = (grind (fa, fb, bc), grind (fa, fb, bc))
+u128_sub_borrow (pos a) (negsuc b) c fa fb bc = absurd (grind_qf (fb))
+u128_sub_borrow (negsuc a) b c fa fb bc = absurd (grind_qf (fa))
+
+-- With a carry in, an `i128` sum leaves the type exactly when both operands' signs differ from
+-- the wrapped sum's.
+i128_add_carry : (a b : ℤ) (c : ℕ) → fits i128 a ≡ true → fits i128 b ≡ true → c < 2
+    → let x = modulo a (two64 * two64) in
+      let y = modulo b (two64 * two64) in
+      let r = modulo (a +ℤ b +ℤ pos c) (two64 * two64) in
+      (not (beq (leb (2 ^ 127) x) (leb (2 ^ 127) r)) && not (beq (leb (2 ^ 127) y) (leb (2 ^ 127) r)))
+      ≡ not (fits i128 (a +ℤ b +ℤ pos c))
+i128_add_carry (pos a) (pos b) c fa fb bc = grind (fa, fb, bc)
+i128_add_carry (pos a) (negsuc b) c fa fb bc = grind (fa, fb, bc)
+i128_add_carry (negsuc a) (pos b) c fa fb bc = grind (fa, fb, bc)
+i128_add_carry (negsuc a) (negsuc b) c fa fb bc = grind (fa, fb, bc)
+
+-- With a borrow in, an `i128` difference leaves the type exactly when the operands' signs differ
+-- and the wrapped difference's sign differs from the left operand's.
+i128_sub_borrow : (a b : ℤ) (c : ℕ) → fits i128 a ≡ true → fits i128 b ≡ true → c < 2
+    → let x = modulo a (two64 * two64) in
+      let y = modulo b (two64 * two64) in
+      let r = modulo (a -ℤ b -ℤ pos c) (two64 * two64) in
+      (not (beq (leb (2 ^ 127) x) (leb (2 ^ 127) y)) && not (beq (leb (2 ^ 127) x) (leb (2 ^ 127) r)))
+      ≡ not (fits i128 (a -ℤ b -ℤ pos c))
+i128_sub_borrow (pos a) (pos b) c fa fb bc = grind (fa, fb, bc)
+i128_sub_borrow (pos a) (negsuc b) c fa fb bc = grind (fa, fb, bc)
+i128_sub_borrow (negsuc a) (pos b) c fa fb bc = grind (fa, fb, bc)
+i128_sub_borrow (negsuc a) (negsuc b) c fa fb bc = grind (fa, fb, bc)
+
+-- ## The signed test, and the whole tail
+
+-- With `signed`, the code drops the unsigned flag and pushes the sign digit of
+-- `(ah ^ rh) & (bh ^ rh)` (add) or `(ah ^ bh) & (ah ^ rh)` (subtract).
+abbrev pub signed_test_code : (add : Bool) (ah bh rh : ℕ) → List Instr
+signed_test_code add ah bh rh =
+    drop ∷ cond add
+      [ local_get ah, local_get rh, i64_binop b_xor, local_get bh, local_get rh, i64_binop b_xor ]
+      [ local_get ah, local_get bh, i64_binop b_xor, local_get ah, local_get rh, i64_binop b_xor ]
+      ++ [ i64_binop b_and, const (vi64 63), i64_binop b_shr_s, const (vi64 1), i64_binop b_and ]
+
+abbrev pub signed_flag : (add : Bool) (ahv bhv rhv : ℕ) → ℕ
+signed_flag true ahv bhv rhv = i64_and (shr_s_in 64 (i64_and (i64_xor ahv rhv) (i64_xor bhv rhv)) 63) 1
+signed_flag false ahv bhv rhv = i64_and (shr_s_in 64 (i64_and (i64_xor ahv bhv) (i64_xor ahv rhv)) 63) 1
+
+pub signed_test_run : (m : Module) (s : State) (add : Bool) (ah bh rh ahv bhv rhv u : ℕ) (st : List Val)
+    → s.stack ≡ vi64 u ∷ st
+    → get_elem? s.locals ah ≡ some (vi64 ahv) → get_elem? s.locals bh ≡ some (vi64 bhv)
+    → get_elem? s.locals rh ≡ some (vi64 rhv)
+    → Executes m (signed_test_code add ah bh rh) s (record s { stack = vi64 (signed_flag add ahv bhv rhv) ∷ st })
+signed_test_run m s true ah bh rh ahv bhv rhv u st top g_ah g_bh g_rh =
+  let t = record s { stack = st } in
+  let x = i64_xor ahv rhv in
+  let y = i64_xor bhv rhv in
+  let z = i64_and x y in
+  let w = shr_s_in 64 z 63 in
+  executes_cons (exec_drop m s (vi64 u) st top)
+  (executes_cons (exec_local_get m t ah _ g_ah)
+  (executes_cons (exec_local_get m (record t { stack = vi64 ahv ∷ st }) rh _ g_rh)
+  (executes_cons (exec_i64_binop m (record t { stack = vi64 rhv ∷ vi64 ahv ∷ st }) b_xor ahv rhv _ st refl refl refl)
+  (executes_cons (exec_local_get m (record t { stack = vi64 x ∷ st }) bh _ g_bh)
+  (executes_cons (exec_local_get m (record t { stack = vi64 bhv ∷ vi64 x ∷ st }) rh _ g_rh)
+  (executes_cons (exec_i64_binop m (record t { stack = vi64 rhv ∷ vi64 bhv ∷ vi64 x ∷ st }) b_xor bhv rhv _ (vi64 x ∷ st) refl refl refl)
+  (executes_cons (exec_i64_binop m (record t { stack = vi64 y ∷ vi64 x ∷ st }) b_and x y _ st refl refl refl)
+  (executes_cons (exec_const m (record t { stack = vi64 z ∷ st }) (vi64 63))
+  (executes_cons (exec_i64_binop m (record t { stack = vi64 63 ∷ vi64 z ∷ st }) b_shr_s z 63 _ st refl refl refl)
+  (executes_cons (exec_const m (record t { stack = vi64 w ∷ st }) (vi64 1))
+    (exec_i64_binop m (record t { stack = vi64 1 ∷ vi64 w ∷ st }) b_and w 1 _ st refl refl refl)))))))))))
+signed_test_run m s false ah bh rh ahv bhv rhv u st top g_ah g_bh g_rh =
+  let t = record s { stack = st } in
+  let x = i64_xor ahv bhv in
+  let y = i64_xor ahv rhv in
+  let z = i64_and x y in
+  let w = shr_s_in 64 z 63 in
+  executes_cons (exec_drop m s (vi64 u) st top)
+  (executes_cons (exec_local_get m t ah _ g_ah)
+  (executes_cons (exec_local_get m (record t { stack = vi64 ahv ∷ st }) bh _ g_bh)
+  (executes_cons (exec_i64_binop m (record t { stack = vi64 bhv ∷ vi64 ahv ∷ st }) b_xor ahv bhv _ st refl refl refl)
+  (executes_cons (exec_local_get m (record t { stack = vi64 x ∷ st }) ah _ g_ah)
+  (executes_cons (exec_local_get m (record t { stack = vi64 ahv ∷ vi64 x ∷ st }) rh _ g_rh)
+  (executes_cons (exec_i64_binop m (record t { stack = vi64 rhv ∷ vi64 ahv ∷ vi64 x ∷ st }) b_xor ahv rhv _ (vi64 x ∷ st) refl refl refl)
+  (executes_cons (exec_i64_binop m (record t { stack = vi64 y ∷ vi64 x ∷ st }) b_and x y _ st refl refl refl)
+  (executes_cons (exec_const m (record t { stack = vi64 z ∷ st }) (vi64 63))
+  (executes_cons (exec_i64_binop m (record t { stack = vi64 63 ∷ vi64 z ∷ st }) b_shr_s z 63 _ st refl refl refl)
+  (executes_cons (exec_const m (record t { stack = vi64 w ∷ st }) (vi64 1))
+    (exec_i64_binop m (record t { stack = vi64 1 ∷ vi64 w ∷ st }) b_and w 1 _ st refl refl refl)))))))))))
+
+-- The tail of `wide_128_overflowing_pieces` after the carry operand is pushed: store it, chain the
+-- low and high steps, and store the flag (the signed test's, with `signed`).
+abbrev pub overflowing_tail_code : (add signed : Bool) (al ah bl bh rl rh overflow carry before low_carry : ℕ)
+    → List Instr
+overflowing_tail_code add signed al ah bl bh rl rh overflow carry before low_carry =
+    local_set carry ∷ (carry_step_code add al bl rl low_carry carry before
+      ++ (local_set low_carry ∷ (carry_step_code add ah bh rh overflow low_carry before
+      ++ (cond signed (signed_test_code add ah bh rh) [] ++ [ local_set overflow ]))))
+
+abbrev pub tail_flag : (add signed : Bool) (alv ahv blv bhv cv : ℕ) → ℕ
+tail_flag add signed alv ahv blv bhv cv =
+    let k = step_out add alv blv cv in
+    cond signed (signed_flag add ahv bhv (step_result add ahv bhv k)) (step_out add ahv bhv k)
+
+pub overflowing_tail_run : (m : Module) (s : State) (add signed : Bool)
+    (al ah bl bh rl rh overflow carry before low_carry alv ahv blv bhv cv : ℕ) (st : List Val)
+    → s.stack ≡ vi64 cv ∷ st
+    → get_elem? s.locals al ≡ some (vi64 alv) → get_elem? s.locals ah ≡ some (vi64 ahv)
+    → get_elem? s.locals bl ≡ some (vi64 blv) → get_elem? s.locals bh ≡ some (vi64 bhv)
+    → ltb rl (length s.locals) ≡ true → ltb rh (length s.locals) ≡ true
+    → ltb overflow (length s.locals) ≡ true → ltb carry (length s.locals) ≡ true
+    → ltb before (length s.locals) ≡ true → ltb low_carry (length s.locals) ≡ true
+    → distinct [ rl, rh, overflow, carry, before, low_carry, al, ah, bl, bh ] ≡ true
+    → (l_out : List Val)
+      × Executes m (overflowing_tail_code add signed al ah bl bh rl rh overflow carry before low_carry) s
+          (record s { locals = l_out; stack = st })
+      × (length l_out ≡ length s.locals)
+      × ((j : ℕ) → eqb rl j ≡ false → eqb rh j ≡ false → eqb overflow j ≡ false → eqb carry j ≡ false
+          → eqb before j ≡ false → eqb low_carry j ≡ false → get_elem? l_out j ≡ get_elem? s.locals j)
+      × (get_elem? l_out rl ≡ some (vi64 (step_result add alv blv cv)))
+      × (get_elem? l_out rh ≡ some (vi64 (step_result add ahv bhv (step_out add alv blv cv))))
+      × (get_elem? l_out overflow ≡ some (vi64 (tail_flag add signed alv ahv blv bhv cv)))
+overflowing_tail_run m s add signed al ah bl bh rl rh overflow carry before low_carry alv ahv blv bhv cv st
+    top g_al g_ah g_bl g_bh i_rl i_rh i_ov i_ca i_be i_lc apart =
+  let k = step_out add alv blv cv in
+  let rlv = step_result add alv blv cv in
+  let rhv = step_result add ahv bhv k in
+  let fl = tail_flag add signed alv ahv blv bhv cv in
+  -- `local_set carry`
+  let l0 = set s.locals carry (vi64 cv) in
+  let len0 : length l0 ≡ length s.locals = length-set s.locals carry _ in
+  let s0 = record s { locals = l0; stack = st } in
+  let run0 : Executes m [ local_set carry ] s s0 = exec_local_set m s carry _ st top i_ca in
+  let o0 : (j : ℕ) → eqb carry j ≡ false → get_elem? l0 j ≡ get_elem? s.locals j =
+    λ j d. get_elem?-set_other _ carry j _ d in
+  -- the low step
+  let lo = carry_step_run m s0 add al bl rl low_carry carry before alv blv cv
+    (o0 al (grind_qf (apart)) ∙ g_al) (o0 bl (grind_qf (apart)) ∙ g_bl)
+    (get_elem?-set_same s.locals carry _ i_ca)
+    (rw len0 i_rl) (rw len0 i_lc) (rw len0 i_be) (grind_qf (apart)) in
+  let l1 = lo.0 in
+  let len1 : length l1 ≡ length s.locals = lo.2 ∙ len0 in
+  -- `local_set low_carry`
+  let l2 = set l1 low_carry (vi64 k) in
+  let len2 : length l2 ≡ length s.locals = length-set l1 low_carry _ ∙ len1 in
+  let s2 = record s { locals = l2; stack = st } in
+  let run2 : Executes m [ local_set low_carry ] (record s0 { locals = l1; stack = vi64 k ∷ st }) s2 =
+    exec_local_set m (record s0 { locals = l1; stack = vi64 k ∷ st }) low_carry _ st refl (rw len1 i_lc) in
+  let o2 : (j : ℕ) → eqb rl j ≡ false → eqb carry j ≡ false → eqb before j ≡ false → eqb low_carry j ≡ false
+      → get_elem? l2 j ≡ get_elem? s.locals j =
+    λ j d_rl d_ca d_be d_lc. get_elem?-set_other _ low_carry j _ d_lc ∙ lo.3 j d_rl d_lc d_be ∙ o0 j d_ca in
+  let rl2 : get_elem? l2 rl ≡ some (vi64 rlv) = get_elem?-set_other _ low_carry rl _ (grind_qf (apart)) ∙ lo.4 in
+  -- the high step
+  let hi = carry_step_run m s2 add ah bh rh overflow low_carry before ahv bhv k
+    (o2 ah (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart)) ∙ g_ah)
+    (o2 bh (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart)) ∙ g_bh)
+    (get_elem?-set_same l1 low_carry _ (rw len1 i_lc))
+    (rw len2 i_rh) (rw len2 i_ov) (rw len2 i_be) (grind_qf (apart)) in
+  let l3 = hi.0 in
+  let len3 : length l3 ≡ length s.locals = hi.2 ∙ len2 in
+  let s3 = record s { locals = l3; stack = vi64 (step_out add ahv bhv k) ∷ st } in
+  let o3 : (j : ℕ) → eqb rl j ≡ false → eqb rh j ≡ false → eqb overflow j ≡ false → eqb carry j ≡ false
+      → eqb before j ≡ false → eqb low_carry j ≡ false → get_elem? l3 j ≡ get_elem? s.locals j =
+    λ j d_rl d_rh d_ov d_ca d_be d_lc. hi.3 j d_rh d_ov d_be ∙ o2 j d_rl d_ca d_be d_lc in
+  let ah3 : get_elem? l3 ah ≡ some (vi64 ahv) =
+    o3 ah (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart)) ∙ g_ah in
+  let bh3 : get_elem? l3 bh ≡ some (vi64 bhv) =
+    o3 bh (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart)) ∙ g_bh in
+  -- the optional signed test, then `local_set overflow`
+  let test = by_signed signed refl l3 s3 refl ah3 bh3 hi.4 in
+  let l4 = set l3 overflow (vi64 fl) in
+  let len4 : length l4 ≡ length s.locals = length-set l3 overflow _ ∙ len3 in
+  let run4 : Executes m [ local_set overflow ] (record s { locals = l3; stack = vi64 fl ∷ st })
+      (record s { locals = l4; stack = st }) =
+    exec_local_set m (record s { locals = l3; stack = vi64 fl ∷ st }) overflow _ st refl (rw len3 i_ov) in
+  let run = executes_cons run0 (executes_append lo.1 (executes_cons run2 (executes_append hi.1
+    (executes_append test run4)))) in
+  ( l4, run, len4,
+    λ j d_rl d_rh d_ov d_ca d_be d_lc. get_elem?-set_other _ overflow j _ d_ov ∙ o3 j d_rl d_rh d_ov d_ca d_be d_lc,
+    get_elem?-set_other _ overflow rl _ (grind_qf (apart))
+      ∙ hi.3 rl (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart)) ∙ rl2,
+    get_elem?-set_other _ overflow rh _ (grind_qf (apart)) ∙ hi.4,
+    get_elem?-set_same l3 overflow _ (rw len3 i_ov) )
+  where
+    by_signed : (d : Bool) → signed ≡ d → (l3 : List Val) (s3 : State)
+        → s3 ≡ record s { locals = l3; stack = vi64 (step_out add ahv bhv (step_out add alv blv cv)) ∷ st }
+        → get_elem? l3 ah ≡ some (vi64 ahv) → get_elem? l3 bh ≡ some (vi64 bhv)
+        → get_elem? l3 rh ≡ some (vi64 (step_result add ahv bhv (step_out add alv blv cv)))
+        → Executes m (cond signed (signed_test_code add ah bh rh) []) s3
+            (record s { locals = l3; stack = vi64 (tail_flag add signed alv ahv blv bhv cv) ∷ st })
+    by_signed true e l3 s3 es g_ah g_bh g_rh = rw (e, es) (
+      signed_test_run m (record s { locals = l3; stack = vi64 (step_out add ahv bhv (step_out add alv blv cv)) ∷ st })
+        add ah bh rh ahv bhv _ _ st refl g_ah g_bh g_rh)
+    by_signed false e l3 s3 es g_ah g_bh g_rh = rw (e, es) (
+      executes_nil m (record s { locals = l3; stack = vi64 (step_out add ahv bhv (step_out add alv blv cv)) ∷ st }))
+
+-- ## The tail's results, as MIR's
+
+-- What MIR adds or subtracts, with the carry in.
+abbrev pub mir_add_sub : (add : Bool) (a b : ℤ) (c : ℕ) → ℤ
+mir_add_sub true a b c = a +ℤ b +ℤ pos c
+mir_add_sub false a b c = a -ℤ b -ℤ pos c
+
+-- The halves of a word below `2^128`.
+halves_lt : (x : ℕ) → x < two64 * two64 → (x % two64 < two64) × (x / two64 < two64)
+halves_lt x small = (grind_qf, grind_qf (small))
+
+-- The result halves join to the wrapped number, for any operand words.
+pub tail_halves : (add : Bool) (a b : ℤ) (c : ℕ) → c < 2
+    → let x = modulo a (two64 * two64) in
+      let y = modulo b (two64 * two64) in
+      joined (step_result add (x % two64) (y % two64) c)
+          (step_result add (x / two64) (y / two64) (step_out add (x % two64) (y % two64) c))
+        ≡ modulo (mir_add_sub add a b c) (two64 * two64)
+tail_halves true a b c bc =
+  let x = modulo a (two64 * two64) in
+  let y = modulo b (two64 * two64) in
+  let hx = halves_lt x (modulo-lt (two64 * two64) (grind_qf) a) in
+  let hy = halves_lt y (modulo-lt (two64 * two64) (grind_qf) b) in
+  let ch = add_chain (x % two64) (x / two64) (y % two64) (y / two64) c hx.0 hx.1 hy.0 hy.1 bc in
+  let sx : x % two64 + two64 * (x / two64) ≡ x = grind_qf in
+  let sy : y % two64 + two64 * (y / two64) ≡ y = grind_qf in
+  let m : modulo (a +ℤ b +ℤ pos c) (two64 * two64) ≡ (x + y + c) % (two64 * two64) =
+    modulo-add (two64 * two64) (grind_qf) (a +ℤ b) (pos c)
+      ∙ ap (λ u. (u + modulo (pos c) (two64 * two64)) % (two64 * two64)) (modulo-add (two64 * two64) (grind_qf) a b)
+      ∙ grind_qf (bc) in
+  ch.0 ∙ rw (sx, sy) (grind_qf) ∙ sym m
+tail_halves false a b c bc =
+  let x = modulo a (two64 * two64) in
+  let y = modulo b (two64 * two64) in
+  let hx = halves_lt x (modulo-lt (two64 * two64) (grind_qf) a) in
+  let hy = halves_lt y (modulo-lt (two64 * two64) (grind_qf) b) in
+  let ch = sub_chain (x % two64) (x / two64) (y % two64) (y / two64) c hx.0 hx.1 hy.0 hy.1 bc in
+  let sx : x % two64 + two64 * (x / two64) ≡ x = grind_qf in
+  let sy : y % two64 + two64 * (y / two64) ≡ y = grind_qf in
+  let yl : y < two64 * two64 = modulo-lt (two64 * two64) (grind_qf) b in
+  let m : modulo (a -ℤ b -ℤ pos c) (two64 * two64) ≡ (x + two64 * two64 + two64 * two64 - y - c) % (two64 * two64) =
+    modulo-sub (two64 * two64) (grind_qf) (a -ℤ b) (pos c)
+      ∙ ap (λ u. (u + (two64 * two64 - modulo (pos c) (two64 * two64))) % (two64 * two64))
+          (modulo-sub (two64 * two64) (grind_qf) a b)
+      ∙ grind (bc, yl) in
+  ch.0 ∙ rw (sx, sy) (grind_qf) ∙ sym m
+
+-- The unsigned flag is 1 exactly when MIR's `u128` result does not fit.
+pub tail_flag_u128 : (add : Bool) (a b : ℤ) (c : ℕ) → fits u128 a ≡ true → fits u128 b ≡ true → c < 2
+    → let x = modulo a (two64 * two64) in
+      let y = modulo b (two64 * two64) in
+      tail_flag add false (x % two64) (x / two64) (y % two64) (y / two64) c
+        ≡ cond (fits u128 (mir_add_sub add a b c)) 0 1
+tail_flag_u128 true a b c fa fb bc =
+  let x = modulo a (two64 * two64) in
+  let y = modulo b (two64 * two64) in
+  let hx = halves_lt x (modulo-lt (two64 * two64) (grind_qf) a) in
+  let hy = halves_lt y (modulo-lt (two64 * two64) (grind_qf) b) in
+  let ch = add_chain (x % two64) (x / two64) (y % two64) (y / two64) c hx.0 hx.1 hy.0 hy.1 bc in
+  let sx : x % two64 + two64 * (x / two64) ≡ x = grind_qf in
+  let sy : y % two64 + two64 * (y / two64) ≡ y = grind_qf in
+  ch.1 ∙ rw (sx, sy) refl ∙ (u128_add_carry a b c fa fb bc).0
+tail_flag_u128 false a b c fa fb bc =
+  let x = modulo a (two64 * two64) in
+  let y = modulo b (two64 * two64) in
+  let hx = halves_lt x (modulo-lt (two64 * two64) (grind_qf) a) in
+  let hy = halves_lt y (modulo-lt (two64 * two64) (grind_qf) b) in
+  let ch = sub_chain (x % two64) (x / two64) (y % two64) (y / two64) c hx.0 hx.1 hy.0 hy.1 bc in
+  let sx : x % two64 + two64 * (x / two64) ≡ x = grind_qf in
+  let sy : y % two64 + two64 * (y / two64) ≡ y = grind_qf in
+  ch.1 ∙ rw (sx, sy) refl ∙ (u128_sub_borrow a b c fa fb bc).0
+
+-- The signed flag is 1 exactly when MIR's `i128` result does not fit.
+pub tail_flag_i128 : (add : Bool) (a b : ℤ) (c : ℕ) → fits i128 a ≡ true → fits i128 b ≡ true → c < 2
+    → let x = modulo a (two64 * two64) in
+      let y = modulo b (two64 * two64) in
+      tail_flag add true (x % two64) (x / two64) (y % two64) (y / two64) c
+        ≡ cond (fits i128 (mir_add_sub add a b c)) 0 1
+tail_flag_i128 true a b c fa fb bc =
+  let x = modulo a (two64 * two64) in
+  let y = modulo b (two64 * two64) in
+  let r = modulo (a +ℤ b +ℤ pos c) (two64 * two64) in
+  let xl : x < two64 * two64 = modulo-lt (two64 * two64) (grind_qf) a in
+  let yl : y < two64 * two64 = modulo-lt (two64 * two64) (grind_qf) b in
+  let rl : r < two64 * two64 = modulo-lt (two64 * two64) (grind_qf) (a +ℤ b +ℤ pos c) in
+  let hx = halves_lt x xl in
+  let hy = halves_lt y yl in
+  let ah = x / two64 in
+  let bh = y / two64 in
+  let lov = step_result true (x % two64) (y % two64) c in
+  let rhv = step_result true ah bh (step_out true (x % two64) (y % two64) c) in
+  let lo_small : lov < two64 = grind_qf in
+  let rh_small : rhv < two64 = grind_qf in
+  let j : lov + two64 * rhv ≡ r = tail_halves true a b c bc in
+  let rh_is : rhv ≡ r / two64 = grind_qf (j, lo_small, rh_small) in
+  let flag : signed_flag true ah bh rhv ≡ cond (below_s 64 (i64_and (i64_xor ah rhv) (i64_xor bh rhv)) 0) 1 0 = sign_digit _ (grind_qf) in
+  let both = both_differ ah rhv bh rhv hx.1 rh_small hy.1 rh_small in
+  let sr : leb (2 ^ 63) rhv ≡ leb (2 ^ 127) r = rw rh_is (high_sign r rl) in
+  let fits_is = i128_add_carry a b c fa fb bc in
+  flag ∙ rw (both, high_sign x xl, high_sign y yl, sr) (rw fits_is (grind_qf))
+tail_flag_i128 false a b c fa fb bc =
+  let x = modulo a (two64 * two64) in
+  let y = modulo b (two64 * two64) in
+  let r = modulo (a -ℤ b -ℤ pos c) (two64 * two64) in
+  let xl : x < two64 * two64 = modulo-lt (two64 * two64) (grind_qf) a in
+  let yl : y < two64 * two64 = modulo-lt (two64 * two64) (grind_qf) b in
+  let rl : r < two64 * two64 = modulo-lt (two64 * two64) (grind_qf) (a -ℤ b -ℤ pos c) in
+  let hx = halves_lt x xl in
+  let hy = halves_lt y yl in
+  let ah = x / two64 in
+  let bh = y / two64 in
+  let lov = step_result false (x % two64) (y % two64) c in
+  let rhv = step_result false ah bh (step_out false (x % two64) (y % two64) c) in
+  let lo_small : lov < two64 = grind_qf in
+  let rh_small : rhv < two64 = grind_qf in
+  let j : lov + two64 * rhv ≡ r = tail_halves false a b c bc in
+  let rh_is : rhv ≡ r / two64 = grind_qf (j, lo_small, rh_small) in
+  let flag : signed_flag false ah bh rhv ≡ cond (below_s 64 (i64_and (i64_xor ah bh) (i64_xor ah rhv)) 0) 1 0 = sign_digit _ (grind_qf) in
+  let both = both_differ ah bh ah rhv hx.1 hy.1 hx.1 rh_small in
+  let sr : leb (2 ^ 63) rhv ≡ leb (2 ^ 127) r = rw rh_is (high_sign r rl) in
+  let fits_is = i128_sub_borrow a b c fa fb bc in
+  flag ∙ rw (both, high_sign x xl, high_sign y yl, sr) (rw fits_is (grind_qf))
+
+-- ## Into the aggregate's fields
+
+-- MIR's two field values, from `with_overflow`, as the stores leave them: the 128-bit field reads
+-- the wrapped number's word, and the flag field reads 1 exactly when the result does not fit.
+pub field_values : (ty : IntTy) (n : ℤ) (lv hv fv : ℕ) → width ty ≡ 128
+    → joined lv hv ≡ modulo n (two64 * two64) → fv ≡ cond (fits ty n) 0 1
+    → (joined lv hv ≡ wide_word (int ty (wrap ty n)))
+      × (fv % 256 ≡ cond (not (fits ty n)) 1 0)
+field_values ty n lv hv fv wide j f =
+  let below : to_bits ty n < 2 ^ width ty = to_bits-lt ty n in
+  let back : to_bits ty (from_bits ty (to_bits ty n)) ≡ to_bits ty n = to_bits-from_bits ty (to_bits ty n) below in
+  ( j ∙ word_is_bits ty n wide ∙ sym back ∙ sym (word_is_bits ty (from_bits ty (to_bits ty n)) wide),
+    rw f (by_fit (fits ty n)) )
+  where
+    by_fit : (b : Bool) → cond {A = ℕ} b 0 1 % 256 ≡ cond (not b) 1 0
+    by_fit true = refl
+    by_fit false = refl
+
+-- The tail, then the stores into the result's 128-bit field and its flag field: the fields read
+-- MIR's two values for `overflowing_add` or `overflowing_sub` with the carry or borrow in.
+pub overflowing_fields_join : (m : Module) (s : State) (add : Bool) (ty : IntTy) (a b : ℤ) (c : ℕ)
+    (al ah bl bh rl rh overflow carry before low_carry frame_local frame slot offset flag_slot flag_offset : ℕ)
+    (st : List Val)
+    → width ty ≡ 128 → fits ty a ≡ true → fits ty b ≡ true → c < 2
+    → s.stack ≡ vi64 c ∷ st
+    → get_elem? s.locals al ≡ some (vi64 (modulo a (two64 * two64) % two64))
+    → get_elem? s.locals ah ≡ some (vi64 (modulo a (two64 * two64) / two64))
+    → get_elem? s.locals bl ≡ some (vi64 (modulo b (two64 * two64) % two64))
+    → get_elem? s.locals bh ≡ some (vi64 (modulo b (two64 * two64) / two64))
+    → get_elem? s.locals frame_local ≡ some (vi64 frame)
+    → ltb rl (length s.locals) ≡ true → ltb rh (length s.locals) ≡ true
+    → ltb overflow (length s.locals) ≡ true → ltb carry (length s.locals) ≡ true
+    → ltb before (length s.locals) ≡ true → ltb low_carry (length s.locals) ≡ true
+    → distinct [ rl, rh, overflow, carry, before, low_carry, al, ah, bl, bh, frame_local ] ≡ true
+    → frame + slot + offset + 16 ≤ two64 → frame + flag_slot + flag_offset < two64
+    → in_bounds s.mem (frame + slot + offset) 16 ≡ true
+    → in_bounds s.mem (frame + flag_slot + flag_offset) 1 ≡ true
+    → (frame + slot + offset + 16 ≤ frame + flag_slot + flag_offset)
+      ⊎ (frame + flag_slot + flag_offset + 1 ≤ frame + slot + offset)
+    → let n = mir_add_sub add a b c in
+      (t : State)
+      × Executes m
+          (overflowing_tail_code add (is_signed ty) al ah bl bh rl rh overflow carry before low_carry
+            ++ overflowing_fields_code frame_local slot offset flag_slot flag_offset rl rh overflow)
+          s t
+      × (t.stack ≡ st)
+      × (load_le 16 t.mem (frame + slot + offset) ≡ wide_word (int ty (wrap ty n)))
+      × (load_le 1 t.mem (frame + flag_slot + flag_offset) ≡ cond (not (fits ty n)) 1 0)
+overflowing_fields_join m s add ty a b c al ah bl bh rl rh overflow carry before low_carry
+    frame_local frame slot offset flag_slot flag_offset st
+    wide fa fb bc top g_al g_ah g_bl g_bh g_fr i_rl i_rh i_ov i_ca i_be i_lc apart top16 flag_top fits16 fits1 sep =
+  let x = modulo a (two64 * two64) in
+  let y = modulo b (two64 * two64) in
+  let n = mir_add_sub add a b c in
+  let signed = is_signed ty in
+  let tail = overflowing_tail_run m s add signed al ah bl bh rl rh overflow carry before low_carry
+    (x % two64) (x / two64) (y % two64) (y / two64) c st top g_al g_ah g_bl g_bh
+    i_rl i_rh i_ov i_ca i_be i_lc (grind_qf (apart)) in
+  let l = tail.0 in
+  let s1 = record s { locals = l; stack = st } in
+  let lv = step_result add (x % two64) (y % two64) c in
+  let hv = step_result add (x / two64) (y / two64) (step_out add (x % two64) (y % two64) c) in
+  let fv = tail_flag add signed (x % two64) (x / two64) (y % two64) (y / two64) c in
+  let fr1 : get_elem? l frame_local ≡ some (vi64 frame) =
+    tail.3 frame_local (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart)) (grind_qf (apart))
+      (grind_qf (apart)) (grind_qf (apart)) ∙ g_fr in
+  let lv_small : lv < two64 = by_lo add in
+  let hv_small : hv < two64 = by_hi add in
+  let stores = overflowing_fields_run m s1 frame_local frame slot offset flag_slot flag_offset rl rh overflow
+    lv hv fv fr1 tail.4 tail.5 tail.6 lv_small hv_small top16 flag_top fits16 fits1 sep in
+  let j : joined lv hv ≡ modulo n (two64 * two64) = tail_halves add a b c bc in
+  let f : fv ≡ cond (fits ty n) 0 1 = by_ty ty wide refl in
+  let vals = field_values ty n lv hv fv wide j f in
+  ( _, executes_append tail.1 stores.0, refl, stores.1 ∙ vals.0, stores.2 ∙ vals.1 )
+  where
+    by_lo : (d : Bool) → step_result d (modulo a (two64 * two64) % two64) (modulo b (two64 * two64) % two64) c < two64
+    by_lo true = grind_qf
+    by_lo false = grind_qf
+    by_hi : (d : Bool) → step_result d (modulo a (two64 * two64) / two64) (modulo b (two64 * two64) / two64)
+        (step_out d (modulo a (two64 * two64) % two64) (modulo b (two64 * two64) % two64) c) < two64
+    by_hi true = grind_qf
+    by_hi false = grind_qf
+    by_ty : (t : IntTy) → width t ≡ 128 → ty ≡ t
+        → tail_flag add (is_signed ty) (modulo a (two64 * two64) % two64) (modulo a (two64 * two64) / two64)
+            (modulo b (two64 * two64) % two64) (modulo b (two64 * two64) / two64) c
+          ≡ cond (fits ty (mir_add_sub add a b c)) 0 1
+    by_ty i128 _ e = subst (λ t. tail_flag add (is_signed t) (modulo a (two64 * two64) % two64)
+          (modulo a (two64 * two64) / two64) (modulo b (two64 * two64) % two64) (modulo b (two64 * two64) / two64) c
+          ≡ cond (fits t (mir_add_sub add a b c)) 0 1) (sym e)
+        (tail_flag_i128 add a b c (subst (λ t. fits t a ≡ true) e fa) (subst (λ t. fits t b ≡ true) e fb) bc)
+    by_ty u128 _ e = subst (λ t. tail_flag add (is_signed t) (modulo a (two64 * two64) % two64)
+          (modulo a (two64 * two64) / two64) (modulo b (two64 * two64) % two64) (modulo b (two64 * two64) / two64) c
+          ≡ cond (fits t (mir_add_sub add a b c)) 0 1) (sym e)
+        (tail_flag_u128 add a b c (subst (λ t. fits t a ≡ true) e fa) (subst (λ t. fits t b ≡ true) e fb) bc)
+    by_ty i8 w _ = absurd (omega only (w))
+    by_ty i16 w _ = absurd (omega only (w))
+    by_ty i32 w _ = absurd (omega only (w))
+    by_ty i64 w _ = absurd (omega only (w))
+    by_ty u8 w _ = absurd (omega only (w))
+    by_ty u16 w _ = absurd (omega only (w))
+    by_ty u32 w _ = absurd (omega only (w))
+    by_ty u64 w _ = absurd (omega only (w))
+
+-- Once a 128-bit overflowing operation has left its wrapped result in `(rl, rh)` and its flag in
+-- `overflow` (0 or 1, as `cond f 1 0`), the stores put MIR's two values into the result's fields.
+-- `OverflowingMul` uses this after `wide_overflowing_mul_i128` or `wide_overflowing_mul_u128`.
+pub result_fields_join : (m : Module) (s : State) (ty : IntTy) (r : ℤ) (f : Bool)
+    (rl rh overflow frame_local frame slot offset flag_slot flag_offset lv hv ov : ℕ)
+    → get_elem? s.locals frame_local ≡ some (vi64 frame)
+    → get_elem? s.locals rl ≡ some (vi64 lv) → get_elem? s.locals rh ≡ some (vi64 hv)
+    → get_elem? s.locals overflow ≡ some (vi64 ov)
+    → lv < two64 → joined lv hv ≡ wide_word (int ty r) → ov ≡ cond f 1 0
+    → frame + slot + offset + 16 ≤ two64 → frame + flag_slot + flag_offset < two64
+    → in_bounds s.mem (frame + slot + offset) 16 ≡ true
+    → in_bounds s.mem (frame + flag_slot + flag_offset) 1 ≡ true
+    → (frame + slot + offset + 16 ≤ frame + flag_slot + flag_offset)
+      ⊎ (frame + flag_slot + flag_offset + 1 ≤ frame + slot + offset)
+    → (t : State)
+      × Executes m (overflowing_fields_code frame_local slot offset flag_slot flag_offset rl rh overflow) s t
+      × (t.stack ≡ s.stack) × (t.locals ≡ s.locals)
+      × (load_le 16 t.mem (frame + slot + offset) ≡ wide_word (int ty r))
+      × (load_le 1 t.mem (frame + flag_slot + flag_offset) ≡ cond f 1 0)
+result_fields_join m s ty r f rl rh overflow frame_local frame slot offset flag_slot flag_offset lv hv ov
+    g_fr g_rl g_rh g_ov lv_small j fl top16 flag_top fits16 fits1 sep =
+  let hv_small : hv < two64 = grind_qf (j, wide_word-lt (int ty r)) in
+  let stores = overflowing_fields_run m s frame_local frame slot offset flag_slot flag_offset rl rh overflow
+    lv hv ov g_fr g_rl g_rh g_ov lv_small hv_small top16 flag_top fits16 fits1 sep in
+  ( _, stores.0, refl, refl, stores.1 ∙ j, stores.2 ∙ rw fl (by_flag f) )
+  where
+    by_flag : (b : Bool) → cond {A = ℕ} b 1 0 % 256 ≡ cond b 1 0
+    by_flag true = refl
+    by_flag false = refl
