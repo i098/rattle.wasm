@@ -8,7 +8,8 @@ use super::*;
 
 impl<'a> Codegen<'a> {
     ghost { from RattleLemmas.Results use OnOk };
-    ghost { from RattleWasm.Syntax use b_add, const, global_get, global_set, i64_binop, load_i64 };
+    ghost { from RattleWasm.Syntax use b_add, const, global_get, global_set, i64_binop, load_i64, local_set };
+    ghost { from std.List use List, ◌++◌ };
     ghost { from RattleWasm.Values use vi64 };
     ghost { from std.Bool use false };
     ghost { from RattleWasm.Encoding use uleb };
@@ -884,6 +885,13 @@ impl<'a> Codegen<'a> {
         variables: mir::List<'_, Ty>,
         body: Body<'_>,
     ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((index : ℕ) × (vars : List types.codegen-LocalInfo) × (a b : List ℕ)
+              × specs.PushesOperand self.old.frame_local.field-0 self.old.locals table self.old.out a
+              × specs.Adds a b (local_set (specs.extra_at self.old.tmp_f64.field-0 index))
+              × specs.EmitsBody self.old.frame_local.field-0 (self.old.locals ++ vars) self.old.tmp_i64.field-0
+                  self.old.tmp_f64.field-0 body b self.new.out)
+        }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
@@ -901,6 +909,20 @@ impl<'a> Codegen<'a> {
             witness,
             terms: owned,
         });
+        self.emit_witness_scope(variables, body)
+    }
+
+    /// Lays out a witness scope's variables after the enclosing locals, emits its body with them, and
+    /// closes the scope, which `emit_with_witness` opened.
+    fn emit_witness_scope(&mut self, variables: mir::List<'_, Ty>, body: Body<'_>) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((vars : List types.codegen-LocalInfo)
+              × specs.EmitsBody self.old.frame_local.field-0 (self.old.locals ++ vars) self.old.tmp_i64.field-0
+                  self.old.tmp_f64.field-0 body self.old.out self.new.out)
+        }
+        ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+    {
         let local_base = self.locals.len();
         let saved_end = self.frame_end;
         let wide_layout = match self.scope_layouts_with(Ty::Int(IntTy::U128)) {
