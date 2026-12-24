@@ -17,7 +17,7 @@ from Rattle.goal_lemmas.specs.Bridge use usual
 from Prim.Native.Nat use ℕ, ◌^◌, ◌<◌, ◌≤◌
 from Rattle.mir.types use ty-Format as MirFormat, ty-IntTy as IntTy, rvalue-Operand as Operand
 from Rattle.wasm64_backend.types use codegen-LocalInfo as LocalInfo
-from Rattle.wasm64_backend.specs use Adds, AddsAll, AddsSome, Appends, Emits, Grows, is_prefix, PushesConstant, PushesOperand, frame_address, home_offset, load_code, scalar_bytes, scalar_load, scalar_store, store_code
+from Rattle.wasm64_backend.specs use Adds, AddsAll, AddsSome, Appends, Emits, Grows, is_prefix, PushesConstant, PushesOperand, constant_val, frame_address, home_offset, load_code, scalar_bytes, scalar_load, scalar_store, store_code
 from Rattle.wasm64_backend.types use abi-Scalar as Scalar
 from Rattle.wasm64_backend.crate.needs use
     codegen-arith-impl-Codegen-a-emit_mul_add-returns-2-clause-grows-goal,
@@ -116,14 +116,20 @@ from Rattle.wasm64_backend.crate.needs use
     codegen-arith-impl-Codegen-a-emit_strict_shift-returns-clause-grows-goal,
     codegen-arith-impl-Codegen-a-emit_strict_shift-returns-in_default-clause-grows-goal,
     codegen-impl-Codegen-a-emit_scalar_constant-returns-clause-out-goal,
+    codegen-mask_bits-returns-goal, codegen-sign_extend_bits-returns-goal,
     encode-impl-Emit-i64_bits-loop-next-preserved-goal, encode-impl-Emit-i64_bits-returns-goal,
     module-encode_elements-returns-goal, module-encode_functions-returns-goal,
     module-encode_global-returns-goal, module-encode_types-returns-goal,
     abi-encode_func_type-loop-result-init-goal, abi-encode_func_type-returns-goal
 from RattleWasm.Encoding use little, uleb
-from native.Bits use bit_and-two-pow-sub-one
-from native.Nat use div-div-eq-div-mul
-from Prim.Native.Nat use bit_and, ◌/◌
+from native.Bits use bit_and-bit_not-two-pow-sub-one, bit_not, bit_not_of_lt, bit_and-two-pow, bit_and-two-pow-sub-one, bit_or-eq-add, digit_laws, eq_of_test_bit-eq,
+    test_bit, test_bit_def, two-pow-le-two-pow, two-pow-lt-two-pow, two-pow-pos
+from native.Nat use div-eq_of_lt, mod-mod, div-div-eq-div-mul, div-lt_iff_lt-mul, le-div_iff_mul-le, lt_of_lt_of_le, mod-eq_of_lt, mod-one, pow-add
+from native.Bool use leb, leb-eq-false_iff, leb-eq-true_iff
+from RattleWasm.Values use sign_extend_low
+from RattleLanguage.Value use width
+from Rattle.mir.specs.Meaning use int_ty_of
+from Prim.Native.Nat use bit_and, bit_or, ◌/◌, ◌-◌, ◌%◌, ◌+◌, ◌*◌
 from RattleWasm.Syntax use Instr, b_and, const, i64_binop, i64_extend_s, b_lt_s, b_gt_s
 from Rattle.wasm64_backend.specs use appends_then, by_op, emits_cons, emits_nil, signed_canonical, unsigned_canonical,
     body_end, emits_body_step
@@ -370,7 +376,7 @@ codegen-impl-Codegen-a-emit_operand_scalar-returns-clause-out known = elim known
                   k.borrow-local_address-in-Fixed.new.out, rw found at k.local_address-in-Fixed.ensures.home,
                   k.load_scalar_at.ensures.out)
             | inr (inr k) ↦ rw (way.value-is, k.value-is) record {} ]
-      | inr (inl way) ↦ rw (way.value-is, way.in-Constant.is) (way.in-Some-scalar_of.field-0, way.emit_scalar_constant.ensures.out)
+      | inr (inl way) ↦ rw (way.value-is, way.in-Constant.is) (way.in-Some-scalar_of.field-0, sym way.scalar_of-scalar.ensures.value ∙ way.in-Some-scalar_of.is, way.emit_scalar_constant.ensures.out)
       | inr (inr way) ↦ rw way.value-is record {} ]
 
 
@@ -389,19 +395,15 @@ codegen-memory-impl-Codegen-a-copy_slot-returns-clause-out known =
       (known.borrow-i64_const.new.out, known.i64_const.ensures.out,
         (known.args.self.new.out, known.memory_copy.ensures.out, refl)))
 
-pub grows-from-pushes-constant : {old new : List ℕ} (scalar : Scalar) → PushesConstant scalar old new → Grows old new
-grows-from-pushes-constant (Scalar.Float MirFormat.Binary32) (bits, adds) = grows-from-adds (const (vf32 bits)) adds
-grows-from-pushes-constant (Scalar.Float MirFormat.Binary64) (bits, adds) = grows-from-adds (const (vf64 bits)) adds
-grows-from-pushes-constant Scalar.Bool (bits, adds) = grows-from-adds (const (vi64 bits)) adds
-grows-from-pushes-constant (Scalar.Signed _) (bits, adds) = grows-from-adds (const (vi64 bits)) adds
-grows-from-pushes-constant (Scalar.Unsigned _) (bits, adds) = grows-from-adds (const (vi64 bits)) adds
+pub grows-from-pushes-constant : {old new : List ℕ} (scalar : Scalar) (bits : ℕ) → PushesConstant scalar bits old new → Grows old new
+grows-from-pushes-constant scalar bits adds = grows-from-adds (const (constant_val scalar bits)) adds
 
 pub grows-from-pushes-operand : {frame : ℕ} {locals : List LocalInfo} {old new : List ℕ} (operand : Operand)
     → PushesOperand frame locals operand old new → Grows old new
 grows-from-pushes-operand {old = old} {new = new} (Operand.Copy _) (info, _, scalar, at, _, middle, address, load) =
     grows-trans old middle new (grows-from-adds-all (frame_address _ info.offset) address)
       (grows-from-adds-some (scalar_load scalar at) load)
-grows-from-pushes-operand (Operand.Constant _ _) (scalar, pushes) = grows-from-pushes-constant scalar pushes
+grows-from-pushes-operand (Operand.Constant _ bits) (scalar, _, pushes) = grows-from-pushes-constant scalar bits pushes
 grows-from-pushes-operand (Operand.WideConstant _ _) never = absurd (false≢true never)
 
 pub grows-from-eq : {old new : List ℕ} → new ≡ old → Grows old new
@@ -1329,12 +1331,83 @@ codegen-impl-Codegen-a-canonicalize-returns-clause-out known =
             rw (none, ap (λ it. it.out) x.end-self) (emits_nil _) ])
     | inr (inr (inr way)) ↦ rw (way.in-Float.is, ap (λ it. it.out) way.end-self) (emits_nil _) ]
 
+-- `u64::MAX >> (64 - w)` is the mask of the low `w` bits.
+low-mask : (w : ℕ) → w < 64 → (2 ^ 64 - 1) / 2 ^ (64 - w) ≡ 2 ^ w - 1
+low-mask w h = eq_of_test_bit-eq _ _ λ i. simp digit_laws (grind_qf (pow-add 2 w (64 - w)))
+
+pub codegen-mask_bits-returns {𝓁} : codegen-mask_bits-returns-goal {𝓁}
+codegen-mask_bits-returns known =
+    let bits = known.args.bits in
+    let w = known.args.width in
+    elim known.if-width-ge64.branch [
+      inl way ↦
+        let wide : bits < 2 ^ w = lt_of_lt_of_le known.ranges.bits (two-pow-le-two-pow 64 w way.if-width-ge64.is) in
+        way.value-is ∙ sym (mod-eq_of_lt wide)
+    | inr way ↦ way.value-is ∙ elim way.if-width-eq0.branch [
+        inl x ↦ rw x.if-width-eq0.is (x.value-is ∙ sym (mod-one bits))
+      | inr x ↦ x.value-is ∙ ap (bit_and bits) (low-mask w way.if-width-ge64.is) ∙ bit_and-two-pow-sub-one w bits ] ]
+
+pub codegen-sign_extend_bits-returns {𝓁} : codegen-sign_extend_bits-returns-goal {𝓁}
+codegen-sign_extend_bits-returns known =
+    let m = known.args.masked in
+    let w = known.args.width in
+    let fits : m < 2 ^ w = known.requires in
+    elim known.if-width-ge64.branch [
+      inl way ↦
+        let low : m % 2 ^ w ≡ m = mod-eq_of_lt fits in
+        let top : 2 ^ 64 ≤ 2 ^ w = two-pow-le-two-pow 64 w way.if-width-ge64.is in
+        way.value-is ∙ grind_qf (low, top, fits, known.ranges.masked)
+    | inr way ↦ way.value-is ∙ elim way.if-width-eq0.branch [
+        inl x ↦ rw x.if-width-eq0.is (x.value-is ∙ grind_qf (fits))
+      | inr x ↦
+          let mask : x.low_mask.result ≡ 2 ^ w - 1 = x.low_mask.is ∙ low-mask w way.if-width-ge64.is in
+          let sign : x.sign.result ≡ 2 ^ (w - 1) =
+            let below : 2 ^ (w - 1) < 2 ^ 64 = two-pow-lt-two-pow (w - 1) 64 (omega (way.if-width-ge64.is)) in
+            x.sign.is ∙ grind_qf (mod-eq_of_lt below) in
+          let low : m % 2 ^ w ≡ m = mod-eq_of_lt fits in
+          let kpos : 0 < 2 ^ (w - 1) = two-pow-pos (w - 1) in
+          let double : 2 ^ w ≡ 2 ^ (w - 1) * 2 = grind_qf (pow-add 2 (w - 1) 1, x.if-width-eq0.is) in
+          let top : m / 2 ^ (w - 1) < 2 = (div-lt_iff_lt-mul kpos).1 (omega (fits, double)) in
+          let up : 2 ^ (w - 1) ≤ m → 1 ≤ m / 2 ^ (w - 1) = λ h. (le-div_iff_mul-le kpos).1 (omega h) in
+          let down : 1 ≤ m / 2 ^ (w - 1) → 2 ^ (w - 1) ≤ m = λ h. omega ((le-div_iff_mul-le kpos).0 h) in
+          let set : test_bit m (w - 1) ≡ leb (2 ^ (w - 1)) m =
+            grind (test_bit_def m (w - 1), top, up, down, (leb-eq-true_iff (2 ^ (w - 1)) m).1,
+              (leb-eq-false_iff (2 ^ (w - 1)) m).1) in
+          elim x.if-masked-ne0.branch [
+            inl y ↦
+              let on : test_bit m (w - 1) ≡ true =
+                grind_qf (bit_and-two-pow (w - 1) m, sign, y.if-masked-ne0.is) in
+              let ones : bit_or m (2 ^ 64 - 1 - (2 ^ w - 1)) ≡ 2 ^ 64 - 2 ^ w + m =
+                let not : bit_not 64 (2 ^ w - 1) ≡ 2 ^ 64 - 1 - (2 ^ w - 1) =
+                  bit_not_of_lt 64 (2 ^ w - 1) (omega (two-pow-le-two-pow w 64 (omega (way.if-width-ge64.is)))) in
+                let apart : bit_and m (2 ^ 64 - 1 - (2 ^ w - 1)) ≡ 0 =
+                  rw (← not) (bit_and-bit_not-two-pow-sub-one 64 w m known.ranges.masked ∙ grind_qf (div-eq_of_lt fits)) in
+                bit_or-eq-add m _ apart
+                ∙ omega (two-pow-le-two-pow w 64 (omega (way.if-width-ge64.is))) in
+              let filled : bit_or m (2 ^ 64 - 1 - x.low_mask.result) ≡ 2 ^ 64 - 2 ^ w + m = rw mask ones in
+              x.value-is ∙ y.value-is ∙ filled ∙ grind_qf (on, set, low)
+          | inr y ↦
+              let off : test_bit m (w - 1) ≡ false =
+                grind_qf (bit_and-two-pow (w - 1) m, sign, y.if-masked-ne0.is) in
+              let kept : bit_and m x.low_mask.result ≡ m % 2 ^ w = rw mask (bit_and-two-pow-sub-one w m) in
+              x.value-is ∙ y.value-is ∙ kept ∙ grind_qf (off, set, low) ] ] ]
+
 pub codegen-impl-Codegen-a-emit_scalar_constant-returns-clause-out {𝓁} : codegen-impl-Codegen-a-emit_scalar_constant-returns-clause-out-goal {𝓁}
 codegen-impl-Codegen-a-emit_scalar_constant-returns-clause-out known =
     elim known.match-scalar.branch [
-      inl way ↦ rw (way.in-Bool.is) (bit_and known.args.bits 1, way.i64_const.ensures.out)
-    | inr (inl way) ↦ rw (way.in-Unsigned.is) (way.mask_bits-value.result, way.i64_const-in-Unsigned.ensures.out)
-    | inr (inr (inl way)) ↦ rw (way.in-Signed.is) (way.sign_extend_bits-value.result, way.i64_const-in-Signed.ensures.out)
+      inl way ↦
+        let low : bit_and known.args.bits 1 ≡ known.args.bits % 2 = bit_and-two-pow-sub-one 1 known.args.bits in
+        rw (way.in-Bool.is, ← low) way.i64_const.ensures.out
+    | inr (inl way) ↦
+        rw way.in-Unsigned.is (rw (way.mask_bits-value.ensures.value, way.width.ensures.value)
+          at way.i64_const-in-Unsigned.ensures.out)
+    | inr (inr (inl way)) ↦
+        let w = width (int_ty_of way.in-Signed.field-0) in
+        let again : sign_extend_low w (known.args.bits % 2 ^ w) ≡ sign_extend_low w known.args.bits =
+          grind_qf (mod-mod known.args.bits (2 ^ w)) in
+        rw (way.in-Signed.is, ← again) (rw (way.sign_extend_bits-value.ensures.value, way.mask_bits.ensures.value,
+          way.width-in-Signed.ensures.value, way.width-in-Signed-2.ensures.value)
+          at way.i64_const-in-Signed.ensures.out)
     | inr (inr (inr way)) ↦
         elim way.match-scalar-in-Float.branch [
           inl x ↦
@@ -1343,9 +1416,10 @@ codegen-impl-Codegen-a-emit_scalar_constant-returns-clause-out known =
               grind (little4 v, ap (λ it. it.out) x.end-self, x.op.ensures.out, x.byte.ensures.value,
                 x.byte-in-Binary32.ensures.value, x.byte-in-Binary32-2.ensures.value,
                 x.byte-in-Binary32-3.ensures.value, append_assoc) in
-            rw (way.in-Float.is, x.in-Binary32.is) (v, (_, refl, appends))
+            let pattern : v ≡ known.args.bits % 2 ^ 32 = grind_qf (x.value.is, bit_and-two-pow-sub-one 32 known.args.bits) in
+            rw (way.in-Float.is, x.in-Binary32.is, sym pattern) (_, refl, appends)
         | inr x ↦
-            rw (way.in-Float.is, x.in-Binary64.is) (known.args.bits, x.f64_const.ensures.out) ] ]
+            rw (way.in-Float.is, x.in-Binary64.is) x.f64_const.ensures.out ] ]
 
 pub codegen-impl-Codegen-a-f64_const-returns-clause-out {𝓁} : codegen-impl-Codegen-a-f64_const-returns-clause-out-goal {𝓁}
 codegen-impl-Codegen-a-f64_const-returns-clause-out known =

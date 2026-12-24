@@ -14,7 +14,8 @@ from RattleWasm.Binary use
     valtype_code
 from Rattle.mir.types use
     operator-BinaryOp as BinaryOp, operator-Mode as Mode, operator-Rounding as Rounding,
-    operator-UnaryOp as UnaryOp, operator-WideOp as WideOp, ty-Format as MirFormat, ty-IntTy as IntTy
+    operator-UnaryOp as UnaryOp, operator-WideOp as WideOp, ty-Format as MirFormat, ty-IntTy as IntTy,
+    ty-Ty as MirTy
 from Rattle.wasm64_backend.types use
     F32, F64, I32, I64, abi-Scalar as Scalar, abi-ValType, abi-ValueKind as ValueKind,
     codegen-LocalInfo as LocalInfo
@@ -28,7 +29,7 @@ from RattleLanguage.Syntax use skip
 from RattleGenerated.Prelude use ⊤
 from native.List use get_elem?
 from Rattle.mir.specs.Meaning use int_ty_of
-from RattleLanguage.Value use width
+from RattleLanguage.Value use is_signed, width
 from RattleIeee.Float use Format, binary32, binary64
 from RattleWasm.Encoding use Encodes, EncodesCode
 from RattleWasm.Syntax use
@@ -41,7 +42,7 @@ from RattleWasm.Syntax use
     f64_promote_f32, f32_demote_f64, b_rotl, b_rotr, FBinOp, fb_mul, fb_div, i64_trunc_f, i64_trunc_sat_f,
     f_convert_i64, i32_reinterpret_f32, i64_reinterpret_f64, f32_reinterpret_i32, f64_reinterpret_i64, i32_wrap_i64,
     br, unreachable
-from RattleWasm.Values use ValType, t_f32, t_f64, t_i32, t_i64, vf32, vf64, vi32, vi64
+from RattleWasm.Values use Val, ValType, sign_extend_low, t_f32, t_f64, t_i32, t_i64, vf32, vf64, vi32, vi64
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, append-nil, append_assoc, ◌++◌, ◌∷◌
@@ -347,11 +348,41 @@ abbrev pub AddsSome : (old new : List ℕ) → Option Instr → Type 0
 AddsSome old new (some instr) = Adds old new instr
 AddsSome old new none = Grows old new
 
--- A scalar constant: an i64 constant, or for a float its f32 or f64 constant.
-abbrev pub PushesConstant : Scalar → (old new : List ℕ) → Type 0
-PushesConstant (Scalar.Float MirFormat.Binary32) old new = (bits : ℕ) × Adds old new (const (vf32 bits))
-PushesConstant (Scalar.Float MirFormat.Binary64) old new = (bits : ℕ) × Adds old new (const (vf64 bits))
-PushesConstant _ old new = (bits : ℕ) × Adds old new (const (vi64 bits))
+-- The scalar `abi::scalar_of` gives a MIR type: none for a 128-bit integer, a unit or a term.
+abbrev pub scalar_of : MirTy → Option Scalar
+scalar_of MirTy.Bool = some Scalar.Bool
+scalar_of MirTy.Usize = some (Scalar.Unsigned IntTy.U64)
+scalar_of MirTy.RawPointer = some (Scalar.Unsigned IntTy.U64)
+scalar_of MirTy.NonNull = some (Scalar.Unsigned IntTy.U64)
+scalar_of MirTy.Isize = some (Scalar.Signed IntTy.I64)
+scalar_of (MirTy.Int int) =
+    cond (eqb (int_bytes int) 16) none
+      (cond (is_signed (int_ty_of int)) (some (Scalar.Signed int)) (some (Scalar.Unsigned int)))
+scalar_of (MirTy.Float format) = some (Scalar.Float format)
+scalar_of (MirTy.MaybeNan format) = some (Scalar.Float format)
+scalar_of _ = none
+
+-- A lowering of an operation on `ty` works on `scalar`: the one `scalar_of ty` gives, when it
+-- gives one. A term's scalar comes from its shape's kind, which the specs do not name.
+abbrev pub ScalarOfTy : MirTy → Scalar → Type 0
+ScalarOfTy ty scalar = (s : Scalar) → scalar_of ty ≡ some s → scalar ≡ s
+
+-- `ty_info` describes `ty` by `kind`: the scalar `scalar_of ty` gives, when it gives one.
+abbrev pub KindOfTy : MirTy → ValueKind → Type 0
+KindOfTy ty kind = (s : Scalar) → scalar_of ty ≡ some s → kind ≡ ValueKind.Scalar s
+
+-- The wasm value a constant of `scalar` with the bits `bits` pushes: a boolean's low bit, an
+-- integer's low bits as its type reads them, sign-extended when signed, or a float's pattern.
+abbrev pub constant_val : Scalar → (bits : ℕ) → Val
+constant_val Scalar.Bool bits = vi64 (bits % 2)
+constant_val (Scalar.Unsigned int) bits = vi64 (bits % 2 ^ width (int_ty_of int))
+constant_val (Scalar.Signed int) bits = vi64 (sign_extend_low (width (int_ty_of int)) bits)
+constant_val (Scalar.Float MirFormat.Binary32) bits = vf32 (bits % 2 ^ 32)
+constant_val (Scalar.Float MirFormat.Binary64) bits = vf64 bits
+
+-- A scalar constant with the bits `bits`: the one constant instruction of its value.
+abbrev pub PushesConstant : Scalar → (bits : ℕ) → (old new : List ℕ) → Type 0
+PushesConstant scalar bits old new = Adds old new (const (constant_val scalar bits))
 
 -- The code that `canonicalize` adds after a scalar's i64 to keep only the bits its type holds:
 -- the low bit of a boolean, and the low bits of an integer narrower than 64 bits, sign-extended
@@ -401,7 +432,8 @@ PushesOperand frame locals (Operand.Copy local) old new =
       × (((info.kind ≡ ValueKind.Scalar scalar) × (at ≡ 0)) ⊎ (info.kind ≡ ValueKind.Fixed))
       × (middle : List ℕ)
       × AddsAll old middle (frame_address frame info.offset) × AddsSome middle new (scalar_load scalar at)
-PushesOperand frame locals (Operand.Constant _ _) old new = (scalar : Scalar) × PushesConstant scalar old new
+PushesOperand frame locals (Operand.Constant ty bits) old new =
+    (scalar : Scalar) × (scalar_of ty ≡ some scalar) × PushesConstant scalar bits old new
 PushesOperand _ _ (Operand.WideConstant _ _) _ _ = false ≡ true
 
 -- The code that sets `into` to the 8 bytes `at` bytes into the frame slot at `offset`.
@@ -1704,6 +1736,15 @@ AssignsWide op frame locals operands al ah bl bh rl rh overflow base old new =
 
 -- ## Statements
 
+-- The lowering `emit_binary` picks for `op` on `ty`: a 128-bit compare, for a type with no scalar,
+-- or the lowering of the scalar of `ty`.
+abbrev pub BinaryPick : BinaryOp → MirTy → (tmp : ℕ) → List Piece → Type 0
+BinaryPick op ty tmp pieces =
+    ((signed : Bool) × (scalar_of ty ≡ none)
+      × (wide_compare_code op signed tmp (tmp_at tmp 1) (tmp_at tmp 2) (tmp_at tmp 3) ≡ some pieces))
+      ⊎ ((scalar : Scalar) × ScalarOfTy ty scalar
+        × (binary_code op scalar tmp (tmp_at tmp 1) (tmp_at tmp 2) ≡ some pieces))
+
 -- How `emit_scalar_rvalue` lowers an rvalue that reads only operands: the pieces of one of the
 -- operand lowerings, each operand read from its home. `tmp` and `x` are the first `i64` temporary
 -- and the scratch `f64` local. For an rvalue of another kind, only that the code grows at the end.
@@ -1711,15 +1752,11 @@ abbrev pub EmitsRvalue : (frame : ℕ) → (locals : List LocalInfo) → (tmp x 
     → (old new : List ℕ) → Type 0
 EmitsRvalue frame locals _ _ (Rvalue-variants.Operand operand) old new =
     PushesOperand frame locals operand old new
-EmitsRvalue frame locals tmp x (Rvalue-variants.Unary op _ value) old new =
-    (scalar : Scalar) × (pieces : List Piece) × (unary_code op scalar tmp x ≡ some pieces)
+EmitsRvalue frame locals tmp x (Rvalue-variants.Unary op ty value) old new =
+    (scalar : Scalar) × ScalarOfTy ty scalar × (pieces : List Piece) × (unary_code op scalar tmp x ≡ some pieces)
       × EmitsPieces frame locals (unary_operands op value) old new pieces
-EmitsRvalue frame locals tmp _ (Rvalue-variants.Binary op _ left right) old new =
-    (pieces : List Piece)
-      × (((signed : Bool)
-          × (wide_compare_code op signed tmp (tmp_at tmp 1) (tmp_at tmp 2) (tmp_at tmp 3) ≡ some pieces))
-        ⊎ ((scalar : Scalar) × (binary_code op scalar tmp (tmp_at tmp 1) (tmp_at tmp 2) ≡ some pieces)))
-      × EmitsPieces frame locals [ left, right ] old new pieces
+EmitsRvalue frame locals tmp _ (Rvalue-variants.Binary op ty left right) old new =
+    (pieces : List Piece) × BinaryPick op ty tmp pieces × EmitsPieces frame locals [ left, right ] old new pieces
 EmitsRvalue frame locals _ _ (Rvalue-variants.ChooseBits _ value) old new =
     PushesOperand frame locals value old new
 EmitsRvalue _ _ _ _ _ old new = Grows old new
