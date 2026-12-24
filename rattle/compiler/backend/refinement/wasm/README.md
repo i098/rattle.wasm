@@ -216,13 +216,18 @@ and the x86-64 and Linux layers.
   past it: MIR's `exit` (`exits_at`), a `block` whose body exits past it (`block_exits_past`),
   and a loop whose last pass exits past the loop after `n` passes (`loop_exits_past`).
 - `Induction`: a whole body's run, by induction over its statements. `Reaches goal t` is a path
-  through a MIR tree's choices and answers to a `ret` (or, for `none`, a fault); `reaches_bind`
-  and `faults_bind` carry a path through `>>=`. `LowersBody` and `LowersStatement` state the
-  code that `emit_body` writes for a sequence, a `block` and a `Cond`, with every other statement
-  a leaf. `body_settles` and `statement_settles` then show that, from any state that `Holds` the
-  MIR locals, either MIR's `run_body` reaches a fault or the code has a `RunsUnder` run to its end
-  in a state that `Holds` the locals of the normal flow that `run_body` reaches. Each leaf's run
-  and each condition's push are premises.
+  through a MIR tree's choices and answers to a `ret` (or, for `none`, a fault); `Spins n t` is a
+  path through at least `n` silent steps that has not ended. `reaches_bind`, `faults_bind`,
+  `spins_bind` and `spins_after` carry them through `>>=`. `LowersBody`, `LowersStatement` and
+  `LowersArms` state the code that `emit_body` writes, under the backend's control stack, for a
+  sequence, a `block`, a `loop`, a `Cond`, an `exit` (its `br` at `wasm_depth`) and a switch, with
+  a `return` and every other statement a leaf. `body_ends` and `statement_ends` then show that,
+  from any state that `Holds` the MIR locals and for every `fuel`, the code ends as MIR's
+  `run_body` does: `run_body` reaches a fault; or the code runs to its end, exits by its `br`
+  (`ExitsUnder`) or returns (`ReturnsUnder`), in a state related to the flow that `run_body`
+  reaches; or the code has not stopped after `fuel` steps while `run_body` spins at least `fuel`
+  steps, as a loop that MIR repeats without end. Each leaf's run, each condition's push, each
+  switch subject's store and each return's run are premises.
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
@@ -248,15 +253,14 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `compile_function`) or the stack's lowest address to the address space. An aggregate argument
   other than a 128-bit integer is copied by `copy_argument`; no state relation holds aggregate locals yet, so
   no lemma says the callee's MIR local holds it. `Bodies` joins the runs of a body's code for
-  blocks, `Cond`, a switch's arms, loop passes and a return, and `Induction` builds a body's run
-  from them for sequences, blocks and `Cond`, related to MIR's `run_body`. Its leaves are
-  premises: each leaf statement's run and an operand's push, which the emit lemmas do not give
-  yet. No lemma yet shows that `emit_body`'s output is a `LowersBody`. `ExitsUnder` states code
-  that leaves by a branch past its statement; `Bodies` joins it for a `block` and for a loop whose
-  last pass exits past the loop, and `body_returns_hidden` joins a return through the hidden
-  result address, but no lemma yet joins an exit past a `Cond` or a switch's arm. `Induction`
-  takes `exit`, `return`, `loop` and `switch` as leaves: it does not use these joins yet, and the
-  run it builds is a `RunsUnder`, not a `RunsWithin`, so it does not carry `FrameWrites` yet.
+  blocks, `Cond`, a switch's arms, loop passes, exits and returns past each of them, and
+  `Induction` builds a body's run from them for every statement kind, related to MIR's
+  `run_body`. Its leaves are premises: each leaf statement's run, a condition's push, a switch
+  subject's store and a return's run, which the emit lemmas do not give yet. No lemma yet shows
+  that `emit_body`'s output is a `LowersBody`: `EmitsStatement` gives only that the code grows
+  for every statement but an assignment, so no lemma says what instructions a leaf's bytes
+  encode. The run `Induction` builds is a `RunsUnder`, not a `RunsWithin`, so it does not carry
+  `FrameWrites` yet.
 - Floats: `min` and `max` have no lowering (the backend refuses them), and no lemma relates
   `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero, a
   strict rounding cast from a `maybe_nan` value to a float with its trap on NaN, and rounding
