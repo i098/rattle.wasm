@@ -18,19 +18,24 @@ use base::ItemId;
 ghost { from RattleWasm.Proofs.Decoding use Fits };
 ghost { from RattleLemmas.Results use IfOk };
 ghost { from RattleWasm.Binary use Binary, binary_bytes };
-ghost { from RattleWasm.Proofs.Modules use AreFuncs };
+ghost { from RattleWasm.Proofs.Modules use AreFuncs, Modeled, TableHolds };
+ghost { from RattleWasm.Decoding use imports_of };
+ghost { from Rattle.wasm64_backend.specs.Link use AllModeled, ExportsPast };
+ghost { from std.List use map };
+ghost { from native.List use length };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkError {
     /// Two objects define the same function.
     Duplicate(ItemId),
-    /// An import or call target has no definition in any object.
+    /// An import, call target or table entry has no definition in any object. A host import is
+    /// no definition for a table entry, which the wasm model has no slot for.
     Undefined(ItemId),
     /// An import's signature differs from the definition's signature.
     Stale(ItemId),
     /// A function calls a symbol its object neither defines nor imports.
     UnknownTarget(ItemId),
-    /// An exported name has no definition.
+    /// An exported name has no definition in any object. A host import is not one.
     MissingExport(ItemId),
     /// An export name is repeated or collides with the exported memory name.
     BadExport,
@@ -170,6 +175,10 @@ pub fn link_with_data(
     ensures {
         IfOk result λ bytes. (b : Binary) × (bytes ≡ binary_bytes b) × Fits b
           × AreFuncs b.types b.funcs b.bodies
+          × (AllModeled (map (λ i. (i.module.now, i.name.now)) host.now)
+              → Modeled (imports_of b.imports))
+          × ExportsPast (length (imports_of b.imports)) (map (λ e. e.name.now) exports.now) b.exports
+          × TableHolds (length (imports_of b.imports)) b.table b.elements
     }
 {
     let mut ids: Vec<(ItemId, u32)> = Vec::new();
@@ -297,10 +306,14 @@ pub fn link_with_data(
 
     let mut elements: Vec<u32> = Vec::new();
     for id in pointed {
-        match find_index(&ids, *id) {
-            Some(index) => elements.push(index),
+        let index = match find_index(&ids, *id) {
+            Some(index) => index,
             None => return Err(LinkError::Undefined(*id)),
+        };
+        if (index as usize) < host.len() {
+            return Err(LinkError::Undefined(*id));
         }
+        elements.push(index);
     }
     let data = Placement {
         call_types: &call_types,
@@ -318,6 +331,9 @@ pub fn link_with_data(
             Some(index) => index,
             None => return Err(LinkError::MissingExport(export.id)),
         };
+        if (index as usize) < host.len() {
+            return Err(LinkError::MissingExport(export.id));
+        }
         resolved.push(ResolvedExport {
             name: export.name,
             function: index,

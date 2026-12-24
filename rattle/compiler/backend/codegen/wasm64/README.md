@@ -50,6 +50,11 @@ library to the front end's logic.
   bytes, and `decode-binary_bytes` says that `decode` gives its `module_of`. The bytes are in a
   `Vec` on a 64-bit target, so they are fewer than 2^64, and so is each section; the counts and
   numbers in them are `u32`s and `u64`s, and a local run's count stops at the largest u64.
+- `program::compile_program`'s `Binary` also has `RattleWasm.Proofs.Modules.Decodes`. Each
+  import comes from `wasi::used_host_imports`, whose imports are all host calls that the model
+  knows (`specs/Link.antt`'s `AllModeled`). `link_with_data` refuses an export or a table entry
+  that names a host import, so `_start` and each table slot name a defined function, and it
+  checks each body is code.
 - An operand lowering states its code as `EmitsPieces`: pieces of fixed code, and each operand
   read from its home, the frame slot at the offset its `LocalInfo` gives, through
   `PushesOperand` and `LoadsHalves`. `emit_unary`, `emit_binary`, `emit_scalar_rvalue` and the

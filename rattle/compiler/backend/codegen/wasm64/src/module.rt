@@ -27,7 +27,11 @@ ghost { from RattleLemmas.Results use IfOk };
 ghost { from Rattle.wasm64_backend.specs.Check use Typed };
 ghost { from RattleWasm.Encoding use uleb };
 ghost { from RattleWasm.Proofs.Decoding use Fits };
-ghost { from std.Bool use cond };
+ghost { from std.Bool use cond, ◌||◌ };
+ghost { from RattleWasm.Decoding use imports_of };
+ghost { from RattleWasm.Proofs.Modules use Modeled, PastImports, TableHolds };
+ghost { from Rattle.wasm64_backend.specs.Link use AllModeled };
+ghost { from native.Bool use ltb };
 ghost { from std.List use map, zip_with };
 ghost { from std.Option use none };
 
@@ -128,7 +132,9 @@ impl<'a> Placement<'a> {
         }
     }
 
-    fn has_table(&self) -> bool {
+    fn has_table(&self) -> bool
+        ensures { result ≡ (ltb 0 (length self.now.call_types.now) || ltb 0 (length self.now.elements.now)) }
+    {
         self.call_types.len() > 0 || self.elements.len() > 0
     }
 }
@@ -385,6 +391,13 @@ pub fn assemble_module_with_data(
         IfOk result λ bytes. (b : Binary) × (bytes ≡ binary_bytes b)
           × (b.bodies ≡ map (λ f. specs.body_of f.locals f.code) functions.now)
           × Fits b × Typed b.types b.funcs b.bodies
+          × (AllModeled (map (λ i. (i.module.now, i.name.now)) imports.now)
+              → Modeled (imports_of b.imports))
+          × (length (imports_of b.imports) ≡ length imports.now)
+          × (b.exports ≡ map (λ e. specs.export_of e.name.now e.function) exports.now
+              ++ cond options.export_memory [ specs.memory_export ] [])
+          × (PastImports (length imports.now) data.elements.now
+              → TableHolds (length imports.now) b.table b.elements)
     }
 {
     if options.import_shared_memory && options.max_pages.is_none() {

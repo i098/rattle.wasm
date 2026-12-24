@@ -9,6 +9,11 @@ mod Sections ⦃this_target : ThisTarget⦄ where
 use Rattle.wasm64_backend.crate.needs as goal
 from Rattle.goal_lemmas.specs.Bridge use usual
 from RattleGenerated.Prelude use inl, inr
+from std.Logic use ◌⊎◌
+from RattleWasm.Decoding use imports_of
+from RattleWasm.Proofs.Modules use Modeled, PastImports, TableHolds
+from Rattle.wasm64_backend.specs.Link use AllModeled, ExportsPast
+from Rattle.wasm64_backend.crate.proofs.Link use exports-past, imports-of-zip, length-zip, modeled-zip, table-holds
 from RattleWasm.Binary use
     Binary, Body, Import, binary_bytes, data_bytes, elements_bytes, flatten-map-cons, flatten-map-nil, import_bytes,
     limits_bytes, optional_section, section, table_bytes, vec
@@ -26,7 +31,7 @@ from std.Option use Option, none, some
 use Rattle.wasm64_backend.specs as specs
 from RattleWasm.Proofs.Encoding use uleb-last
 from Rattle.wasm64_backend.specs.Check use AllCode, Below, Typed, are_funcs
-from native.List use get_elem?, get_elem?-eq-get_or, get_or, length-append, length-map, length-zip_with
+from native.List use get_elem?, get_elem?-eq-get_or, get_or, length-append, length-map, length-zip_with, take-length
 from std.List use List, [], append-nil, append_assoc, zip_with, ◌++◌, ◌∷◌
 from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
 from native.Nat use le_refl
@@ -166,7 +171,10 @@ module-assemble_module_with_data-returns known =
     let max_small = page_max-small known.args.options.max_pages known.ranges.options-max_pages-variants.Some in
     let imports : (o : Option (List Import))
           × (known.if-has_imports-2.out ≡ known.borrow-section.new ++ optional_section 2 (vec import_bytes) o)
-          × Given (Every ImportValues) o =
+          × Given (Every ImportValues) o
+          × ((AllModeled (map (λ i. (i.module.now, i.name.now)) known.args.imports.now)
+                → Modeled (imports_of o))
+              × (length (imports_of o) ≡ length known.args.imports.now)) =
         elim known.if-has_imports-2.branch [
           | inl way ↦ elim known.if-has_imports.branch [
               | inl w ↦ (some (zip_with (λ i t. specs.import_of i.module.now i.name.now t)
@@ -185,20 +193,36 @@ module-assemble_module_with_data-returns known =
                     (cond-both {P = Every ImportValues} known.args.options.import_shared_memory
                       [ specs.shared_memory known.args.options.min_pages
                           (specs.page_max known.args.options.max_pages) ] []
-                      ((known.ranges.options-min_pages, max_small), tt) tt))
+                      ((known.ranges.options-min_pages, max_small), tt) tt),
+                  (let only = imports-of-zip (λ i. (i.module.now, i.name.now)) known.args.imports.now
+                     w.deref-then-has_imports.result.now known.args.options.import_shared_memory
+                     known.args.options.min_pages (specs.page_max known.args.options.max_pages) in
+                   (λ all. rw only (modeled-zip (λ i. (i.module.now, i.name.now)) known.args.imports.now
+                       w.deref-then-has_imports.result.now all),
+                     rw only (length-zip (λ i. (i.module.now, i.name.now)) _ known.args.imports.now
+                       w.deref-then-has_imports.result.now
+                       (grind (usual, w.deref-then-has_imports.ensures.value, known.loop-i.invariant,
+                         known.loop-i-test.is, known.loop-i.is-between, known.len.ensures.value))))))
               | inr w ↦ absurd (grind (way.if-has_imports-2.is, w.if-has_imports.is))
             ]
-          | inr way ↦ (none, grind (usual, way.out-is, append-nil), tt)
+          | inr way ↦ (none, grind (usual, way.out-is, append-nil), tt,
+              (λ _. tt, elim known.after-if-len-gt0.branch [
+                | inl w ↦ absurd (grind (way.if-has_imports-2.is, w.has_imports-is))
+                | inr w ↦ grind (usual, w.if-len-gt0.is, known.len-6.ensures.value)
+              ]))
         ] in
     let table : (o : Option ℕ)
           × (known.if-has_table.out ≡ known.borrow-section-2.new ++ optional_section 4 table_bytes o)
-          × Given Small o =
+          × Given Small o
+          × ((o ≡ some (length known.args.data.elements.now + 1))
+              ⊎ ((o ≡ none) × (length known.args.data.elements.now ≡ 0))) =
         elim known.if-has_table.branch [
           | inl way ↦ (some (length known.args.data.elements.now + 1),
               grind (usual, way.out-is, way.section-then-has_table.ensures.value,
                 way.encode_table.ensures.value, way.new-table_payload.ensures.value),
-              omega (known.ranges.data-elements-length, known.wide_words.address_space))
-          | inr way ↦ (none, grind (usual, way.out-is, append-nil), tt)
+              omega (known.ranges.data-elements-length, known.wide_words.address_space), inl refl)
+          | inr way ↦ (none, grind (usual, way.out-is, append-nil), tt,
+              inr (refl, grind (usual, way.if-has_table.is, known.has_table.ensures.value)))
         ] in
     let memory : (o : Option (ℕ × Option ℕ))
           × (known.if-not-import_shared_memory-2.out
@@ -219,13 +243,16 @@ module-assemble_module_with_data-returns known =
         ] in
     let elements : (o : Option (List ℕ))
           × (known.if-len-gt0-2.out ≡ known.borrow-section-4.new ++ optional_section 9 elements_bytes o)
-          × Given (Every Small) o =
+          × Given (Every Small) o
+          × (((o ≡ some known.args.data.elements.now) × (0 < length known.args.data.elements.now))
+              ⊎ ((o ≡ none) × (length known.args.data.elements.now ≡ 0))) =
         elim known.if-len-gt0-2.branch [
           | inl way ↦ (some known.args.data.elements.now,
               grind (usual, way.out-is, way.section-then-len-gt0.ensures.value,
                 way.encode_elements.ensures.value, way.new-elements_payload.ensures.value),
-              every_at known.args.data.elements.now (λ i x at. omega (known.ranges.data-elements-items i x at)))
-          | inr way ↦ (none, grind (usual, way.out-is, append-nil), tt)
+              every_at known.args.data.elements.now (λ i x at. omega (known.ranges.data-elements-items i x at)),
+              inl (refl, grind (usual, way.if-len-gt0-2.is, known.len-7.ensures.value)))
+          | inr way ↦ (none, grind (usual, way.out-is, append-nil), tt, inr (refl, grind (usual, way.if-len-gt0-2.is, known.len-7.ensures.value)))
         ] in
     let segment : (o : Option (List ℕ))
           × (known.after-match-segment-2.out
@@ -298,7 +325,10 @@ module-assemble_module_with_data-returns known =
       grind (usual, ids_are, after.0, known.loop-i-2-test.is, known.loop-i-2.is-between, known.len-4.ensures.value) in
     (b, bytes, refl, small-fits b small values,
       typed-of known.deref-3.result.now known.deref-4.result.now known.args.functions.now same
-        (rw (ids_are, types_are) after.1))
+        (rw (ids_are, types_are) after.1),
+      imports.3.0, imports.3.1, refl,
+      λ past. table-holds (length known.args.imports.now) known.args.data.elements.now table.0 elements.0
+        table.3 elements.3 past)
 
 -- Pushing an index below `m` keeps every index below `m`.
 pub below-push : (ids : List ℕ) (n m t : ℕ) → Below ids n → n ≤ m → t < m → Below (ids ++ [ t ]) m
@@ -351,10 +381,32 @@ link-link_with_data-returns known =
           let made = rw way.in-Ok.is at known.assemble_module_with_data.ensures.value in
           let same : known.deref-9.result.now ≡ known.deref-8.result.now =
             grind (usual, known.deref-8.ensures.value, known.deref-9.ensures.value) in
+          let resolved : known.loop-i-5.resolved ≡ known.deref-10.result.now =
+            grind (usual, known.deref-10.ensures.value) in
+          let elements : known.loop-id.elements ≡ known.deref-6.result.now =
+            grind (usual, known.deref-6.ensures.value) in
+          let all : length known.args.exports.now - 0 ≡ known.loop-i-5.i =
+            omega (known.loop-i-5-test.is, known.loop-i-5.is-between, known.len-12.ensures.value) in
+          let names : map (λ r. r.name.now) known.deref-10.result.now
+                ≡ map (λ e. e.name.now) known.args.exports.now =
+            grind (usual, sym resolved, known.loop-i-5.invariant.1, all,
+              take-length (map (λ e. e.name.now) known.args.exports.now),
+              length-map known.args.exports.now (λ e. e.name.now)) in
           rw way.value-2-is
             (made.0, made.1, made.3,
               are_funcs made.0.types made.0.funcs made.0.bodies made.4
-                (rw (made.2, same) code))
+                (rw (made.2, same) code),
+              made.5,
+              subst (λ n. ExportsPast n (map (λ e. e.name.now) known.args.exports.now) made.0.exports)
+                (sym made.6)
+                (subst (λ es. ExportsPast (length known.args.host.now)
+                    (map (λ e. e.name.now) known.args.exports.now) es) (sym made.7)
+                  (exports-past (λ r. r.name.now) (λ r. r.function)
+                    (length known.args.host.now) known.deref-10.result.now
+                    (map (λ e. e.name.now) known.args.exports.now) _
+                    (rw (← resolved) known.loop-i-5.invariant.0) names)),
+              subst (λ n. TableHolds n made.0.table made.0.elements) (sym made.6)
+                (made.8 (rw (← elements) known.loop-id.invariant)))
       | inr way ↦
           rw way.value-2-is
             (elim way.match-assemble_module_with_data-in-Err.branch [
