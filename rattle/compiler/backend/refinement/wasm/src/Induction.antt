@@ -1,0 +1,227 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A whole MIR body's run, by induction over its statements.
+--
+-- `LowersBody body code` says that `code` is what the backend's `emit_body` writes for `body`:
+-- a statement's code follows the one before it, a `block` is the backend's `block` around its
+-- body's code, and a `cond` is its condition's push, `i64.ne` against 0 and an `if` around the two
+-- bodies' code, as `emit_statement` writes them. Every other statement is a leaf, whose code's run
+-- is a premise. From a state that holds MIR's locals, the code then either runs to its end in a
+-- state that holds the locals of a normal flow that MIR's `run_body` reaches, or `run_body` reaches
+-- a fault, after which MIR allows any behavior (`body_settles`).
+
+from RattleDenotation.Context use Context, as_bool
+from RattleDenotation.Denotation use Flow, after_block, and_then, normally, or_fault, reserving, run_body, run_statement
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Operations use Call, Op, for_tables
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use bind, is_some
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Body, Operand, Statement, Ty, skip, ◌⨾◌
+from RattleTrees.Node use Arity, Choice, Node, choose, fault, graft, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-bind, root-node, root_injective
+from RattleTrees.Tree use Tree, node, pure, root, ◌>>=◌
+from RattleWasm.Bodies use RunsUnder, block_runs, cond_runs, runs_nil, runs_then
+from RattleWasm.Machine use State
+from RattleWasm.Syntax use Instr, Module, b_ne, block, code_of, const, i64_binop, if_else
+from RattleWasm.Values use Val, vi64
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Paths through a tree
+
+-- The node a path ends at: `ret a` for `some a`, and a fault for `none`.
+abbrev pub IsEnd : {A : Type 0} → Option A → Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A) → Type 0
+IsEnd (some a) n = n ≡ ret a
+IsEnd none n = n ≡ fault
+
+-- A path from the tree's root to `goal`, through any choice and any answer to an operation. The
+-- answers are those the code's run gives: a leaf's premise picks them.
+pub data Reaches {A : Type 0} (goal : Option A) : Tree (Op ⊕ Call) A → Type 0 where
+  ends : {t : Tree (Op ⊕ Call) A} → IsEnd goal (root t) → Reaches goal t
+  chooses : {t : Tree (Op ⊕ Call) A} {arity : Arity} {next : Choice arity → Tree (Op ⊕ Call) A}
+      (choice : Choice arity)
+      → root t ≡ choose arity next → Reaches goal (next choice) → Reaches goal t
+  answers : {t : Tree (Op ⊕ Call) A} {o : (Op ⊕ Call).Operation}
+      {next : (Op ⊕ Call).Answer o → Tree (Op ⊕ Call) A} (answer : (Op ⊕ Call).Answer o)
+      → root t ≡ op o next → Reaches goal (next answer) → Reaches goal t
+
+pub reaches_pure : {A : Type 0} (a : A) → Reaches (some a) (pure a)
+reaches_pure a = ends (root-node (ret a))
+
+pub reaches_fault : {A : Type 0} → Reaches {A = A} none (node fault)
+reaches_fault = ends (root-node fault)
+
+mod _ {A B : Type 0} (f : A → Tree (Op ⊕ Call) B) where
+  bind_root : (t : Tree (Op ⊕ Call) A) {n : Node (Op ⊕ Call) A (Tree (Op ⊕ Call) A)}
+      → root t ≡ n → root (t >>= f) ≡ graft (λ a. root (f a)) (λ u. u >>= f) n
+  bind_root t at = root-bind t f ∙ ap (graft (λ a. root (f a)) (λ u. u >>= f)) at
+
+  -- A path to `ret a` and then a path of `f a` make a path of the bound tree.
+  pub reaches_bind : {a : A} {goal : Option B} {t : Tree (Op ⊕ Call) A}
+      → Reaches (some a) t → Reaches goal (f a) → Reaches goal (t >>= f)
+  reaches_bind {a} {goal} {t} (ends at) after =
+      subst (Reaches goal) (sym (root_injective (bind_root t at))) after
+  reaches_bind {a} {goal} {t} (chooses choice at rest) after =
+      chooses choice (bind_root t at) (reaches_bind rest after)
+  reaches_bind {a} {goal} {t} (answers answer at rest) after =
+      answers answer (bind_root t at) (reaches_bind rest after)
+
+  -- A fault stays a fault whatever follows.
+  pub faults_bind : {t : Tree (Op ⊕ Call) A} → Reaches none t → Reaches none (t >>= f)
+  faults_bind {t} (ends at) = ends (bind_root t at)
+  faults_bind {t} (chooses choice at rest) = chooses choice (bind_root t at) (faults_bind rest)
+  faults_bind {t} (answers answer at rest) = answers answer (bind_root t at) (faults_bind rest)
+
+-- ## Lowered bodies
+
+-- `Holds locals s` is the relation between MIR's locals and the wasm state, such as `Matches`.
+mod _ (m : Module) (context : Context) (types : List Ty) (Holds : Locals → State → Type 0) where
+  -- A statement's tree as `run_body` runs it, after the reserve for a late method's table.
+  abbrev pub run_reserved : Statement → Locals → Tree (Op ⊕ Call) Flow
+  run_reserved statement locals =
+      reserving (is_some (late_method statement)) for_tables (run_statement context types statement locals)
+
+  -- `code` runs from `s` to its end, in a state that holds the locals of a normal flow that `tree`
+  -- reaches.
+  pub record Finishes (code : List Instr) (tree : Tree (Op ⊕ Call) Flow) (s : State) : Type 0 where
+    pub after : Locals
+    pub state : State
+    pub runs : RunsUnder m code s state []
+    pub holds : Holds after state
+    pub reaches : Reaches (some (normally after)) tree
+
+  -- Either MIR faults, or the code finishes as MIR does.
+  abbrev pub Settles : List Instr → Tree (Op ⊕ Call) Flow → State → Type 0
+  Settles code tree s = Reaches none tree ⊎ Finishes code tree s
+
+  -- `push` puts a `cond`'s condition on the stack as the i64 1 or 0, when MIR reads it as a `bool`.
+  abbrev pub PushesCondition : Operand → List Instr → Type 0
+  PushesCondition condition push =
+      (locals : Locals) (s : State) (holds : Bool)
+      → Holds locals s
+      → bind (read context locals condition) as_bool ≡ some holds
+      → RunsUnder m push s (record s { stack = vi64 (cond holds 1 0) ∷ s.stack }) []
+
+  mutual
+    pub data LowersStatement : Statement → List Instr → Type 0 where
+      lowers_leaf : {statement : Statement} {code : List Instr}
+          → ((locals : Locals) (s : State) → Holds locals s → Settles code (run_reserved statement locals) s)
+          → LowersStatement statement code
+      lowers_block : {body : Body} {code : List Instr}
+          → LowersBody body code → LowersStatement (Mir.block body) [ block (code_of code) ]
+      lowers_cond : {condition : Operand} {on_true on_false : Body} {push yes no : List Instr}
+          → PushesCondition condition push
+          → LowersBody on_true yes
+          → LowersBody on_false no
+          → LowersStatement (Statement.cond condition on_true on_false)
+              (push ++ [ const (vi64 0), i64_binop b_ne, if_else (code_of yes) (code_of no) ])
+
+    pub data LowersBody : Body → List Instr → Type 0 where
+      lowers_skip : LowersBody skip []
+      lowers_seq : {first : Statement} {rest : Body} {xs ys : List Instr}
+          → LowersStatement first xs → LowersBody rest ys → LowersBody (first ⨾ rest) (xs ++ ys)
+
+  -- A statement that settles, and then the rest of the body from wherever it finished.
+  seq_joins : {xs ys : List Instr} {first : Tree (Op ⊕ Call) Flow} {rest : Locals → Tree (Op ⊕ Call) Flow}
+      (s : State)
+      → Settles xs first s
+      → ((after : Locals) (t : State) → Holds after t → Settles ys (rest after) t)
+      → Settles (xs ++ ys) (first >>= and_then rest) s
+  seq_joins {rest = rest} s (inl faults) _ = inl (faults_bind (and_then rest) faults)
+  seq_joins {rest = rest} s (inr head) next =
+      elim (next head.after head.state head.holds) [
+        | inl faults ↦ inl (reaches_bind (and_then rest) head.reaches faults)
+        | inr tail ↦ inr record {
+            after = tail.after;
+            state = tail.state;
+            runs = runs_then head.runs tail.runs;
+            holds = tail.holds;
+            reaches = reaches_bind (and_then rest) head.reaches tail.reaches;
+          }
+      ]
+
+  pick : {yes no : List Instr} {on_true on_false : Tree (Op ⊕ Call) Flow} {s : State} (holds : Bool)
+      → Settles yes on_true s → Settles no on_false s
+      → Settles (cond holds yes no) (cond holds on_true on_false) s
+  pick true chosen _ = chosen
+  pick false _ chosen = chosen
+
+  -- The wasm operand stack is the backend's own: a state that holds MIR's locals holds them on any
+  -- stack. `Matches` is such a relation (`matches_keep`).
+  mod _ (restack : (locals : Locals) (s : State) (stack : List Val)
+          → Holds locals s → Holds locals (record s { stack = stack })) where
+    block_joins : {code : List Instr} {tree : Tree (Op ⊕ Call) Flow} (s : State)
+        → Settles code tree s
+        → Settles [ block (code_of code) ] (tree >>= λ flow. pure (after_block flow)) s
+    block_joins s (inl faults) = inl (faults_bind (λ flow. pure (after_block flow)) faults)
+    block_joins s (inr inside) = inr record {
+      after = inside.after;
+      state = record inside.state { stack = s.stack };
+      runs = block_runs inside.runs;
+      holds = restack inside.after inside.state s.stack inside.holds;
+      reaches = reaches_bind (λ flow. pure (after_block flow)) inside.reaches (reaches_pure (normally inside.after));
+    }
+
+    cond_joins : {condition : Operand} {on_true on_false : Body} {push yes no : List Instr}
+        (locals : Locals) (s : State)
+        → Holds locals s
+        → PushesCondition condition push
+        → Settles yes (run_body context types on_true locals) s
+        → Settles no (run_body context types on_false locals) s
+        → Settles (push ++ [ const (vi64 0), i64_binop b_ne, if_else (code_of yes) (code_of no) ])
+            (run_reserved (Statement.cond condition on_true on_false) locals) s
+    cond_joins {condition} {on_true} {on_false} {push} {yes} {no} locals s held pushes when_true when_false =
+        by_read (bind (read context locals condition) as_bool) refl
+      where
+        rest : Bool → Tree (Op ⊕ Call) Flow
+        rest holds = cond holds (run_body context types on_true locals) (run_body context types on_false locals)
+
+        by_read : (read_as : Option Bool) → bind (read context locals condition) as_bool ≡ read_as
+            → Settles (push ++ [ const (vi64 0), i64_binop b_ne, if_else (code_of yes) (code_of no) ])
+                (or_fault read_as >>= rest) s
+        by_read none _ = inl (faults_bind rest reaches_fault)
+        by_read (some holds) is_bool =
+            elim (pick holds when_true when_false) [
+              | inl faults ↦ inl (reaches_bind rest (reaches_pure holds) faults)
+              | inr chosen ↦ inr record {
+                  after = chosen.after;
+                  state = record chosen.state { stack = s.stack };
+                  runs = runs_then (pushes locals s holds held is_bool)
+                    (cond_runs holds {s = record s { stack = vi64 (cond holds 1 0) ∷ s.stack }} {below = s.stack} refl
+                      chosen.runs);
+                  holds = restack chosen.after chosen.state s.stack chosen.holds;
+                  reaches = reaches_bind rest (reaches_pure holds) chosen.reaches;
+                }
+            ]
+
+    -- The induction: a lowered body settles as `run_body` does, from every state that holds the
+    -- locals it starts with.
+    mutual
+      pub statement_settles : {statement : Statement} {code : List Instr}
+          → LowersStatement statement code
+          → (locals : Locals) (s : State) → Holds locals s → Settles code (run_reserved statement locals) s
+      statement_settles (lowers_leaf leaf) locals s held = leaf locals s held
+      statement_settles (lowers_block inside) locals s held =
+          block_joins s (body_settles inside locals s held)
+      statement_settles (lowers_cond {condition = condition} pushes when_true when_false) locals s held =
+          cond_joins {condition = condition} locals s held pushes (body_settles when_true locals s held)
+            (body_settles when_false locals s held)
+
+      pub body_settles : {body : Body} {code : List Instr}
+          → LowersBody body code
+          → (locals : Locals) (s : State) → Holds locals s → Settles code (run_body context types body locals) s
+      body_settles lowers_skip locals s held = inr record {
+        after = locals;
+        state = s;
+        runs = runs_nil m s;
+        holds = held;
+        reaches = reaches_pure (normally locals);
+      }
+      body_settles (lowers_seq first rest) locals s held =
+          seq_joins s (statement_settles first locals s held)
+            (λ after t now. body_settles rest after t now)
