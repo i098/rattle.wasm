@@ -239,8 +239,8 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   that `data::place` gives from `STACK_SIZE` up, nor ties a mapping's address to the page
   allocator. `frame_slot` takes the frame's clear range and the frame pointer's alignment as
   premises, and no lemma yet ties the type's alignment to the frame's (`max_align` in
-  `compile_function`) or the stack's lowest address to the address space. An aggregate argument other than a
-  128-bit integer is copied by `copy_argument`; no state relation holds aggregate locals yet, so
+  `compile_function`) or the stack's lowest address to the address space. An aggregate argument
+  other than a 128-bit integer is copied by `copy_argument`; no state relation holds aggregate locals yet, so
   no lemma says the callee's MIR local holds it. `Bodies` joins the runs of a body's code for
   blocks, `Cond`, a switch's arms, loop passes and a return, and `Induction` builds a body's run
   from them for sequences, blocks and `Cond`, related to MIR's `run_body`. Its leaves are
@@ -249,7 +249,8 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   that leaves by a branch past its statement; `Bodies` joins it for a `block` and for a loop whose
   last pass exits past the loop, and `body_returns_hidden` joins a return through the hidden
   result address, but no lemma yet joins an exit past a `Cond` or a switch's arm. `Induction`
-  takes `exit`, `return`, `loop` and `switch` as leaves: it does not use these joins yet.
+  takes `exit`, `return`, `loop` and `switch` as leaves: it does not use these joins yet, and the
+  run it builds is a `RunsUnder`, not a `RunsWithin`, so it does not carry `FrameWrites` yet.
 - Floats: `min` and `max` have no lowering (the backend refuses them), and no lemma relates
   `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero, a
   strict rounding cast from a `maybe_nan` value to a float with its trap on NaN, and rounding
