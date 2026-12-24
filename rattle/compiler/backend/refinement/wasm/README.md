@@ -256,11 +256,12 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   blocks, `Cond`, a switch's arms, loop passes, exits and returns past each of them, and
   `Induction` builds a body's run from them for every statement kind, related to MIR's
   `run_body`. Its leaves are premises: each leaf statement's run, a condition's push, a switch
-  subject's store and a return's run, which the emit lemmas do not give yet. No lemma yet shows
-  that `emit_body`'s output is a `LowersBody`: `EmitsStatement` gives only that the code grows
-  for every statement but an assignment, so no lemma says what instructions a leaf's bytes
-  encode. The run `Induction` builds is a `RunsUnder`, not a `RunsWithin`, so it does not carry
-  `FrameWrites` yet.
+  subject's store and a return's run, which the emit lemmas do not give yet. `emit_body` states
+  its output as an `EmitsBody`, but no lemma yet shows that an `EmitsBody` is a `LowersBody`:
+  `EmitsStatement` gives exact code only for an assignment, an exit, an abort, an unreachable
+  statement, a block, a loop and a `Cond`, and only that the code grows for the other
+  statements. The run `Induction` builds is a `RunsUnder`, not a `RunsWithin`, so it does not
+  carry `FrameWrites` yet.
 - Floats: `min` and `max` have no lowering (the backend refuses them), and no lemma relates
   `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero, a
   strict rounding cast from a `maybe_nan` value to a float with its trap on NaN, and rounding
@@ -296,8 +297,11 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 - There is no proof of `RunsAs` or `IsCompiledFrom` for the code generator in
   `compiler/backend/codegen/wasm64`. The generator states the bytes its byte writer, its
   small instruction helpers and its module section writers emit, and the pieces of a scalar
-  assignment of an operand, unary or binary rvalue; for the other MIR statements it states
-  only that the code grows, not what they emit. `compile_program`'s bytes are the `binary_bytes` of a `Binary` that has
+  assignment of an operand, unary or binary rvalue, and the code of an exit, an abort, an
+  unreachable statement, a block, a loop and a `Cond`. For a store, a call, a constant read, a
+  bulk or vector statement, a return, a switch, a statement with storage or a witness, and the
+  assignment of another rvalue or into a unit or fixed local, it states only that the code grows,
+  not what they emit. `compile_program`'s bytes are the `binary_bytes` of a `Binary` that has
   `Fits`, so `decode` gives that `Binary`'s `module_of`, and `decode-some` gives a module when
   the `Binary` also has `Decodes`. `compile_program` states `Decodes` for its `Binary`, so
   `decode-some` gives the `Module` of every program it compiles.
