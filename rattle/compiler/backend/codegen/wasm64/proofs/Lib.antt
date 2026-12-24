@@ -10,6 +10,7 @@ pub mod Check
 pub mod Instructions
 pub mod Link
 pub mod Statements
+pub mod Leaves
 
 mod proofs ⦃this_target : ThisTarget⦄ where
 
@@ -70,7 +71,7 @@ from Rattle.wasm64_backend.crate.needs use
 
 
 
-    codegen-calls-impl-Codegen-a-emit_return-returns-clause-out-goal,
+    codegen-calls-impl-Codegen-a-emit_return-returns-clause-grows-goal,
 
 
     codegen-memory-impl-Codegen-a-end_offset_loop-returns-clause-out-goal,
@@ -433,9 +434,9 @@ codegen-calls-impl-Codegen-a-emit_read_constant-returns-clause-out known =
     ⨾ known.memory_copy.ensures.grows
 
 -- Each way out of the match adds its own code after the shared stack-pointer write.
-pub codegen-calls-impl-Codegen-a-emit_return-returns-clause-out {𝓁} :
-    codegen-calls-impl-Codegen-a-emit_return-returns-clause-out-goal {𝓁}
-codegen-calls-impl-Codegen-a-emit_return-returns-clause-out known =
+pub codegen-calls-impl-Codegen-a-emit_return-returns-clause-grows {𝓁} :
+    codegen-calls-impl-Codegen-a-emit_return-returns-clause-grows-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_return-returns-clause-grows known =
     let head = known.local_get.ensures.grows ⨾ known.op.ensures.grows ⨾ known.uleb32.ensures.grows in
     elim known.match-passing.branch [
       | inl way ↦ head ⨾ way.op-in-Nothing.ensures.grows
@@ -895,7 +896,7 @@ codegen-calls-impl-Codegen-a-emit_argument-returns-clause-out known =
                 ⨾ w1.uleb32-in-Address.ensures.grows
                 ⨾ w1.op-in-Address-3.ensures.grows
                 ⨾ w1.uleb32-in-Address-2.ensures.grows
-                ⨾ w1.store_wide_constant.ensures.out
+                ⨾ w1.store_wide_constant.ensures.grows
                 ⨾ w1.op-in-Address-4.ensures.grows
                 ⨾ w1.uleb32-in-Address-3.ensures.grows
             ]
@@ -924,7 +925,7 @@ codegen-memory-impl-Codegen-a-assign_repeat-returns-clause-out known =
                   | inr w1 ↦
                       grows-then-eq _ _ _
                         (  w1.local_address-in_default.ensures.grows
-                         ⨾ w1.store_wide_constant.ensures.out)
+                         ⨾ w1.store_wide_constant.ensures.grows)
                         (ap (λ it. it.out) w1.self-is)
                   ]
             in b1)
@@ -3184,12 +3185,12 @@ codegen-impl-Codegen-a-emit_statement-returns-clause-grows known =
       | inr (inl w) ↦
           elim w.match-kind-in-Store.branch [
             | inl s ↦
-                w.emit_place_address-info.ensures.out ⨾ s.emit_operand_scalar.ensures.grows
+                w.emit_place_address-info.ensures.grows ⨾ s.emit_operand_scalar.ensures.grows
                 ⨾ s.store_scalar_op-in-Scalar.ensures.grows
             | inr (inl f) ↦
-                w.emit_place_address-info.ensures.out ⨾ f.local_address-in-Fixed.ensures.grows
+                w.emit_place_address-info.ensures.grows ⨾ f.local_address-in-Fixed.ensures.grows
                 ⨾ f.i64_const.ensures.grows ⨾ f.memory_copy.ensures.grows
-            | inr (inr u) ↦ w.emit_place_address-info.ensures.out ⨾ u.op-in-Unit.ensures.grows ]
+            | inr (inr u) ↦ w.emit_place_address-info.ensures.grows ⨾ u.op-in-Unit.ensures.grows ]
       | inr (inr (inl w)) ↦
           w.emit_call.ensures.out
       | inr (inr (inr (inl w))) ↦
@@ -3212,7 +3213,7 @@ codegen-impl-Codegen-a-emit_statement-returns-clause-grows known =
           grows-then-eq _ _ _ (w.op-in-Exit.ensures.grows ⨾ grows-from-appends w.u32-in-Exit.ensures.value)
           (ap (λ it. it.out) w.end-self)
       | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))) ↦
-          w.emit_return.ensures.out
+          w.emit_return.ensures.grows
       | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))))) ↦
           w.emit_with_storage.ensures.grows
       | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))))) ↦
@@ -3235,7 +3236,21 @@ codegen-impl-Codegen-a-emit_statement-returns-clause-out known =
     let grows = codegen-impl-Codegen-a-emit_statement-returns-clause-grows known in
     elim known.match-statement.branch [
       | inl w ↦ grind (grows)
-      | inr (inl w) ↦ grind (grows)
+      | inr (inl w) ↦
+          let place = rw w.in_ok-info-2.is at w.emit_place_address-info.ensures.out in
+          let kept = rw w.in_ok-info-2.is at w.emit_place_address-info.ensures.keeps in
+          rw (w.in-Store.is, w.value-is) (w.borrow-emit_place_address.new.out, place,
+          elim w.match-kind-in-Store.branch [
+            | inl s ↦
+                let pushed = rw s.in_ok-emit_operand_scalar.is at s.emit_operand_scalar.ensures.out in
+                inl (s.in-Scalar-kind.field-0, s.borrow-emit_operand_scalar.new.out, rw (kept.0, kept.1) at pushed,
+                  s.store_scalar_op-in-Scalar.ensures.out)
+            | inr (inl f) ↦
+                let home = rw (kept.0, kept.1) at f.local_address-in-Fixed.ensures.home in
+                inr (inr (inr (f.in-Copy.field-0, f.in-Copy.is, w.in_ok-info-2.field-0.size,
+                  f.borrow-local_address-in-Fixed.new.out, f.borrow-i64_const.new.out,
+                  home, f.i64_const.ensures.out, f.memory_copy.ensures.out)))
+            | inr (inr u) ↦ inr (inr (inl ([ 26 ], refl, u.op-in-Unit.ensures.out))) ])
       | inr (inr (inl w)) ↦ grind (grows)
       | inr (inr (inr (inl w))) ↦ grind (grows)
       | inr (inr (inr (inr (inl w)))) ↦ grind (grows)
@@ -3279,8 +3294,10 @@ codegen-impl-Codegen-a-emit_statement-returns-clause-out known =
             , rw (ap (λ it. it.out) w.end-self)
                 (appends_then _ [ 0x0c ] (uleb w.in_ok-branch.field-0) w.op-in-Exit.ensures.out
                   w.u32-in-Exit.ensures.value)) ))
-      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))) ↦ grind (grows)
-      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))))) ↦ grind (grows)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))) ↦
+          rw (w.in-Return.is, w.value-is) w.emit_return.ensures.out
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))))) ↦
+          rw (w.in-WithStorage.is, w.value-is) w.emit_with_storage.ensures.out
       | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))))) ↦ grind (grows)
       | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))))))) ↦ grind (grows)
       | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))))))) ↦ (

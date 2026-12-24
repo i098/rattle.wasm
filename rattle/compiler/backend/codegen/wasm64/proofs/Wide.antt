@@ -1,7 +1,7 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
-from RattleGenerated.Prelude use ThisTarget, ⊤
+from RattleGenerated.Prelude use ThisTarget, ⊤, ℕ
 mod Wide ⦃this_target : ThisTarget⦄ where
 
 use Rattle.wasm64_backend.crate.needs as goal
@@ -15,21 +15,22 @@ from Rattle.wasm64_backend.specs use
     wide_mul_cross_code, wide_mul_128_code, shift_bit_in_code, natural_div_rem_code, wide_div_rem_code,
     wide_add_sub_128_code, wide_mul_wrapping_code, wide_mul_saturating_code, wide_binary_code,
     wide_128_overflowing_pieces, narrow_wide_op, narrow_wide_pieces, out_of_range, scalar_bits,
-    is_overflowing_sub, is_widening_mul, tmp_at
+    is_overflowing_sub, is_widening_mul, tmp_at, Adds, Appends, CopiesResult, AddsAll
 from Rattle.mir.types use operator-Mode as Mode, operator-WideOp as WideOp, rvalue-Operand as Operand
 from RattleWasm.Syntax use
     Instr, b_add, b_and, b_div_s, b_div_u, b_eq, b_ge_u, b_lt_s, b_lt_u, b_mul, b_ne, b_or, b_rem_u, b_shl, b_shr_s, b_shr_u, b_sub, b_xor,
     cnil, code_of, const, drop, i32_binop, i32_eqz, i32_wrap_i64, i64_binop, i64_clz, i64_ctz, i64_eqz, i64_extend_i32_u, i64_popcnt,
-    if_else, if_i32, local_get, local_set, local_tee, load_i64, loop, br_if, select, store_i64
+    if_else, if_i32, local_get, local_set, local_tee, load_i64, loop, br_if, select, store_i64, global_set
 from std.Option use Option, none, some
 from Rattle.core.specs.Traits.Iterator use YieldsFirst
 from RattleWasm.Values use vi32, vi64
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
-from RattleWasm.Encoding use Encodes
+from RattleWasm.Encoding use Encodes, uleb
 from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌
 from std.List use List, [], cons≢nil, append-nil, append_assoc, ◌∷◌, ◌++◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from native.Bool use eqb
+from Rattle.goal_lemmas.specs.Bridge use usual
 
 pub codegen-wide-impl-Codegen-a-set_wide_count-returns-clause-out {𝓁}
     : goal.codegen-wide-impl-Codegen-a-set_wide_count-returns-clause-out-goal {𝓁}
@@ -2224,3 +2225,111 @@ codegen-wide-impl-Codegen-a-assign_wide-returns-clause-out known =
       known.borrow-local_set-2.new.out, known.if-width-lt64.self.out, known.borrow-store_field.new.out,
       pre, mid.0, rw (mid.1, tl) at known.store_field.ensures.out,
       rw (ap (λ it. it.frame_local.field-0) known.store_field.ensures.same ∙ mid.1, th) at known.store_field-2.ensures.out)
+
+pub codegen-wide-impl-Codegen-a-store_through-returns-clause-out {𝓁}
+    : goal.codegen-wide-impl-Codegen-a-store_through-returns-clause-out-goal {𝓁}
+codegen-wide-impl-Codegen-a-store_through-returns-clause-out known =
+    emits_cons known.local_get.ensures.out
+      (emits_cons known.local_get-2.ensures.out
+        (by_bytes (store_i64 8 known.args.offset)
+          (appends_then _ [ 0x37 ] _ known.op.ensures.out
+            (appends_then _ _ _ known.u32.ensures.value known.u64.ensures.value))
+          (0, omega, refl)
+          (rw (ap (λ it. it.out) known.end-self) (emits_nil _))))
+
+pub codegen-wide-impl-Codegen-a-store_wide_constant-returns-clause-out {𝓁}
+    : goal.codegen-wide-impl-Codegen-a-store_wide_constant-returns-clause-out-goal {𝓁}
+codegen-wide-impl-Codegen-a-store_wide_constant-returns-clause-out known =
+    let halves = rw known.in_ok-load_halves.is at known.load_halves.ensures.out in
+    let stores = emits_append [ local_get _, local_get _, store_i64 8 0 ] known.store_through.ensures.out
+      known.store_through-2.ensures.out in
+    inr (known.borrow-local_set.new.out, known.borrow-load_halves.new.out, known.local_set.ensures.out,
+      grind only (halves, known.local_set.ensures.same, known.tmp.ensures, known.tmp-2.ensures),
+      grind only (stores, known.tmp.ensures, known.tmp-2.ensures,
+        known.local_set.ensures.same, rw known.in_ok-load_halves.is at known.load_halves.ensures.same,
+        known.store_through.ensures.same))
+
+-- The stack-pointer write that every return starts with.
+return_head : {a b c d : List ℕ} (sp : ℕ) → Adds a b (local_get sp) → Appends b c [ 0x24 ] → Appends c d (uleb 0)
+    → Emits a d [ local_get sp, global_set 0 ]
+return_head sp got op index =
+    emits_cons got (by_bytes (global_set 0) (appends_then _ [ 0x24 ] (uleb 0) op index) refl (emits_nil _))
+
+pub codegen-calls-impl-Codegen-a-emit_return-returns-clause-out {𝓁}
+    : goal.codegen-calls-impl-Codegen-a-emit_return-returns-clause-out-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_return-returns-clause-out known =
+    let head = return_head _ known.local_get.ensures.out known.op.ensures.out known.uleb32.ensures.out in
+    elim known.match-passing.branch [
+      | inl way ↦
+          (_, known.borrow-uleb32.new.out, known.borrow-uleb32.new.out, head, inl refl,
+            ([ 0x0f ], refl, way.op-in-Nothing.ensures.out))
+      | inr (inl way) ↦
+          let pushed = rw way.in_ok-emit_operand_scalar.is at way.emit_operand_scalar.ensures.out in
+          (_, known.borrow-uleb32.new.out, way.borrow-emit_operand_scalar.new.out, head,
+            inr (inl (grind only (pushed, known.local_get.ensures.same, known.op.ensures.same, known.uleb32.ensures.same))),
+            ([ 0x0f ], refl, way.op-in-Word.ensures.out))
+      | inr (inr way) ↦
+          let copy : CopiesResult known.args.self.old.frame_local.field-0 known.args.self.old.locals
+              known.args.self.old.tmp_i64.field-0 way.in-Some.field-0.field-0 known.args.value
+              known.borrow-uleb32.new.out way.if-size-gt0-in-Address.self.out =
+            elim way.if-size-gt0-in-Address.branch [
+              | inl size ↦
+                  let same1 = size.local_get-then-size-gt0-2.ensures.same in
+                  let home = size.local_address.ensures.home in
+                  inr (inr (way.in-Copy.field-0, way.in-Copy.is, known.args.self.old.signature.now.result_info.size, size.borrow-local_get-then-size-gt0-2.new.out,
+                    size.borrow-local_address.new.out, size.borrow-i64_const.new.out,
+                    size.local_get-then-size-gt0-2.ensures.out,
+                    grind only (home, same1, known.local_get.ensures.same, known.op.ensures.same, known.uleb32.ensures.same),
+                    size.i64_const.ensures.out,
+                    grind only (size.memory_copy.ensures.out, size.self-is)))
+              | inr size ↦ inl (grind only (size.self-is)) ] in
+          (_, known.borrow-uleb32.new.out, way.if-size-gt0-in-Address.self.out, head,
+            inr (inr (way.in-Some.field-0.field-0, copy)),
+            ([ 0x0f ], refl, way.op-in-Address.ensures.out)) ]
+
+pub codegen-calls-impl-Codegen-a-emit_return-returns-else-value-clause-out {𝓁}
+    : goal.codegen-calls-impl-Codegen-a-emit_return-returns-else-value-clause-out-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_return-returns-else-value-clause-out known =
+    let head = return_head _ known.local_get.ensures.out known.op.ensures.out known.uleb32.ensures.out in
+    let kept : known.borrow-uleb32.new ≡ record known.args.self.old { out = known.borrow-uleb32.new.out } =
+      grind only (known.local_get.ensures.same, known.op.ensures.same, known.uleb32.ensures.same) in
+    let copy : CopiesResult known.args.self.old.frame_local.field-0 known.args.self.old.locals
+        known.args.self.old.tmp_i64.field-0 known.in-Some.field-0.field-0 known.args.value
+        known.borrow-uleb32.new.out known.if-size-gt0.self.out =
+      elim known.if-size-gt0.branch [
+        | inl size ↦
+            let stored = rw size.in_ok-store_wide_constant.is at size.store_wide_constant.ensures.out in
+            inr (inl (size.borrow-local_get-then-size-gt0.new.out, size.local_get-then-size-gt0.ensures.out,
+              grind only (stored, size.self-is, kept, size.local_get-then-size-gt0.ensures.same)))
+        | inr size ↦ inl (grind only (size.self-is)) ] in
+    (_, known.borrow-uleb32.new.out, known.if-size-gt0.self.out, head,
+      inr (inr (known.in-Some.field-0.field-0, copy)),
+      ([ 0x0f ], refl, known.op-else-value.ensures.out))
+
+pub codegen-calls-impl-Codegen-a-emit_with_storage-returns-clause-out {𝓁}
+    : goal.codegen-calls-impl-Codegen-a-emit_with_storage-returns-clause-out-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_with_storage-returns-clause-out known =
+    let found = rw known.in_ok-info.is at known.local_info-info.ensures.value in
+    let home = known.local_address.ensures.home in
+    let at_frame : known.borrow-local_address.new.frame_local ≡ known.args.self.old.frame_local =
+      ap (λ it. it.frame_local) known.local_address.ensures.same in
+    let offset_code : AddsAll known.borrow-local_address.new.out known.if-offset-ne0.self.out
+        (frame_address known.args.self.old.frame_local.field-0 known.in_ok-offset.field-0) =
+      elim known.if-offset-ne0.branch [
+        | inl way ↦
+            (known.borrow-local_get.new.out, rw at_frame at known.local_get.ensures.out,
+              let test : eqb known.in_ok-offset.field-0 0 ≡ false = grind (usual, way.if-offset-ne0.is) in
+              rw test
+              (way.borrow-i64_const.new.out, way.i64_const.ensures.out,
+                (way.borrow-op.new.out, ([ 124 ], refl, way.op.ensures.out), rw (ap (λ it. it.out) way.self-is) refl)))
+        | inr way ↦
+            (known.borrow-local_get.new.out, rw at_frame at known.local_get.ensures.out,
+              let test : eqb known.in_ok-offset.field-0 0 ≡ true = grind (usual, way.if-offset-ne0.is) in
+              rw test (ap (λ it. it.out) way.self-is)) ] in
+    let inner = rw known.in_ok-emit_body.is at known.emit_body.ensures.out in
+    ( known.borrow-store_scalar_op.new.out
+    , ( known.in_ok-info.field-0, found, known.in-Scalar.field-0, known.in-Scalar.is, known.in_ok-offset.field-0
+      , known.borrow-local_address.new.out, known.if-offset-ne0.self.out, home, offset_code
+      , known.store_scalar_op.ensures.out )
+    , grind only (inner, known.local_address.ensures.same, known.local_get.ensures.same,
+        known.store_scalar_op.ensures.same, known.if-offset-ne0.branch, known.end-self) )

@@ -9,7 +9,7 @@ impl<'a> Codegen<'a> {
     ghost {
         from RattleWasm.Syntax use
             b_add, b_and, b_eq, b_lt_s, b_lt_u, b_mul, b_or, b_shr_u, b_sub, b_xor, const, i32_binop,
-            i64_binop, i64_extend_i32_u, local_get, local_set, local_tee
+            i64_binop, i64_extend_i32_u, local_get, local_set, local_tee, store_i64
     };
     ghost { from std.List use List, ◌++◌, ◌∷◌ };
     ghost { from std.Bool use Bool, cond, false, true };
@@ -123,8 +123,12 @@ impl<'a> Codegen<'a> {
     /// Stores a constant with no scalar form at the address on the stack: a 128-bit integer, or
     /// uninitialized bytes, which need no store.
     pub(super) fn store_wide_constant(&mut self, operand: Operand, size: u64) -> Result<(), Refusal>
-        ensures out { specs.Grows self.old.out self.new.out }
-        ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
+        ensures out {
+            OnOk result (specs.StoresWideConstant self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0
+              operand self.old.out self.new.out)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
     {
         if self.is_uninit(operand) {
             self.op(0x1a);
@@ -136,14 +140,25 @@ impl<'a> Codegen<'a> {
         let (address, low, high) = (self.tmp_i64, self.tmp(1), self.tmp(2));
         self.local_set(address);
         self.load_halves(operand, low, high)?;
-        for (from, offset) in [(low, 0u64), (high, 8u64)] {
-            self.local_get(address);
-            self.local_get(from);
-            self.op(0x37);
-            self.out.u32(0);
-            self.out.u64(offset);
-        }
+        self.store_through(address, low, 0);
+        self.store_through(address, high, 8);
         Ok(())
+    }
+
+    /// Stores `from` to the 8 bytes `offset` bytes past the address in `address`.
+    pub(super) fn store_through(&mut self, address: I64Local, from: I64Local, offset: u64)
+        ensures out {
+            specs.Emits self.old.out self.new.out
+              [ local_get address.field-0, local_get from.field-0, store_i64 8 offset ]
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.local_get(address);
+        self.local_get(from);
+        self.op(0x37);
+        self.out.u32(0);
+        self.out.u64(offset);
     }
 
     /// Stores `from` to the 8 bytes `offset` bytes into the home of `local`.
