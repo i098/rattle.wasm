@@ -8,24 +8,25 @@
 -- is stated for every list of outer frames, with one count of steps: that is what lets a `block`
 -- put a frame of its own outside the body and still use the body's run.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from RattleWasm.Calls use copy_result, return_nothing, return_word
 from RattleWasm.Control use
     cond_enters, enter_block, enter_loop, loop_again, exec_block_exit, exec_block_run, inner_frames, switch_key_test
+from RattleLanguage.Options use find, is_some
 from RattleWasm.Execution use Executes, executes_append, prepend, prepend_nil, prepend_append, run_for_add, with_code
 from RattleWasm.Machine use Frame, State, do_branch, frame_block, frame_function, frame_loop, run_for, step
 from RattleWasm.Memory use copy, in_bounds
 from RattleWasm.Simulation use address_code
 from RattleWasm.Syntax use
-    Code, Instr, Module, b_eq, b_ne, block, br, ccons, cnil, code_of, const, global_set, i64_binop, if_else, local_get,
+    Code, Instr, Module, Outcome, b_eq, b_ne, block, br, ccons, cnil, code_of, const, global_set, i64_binop, if_else, local_get,
     loop, memory_copy, return
 from RattleWasm.Values use Val, two64, vi64
-from native.Bool use eqb, ltb
-from native.List use get_elem?, length, length-append, set
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb
+from native.List use get_elem?, length, length-append, set, take
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
-from std.Option use none, some
-from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- `code` takes `s` to `t` under any outer frames `fs`, and leaves `inner` open inside them: `[]`
 -- for code that runs to its end, and the frames between a `br` and its target for code that
@@ -286,6 +287,7 @@ loop_passes {m} {body} S pass same (suc n) fs rest =
 -- frames.
 pub record ExitsUnder (m : Module) (code : List Instr) (s t : State) (depth : ℕ) : Type 0 where
   pub steps : ℕ
+  pub moves : 0 < steps
   pub leaves : (between : List Frame) (target : Frame) (outer : List Frame) (rest : Code)
       → inner_frames between ≡ true
       → length between ≡ depth
@@ -317,6 +319,7 @@ pub exits_at : {m : Module} {pre after : List Instr} {s t : State} {inner : List
     → ExitsUnder m (pre ++ br (length inner + depth) ∷ after) s t depth
 exits_at {m} {pre} {after} {s} {t} {inner} depth framed run = record {
   steps = (run.run []).steps + 1;
+  moves = omega;
   leaves = λ between target outer rest outside count.
     let fs : List Frame = between ++ target ∷ outer in
     let k : ℕ = length inner + depth in
@@ -342,6 +345,7 @@ pub block_exits_past : {m : Module} {body : List Instr} {s t : State} (depth : �
     → ExitsUnder m [ block (code_of body) ] s t depth
 block_exits_past {m} {body} {s} {t} depth inside = record {
   steps = suc inside.steps;
+  moves = omega;
   leaves = λ between target outer rest outside count.
     let fs : List Frame = between ++ target ∷ outer in
     ap (run_for inside.steps m) (enter_block m (record s { frames = fs }) (code_of body) rest)
@@ -363,6 +367,7 @@ loop_exits_past {m} {body} {t} depth S pass same n last =
   let p : ℕ = passes_steps (λ i. ((pass i).run []).steps) n in
   record {
   steps = suc (p + last.steps);
+  moves = omega;
   leaves = λ between target outer rest outside count.
     let fs : List Frame = between ++ target ∷ outer in
     let code : Code = code_of (body ++ [ br 0 ]) in
@@ -432,3 +437,576 @@ body_returns_hidden {m} {pre} {s} {t} {inner} sp_local hidden_local frame_local 
         ∙ return_nothing m after (inner ++ around) caller_locals caller_stack caller_code rest outer
             (sym (append_assoc inner around (frame_function 0 caller_locals caller_stack caller_code ∷ outer)))
             inside)
+
+-- ## Exits and returns through the enclosing statements
+
+-- A `br` whose wasm depth is the count of frames inside its target.
+pub exits_now : {m : Module} (s : State) (depth : ℕ) → ExitsUnder m [ br depth ] s s depth
+exits_now {m} s depth = record {
+  steps = 1;
+  moves = omega;
+  leaves = λ between target outer rest outside count.
+    let x : State = record s { code = rest; frames = between ++ target ∷ outer; outcome = none } in
+    ap (λ n. do_branch x n (between ++ target ∷ outer)) (sym count)
+      ∙ branch_past x between target outer outside
+      ∙ branch_from s rest (between ++ target ∷ outer) target outer;
+}
+
+-- Code that runs to its end and then exits exits.
+pub exits_then : {m : Module} {xs ys : List Instr} {s t u : State} {depth : ℕ}
+    → RunsUnder m xs s t [] → ExitsUnder m ys t u depth → ExitsUnder m (xs ++ ys) s u depth
+exits_then {m} {xs} {ys} {s} {t} {u} {depth} first second = record {
+  steps = (first.run []).steps + second.steps;
+  moves = omega second.moves;
+  leaves = λ between target outer rest outside count.
+    let fs : List Frame = between ++ target ∷ outer in
+    ap (λ c. run_for ((first.run []).steps + second.steps) m (with_code (record s { frames = fs }) c))
+        (prepend_append xs ys rest)
+      ∙ run_for_add (first.run []).steps second.steps m _
+      ∙ ap (run_for second.steps m)
+          (ap (λ n. run_for n m (with_code (record s { frames = fs }) (prepend xs (prepend ys rest))))
+              (first.counts [] fs)
+            ∙ (first.run fs).lands (prepend ys rest))
+      ∙ second.leaves between target outer rest outside count;
+}
+
+-- What follows an exit never runs.
+pub exits_before : {m : Module} {xs ys : List Instr} {s u : State} {depth : ℕ}
+    → ExitsUnder m xs s u depth → ExitsUnder m (xs ++ ys) s u depth
+exits_before {m} {xs} {ys} {s} {u} {depth} first = record {
+  steps = first.steps;
+  moves = first.moves;
+  leaves = λ between target outer rest outside count.
+    ap (λ c. run_for first.steps m (with_code (record s { frames = between ++ target ∷ outer }) c))
+        (prepend_append xs ys rest)
+      ∙ first.leaves between target outer (prepend ys rest) outside count;
+}
+
+-- MIR's `block body` whose body exits to the block itself (`exit 0`): the `br` lands after the
+-- block on the entry stack, as `after_block` turns the exit into a normal flow.
+pub block_exits_here : {m : Module} {body : List Instr} {s t : State}
+    → ExitsUnder m body s t 0
+    → RunsUnder m [ block (code_of body) ] s (record t { stack = s.stack }) []
+block_exits_here {m} {body} {s} {t} inside = record {
+  run = λ fs. record {
+    steps = suc inside.steps;
+    lands = λ rest.
+      ap (run_for inside.steps m) (enter_block m (record s { frames = fs }) (code_of body) rest)
+        ∙ ap (λ c. run_for inside.steps m (with_code (record s { frames = frame_block s.stack 0 rest ∷ fs }) c))
+            (sym (prepend_nil body))
+        ∙ inside.leaves [] (frame_block s.stack 0 rest) fs cnil refl refl;
+  };
+  counts = λ _ _. refl;
+}
+
+-- The code of the body a `cond` picks.
+chosen_code : (holds : Bool) (on_true on_false : List Instr)
+    → cond holds (code_of on_true) (code_of on_false) ≡ prepend (cond holds on_true on_false) cnil
+chosen_code true on_true _ = sym (prepend_nil on_true)
+chosen_code false _ on_false = sym (prepend_nil on_false)
+
+-- MIR's `cond` whose chosen body exits past the `cond`: the `if`'s block frame is one more frame for
+-- the body's `br` to pass, and MIR's depth stays.
+pub cond_exits : {m : Module} (holds : Bool) {on_true on_false : List Instr} {s t : State} {below : List Val}
+    (depth : ℕ)
+    → s.stack ≡ vi64 (cond holds 1 0) ∷ below
+    → ExitsUnder m (cond holds on_true on_false) (record s { stack = below }) t (suc depth)
+    → ExitsUnder m [ const (vi64 0), i64_binop b_ne, if_else (code_of on_true) (code_of on_false) ] s t depth
+cond_exits {m} holds {on_true} {on_false} {s} {t} {below} depth top chosen = record {
+  steps = 3 + chosen.steps;
+  moves = omega;
+  leaves = λ between target outer rest outside count.
+    let fs : List Frame = between ++ target ∷ outer in
+    run_for_add 3 chosen.steps m _
+      ∙ ap (run_for chosen.steps m)
+          (cond_enters m (record s { frames = fs }) holds below (code_of on_true) (code_of on_false) rest top
+            ∙ ap (λ c. with_code (record s { stack = below; frames = frame_block below 0 rest ∷ fs }) c)
+                (chosen_code holds on_true on_false))
+      ∙ chosen.leaves (frame_block below 0 rest ∷ between) target outer cnil outside (ap suc count);
+}
+
+-- `code` leaves its function by `return` from `s`, in `t` just before the `return`: under any
+-- blocks, loops and `if`s (`between`) inside a function frame that takes `count` words back, it
+-- reaches the caller with `t`'s top `count` words. The steps may depend on the frames.
+pub record ReturnsUnder (m : Module) (code : List Instr) (s t : State) (count : ℕ) : Type 0 where
+  pub leaves : (between : List Frame) (caller_locals caller_stack : List Val) (caller_code : Code)
+      (outer : List Frame) (rest : Code)
+      → inner_frames between ≡ true
+      → (steps : ℕ) × (run_for steps m
+          (with_code
+            (record s { frames = between ++ frame_function count caller_locals caller_stack caller_code ∷ outer })
+            (prepend code rest))
+          ≡ record t {
+              locals = caller_locals; stack = take count t.stack ++ caller_stack; code = caller_code;
+              frames = outer; outcome = none })
+
+pub returns_then : {m : Module} {xs ys : List Instr} {s t u : State} {count : ℕ}
+    → RunsUnder m xs s t [] → ReturnsUnder m ys t u count → ReturnsUnder m (xs ++ ys) s u count
+returns_then {m} {xs} {ys} {s} {t} {u} {count} first second = record {
+  leaves = λ between caller_locals caller_stack caller_code outer rest outside.
+    let fs : List Frame = between ++ frame_function count caller_locals caller_stack caller_code ∷ outer in
+    let r = second.leaves between caller_locals caller_stack caller_code outer rest outside in
+    ((first.run fs).steps + r.0,
+      ap (λ c. run_for ((first.run fs).steps + r.0) m (with_code (record s { frames = fs }) c))
+          (prepend_append xs ys rest)
+        ∙ run_for_add (first.run fs).steps r.0 m _
+        ∙ ap (run_for r.0 m) ((first.run fs).lands (prepend ys rest))
+        ∙ r.1);
+}
+
+pub returns_before : {m : Module} {xs ys : List Instr} {s u : State} {count : ℕ}
+    → ReturnsUnder m xs s u count → ReturnsUnder m (xs ++ ys) s u count
+returns_before {m} {xs} {ys} {s} {u} {count} first = record {
+  leaves = λ between caller_locals caller_stack caller_code outer rest outside.
+    let fs : List Frame = between ++ frame_function count caller_locals caller_stack caller_code ∷ outer in
+    let r = first.leaves between caller_locals caller_stack caller_code outer (prepend ys rest) outside in
+    (r.0, ap (λ c. run_for r.0 m (with_code (record s { frames = fs }) c)) (prepend_append xs ys rest) ∙ r.1);
+}
+
+pub block_returns : {m : Module} {body : List Instr} {s t : State} {count : ℕ}
+    → ReturnsUnder m body s t count → ReturnsUnder m [ block (code_of body) ] s t count
+block_returns {m} {body} {s} {t} {count} inside = record {
+  leaves = λ between caller_locals caller_stack caller_code outer rest outside.
+    let fs : List Frame = between ++ frame_function count caller_locals caller_stack caller_code ∷ outer in
+    let r = inside.leaves (frame_block s.stack 0 rest ∷ between) caller_locals caller_stack caller_code outer cnil
+      outside in
+    (suc r.0,
+      ap (run_for r.0 m) (enter_block m (record s { frames = fs }) (code_of body) rest)
+        ∙ ap (λ c. run_for r.0 m (with_code (record s { frames = frame_block s.stack 0 rest ∷ fs }) c))
+            (sym (prepend_nil body))
+        ∙ r.1);
+}
+
+pub cond_returns : {m : Module} (holds : Bool) {on_true on_false : List Instr} {s t : State} {below : List Val}
+    {count : ℕ}
+    → s.stack ≡ vi64 (cond holds 1 0) ∷ below
+    → ReturnsUnder m (cond holds on_true on_false) (record s { stack = below }) t count
+    → ReturnsUnder m [ const (vi64 0), i64_binop b_ne, if_else (code_of on_true) (code_of on_false) ] s t count
+cond_returns {m} holds {on_true} {on_false} {s} {t} {below} {count} top chosen = record {
+  leaves = λ between caller_locals caller_stack caller_code outer rest outside.
+    let fs : List Frame = between ++ frame_function count caller_locals caller_stack caller_code ∷ outer in
+    let r = chosen.leaves (frame_block below 0 rest ∷ between) caller_locals caller_stack caller_code outer cnil
+      outside in
+    (3 + r.0,
+      run_for_add 3 r.0 m _
+        ∙ ap (run_for r.0 m)
+            (cond_enters m (record s { frames = fs }) holds below (code_of on_true) (code_of on_false) rest top
+              ∙ ap (λ c. with_code (record s { stack = below; frames = frame_block below 0 rest ∷ fs }) c)
+                  (chosen_code holds on_true on_false))
+        ∙ r.1);
+}
+
+-- The backend's return of a word, as a `ReturnsUnder`: what `body_returns_word` runs, from the code
+-- before the return, through `return`, to the caller.
+pub returns_word : {m : Module} {pre : List Instr} {s t : State} {inner : List Frame}
+    (sp_local saved word : ℕ) (after : List Instr)
+    → RunsUnder m pre s t inner
+    → get_elem? t.locals sp_local ≡ some (vi64 saved)
+    → ltb 0 (length t.globals) ≡ true
+    → t.stack ≡ []
+    → inner_frames inner ≡ true
+    → ReturnsUnder m (pre ++ local_get sp_local ∷ global_set 0 ∷ const (vi64 word) ∷ return ∷ after) s
+        (record t { stack = [ vi64 word ]; globals = set t.globals 0 (vi64 saved) }) 1
+returns_word {m} {pre} {s} {t} {inner} sp_local saved word after run found has_global empty framed = record {
+  leaves = λ between caller_locals caller_stack caller_code outer rest outside.
+    let fs : List Frame = between ++ frame_function 1 caller_locals caller_stack caller_code ∷ outer in
+    ((run.run fs).steps + 4,
+      ap (λ c. run_for ((run.run fs).steps + 4) m (with_code (record s { frames = fs }) c))
+          (prepend_append pre (local_get sp_local ∷ global_set 0 ∷ const (vi64 word) ∷ return ∷ after) rest)
+        ∙ body_returns_word sp_local saved word caller_locals caller_stack caller_code (prepend after rest) between
+            outer run found has_global empty (inner_frames-append inner between framed outside));
+}
+
+-- ## Switch arms that hit
+
+-- The keys of one arm, each a `key_test` around the arm's body, as the backend writes them: a key
+-- above `mask`, the switched integer's widest bits, has no test, as it can never be the bits.
+abbrev pub key_tests : (scratch mask : ℕ) → List ℕ → List Instr → List Instr
+key_tests scratch mask [] body = []
+key_tests scratch mask (key ∷ keys) body =
+    cond (leb key mask) (key_test scratch key body) [] ++ key_tests scratch mask keys body
+
+maybe_misses : {m : Module} (scratch bits key : ℕ) (body : List Instr) {s : State} (kept : Bool)
+    → get_elem? s.locals scratch ≡ some (vi64 bits)
+    → eqb bits key ≡ false
+    → RunsUnder m (cond kept (key_test scratch key body) []) s s []
+maybe_misses scratch bits key body true found other = key_misses scratch bits key body found other
+maybe_misses {m} scratch bits key body {s} false found other = runs_nil m s
+
+missed_rest : (bits key : ℕ) (keys : List ℕ) (same : Bool)
+    → eqb bits key ≡ same → is_some (find (eqb bits) (key ∷ keys)) ≡ false
+    → is_some (cond same (some key) (find (eqb bits) keys)) ≡ false
+missed_rest bits key keys same is missed = subst (λ b. is_some (cond b (some key) (find (eqb bits) keys)) ≡ false) is missed
+
+-- No key of the arm is MIR's bits: every test misses.
+pub keys_miss : {m : Module} (scratch mask bits : ℕ) (keys : List ℕ) (body : List Instr) {s : State}
+    → get_elem? s.locals scratch ≡ some (vi64 bits)
+    → is_some (find (eqb bits) keys) ≡ false
+    → RunsUnder m (key_tests scratch mask keys body) s s []
+keys_miss {m} scratch mask bits [] body {s} found _ = runs_nil m s
+keys_miss {m} scratch mask bits (key ∷ keys) body {s} found missed =
+    by_key (eqb bits key) refl (λ rest_missed. keys_miss scratch mask bits keys body found rest_missed)
+  where
+    by_key : (same : Bool) → eqb bits key ≡ same
+        → (is_some (find (eqb bits) keys) ≡ false → RunsUnder m (key_tests scratch mask keys body) s s [])
+        → RunsUnder m (key_tests scratch mask (key ∷ keys) body) s s []
+    by_key true is _ = absurd (false≢true (sym (missed_rest bits key keys true is missed)))
+    by_key false is later =
+        runs_then (maybe_misses scratch bits key body (leb key mask) found is)
+          (later (missed_rest bits key keys false is missed))
+
+-- Where an arm's keys hit: the tests before the key that is MIR's bits all miss.
+pub record Hit (m : Module) (scratch mask bits : ℕ) (keys : List ℕ) (body : List Instr) (s : State) : Type 0 where
+  pub key : ℕ
+  pub before : List Instr
+  pub after : List Instr
+  pub misses : RunsUnder m before s s []
+  pub same : eqb bits key ≡ true
+  pub split : key_tests scratch mask keys body ≡ before ++ (key_test scratch key body ++ after)
+
+hit_here : {m : Module} (scratch mask bits key : ℕ) (keys : List ℕ) (body : List Instr) {s : State}
+    → eqb bits key ≡ true → bits ≤ mask → Hit m scratch mask bits (key ∷ keys) body s
+hit_here {m} scratch mask bits key keys body {s} same small =
+    let kept : leb key mask ≡ true =
+      (leb-eq-true_iff key mask).1 (subst (λ k. k ≤ mask) ((eqb-eq-true_iff bits key).0 same) small) in
+    record {
+      key = key; before = []; after = key_tests scratch mask keys body; misses = runs_nil m s; same = same;
+      split = ap (λ b. cond b (key_test scratch key body) [] ++ key_tests scratch mask keys body) kept;
+    }
+
+pub keys_hit : {m : Module} (scratch mask bits : ℕ) (keys : List ℕ) (body : List Instr) {s : State}
+    → get_elem? s.locals scratch ≡ some (vi64 bits)
+    → is_some (find (eqb bits) keys) ≡ true
+    → bits ≤ mask
+    → Hit m scratch mask bits keys body s
+keys_hit scratch mask bits [] body found none_hit small = absurd (false≢true none_hit)
+keys_hit {m} scratch mask bits (key ∷ keys) body {s} found hit small =
+    by_key (eqb bits key) refl (λ rest_hit. keys_hit scratch mask bits keys body found rest_hit small)
+  where
+    by_key : (same : Bool) → eqb bits key ≡ same
+        → (is_some (find (eqb bits) keys) ≡ true → Hit m scratch mask bits keys body s)
+        → Hit m scratch mask bits (key ∷ keys) body s
+    by_key true is _ = hit_here scratch mask bits key keys body is small
+    by_key false is later =
+        let found_later : is_some (find (eqb bits) keys) ≡ true =
+          subst (λ b. is_some (cond b (some key) (find (eqb bits) keys)) ≡ true) is hit in
+        let h = later found_later in
+        let first : List Instr = cond (leb key mask) (key_test scratch key body) [] in
+        record {
+          key = h.key; before = first ++ h.before; after = h.after;
+          misses = runs_then (maybe_misses scratch bits key body (leb key mask) found is) h.misses;
+          same = h.same;
+          split = ap (λ r. first ++ r) h.split
+            ∙ sym (append_assoc first h.before (key_test scratch h.key body ++ h.after));
+        }
+
+-- The misses before a hit and the key's test that hits, up to the start of the arm's body inside
+-- the `if`'s frame and the switch's block frame.
+pub switch_enters : {m : Module} (scratch bits key : ℕ) {pre body after : List Instr} {s : State}
+    → (misses : RunsUnder m pre s s [])
+    → get_elem? s.locals scratch ≡ some (vi64 bits)
+    → eqb bits key ≡ true
+    → (fs : List Frame) (rest : Code)
+    → run_for (suc ((misses.run []).steps + 4)) m
+        (with_code (record s { frames = fs })
+          (prepend [ block (code_of (pre ++ (key_test scratch key body ++ after))) ] rest))
+        ≡ with_code (record s { frames = frame_block s.stack 0 (prepend after cnil) ∷ frame_block s.stack 0 rest ∷ fs })
+            (prepend body (ccons (br 1) cnil))
+switch_enters {m} scratch bits key {pre} {body} {after} {s} misses found same fs rest =
+    let a : ℕ = (misses.run []).steps in
+    let done : List Frame = frame_block s.stack 0 rest ∷ fs in
+    let tail : Code = prepend after cnil in
+    let tested : Code = prepend (key_test scratch key body) tail in
+    let entered : State = with_code (record s { frames = done }) (prepend pre tested) in
+    let whole : List Instr = pre ++ (key_test scratch key body ++ after) in
+    let opened : step m (with_code (record s { frames = fs }) (prepend [ block (code_of whole) ] rest)) ≡ entered =
+      ap (λ c. with_code (record s { frames = done }) c)
+        (sym (prepend_nil whole) ∙ prepend_append pre (key_test scratch key body ++ after) cnil
+          ∙ ap (prepend pre) (prepend_append (key_test scratch key body) after cnil)) in
+    let arm_start : State =
+      with_code (record s { frames = frame_block s.stack 0 tail ∷ done }) (prepend body (ccons (br 1) cnil)) in
+    let keyed : run_for 4 m (with_code (record s { frames = done }) tested) ≡ arm_start =
+      switch_key_test m (record s { frames = done }) scratch bits key (code_of (body ++ [ br 1 ])) tail found
+        ∙ rw (same, ← prepend_nil (body ++ [ br 1 ]), prepend_append body [ br 1 ] cnil) refl in
+    ap (run_for (a + 4) m) opened
+      ∙ run_for_add a 4 m entered
+      ∙ ap (run_for 4 m) (ap (λ k. run_for k m entered) (misses.counts [] done) ∙ (misses.run done).lands tested)
+      ∙ keyed
+
+-- The first key that is MIR's bits runs its arm's body, which exits past the switch: the `if`'s and
+-- the switch's block frames are two more frames for the body's `br` to pass.
+pub switch_hit_exits : {m : Module} (scratch bits key : ℕ) {pre body after : List Instr} {s t : State} (depth : ℕ)
+    → RunsUnder m pre s s []
+    → get_elem? s.locals scratch ≡ some (vi64 bits)
+    → eqb bits key ≡ true
+    → ExitsUnder m body s t (suc (suc depth))
+    → ExitsUnder m [ block (code_of (pre ++ (key_test scratch key body ++ after))) ] s t depth
+switch_hit_exits {m} scratch bits key {pre} {body} {after} {s} {t} depth misses found same arm = record {
+  steps = suc ((misses.run []).steps + 4) + arm.steps;
+  moves = omega;
+  leaves = λ between target outer rest outside count.
+    let fs : List Frame = between ++ target ∷ outer in
+    run_for_add (suc ((misses.run []).steps + 4)) arm.steps m _
+      ∙ ap (run_for arm.steps m) (switch_enters scratch bits key {after = after} misses found same fs rest)
+      ∙ arm.leaves (frame_block s.stack 0 (prepend after cnil) ∷ frame_block s.stack 0 rest ∷ between) target outer
+          (ccons (br 1) cnil) outside (ap (λ n. suc (suc n)) count);
+}
+
+pub switch_hit_returns : {m : Module} (scratch bits key : ℕ) {pre body after : List Instr} {s t : State}
+    {count : ℕ}
+    → RunsUnder m pre s s []
+    → get_elem? s.locals scratch ≡ some (vi64 bits)
+    → eqb bits key ≡ true
+    → ReturnsUnder m body s t count
+    → ReturnsUnder m [ block (code_of (pre ++ (key_test scratch key body ++ after))) ] s t count
+switch_hit_returns {m} scratch bits key {pre} {body} {after} {s} {t} {count} misses found same arm = record {
+  leaves = λ between caller_locals caller_stack caller_code outer rest outside.
+    let fs : List Frame = between ++ frame_function count caller_locals caller_stack caller_code ∷ outer in
+    let r = arm.leaves (frame_block s.stack 0 (prepend after cnil) ∷ frame_block s.stack 0 rest ∷ between)
+      caller_locals caller_stack caller_code outer (ccons (br 1) cnil) outside in
+    (suc ((misses.run []).steps + 4) + r.0,
+      run_for_add (suc ((misses.run []).steps + 4)) r.0 m _
+        ∙ ap (run_for r.0 m) (switch_enters scratch bits key {after = after} misses found same fs rest)
+        ∙ r.1);
+}
+
+-- ## Loop passes that exit or return
+
+abbrev pub loop_code : List Instr → Code
+loop_code body = code_of (body ++ [ br 0 ])
+
+loop_split : (body : List Instr) → loop_code body ≡ prepend body (ccons (br 0) cnil)
+loop_split body = sym (prepend_nil (body ++ [ br 0 ])) ∙ prepend_append body [ br 0 ] cnil
+
+-- Passes of a loop's body, each run to its end or left by `exit 0`: from `s` at the body's start in
+-- the loop frame back to the body's start in `t`. `entry` is the stack the loop found.
+pub record Turns (m : Module) (body : List Instr) (entry : List Val) (s t : State) : Type 0 where
+  pub steps : ℕ
+  pub lands : (rest : Code) (fs : List Frame)
+      → run_for steps m
+          (with_code (record s { frames = frame_loop entry (loop_code body) rest ∷ fs }) (loop_code body))
+        ≡ with_code (record t { frames = frame_loop entry (loop_code body) rest ∷ fs }) (loop_code body)
+
+pub turns_none : {m : Module} {body : List Instr} {entry : List Val} (s : State) → Turns m body entry s s
+turns_none s = record { steps = 0; lands = λ _ _. refl; }
+
+pub turn_runs : {m : Module} {body : List Instr} {s t : State} (entry : List Val)
+    → RunsUnder m body s t [] → Turns m body entry s (record t { stack = entry })
+turn_runs {m} {body} {s} {t} entry pass = record {
+  steps = (pass.run []).steps + 1;
+  lands = λ rest fs.
+    let lf : List Frame = frame_loop entry (loop_code body) rest ∷ fs in
+    run_for_add (pass.run []).steps 1 m _
+      ∙ ap (run_for 1 m)
+          (ap (λ c. run_for (pass.run []).steps m (with_code (record s { frames = lf }) c)) (loop_split body)
+            ∙ ap (λ n. run_for n m (with_code (record s { frames = lf }) (prepend body (ccons (br 0) cnil))))
+                (pass.counts [] lf)
+            ∙ (pass.run lf).lands (ccons (br 0) cnil))
+      ∙ loop_again m (record t { frames = lf }) entry (loop_code body) rest fs cnil refl;
+}
+
+-- MIR's `exit 0` in a loop's body is the backend's branch to the loop: the next pass.
+pub turn_exits : {m : Module} {body : List Instr} {s t : State} (entry : List Val)
+    → ExitsUnder m body s t 0 → Turns m body entry s (record t { stack = entry })
+turn_exits {m} {body} {s} {t} entry exit = record {
+  steps = exit.steps;
+  lands = λ rest fs.
+    ap (λ c. run_for exit.steps m (with_code (record s { frames = frame_loop entry (loop_code body) rest ∷ fs }) c))
+        (loop_split body)
+      ∙ exit.leaves [] (frame_loop entry (loop_code body) rest) fs (ccons (br 0) cnil) refl refl;
+}
+
+unfoldable pub turns_then : {m : Module} {body : List Instr} {entry : List Val} {s t u : State}
+    → Turns m body entry s t → Turns m body entry t u → Turns m body entry s u
+turns_then {m} {body} {entry} {s} {t} {u} first second = record {
+  steps = first.steps + second.steps;
+  lands = λ rest fs.
+    run_for_add first.steps second.steps m _
+      ∙ ap (run_for second.steps m) (first.lands rest fs)
+      ∙ second.lands rest fs;
+}
+
+-- MIR's `loop body` whose passes end in one that exits past the loop: the backend's `loop` enters
+-- the body, runs the passes and the last pass's `br` also passes the loop frame.
+pub loop_exits : {m : Module} {body : List Instr} {t u : State} (s : State) (depth : ℕ)
+    → (turns : Turns m body s.stack s t)
+    → ExitsUnder m body t u (suc depth)
+    → ExitsUnder m [ loop (loop_code body) ] s u depth
+loop_exits {m} {body} {t} {u} s depth turns last = record {
+  steps = suc (turns.steps + last.steps);
+  moves = omega;
+  leaves = λ between target outer rest outside count.
+    let fs : List Frame = between ++ target ∷ outer in
+    let lf : List Frame = frame_loop s.stack (loop_code body) rest ∷ fs in
+    ap (run_for (turns.steps + last.steps) m) (enter_loop m (record s { frames = fs }) (loop_code body) rest)
+      ∙ run_for_add turns.steps last.steps m _
+      ∙ ap (run_for last.steps m) (turns.lands rest fs)
+      ∙ ap (λ c. run_for last.steps m (with_code (record t { frames = lf }) c)) (loop_split body)
+      ∙ last.leaves (frame_loop s.stack (loop_code body) rest ∷ between) target outer (ccons (br 0) cnil) outside
+          (ap suc count);
+}
+
+pub loop_returns : {m : Module} {body : List Instr} {t u : State} {count : ℕ} (s : State)
+    → (turns : Turns m body s.stack s t)
+    → ReturnsUnder m body t u count
+    → ReturnsUnder m [ loop (loop_code body) ] s u count
+loop_returns {m} {body} {t} {u} {count} s turns last = record {
+  leaves = λ between caller_locals caller_stack caller_code outer rest outside.
+    let fs : List Frame = between ++ frame_function count caller_locals caller_stack caller_code ∷ outer in
+    let lf : List Frame = frame_loop s.stack (loop_code body) rest ∷ fs in
+    let r = last.leaves (frame_loop s.stack (loop_code body) rest ∷ between) caller_locals caller_stack caller_code
+      outer (ccons (br 0) cnil) outside in
+    (suc (turns.steps + r.0),
+      ap (run_for (turns.steps + r.0) m) (enter_loop m (record s { frames = fs }) (loop_code body) rest)
+        ∙ run_for_add turns.steps r.0 m _
+        ∙ ap (run_for r.0 m) (turns.lands rest fs)
+        ∙ ap (λ c. run_for r.0 m (with_code (record t { frames = lf }) c)) (loop_split body)
+        ∙ r.1);
+}
+
+-- ## Runs that last
+
+-- `code` from `s` has not stopped after `fuel` steps or more, under any frames and before any code:
+-- a run that lasts for every `fuel` never ends, as MIR's endless loop.
+abbrev pub Lasts : Module → List Instr → State → ℕ → Type 0
+Lasts m code s fuel =
+    (fs : List Frame) (rest : Code)
+    → (k : ℕ) × (fuel ≤ k) × ((run_for k m (with_code (record s { frames = fs }) (prepend code rest))).outcome ≡ none)
+
+abbrev outcome_of : State → Option Outcome
+outcome_of x = x.outcome
+
+pub lasts_then : {m : Module} {xs ys : List Instr} {s t : State} {fuel : ℕ}
+    → RunsUnder m xs s t [] → Lasts m ys t fuel → Lasts m (xs ++ ys) s fuel
+lasts_then {m} {xs} {ys} {s} {t} {fuel} first later fs rest =
+    let r = later fs rest in
+    ((first.run fs).steps + r.0, omega r.1,
+      ap (λ c. outcome_of (run_for ((first.run fs).steps + r.0) m (with_code (record s { frames = fs }) c)))
+          (prepend_append xs ys rest)
+        ∙ ap outcome_of
+            (run_for_add (first.run fs).steps r.0 m _ ∙ ap (run_for r.0 m) ((first.run fs).lands (prepend ys rest)))
+        ∙ r.2)
+
+pub lasts_before : {m : Module} {xs ys : List Instr} {s : State} {fuel : ℕ}
+    → Lasts m xs s fuel → Lasts m (xs ++ ys) s fuel
+lasts_before {m} {xs} {ys} {s} {fuel} first fs rest =
+    let r = first fs (prepend ys rest) in
+    (r.0, r.1,
+      ap (λ c. outcome_of (run_for r.0 m (with_code (record s { frames = fs }) c))) (prepend_append xs ys rest) ∙ r.2)
+
+pub block_lasts : {m : Module} {body : List Instr} {s : State} {fuel : ℕ}
+    → Lasts m body s fuel → Lasts m [ block (code_of body) ] s fuel
+block_lasts {m} {body} {s} {fuel} inside fs rest =
+    let r = inside (frame_block s.stack 0 rest ∷ fs) cnil in
+    (suc r.0, omega r.1,
+      ap (λ x. outcome_of (run_for r.0 m x))
+          (enter_block m (record s { frames = fs }) (code_of body) rest
+            ∙ ap (λ c. with_code (record s { frames = frame_block s.stack 0 rest ∷ fs }) c) (sym (prepend_nil body)))
+        ∙ r.2)
+
+pub cond_lasts : {m : Module} (holds : Bool) {on_true on_false : List Instr} {s : State} {below : List Val}
+    {fuel : ℕ}
+    → s.stack ≡ vi64 (cond holds 1 0) ∷ below
+    → Lasts m (cond holds on_true on_false) (record s { stack = below }) fuel
+    → Lasts m [ const (vi64 0), i64_binop b_ne, if_else (code_of on_true) (code_of on_false) ] s fuel
+cond_lasts {m} holds {on_true} {on_false} {s} {below} {fuel} top chosen fs rest =
+    let r = chosen (frame_block below 0 rest ∷ fs) cnil in
+    (3 + r.0, omega r.1,
+      ap outcome_of
+          (run_for_add 3 r.0 m _
+            ∙ ap (run_for r.0 m)
+                (cond_enters m (record s { frames = fs }) holds below (code_of on_true) (code_of on_false) rest top
+                  ∙ ap (λ c. with_code (record s { stack = below; frames = frame_block below 0 rest ∷ fs }) c)
+                      (chosen_code holds on_true on_false)))
+        ∙ r.2)
+
+pub switch_hit_lasts : {m : Module} (scratch bits key : ℕ) {pre body after : List Instr} {s : State} {fuel : ℕ}
+    → RunsUnder m pre s s []
+    → get_elem? s.locals scratch ≡ some (vi64 bits)
+    → eqb bits key ≡ true
+    → Lasts m body s fuel
+    → Lasts m [ block (code_of (pre ++ (key_test scratch key body ++ after))) ] s fuel
+switch_hit_lasts {m} scratch bits key {pre} {body} {after} {s} {fuel} misses found same arm fs rest =
+    let r = arm (frame_block s.stack 0 (prepend after cnil) ∷ frame_block s.stack 0 rest ∷ fs) (ccons (br 1) cnil) in
+    (suc ((misses.run []).steps + 4) + r.0, omega r.1,
+      ap outcome_of
+          (run_for_add (suc ((misses.run []).steps + 4)) r.0 m _
+            ∙ ap (run_for r.0 m) (switch_enters scratch bits key {after = after} misses found same fs rest))
+        ∙ r.2)
+
+-- A loop's passes from `s` at the body's start have not stopped after `fuel` steps or more.
+abbrev pub TurnsLast : Module → List Instr → List Val → State → ℕ → Type 0
+TurnsLast m body entry s fuel =
+    (rest : Code) (fs : List Frame)
+    → (k : ℕ) × (fuel ≤ k)
+      × ((run_for k m
+          (with_code (record s { frames = frame_loop entry (loop_code body) rest ∷ fs }) (loop_code body))).outcome
+        ≡ none)
+
+pub turns_start : {m : Module} {body : List Instr} {entry : List Val} (s : State) → TurnsLast m body entry s 0
+turns_start s rest fs = (0, omega, refl)
+
+-- One pass, run to its end or left by `exit 0`, is at least one step.
+pub runs_last : {m : Module} {body : List Instr} {s t : State} {fuel : ℕ} (entry : List Val)
+    → RunsUnder m body s t []
+    → TurnsLast m body entry (record t { stack = entry }) fuel
+    → TurnsLast m body entry s (suc fuel)
+unfolding turn_runs
+runs_last {m} {body} {s} {t} {fuel} entry pass later rest fs =
+    let r = later rest fs in
+    let turn = turn_runs {m = m} {body = body} {s = s} {t = t} entry pass in
+    (turn.steps + r.0, omega r.1,
+      ap outcome_of (run_for_add turn.steps r.0 m _ ∙ ap (run_for r.0 m) (turn.lands rest fs)) ∙ r.2)
+
+pub exits_last : {m : Module} {body : List Instr} {s t : State} {fuel : ℕ} (entry : List Val)
+    → ExitsUnder m body s t 0
+    → TurnsLast m body entry (record t { stack = entry }) fuel
+    → TurnsLast m body entry s (suc fuel)
+unfolding turn_exits
+exits_last {m} {body} {s} {t} {fuel} entry exit later rest fs =
+    let r = later rest fs in
+    let turn = turn_exits {m = m} {body = body} {s = s} {t = t} entry exit in
+    (turn.steps + r.0, omega (r.1, exit.moves),
+      ap outcome_of (run_for_add turn.steps r.0 m _ ∙ ap (run_for r.0 m) (turn.lands rest fs)) ∙ r.2)
+
+-- A pass that lasts: the body's own run has not stopped.
+pub body_last : {m : Module} {body : List Instr} {s : State} {fuel : ℕ} (entry : List Val)
+    → Lasts m body s fuel → TurnsLast m body entry s fuel
+body_last {m} {body} {s} {fuel} entry inside rest fs =
+    let lf : List Frame = frame_loop entry (loop_code body) rest ∷ fs in
+    let r = inside lf (ccons (br 0) cnil) in
+    (r.0, r.1, ap (λ c. outcome_of (run_for r.0 m (with_code (record s { frames = lf }) c))) (loop_split body) ∙ r.2)
+
+pub loop_lasts : {m : Module} {body : List Instr} {fuel : ℕ} (s : State)
+    → TurnsLast m body s.stack s fuel → Lasts m [ loop (loop_code body) ] s fuel
+loop_lasts {m} {body} {fuel} s passes fs rest =
+    let r = passes rest fs in
+    (suc r.0, omega r.1,
+      ap (λ x. outcome_of (run_for r.0 m x)) (enter_loop m (record s { frames = fs }) (loop_code body) rest) ∙ r.2)
+
+-- Each pass is at least one step: what makes a loop's passes count towards a run that lasts.
+pub turn_runs_moves : {m : Module} {body : List Instr} {s t : State} (entry : List Val)
+    (pass : RunsUnder m body s t []) → 0 < (turn_runs {m = m} {body = body} entry pass).steps
+unfolding turn_runs
+turn_runs_moves entry pass = omega
+
+pub turn_exits_moves : {m : Module} {body : List Instr} {s t : State} (entry : List Val)
+    (exit : ExitsUnder m body s t 0) → 0 < (turn_exits {m = m} {body = body} entry exit).steps
+unfolding turn_exits
+turn_exits_moves entry exit = exit.moves
+
+pub turns_last : {m : Module} {body : List Instr} {entry : List Val} {s t : State} {fuel : ℕ}
+    → Turns m body entry s t → TurnsLast m body entry t fuel → TurnsLast m body entry s fuel
+turns_last {m} {body} {entry} {s} {t} {fuel} turns later rest fs =
+    let r = later rest fs in
+    (turns.steps + r.0, omega r.1,
+      ap outcome_of (run_for_add turns.steps r.0 m _ ∙ ap (run_for r.0 m) (turns.lands rest fs)) ∙ r.2)
+
+-- A pass that takes steps counts towards a run that lasts.
+pub turns_last_more : {m : Module} {body : List Instr} {entry : List Val} {s t : State} {fuel : ℕ}
+    → (turns : Turns m body entry s t) → 0 < turns.steps → TurnsLast m body entry t fuel
+    → TurnsLast m body entry s (suc fuel)
+turns_last_more {m} {body} {entry} {s} {t} {fuel} turns moves later rest fs =
+    let r = later rest fs in
+    (turns.steps + r.0, omega (r.1, moves),
+      ap outcome_of (run_for_add turns.steps r.0 m _ ∙ ap (run_for r.0 m) (turns.lands rest fs)) ∙ r.2)
