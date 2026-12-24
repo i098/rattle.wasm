@@ -193,6 +193,14 @@ and the x86-64 and Linux layers.
   followed by the closing `br 0`. `ExitsUnder` is code that leaves by a branch `depth` frames
   past it: MIR's `exit` (`exits_at`), a `block` whose body exits past it (`block_exits_past`),
   and a loop whose last pass exits past the loop after `n` passes (`loop_exits_past`).
+- `Induction`: a whole body's run, by induction over its statements. `Reaches goal t` is a path
+  through a MIR tree's choices and answers to a `ret` (or, for `none`, a fault); `reaches_bind`
+  and `faults_bind` carry a path through `>>=`. `LowersBody` and `LowersStatement` state the
+  code that `emit_body` writes for a sequence, a `block` and a `Cond`, with every other statement
+  a leaf. `body_settles` and `statement_settles` then show that, from any state that `Holds` the
+  MIR locals, either MIR's `run_body` reaches a fault or the code has a `RunsUnder` run to its end
+  in a state that `Holds` the locals of the normal flow that `run_body` reaches. Each leaf's run
+  and each condition's push are premises.
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
@@ -218,13 +226,14 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `matches_allocate` takes the defined allocation as a premise. An aggregate argument other than a
   128-bit integer is copied by `copy_argument`; no state relation holds aggregate locals yet, so
   no lemma says the callee's MIR local holds it. `Bodies` joins the runs of a body's code for
-  blocks, `Cond`, a switch's arms, loop passes and a return, but each join takes its parts' runs
-  as premises. No lemma yet builds those runs from a whole MIR body by induction over its
-  statements and relates each one to MIR's `run_body`: that needs each leaf statement's run and
-  an operand's push, which the emit lemmas do not give yet. `ExitsUnder` states code that leaves
-  by a branch past its statement; `Bodies` joins it for a `block` and for a loop whose last pass
-  exits past the loop, and `body_returns_hidden` joins a return through the hidden result
-  address, but no lemma yet joins an exit past a `Cond` or a switch's arm.
+  blocks, `Cond`, a switch's arms, loop passes and a return, and `Induction` builds a body's run
+  from them for sequences, blocks and `Cond`, related to MIR's `run_body`. Its leaves are
+  premises: each leaf statement's run and an operand's push, which the emit lemmas do not give
+  yet. No lemma yet shows that `emit_body`'s output is a `LowersBody`. `ExitsUnder` states code
+  that leaves by a branch past its statement; `Bodies` joins it for a `block` and for a loop whose
+  last pass exits past the loop, and `body_returns_hidden` joins a return through the hidden
+  result address, but no lemma yet joins an exit past a `Cond` or a switch's arm. `Induction`
+  takes `exit`, `return`, `loop` and `switch` as leaves: it does not use these joins yet.
 - Floats: `min` and `max` have no lowering (the backend refuses them), and no lemma relates
   `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero, a
   strict rounding cast from a `maybe_nan` value to a float with its trap on NaN, and rounding
