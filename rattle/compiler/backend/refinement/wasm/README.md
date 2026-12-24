@@ -139,8 +139,8 @@ and the x86-64 and Linux layers.
   lemma for the wrapped product and the overflow flag. Strict shifts and strict multiplication
   of an input that MIR leaves undefined run to the out-of-bounds trap. A shift by a scalar count
   (`wide_shl_scalar_assign`, `wide_shr_scalar_assign`) takes the count from the operand's push,
-  and `int_local_pushes` and `int_constant_pushes` give that push for a copied integer local and
-  for a constant. `Execution` gains `exec_loop`, a
+  and `int_local_pushes` and `exec_const` give that push for a copied integer local and for a
+  constant. `Execution` gains `exec_loop`, a
   loop whose body ends in `br_if 0`, and step counts for the instruction lemmas that an `if` or
   a loop body needs.
 - `Control`: terminators. `unreachable` and the overflow trap (a load from the last address)
@@ -274,7 +274,7 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   subtract, shift or multiply whose MIR result is undefined runs to the out-of-bounds trap,
   which gives the exit status of an `overflowed` abort, not a `panicked` one. The push of a
   128-bit shift's scalar count and of a cast's narrower operand is joined to a copied integer
-  local's home and to a constant (`int_local_pushes`, `int_constant_pushes`), and
+  local's home and to a constant (`int_local_pushes`, `exec_const`), and
   `proofs/Ties.antt` ties `scalar_load` to that load; no lemma yet unfolds `PushesOperand` into
   that code, since it gives the load's instructions only through `AddsAll` and `AddsSome`. The
   result locals' disjointness from the operand temporaries is a premise. `proofs/Ties.antt`
