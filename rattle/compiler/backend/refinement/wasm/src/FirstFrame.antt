@@ -1,0 +1,144 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The first frame: MIR's memory at the start holds only the statics' blocks, and the backend
+-- places each static's data above the wasm stack. So no block of the first memory has a byte below
+-- the stack's top, where `main`'s frame and every callee's frame go, and blocks that a mapping
+-- adds above the stack's top keep it so.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, overwrite, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.MemoryOp use map_pages
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Syntax use Static
+from RattleLanguage.Target use Target
+from RattleLanguage.Types use Environment, instantiate
+from RattleLanguage.Value use Pointer, byte, no_provenance, uninit
+from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, value_of_constant
+from RattleMemory.Memory use
+    Block, Memory as MirMemory, allocate, has_address, holds_static, new_block, pages, perform_memory,
+    static
+from RattleMemory.Proofs.Memory use IfDone, if_done-bind
+from RattleMemory.Result use Result, done, require, required, ◌>>=◌
+from RattleWasm.Frames use ClearBelow, clear_append
+from native.Bool use ltb
+from std.Bool use false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none-ne-some, some
+from std.Path use subst, ◌≡◌
+
+-- A block whose addresses start at or above `top` has no byte below it.
+above_top : (low top : ℕ) (block : Block) → top ≤ block.addresses.start
+    → (a : ℕ) → has_address block a ≡ true → (not (ltb a low) && ltb a top) ≡ false
+above_top low top block above a has = grind_qf (has, above)
+
+-- An allocation of a block above `top` keeps `[low, top)` clear.
+allocate_above : (low top : ℕ) (target : Target) (new : Block) (align : ℕ) (memory : MirMemory)
+    (it : Pointer × MirMemory)
+    → allocate target new align memory ≡ done it
+    → top ≤ new.addresses.start
+    → ClearBelow low top memory
+    → ClearBelow low top it.1
+allocate_above low top target new align memory it went above clear =
+    let grown : memory ++ [ new ] ≡ it.1 = grind_qf only went in
+    subst (ClearBelow low top) grown (clear_append memory new clear (above_top low top new above))
+
+-- The steps of `add_static` up to its allocation: each check, then an allocation of a block that
+-- starts at or above `top`.
+placing_above : (low top : ℕ) (target : Target) (memory : MirMemory)
+    → ClearBelow low top memory
+    → (check : Result (Unit {0})) (terms : Result Environment)
+      (layouts : Environment → Result Layout) (values : Environment → Layout → Result Bytes)
+      (new : Layout → Bytes → Block)
+    → ((layout : Layout) (bytes : Bytes) → top ≤ (new layout bytes).addresses.start)
+    → IfDone
+        (check >>= λ _. terms >>= λ environment. layouts environment >>= λ layout.
+          values environment layout >>= λ bytes.
+          allocate target (new layout bytes) layout.align memory >>= λ it. done it.1)
+        (ClearBelow low top)
+placing_above low top target memory clear check terms layouts values new above =
+    let placing : Layout → Bytes → Result MirMemory =
+      λ layout bytes. allocate target (new layout bytes) layout.align memory >>= λ it. done it.1 in
+    let filling : Environment → Layout → Result MirMemory =
+      λ environment layout. values environment layout >>= placing layout in
+    let laying : Environment → Result MirMemory =
+      λ environment. layouts environment >>= filling environment in
+    if_done-bind (ClearBelow low top) check (λ _. terms >>= laying)
+      λ _ _. if_done-bind (ClearBelow low top) terms laying λ environment _.
+        if_done-bind (ClearBelow low top) (layouts environment) (filling environment) λ layout _.
+          if_done-bind (ClearBelow low top) (values environment layout) (placing layout) λ bytes _.
+            if_done-bind (ClearBelow low top) (allocate target (new layout bytes) layout.align memory)
+              (λ it. done it.1)
+              λ it went. allocate_above low top target (new layout bytes) layout.align memory it went
+                (above layout bytes) clear
+
+mod _ (program : Program) (placement : Placement program.declarations.target) (low top : ℕ)
+    (placed_above : (item : Static) → top ≤ placement.of_static item.id) where
+  static_above :
+      (contents : Static → Context → Layout → Option Bytes) (item : Static) (memory : MirMemory)
+      → ClearBelow low top memory
+      → IfDone (add_static program placement contents item memory) (ClearBelow low top)
+  static_above contents item memory clear =
+      let context_of : Environment → Context =
+        λ environment. record { declarations = program.declarations; environment = environment } in
+      placing_above low top program.declarations.target memory clear
+        (require (all (λ old. not (holds_static item.id old)) memory))
+        (required (
+          instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) []))
+        (λ environment. required (type_layout (context_of environment) item.type))
+        (λ environment layout. required (contents item (context_of environment) layout))
+        (λ layout bytes.
+          let addresses = range (placement.of_static item.id) layout.size in
+          record (new_block (static item.id) addresses (overwrite addresses bytes λ _. uninit)) {
+            writable = item.writable;
+          })
+        λ _ _. placed_above item
+
+  statics_above :
+      (contents : Static → Context → Layout → Option Bytes) (items : List Static) (memory : MirMemory)
+      → ClearBelow low top memory
+      → IfDone (add_statics program placement contents items memory) (ClearBelow low top)
+  statics_above _ [] _ clear = clear
+  statics_above contents (item ∷ rest) memory clear =
+      if_done-bind (ClearBelow low top) (add_static program placement contents item memory) _
+        λ larger went.
+          statics_above contents rest larger
+            (subst (λ r. IfDone r (ClearBelow low top)) went (static_above contents item memory clear))
+
+  -- `ClearBelow` for the first frame: when the placement puts every static at or above the stack's
+  -- top, as the backend does, no block of MIR's first memory has a byte in `[low, top)`.
+  pub first_clear : (memory : MirMemory)
+      → initial_memory program placement ≡ done memory
+      → ClearBelow low top memory
+  first_clear memory started =
+      let first : IfDone (initial_memory program placement) (ClearBelow low top) =
+        if_done-bind (ClearBelow low top)
+          (add_statics program placement (λ _ _ _. some λ _. uninit) program.statics []) _
+          λ _ _.
+            statics_above
+              (λ item context layout.
+                bind (value_of_constant program placement item.id context item.initial)
+                  (layout.encode (placement.of_nans item.id)))
+              program.statics []
+              (λ id block a at _. absurd (none-ne-some block at)) in
+      subst (λ r. IfDone r (ClearBelow low top)) started first
+
+-- A mapping of pages at or above the stack's top keeps `[low, top)` clear: the backend's page
+-- allocator hands out pages past the data of statics and the tables.
+pub map_keeps_clear : (low top : ℕ) (target : Target) (size address : ℕ) (memory : MirMemory)
+    (p : Option Pointer) (after : MirMemory)
+    → top ≤ address
+    → ClearBelow low top memory
+    → perform_memory target (map_pages size) (some address) memory ≡ done (p, after)
+    → ClearBelow low top after
+map_keeps_clear low top target size address memory p after above clear performed =
+    let new = new_block pages (range address size) λ _. byte 0 no_provenance in
+    let kept : IfDone (perform_memory target (map_pages size) (some address) memory)
+        (λ result. ClearBelow low top result.1) =
+      if_done-bind (λ result. ClearBelow low top result.1) (allocate target new target.page_size memory)
+        (λ mapped. done (some mapped.0, mapped.1))
+        λ it went. allocate_above low top target new target.page_size memory it went above clear in
+    subst (λ r. IfDone r (λ result. ClearBelow low top result.1)) performed kept

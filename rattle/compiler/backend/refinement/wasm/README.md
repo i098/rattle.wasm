@@ -173,13 +173,29 @@ and the x86-64 and Linux layers.
   range. `callee_home_below` puts every home of a callee's frame, which `aligned_prologue` makes
   from the caller's frame pointer, at or below that pointer. `callee_frame_keeps` is
   `callee_keeps` with these premises. `ClearBelow` says that no MIR block has a byte in
-  `[low, frame)`. A defined `allocate_stack` adds one block at the address the machine chose
-  (`allocated`); at a slot of the frame, which is where `emit_with_storage` points the local,
-  it keeps the match (`matches_allocate`) and keeps the blocks clear below the frame
-  (`allocate_keeps_clear`), and a store through a pointer keeps them clear too
-  (`store_keeps_clear`). `copy_argument` runs the prologue's copy of an argument passed by
+  `[low, frame)`; it holds for a smaller range (`clear_narrow`) and after a block is added
+  outside the range (`clear_append`). A defined `allocate_stack` adds one block at the address
+  the machine chose (`allocated`). `FreeSlot` is what MIR's tests ask of that choice: not null,
+  aligned, inside the address space, and inside a range that no block has a byte in.
+  `slot_aligned` and `frame_slot` give a `FreeSlot` for the slot of `emit_with_storage`, from the
+  frame pointer's alignment, the offset's alignment from `align_up` and a clear range of the
+  frame. At a free slot, MIR's tests pass and the allocation is defined (`slot_allocates`), it
+  keeps the match (`matches_allocate`), and the space above the slot stays clear for a nested
+  slot (`slot_clear_above`). The new block keeps the blocks clear below the frame
+  (`allocate_keeps_clear`); a store through a pointer (`store_keeps_clear`) and a free
+  (`free_keeps_clear`) keep them clear too. `copy_argument` runs the prologue's copy of an argument passed by
   address into its home, `argument_reads` gives the bytes it reads back, and `wide_argument`
   gives the callee's `WideMatches` for a 128-bit argument.
+- `FirstFrame`: the first frame. When the placement puts each static at or above the stack's
+  top, as the backend does with its data above the 8 MiB stack, no block of MIR's first memory
+  has a byte below that top (`first_clear`), and a mapping of pages at or above it keeps the
+  range clear (`map_keeps_clear`).
+- `BodyWrites`: a body's writes. `RunsWithin` is a `RunsUnder` run with its `FrameWrites`. Each
+  join of `Bodies` carries the writes of its parts (`within_then`, `within_block`,
+  `within_exit`, `within_cond`, `within_misses`, `within_switch`, `passes_within`), and a leaf
+  run gives them from what it did to linear memory (`within_same`, `within_store`,
+  `within_copy`, `within_widen` for a nested callee). `callee_run_keeps` gives
+  `callee_frame_keeps` its `FrameWrites` from such a run of the callee's body.
 - `Bodies`: whole bodies. `RunsUnder` is a code run that holds under every list of outer
   control frames, with one count of steps, and that leaves a list of inner frames open (none for
   code that runs to its end, the frames inside the target for code that stops at an exit). Runs
@@ -215,16 +231,16 @@ This library provides the checked model and the stated refinement obligation. It
 that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 
 - `Simulation`, `Lowerings`, `Control`, `Pointers` and `Calls` prove only the lowerings above.
-  `Frames` proves each store and copy of a callee's frame writes below the caller's frame pointer,
-  but no lemma yet joins them over a whole callee body, so `FrameWrites` for a call is still a
-  premise; a callee that stores through a pointer into a caller's block changes MIR's memory,
-  which `callee_keeps` does not cover. `ClearBelow` holds after each allocation at a frame slot
-  and each store, but no lemma yet shows it for the first frame, where static and page blocks must
-  lie outside the wasm stack. MIR's address for `allocate_stack` is the machine's choice, so an
-  explanation picks the slot that `emit_with_storage` uses; no lemma yet shows that MIR's tests on
-  that choice pass (aligned, in the address space and clear of every live block), so
-  `matches_allocate` takes the defined allocation as a premise. An aggregate argument other than a
-  128-bit integer is copied by `copy_argument`; no state relation holds aggregate locals yet, so
+  `BodyWrites` joins `FrameWrites` over every join of `Bodies`, so a callee body's run built
+  from them carries its writes; the leaves still take their own runs as premises, as below. A
+  callee that stores through a pointer into a caller's block changes MIR's memory, which
+  `callee_keeps` does not cover. `first_clear` takes the backend's placement of each static at or
+  above the stack's top as a premise: no lemma yet ties `Placement.of_static` to the addresses
+  that `data::place` gives from `STACK_SIZE` up, nor ties a mapping's address to the page
+  allocator. `frame_slot` takes the frame's clear range and the frame pointer's alignment as
+  premises, and no lemma yet ties the type's alignment to the frame's (`max_align` in
+  `compile_function`) or the stack's lowest address to the address space. An aggregate argument
+  other than a 128-bit integer is copied by `copy_argument`; no state relation holds aggregate locals yet, so
   no lemma says the callee's MIR local holds it. `Bodies` joins the runs of a body's code for
   blocks, `Cond`, a switch's arms, loop passes and a return, and `Induction` builds a body's run
   from them for sequences, blocks and `Cond`, related to MIR's `run_body`. Its leaves are
@@ -233,7 +249,8 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   that leaves by a branch past its statement; `Bodies` joins it for a `block` and for a loop whose
   last pass exits past the loop, and `body_returns_hidden` joins a return through the hidden
   result address, but no lemma yet joins an exit past a `Cond` or a switch's arm. `Induction`
-  takes `exit`, `return`, `loop` and `switch` as leaves: it does not use these joins yet.
+  takes `exit`, `return`, `loop` and `switch` as leaves: it does not use these joins yet, and the
+  run it builds is a `RunsUnder`, not a `RunsWithin`, so it does not carry `FrameWrites` yet.
 - Floats: `min` and `max` have no lowering (the backend refuses them), and no lemma relates
   `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero, a
   strict rounding cast from a `maybe_nan` value to a float with its trap on NaN, and rounding

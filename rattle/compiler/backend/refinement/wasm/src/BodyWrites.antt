@@ -1,0 +1,158 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A body's writes to linear memory: a run of a body's code together with where it wrote. Each join
+-- of `Bodies` carries the writes of its parts, so the run of a whole callee body that the joins
+-- build changes linear memory only inside `[low, high)` when each of its leaves does. With the
+-- caller's frame pointer as `high`, such a run keeps the caller's match.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleDenotation.Expressions use Locals
+from RattleWasm.Bodies use
+    RunsUnder, block_exits, block_runs, cond_runs, key_misses, key_test, runs_nil, runs_then, switch_hits
+from RattleWasm.Control use inner_frames
+from RattleWasm.Frames use
+    ClearBelow, FrameWrites, callee_frame_keeps, frame_writes_copy, frame_writes_same, frame_writes_store,
+    frame_writes_then, frame_writes_widen
+from RattleWasm.Machine use Frame, State
+from RattleWasm.Matching use Homes, Matches
+from RattleMemory.Memory use Memory as MirMemory
+from RattleWasm.Memory use copy, store_le
+from RattleWasm.Syntax use Instr, Module, b_ne, block, br, code_of, const, i64_binop, if_else
+from RattleWasm.Values use Val, vi64
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use subst, sym, ◌≡◌
+
+-- `code` takes `s` to `t` as `RunsUnder` says, and changes linear memory only in `[low, high)`.
+pub record RunsWithin (m : Module) (code : List Instr) (s t : State) (inner : List Frame) (low high : ℕ)
+    : Type 0 where
+  pub runs : RunsUnder m code s t inner
+  pub writes : FrameWrites low high s.mem t.mem
+
+-- ## Leaves
+
+-- A run that leaves linear memory as it was, such as a local's update or an operand's push.
+pub within_same : {m : Module} {code : List Instr} {s t : State} {inner : List Frame} (low high : ℕ)
+    → RunsUnder m code s t inner → t.mem ≡ s.mem → RunsWithin m code s t inner low high
+within_same {s = s} low high run same = record {
+  runs = run;
+  writes = subst (λ mem. FrameWrites low high s.mem mem) (sym same) (frame_writes_same low high s.mem);
+}
+
+-- A run whose only write is a store of `size` bytes inside `[low, high)`, such as a home's store.
+pub within_store : {m : Module} {code : List Instr} {s t : State} {inner : List Frame} (low high size value start : ℕ)
+    → RunsUnder m code s t inner → t.mem ≡ store_le size value s.mem start
+    → low ≤ start → start + size ≤ high
+    → RunsWithin m code s t inner low high
+within_store {s = s} low high size value start run stored lower higher = record {
+  runs = run;
+  writes = subst (λ mem. FrameWrites low high s.mem mem) (sym stored)
+      (frame_writes_store low high size value s.mem start lower higher);
+}
+
+-- A run whose only write is a `memory.copy` to `size` bytes inside `[low, high)`, such as an
+-- argument's copy.
+pub within_copy : {m : Module} {code : List Instr} {s t : State} {inner : List Frame} (low high dest source size : ℕ)
+    → RunsUnder m code s t inner → t.mem ≡ copy s.mem dest source size
+    → low ≤ dest → dest + size ≤ high
+    → RunsWithin m code s t inner low high
+within_copy {s = s} low high dest source size run copied lower higher = record {
+  runs = run;
+  writes = subst (λ mem. FrameWrites low high s.mem mem) (sym copied)
+      (frame_writes_copy low high s.mem dest source size lower higher);
+}
+
+-- A run inside a smaller range is a run inside a larger one, such as a nested callee's run inside
+-- the caller's: the nested callee's frame is below its caller's frame pointer.
+pub within_widen : {m : Module} {code : List Instr} {s t : State} {inner : List Frame} {low high : ℕ}
+    (low' high' : ℕ) → low' ≤ low → high ≤ high'
+    → RunsWithin m code s t inner low high → RunsWithin m code s t inner low' high'
+within_widen low' high' lower higher run = record {
+  runs = run.runs;
+  writes = frame_writes_widen low' high' lower higher run.writes;
+}
+
+-- ## The joins of `Bodies`
+
+pub within_nil : (m : Module) (s : State) (low high : ℕ) → RunsWithin m [] s s [] low high
+within_nil m s low high = record { runs = runs_nil m s; writes = frame_writes_same low high s.mem }
+
+pub within_then : {m : Module} {xs ys : List Instr} {s t u : State} {inner : List Frame} {low high : ℕ}
+    → RunsWithin m xs s t [] low high → RunsWithin m ys t u inner low high
+    → RunsWithin m (xs ++ ys) s u inner low high
+within_then first second = record {
+  runs = runs_then first.runs second.runs;
+  writes = frame_writes_then first.writes second.writes;
+}
+
+pub within_block : {m : Module} {body : List Instr} {s t : State} {low high : ℕ}
+    → RunsWithin m body s t [] low high
+    → RunsWithin m [ block (code_of body) ] s (record t { stack = s.stack }) [] low high
+within_block inside = record { runs = block_runs inside.runs; writes = inside.writes }
+
+pub within_exit : {m : Module} {body after : List Instr} {s t : State} {inner : List Frame} {low high : ℕ}
+    → inner_frames inner ≡ true
+    → RunsWithin m body s t inner low high
+    → RunsWithin m [ block (code_of (body ++ br (length inner) ∷ after)) ] s
+        (record t { stack = s.stack }) [] low high
+within_exit framed inside = record { runs = block_exits framed inside.runs; writes = inside.writes }
+
+pub within_cond : {m : Module} (holds : Bool) {on_true on_false : List Instr} {s t : State}
+    {below : List Val} {low high : ℕ}
+    → s.stack ≡ vi64 (cond holds 1 0) ∷ below
+    → RunsWithin m (cond holds on_true on_false) (record s { stack = below }) t [] low high
+    → RunsWithin m
+        [ const (vi64 0), i64_binop b_ne, if_else (code_of on_true) (code_of on_false) ] s
+        (record t { stack = below }) [] low high
+within_cond holds top chosen = record { runs = cond_runs holds top chosen.runs; writes = chosen.writes }
+
+pub within_misses : {m : Module} (scratch bits key : ℕ) (body : List Instr) {s : State} (low high : ℕ)
+    → get_elem? s.locals scratch ≡ some (vi64 bits)
+    → eqb bits key ≡ false
+    → RunsWithin m (key_test scratch key body) s s [] low high
+within_misses {m} scratch bits key body {s} low high found other = record {
+  runs = key_misses scratch bits key body found other;
+  writes = frame_writes_same low high s.mem;
+}
+
+pub within_switch : {m : Module} (scratch bits key : ℕ) {pre body after : List Instr} {s t : State}
+    {low high : ℕ}
+    → RunsUnder m pre s s []
+    → get_elem? s.locals scratch ≡ some (vi64 bits)
+    → eqb bits key ≡ true
+    → RunsWithin m body s t [] low high
+    → RunsWithin m [ block (code_of (pre ++ (key_test scratch key body ++ after))) ] s
+        (record t { stack = s.stack }) [] low high
+within_switch scratch bits key misses found same arm = record {
+  runs = switch_hits scratch bits key misses found same arm.runs;
+  writes = arm.writes;
+}
+
+-- `n` passes of a loop, pass `i` from `S i` to `S (suc i)` as for `loop_passes`, write only inside
+-- the range when each pass does.
+pub passes_within : (S : ℕ → State) {low high : ℕ}
+    → ((i : ℕ) → FrameWrites low high (S i).mem (S (suc i)).mem)
+    → (n : ℕ) → FrameWrites low high (S 0).mem (S n).mem
+passes_within S {low} {high} each zero = frame_writes_same low high (S 0).mem
+passes_within S each (suc n) = frame_writes_then (passes_within S each n) (each n)
+
+-- ## The callee keeps the caller's frame
+
+-- A callee whose run writes only in `[low, frame)`, below the caller's frame pointer, keeps the
+-- caller's match when MIR's blocks are clear of that range. The run's writes give
+-- `callee_frame_keeps` its `FrameWrites`.
+pub callee_run_keeps : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    {m : Module} {code : List Instr} {inner : List Frame}
+    (s t : State) (low : ℕ)
+    → (matched : Matches homes frame_local locals memory s)
+    → get_elem? t.locals frame_local ≡ get_elem? s.locals frame_local
+    → get_elem? t.globals 0 ≡ some (vi64 matched.frame)
+    → RunsWithin m code s t inner low matched.frame
+    → ClearBelow low matched.frame memory
+    → Matches homes frame_local locals memory t
+callee_run_keeps s t low matched same_frame pointer run clear =
+    callee_frame_keeps s t low matched same_frame pointer run.writes clear

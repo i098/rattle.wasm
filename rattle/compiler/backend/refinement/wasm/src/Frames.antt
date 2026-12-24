@@ -6,18 +6,18 @@
 -- and MIR's stack blocks are slots of the frame that allocates them. These lemmas give the two
 -- premises of `callee_keeps`, and the prologue's copy of an argument passed by address.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∣◌, ◌≤◌
 from RattleDenotation.Expressions use Locals, update
-from RattleLanguage.Bytes use Bytes, range
+from RattleLanguage.Bytes use Bytes, overlap, range
 from RattleLanguage.MemoryOp use allocate_stack
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use Local
 from RattleLanguage.Target use Target, address_space
 from RattleLanguage.Value use BlockId, Pointer, Value, uninit
 from RattleMemory.Memory use
-    Block, Memory as MirMemory, has_address, is_clear_of, new_block, perform_memory, pointer_into, stack,
-    store_bytes
-from RattleMemory.Result use done, impossible
+    Block, BlockKind, Memory as MirMemory, access, deallocate, has_address, is_clear_of, new_block,
+    perform_memory, pointer_into, stack, store_bytes
+from RattleMemory.Result use Result, done, impossible, undefined
 from RattleWasm.Calls use aligned_frame, callee_keeps
 from RattleWasm.Execution use Executes, exec_const, exec_local_get, exec_memory_copy, executes_append, executes_cons, executes_to
 from RattleWasm.Machine use State
@@ -30,12 +30,12 @@ from RattleWasm.Simulation use address_code, push_address
 from RattleWasm.Syntax use Module, const, local_get, memory_copy
 from RattleWasm.Values use two64, vi64
 from RattleWasm.WideSimulation use WideMatches, wide_matches_write, wide_suits, wide_word
-from native.Bool use eqb, ltb
-from native.List use get_elem?, length
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from native.Bool use all_below_of_forall, eqb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
 from std.List use [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use some, some-injective
+from std.Option use none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Writes inside a frame
@@ -164,10 +164,8 @@ appended_block memory new id block at = by_id (eqb id (length memory)) refl
         inr (sym (some-injective new block (sym (rw is_new at (get_appended memory id new)) ∙ at)))
     by_id false is_old = inl (sym (rw is_old at (get_appended memory id new)) ∙ at)
 
--- The backend's `WithStorage` points its local at a slot `offset` bytes past the frame pointer, so
--- the machine's choice for MIR's stack block is that slot's address. The new block is then in the
--- frame, at or above the frame pointer, and every callee's writes, below the frame pointer, miss
--- it: the caller's blocks stay clear of `[low, frame)`.
+-- A stack block at a slot of the frame, at or above the frame pointer, is outside `[low, frame)`,
+-- where every callee's writes go: the caller's blocks stay clear of that range.
 pub allocate_keeps_clear : (low frame : ℕ) (target : Target) (size align offset : ℕ) (memory : MirMemory)
     (p : Pointer) (after : MirMemory)
     → ClearBelow low frame memory
@@ -180,27 +178,156 @@ allocate_keeps_clear low frame target size align offset memory p after clear per
       | inr is_new ↦ grind_qf (rw is_new at has)
     ]
 
--- A stack allocation at a frame slot keeps the match: the slot is in linear memory and apart from
--- every home, as the backend places storage after the frame's locals, and its bytes are
--- uninitialized, which any byte in linear memory encodes. The pointer MIR gets is the slot's address,
--- which `emit_with_storage` stores in the local's home.
+-- A range that `ClearBelow` holds for holds it for each range inside.
+pub clear_narrow : {low high : ℕ} {memory : MirMemory} (low' high' : ℕ)
+    → low ≤ low' → high' ≤ high → ClearBelow low high memory → ClearBelow low' high' memory
+clear_narrow low' high' lower higher clear id block a at has =
+    grind_qf (clear id block a at has, lower, higher)
+
+-- A block added outside the range keeps the range clear.
+pub clear_append : {low high : ℕ} (memory : MirMemory) (new : Block)
+    → ClearBelow low high memory
+    → ((a : ℕ) → has_address new a ≡ true → (not (ltb a low) && ltb a high) ≡ false)
+    → ClearBelow low high (memory ++ [ new ])
+clear_append memory new clear outside id block a at has =
+    elim (appended_block memory new id block at) [
+      | inl old ↦ clear id block a old has
+      | inr is_new ↦ outside a (rw is_new at has)
+    ]
+
+all_each : (test : Block → Bool) (memory : MirMemory)
+    → ((id : BlockId) (block : Block) → get_elem? memory id ≡ some block → test block ≡ true)
+    → all test memory ≡ true
+all_each test [] _ = refl
+all_each test (first ∷ rest) each =
+    grind_qf only (each 0 first refl, all_each test rest λ id block at. each (suc id) block at)
+
+missing_byte : (block : Block) (low high a : ℕ)
+    → ((a : ℕ) → has_address block a ≡ true → (not (ltb a low) && ltb a high) ≡ false)
+    → low ≤ a → a < high
+    → not (has_address block a) ≡ true
+missing_byte block low high a outside lower higher = by_has (has_address block a) refl
+  where
+    by_has : (h : Bool) → has_address block a ≡ h → not (has_address block a) ≡ true
+    by_has false missing = grind_qf only (missing)
+    by_has true present = absurd (false≢true (sym (outside a present) ∙ grind_qf (lower, higher)))
+
+-- MIR's test that a new block is clear of an old one passes when the old block has no byte in a
+-- range around the new one.
+clear_block : (low high start size : ℕ) (block : Block)
+    → ((a : ℕ) → has_address block a ≡ true → (not (ltb a low) && ltb a high) ≡ false)
+    → low ≤ start → start + size ≤ high
+    → is_clear_of (range start size) block ≡ true
+clear_block low high start size block outside lower higher =
+    by_overlap (block.live && overlap block.addresses (range start size)) refl
+  where
+    by_overlap : (b : Bool) → (block.live && overlap block.addresses (range start size)) ≡ b
+        → is_clear_of (range start size) block ≡ true
+    by_overlap false apart = rw apart
+    by_overlap true touches =
+        rw touches (all_below_of_forall size (λ i. not (has_address block (start + i)))
+          λ i below. missing_byte block low high (start + i) outside (omega (lower)) (omega (below, higher)))
+
+-- A slot for MIR's stack block: what MIR's `allocate_stack` tests of the machine's choice. The
+-- slot is not null, it is aligned, it ends inside the address space, and no block has a byte in a
+-- range around it.
+pub record FreeSlot (target : Target) (memory : MirMemory) (start size align : ℕ) : Type 0 where
+  pub positive : 0 < start
+  pub aligned : start % align ≡ 0
+  pub addressable : start + size < address_space target
+  pub low : ℕ
+  pub high : ℕ
+  pub clear : ClearBelow low high memory
+  pub lower : low ≤ start
+  pub higher : start + size ≤ high
+
+-- At a free slot, MIR's three tests pass and the allocation is defined: it adds the stack block
+-- at the slot after every other block.
+pub slot_allocates : (target : Target) (memory : MirMemory) (start size align : ℕ)
+    → FreeSlot target memory start size align
+    → perform_memory target (allocate_stack size align) start memory
+        ≡ done (pointer_into (length memory) start, memory ++ [ stack_block start size ])
+slot_allocates target memory start size align slot =
+    let first : (ltb 0 start && eqb (start % align) 0) ≡ true = grind_qf (slot.positive, slot.aligned) in
+    let second : ltb (start + size) (address_space target) ≡ true =
+      (native.Bool.ltb-eq-true_iff (start + size) (address_space target)).1 slot.addressable in
+    let third : all (is_clear_of (range start size)) memory ≡ true =
+      all_each _ memory λ id block at.
+        clear_block slot.low slot.high start size block (λ a has. slot.clear id block a at has)
+          slot.lower slot.higher in
+    rw (first, second, third)
+
+-- `emit_with_storage`'s slot is aligned: the frame pointer is a multiple of the frame's alignment
+-- `2 ^ k` (`aligned_frame`), the type's alignment divides it, and `align_up` makes the offset a
+-- multiple of the type's alignment.
+pub slot_aligned : (frame offset align k : ℕ)
+    → frame % 2 ^ k ≡ 0 → align ∣ 2 ^ k → offset % align ≡ 0
+    → (frame + offset) % align ≡ 0
+slot_aligned frame offset align k framed divides placed =
+    let below : frame % align ≡ 0 =
+      sym (native.Nat.mod-mod_of_dvd align {b = 2 ^ k} frame divides)
+        ∙ ap (λ n. n % align) framed ∙ native.Nat.zero-mod align in
+    native.Nat.add-mod frame offset align
+      ∙ ap (λ n. (n + offset % align) % align) below
+      ∙ ap (λ n. (0 + n) % align) placed
+      ∙ native.Nat.zero-mod align
+
+-- `emit_with_storage`'s slot is a free slot: the frame pointer is a multiple of `2 ^ k`, which the
+-- type's alignment divides, the offset is aligned, the slot lies inside a range that no block has
+-- a byte in, and that range ends below the top of the address space, as the wasm stack's top does.
+pub frame_slot : (target : Target) (memory : MirMemory) (frame offset size align k low high : ℕ)
+    → frame % 2 ^ k ≡ 0 → align ∣ 2 ^ k → offset % align ≡ 0
+    → 0 < frame + offset
+    → ClearBelow low high memory → low ≤ frame + offset → frame + offset + size ≤ high
+    → high < address_space target
+    → FreeSlot target memory (frame + offset) size align
+frame_slot target memory frame offset size align k low high framed divides placed positive clear lower
+    higher top = record {
+  positive = positive;
+  aligned = slot_aligned frame offset align k framed divides placed;
+  addressable = omega (higher, top);
+  low = low;
+  high = high;
+  clear = clear;
+  lower = lower;
+  higher = higher;
+}
+
+-- After the slot's allocation, the space above the slot is still clear, which is where a nested
+-- `WithStorage` puts its slot.
+pub slot_clear_above : (target : Target) (memory : MirMemory) (start size align : ℕ)
+    → (slot : FreeSlot target memory start size align)
+    → ClearBelow (start + size) slot.high (memory ++ [ stack_block start size ])
+slot_clear_above target memory start size align slot =
+    clear_append memory (stack_block start size)
+      (clear_narrow (start + size) slot.high (omega (slot.lower)) (omega) slot.clear)
+      (λ a has. grind_qf (has))
+
+-- The backend's `WithStorage` points its local at a slot `offset` bytes past the frame pointer, so
+-- the machine's choice for MIR's stack block is that slot's address. At a free slot the allocation
+-- is defined (`slot_allocates`), and the new block keeps the match: the slot is in linear memory
+-- and apart from every home, as the backend places storage after the frame's locals, and its bytes
+-- are uninitialized, which any byte in linear memory encodes. The pointer MIR gets is the slot's
+-- address, which `emit_with_storage` stores in the local's home.
 pub matches_allocate : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory} {s : State}
-    (target : Target) (size align offset : ℕ) (p : Pointer) (after : MirMemory)
+    (target : Target) (size align offset : ℕ)
     → (matched : Matches homes frame_local locals memory s)
-    → perform_memory target (allocate_stack size align) (matched.frame + offset) memory ≡ done (p, after)
+    → FreeSlot target memory (matched.frame + offset) size align
     → matched.frame + offset + size ≤ bytes_in s.mem
     → ((local : Local) (home : Home) → homes local ≡ some home
         → (offset + size ≤ home.offset) ⊎ (home.offset + home.width ≤ offset))
-    → (p.address ≡ matched.frame + offset) × Matches homes frame_local locals after s
-matches_allocate {homes} {frame_local} {locals} {memory} {s} target size align offset p after matched performed
+    → (perform_memory target (allocate_stack size align) (matched.frame + offset) memory
+        ≡ done (pointer_into (length memory) (matched.frame + offset),
+          memory ++ [ stack_block (matched.frame + offset) size ]))
+      × Matches homes frame_local locals (memory ++ [ stack_block (matched.frame + offset) size ]) s
+matches_allocate {homes} {frame_local} {locals} {memory} {s} target size align offset matched free
     fits apart =
   let frame = matched.frame in
   let slot = stack_block (frame + offset) size in
-  let added = allocated target size align (frame + offset) memory p after performed in
-  let which : (id : BlockId) (block : Block) → get_elem? after id ≡ some block
+  let which : (id : BlockId) (block : Block) → get_elem? (memory ++ [ slot ]) id ≡ some block
       → (get_elem? memory id ≡ some block) ⊎ (block ≡ slot) =
-    λ id block at. appended_block memory slot id block (rw added.0 at at) in
-  (ap (λ q. q.address) added.1, record {
+    λ id block at. appended_block memory slot id block at in
+  (slot_allocates target memory (frame + offset) size align free, record {
     frame = frame;
     frame_is = matched.frame_is;
     stack_pointer = matched.stack_pointer;
@@ -236,6 +363,46 @@ store_keeps_clear low frame memory after pointer size align new some_bytes clear
     let found = store_found memory after pointer size align new some_bytes stored in
     let before = before_store memory pointer size new found.0 id block (rw found.1 at at) in
     clear id before.0 a before.1 (sym (before.2 a) ∙ has)
+
+-- A block of a list after one block was replaced is a block from before or the replacement.
+set_block : (memory : MirMemory) (i j : BlockId) (new block : Block)
+    → get_elem? (set memory i new) j ≡ some block → (get_elem? memory j ≡ some block) ⊎ (block ≡ new)
+set_block [] _ _ _ block at = absurd (none-ne-some block at)
+set_block (_ ∷ _) zero zero new block at = inr (sym (some-injective new block at))
+set_block (_ ∷ _) zero (suc _) _ _ at = inl at
+set_block (_ ∷ _) (suc _) zero _ _ at = inl at
+set_block (_ ∷ rest) (suc i) (suc j) new block at = set_block rest i j new block at
+
+undefined_not_done : {A : Type 0} (a : A) → undefined ≡ done a → ⊥
+undefined_not_done a same = subst (λ r. elim r [ done _ ↦ ⊥ | _ ↦ Unit ]) same tt
+
+-- A free, such as MIR's `StorageDead` of a stack block, keeps the blocks clear of `[low, frame)`:
+-- it only marks the block it found dead.
+pub free_keeps_clear : (low frame : ℕ) (memory after : MirMemory) (pointer : Pointer) (size : ℕ)
+    (may_free : BlockKind → Bool)
+    → ClearBelow low frame memory
+    → deallocate memory pointer size may_free ≡ done after
+    → ClearBelow low frame after
+free_keeps_clear low frame memory after pointer size may_free clear freed =
+    by_access (access memory pointer size) refl
+  where
+    by_access : (result : Result (BlockId × Block)) → access memory pointer size ≡ result
+        → ClearBelow low frame after
+    by_access (done (found_id, found)) accessed id block a at has =
+        by_test (eqb size found.addresses.size && may_free found.kind) refl id block a at has
+      where
+        by_test : (ok : Bool) → (eqb size found.addresses.size && may_free found.kind) ≡ ok
+            → ClearBelow low frame after
+        by_test false refused _ block _ _ _ = absurd (undefined_not_done after (rw (accessed, refused) at freed))
+        by_test true allowed id block a at has =
+            let gives : set memory found_id (record found { live = false }) ≡ after =
+              done_injective (rw (accessed, allowed) at freed) in
+            elim (set_block memory found_id id (record found { live = false }) block (rw (sym gives) at at)) [
+              | inl old ↦ clear id block a old has
+              | inr dead ↦ absurd (false≢true (rw dead at has))
+            ]
+    by_access undefined accessed _ _ _ _ _ = absurd (undefined_not_done after (rw accessed at freed))
+    by_access impossible accessed _ _ _ _ _ = absurd (impossible_not_done after (rw accessed at freed))
 
 -- ## Arguments passed by address
 
