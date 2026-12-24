@@ -188,8 +188,11 @@ and the x86-64 and Linux layers.
   chosen body. A switch's key test that misses changes nothing (`key_misses`), and the first key
   that hits runs its arm and branches to the end of the switch (`switch_hits`). A body that ends in
   the backend's return code leaves through the function frame to the caller
-  (`body_returns_word`). `loop_passes` runs `n` passes of a loop body, each followed by the
-  closing `br 0`.
+  (`body_returns_word`), and one that returns an aggregate copies it to the caller's hidden
+  address first (`body_returns_hidden`). `loop_passes` runs `n` passes of a loop body, each
+  followed by the closing `br 0`. `ExitsUnder` is code that leaves by a branch `depth` frames
+  past it: MIR's `exit` (`exits_at`), a `block` whose body exits past it (`block_exits_past`),
+  and a loop whose last pass exits past the loop after `n` passes (`loop_exits_past`).
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
@@ -218,8 +221,10 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   blocks, `Cond`, a switch's arms, loop passes and a return, but each join takes its parts' runs
   as premises. No lemma yet builds those runs from a whole MIR body by induction over its
   statements and relates each one to MIR's `run_body`: that needs each leaf statement's run and
-  an operand's push, which the emit lemmas do not give yet. A loop's exit to a depth past the loop
-  and a return of a value passed by a hidden address have no join yet.
+  an operand's push, which the emit lemmas do not give yet. `ExitsUnder` states code that leaves
+  by a branch past its statement; `Bodies` joins it for a `block` and for a loop whose last pass
+  exits past the loop, and `body_returns_hidden` joins a return through the hidden result
+  address, but no lemma yet joins an exit past a `Cond` or a switch's arm.
 - Floats: `min` and `max` have no lowering (the backend refuses them), and no lemma relates
   `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero, a
   strict rounding cast from a `maybe_nan` value to a float with its trap on NaN, and rounding

@@ -8,20 +8,24 @@
 -- is stated for every list of outer frames, with one count of steps: that is what lets a `block`
 -- put a frame of its own outside the body and still use the body's run.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
-from RattleWasm.Calls use return_word
-from RattleWasm.Control use cond_enters, loop_again, exec_block_exit, exec_block_run, inner_frames, switch_key_test
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from RattleWasm.Calls use copy_result, return_nothing, return_word
+from RattleWasm.Control use
+    cond_enters, enter_block, enter_loop, loop_again, exec_block_exit, exec_block_run, inner_frames, switch_key_test
 from RattleWasm.Execution use Executes, executes_append, prepend, prepend_nil, prepend_append, run_for_add, with_code
-from RattleWasm.Machine use Frame, State, frame_block, frame_function, frame_loop, run_for, step
+from RattleWasm.Machine use Frame, State, do_branch, frame_block, frame_function, frame_loop, run_for, step
+from RattleWasm.Memory use copy, in_bounds
+from RattleWasm.Simulation use address_code
 from RattleWasm.Syntax use
-    Code, Instr, Module, b_eq, b_ne, block, br, ccons, cnil, code_of, const, global_set, i64_binop, if_else, local_get, return
-from RattleWasm.Values use Val, vi64
+    Code, Instr, Module, b_eq, b_ne, block, br, ccons, cnil, code_of, const, global_set, i64_binop, if_else, local_get,
+    loop, memory_copy, return
+from RattleWasm.Values use Val, two64, vi64
 from native.Bool use eqb, ltb
-from native.List use get_elem?, length, set
-from std.Bool use Bool, cond, false, false≢true, true
+from native.List use get_elem?, length, length-append, set
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Option use none, some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
 
 -- `code` takes `s` to `t` under any outer frames `fs`, and leaves `inner` open inside them: `[]`
 -- for code that runs to its end, and the frames between a `br` and its target for code that
@@ -273,3 +277,158 @@ loop_passes {m} {body} S pass same (suc n) fs rest =
       ∙ run_for_add c 1 m start
       ∙ ap (run_for 1 m) ran
       ∙ again
+
+-- ## Exits past the enclosing statement
+
+-- `code` leaves by a branch to the frame `depth` frames out: under any `depth` blocks, loops and
+-- `if`s (`between`) inside any target frame, it reaches what the branch to that target gives from
+-- `t`. MIR's `exit` past a statement is such code, and the count of steps does not depend on the
+-- frames.
+pub record ExitsUnder (m : Module) (code : List Instr) (s t : State) (depth : ℕ) : Type 0 where
+  pub steps : ℕ
+  pub leaves : (between : List Frame) (target : Frame) (outer : List Frame) (rest : Code)
+      → inner_frames between ≡ true
+      → length between ≡ depth
+      → run_for steps m (with_code (record s { frames = between ++ target ∷ outer }) (prepend code rest))
+          ≡ do_branch (record t { outcome = none }) 0 (target ∷ outer)
+
+-- A branch passes the blocks, loops and `if`s inside its target.
+pub branch_past : (x : State) (between : List Frame) (target : Frame) (outer : List Frame)
+    → inner_frames between ≡ true
+    → do_branch x (length between) (between ++ target ∷ outer) ≡ do_branch x 0 (target ∷ outer)
+branch_past x [] target outer _ = refl
+branch_past x (frame_block _ _ _ ∷ rest) target outer inside = branch_past x rest target outer inside
+branch_past x (frame_loop _ _ _ ∷ rest) target outer inside = branch_past x rest target outer inside
+branch_past x (frame_function _ _ _ _ ∷ _) target outer inside = absurd (false≢true inside)
+
+-- What a branch reaches does not depend on the code and frames it leaves.
+pub branch_from : (t : State) (code : Code) (fs : List Frame) (target : Frame) (outer : List Frame)
+    → do_branch (record t { code = code; frames = fs; outcome = none }) 0 (target ∷ outer)
+        ≡ do_branch (record t { outcome = none }) 0 (target ∷ outer)
+branch_from t code fs (frame_block _ _ _) outer = refl
+branch_from t code fs (frame_loop _ _ _) outer = refl
+branch_from t code fs (frame_function _ _ _ _) outer = refl
+
+-- MIR's `exit` whose target lies `depth` frames outside the statement: the code before it reaches
+-- `t` with `inner` open, and the backend's `br` counts those frames and the `depth` outside.
+pub exits_at : {m : Module} {pre after : List Instr} {s t : State} {inner : List Frame} (depth : ℕ)
+    → inner_frames inner ≡ true
+    → RunsUnder m pre s t inner
+    → ExitsUnder m (pre ++ br (length inner + depth) ∷ after) s t depth
+exits_at {m} {pre} {after} {s} {t} {inner} depth framed run = record {
+  steps = (run.run []).steps + 1;
+  leaves = λ between target outer rest outside count.
+    let fs : List Frame = between ++ target ∷ outer in
+    let k : ℕ = length inner + depth in
+    let tail : Code = prepend (br k ∷ after) rest in
+    let x : State = record t { code = prepend after rest; frames = inner ++ fs; outcome = none } in
+    let k_is : k ≡ length (inner ++ between) = rw (length-append inner between, count) refl in
+    run_for_add (run.run []).steps 1 m _
+      ∙ ap (run_for 1 m)
+          (ap (λ c. run_for (run.run []).steps m (with_code (record s { frames = fs }) c))
+              (prepend_append pre (br k ∷ after) rest)
+            ∙ ap (λ n. run_for n m (with_code (record s { frames = fs }) (prepend pre tail))) (run.counts [] fs)
+            ∙ (run.run fs).lands tail)
+      ∙ ap (λ n. do_branch x n (inner ++ fs)) k_is
+      ∙ ap (do_branch x (length (inner ++ between))) (sym (append_assoc inner between (target ∷ outer)))
+      ∙ branch_past x (inner ++ between) target outer (inner_frames-append inner between framed outside)
+      ∙ branch_from t (prepend after rest) (inner ++ fs) target outer;
+}
+
+-- MIR's `block body` whose body exits past the block: `after_block` takes one from the depth, and
+-- the backend's block frame is one more frame for the body's `br` to pass.
+pub block_exits_past : {m : Module} {body : List Instr} {s t : State} (depth : ℕ)
+    → ExitsUnder m body s t (suc depth)
+    → ExitsUnder m [ block (code_of body) ] s t depth
+block_exits_past {m} {body} {s} {t} depth inside = record {
+  steps = suc inside.steps;
+  leaves = λ between target outer rest outside count.
+    let fs : List Frame = between ++ target ∷ outer in
+    ap (run_for inside.steps m) (enter_block m (record s { frames = fs }) (code_of body) rest)
+      ∙ ap (λ c. run_for inside.steps m (with_code (record s { frames = frame_block s.stack 0 rest ∷ fs }) c))
+          (sym (prepend_nil body))
+      ∙ inside.leaves (frame_block s.stack 0 rest ∷ between) target outer cnil outside (ap suc count);
+}
+
+-- MIR's `loop body` whose first `n` passes run to their end and whose next pass exits past the
+-- loop: `after_iteration` takes one from the depth. The backend's `loop` runs the `n` passes as
+-- `loop_passes` says, and the last pass's `br` also passes the loop frame.
+pub loop_exits_past : {m : Module} {body : List Instr} {t : State} (depth : ℕ) (S : ℕ → State)
+    → (pass : (i : ℕ) → RunsUnder m body (S i) (S (suc i)) [])
+    → ((i : ℕ) → (S i).stack ≡ (S 0).stack)
+    → (n : ℕ)
+    → ExitsUnder m body (S n) t (suc depth)
+    → ExitsUnder m [ loop (code_of (body ++ [ br 0 ])) ] (S 0) t depth
+loop_exits_past {m} {body} {t} depth S pass same n last =
+  let p : ℕ = passes_steps (λ i. ((pass i).run []).steps) n in
+  record {
+  steps = suc (p + last.steps);
+  leaves = λ between target outer rest outside count.
+    let fs : List Frame = between ++ target ∷ outer in
+    let code : Code = code_of (body ++ [ br 0 ]) in
+    let lf : List Frame = frame_loop (S 0).stack code rest ∷ fs in
+    let entered : State = with_code (record (S 0) { frames = lf }) code in
+    let split : code ≡ prepend body (ccons (br 0) cnil) =
+      sym (prepend_nil (body ++ [ br 0 ])) ∙ prepend_append body [ br 0 ] cnil in
+    let counted : p ≡ passes_steps (λ i. ((pass i).run lf).steps) n =
+      ap (λ c. passes_steps c n) (fun_ext (λ i. (pass i).counts [] lf)) in
+    ap (run_for (p + last.steps) m) (enter_loop m (record (S 0) { frames = fs }) code rest)
+      ∙ run_for_add p last.steps m entered
+      ∙ ap (run_for last.steps m)
+          (ap (λ k. run_for k m entered) counted ∙ loop_passes S pass same n fs rest)
+      ∙ ap (λ c. run_for last.steps m (with_code (record (S n) { frames = lf }) c)) split
+      ∙ last.leaves (frame_loop (S 0).stack code rest ∷ between) target outer (ccons (br 0) cnil) outside
+          (ap suc count);
+}
+
+-- ## Return through a hidden address
+
+-- A body that returns an aggregate through the hidden address its caller passed: its code up to
+-- the return reaches `t` with `inner` open, and the backend's return code (`copy_result`, then
+-- `return`) puts back the caller's stack pointer, copies the result's `size` bytes from its home
+-- to the hidden address and leaves through the function frame with no word, however many blocks,
+-- loops and `if`s the enclosing statements have open (`around`).
+pub body_returns_hidden : {m : Module} {pre : List Instr} {s t : State} {inner : List Frame}
+    (sp_local hidden_local frame_local saved hidden frame offset size : ℕ)
+    (caller_locals caller_stack : List Val) (caller_code rest : Code) (around outer : List Frame)
+    → (run : RunsUnder m pre s t inner)
+    → get_elem? t.locals sp_local ≡ some (vi64 saved)
+    → get_elem? t.locals hidden_local ≡ some (vi64 hidden)
+    → get_elem? t.locals frame_local ≡ some (vi64 frame)
+    → ltb 0 (length t.globals) ≡ true
+    → frame + offset < two64
+    → (in_bounds t.mem hidden size && in_bounds t.mem (frame + offset) size) ≡ true
+    → inner_frames (inner ++ around) ≡ true
+    → let fs : List Frame = around ++ frame_function 0 caller_locals caller_stack caller_code ∷ outer in
+      (steps : ℕ) × (run_for steps m
+        (with_code (record s { frames = fs })
+          (prepend pre
+            (prepend
+              ([ local_get sp_local, global_set 0, local_get hidden_local ] ++ address_code frame_local offset
+                ++ [ const (vi64 size), memory_copy ])
+              (ccons return rest))))
+        ≡ record t {
+            locals = caller_locals; stack = caller_stack; code = caller_code; frames = outer;
+            globals = set t.globals 0 (vi64 saved); mem = copy t.mem hidden (frame + offset) size;
+            outcome = none })
+body_returns_hidden {m} {pre} {s} {t} {inner} sp_local hidden_local frame_local saved hidden frame offset size
+    caller_locals caller_stack caller_code rest around outer run found_sp found_hidden found_frame has_global
+    small fits inside =
+    let fs : List Frame = around ++ frame_function 0 caller_locals caller_stack caller_code ∷ outer in
+    let copying : List Instr =
+      [ local_get sp_local, global_set 0, local_get hidden_local ] ++ address_code frame_local offset
+        ++ [ const (vi64 size), memory_copy ] in
+    let reached : State = record t { frames = inner ++ fs } in
+    let copied = copy_result m reached sp_local hidden_local frame_local saved hidden frame offset size
+      found_sp found_hidden found_frame has_global small fits in
+    let after : State =
+      record reached { globals = set t.globals 0 (vi64 saved); mem = copy t.mem hidden (frame + offset) size } in
+    let tail : Code = prepend copying (ccons return rest) in
+    ((run.run fs).steps + (copied.steps + 1),
+      run_for_add (run.run fs).steps (copied.steps + 1) m _
+        ∙ ap (run_for (copied.steps + 1) m) ((run.run fs).lands tail)
+        ∙ run_for_add copied.steps 1 m (with_code reached tail)
+        ∙ ap (run_for 1 m) (copied.lands (ccons return rest))
+        ∙ return_nothing m after (inner ++ around) caller_locals caller_stack caller_code rest outer
+            (sym (append_assoc inner around (frame_function 0 caller_locals caller_stack caller_code ∷ outer)))
+            inside)
