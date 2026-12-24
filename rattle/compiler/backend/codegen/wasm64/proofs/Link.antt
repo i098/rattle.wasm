@@ -1,0 +1,136 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The linker's imports are modeled host calls, its exports name defined functions, and its
+-- table holds only defined functions: what `Decodes` asks beside the bodies.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Link ⦃this_target : ThisTarget⦄ where
+
+use Rattle.wasm64_backend.crate.needs as goal
+use Rattle.wasm64_backend.specs as specs
+from Rattle.goal_lemmas.specs.Bridge use usual
+from Rattle.wasm64_backend.specs.Link use AllModeled, ExportsPast, is_call
+from RattleGenerated.Prelude use inl, inr
+from RattleWasm.Binary use Export, Import
+from RattleWasm.Decoding use func_imports
+from RattleWasm.Proofs.Modules use Modeled, PastImports, TableHolds
+from std.Logic use ◌⊎◌
+from RattleWasm.Syntax use HostCall
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌
+from native.List use get_elem?-eq-get_or, get_or, get_or-map_of_lt, length, length-map, take, take-suc
+from RattleLanguage.Target use address_space
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], map, map-append, zip_with, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub call-some : (o : Option HostCall) → is_call o ≡ true → (h : HostCall) × (o ≡ some h)
+call-some none never = absurd (false≢true never)
+call-some (some h) _ = (h, refl)
+
+-- One more modeled import keeps every import modeled.
+pub all_modeled-push : (xs : List (List ℕ × List ℕ)) (x : List ℕ × List ℕ) → AllModeled xs
+    → AllModeled [ x ] → AllModeled (xs ++ [ x ])
+all_modeled-push [] x _ one = one
+all_modeled-push (y ∷ ys) x all one = (all.0, all_modeled-push ys x all.1 one)
+
+mod _ {A : Type 0} (key : A → List ℕ × List ℕ) where
+  -- The writer's function imports, one per host import, and then the shared memory, which
+  -- `func_imports` leaves out.
+  pub imports-of-zip : (is : List A) (ts : List ℕ) (shared : Bool) (min max : ℕ)
+      → func_imports (zip_with (λ i t. specs.import_of (key i).0 (key i).1 t) is ts
+          ++ cond shared [ specs.shared_memory min max ] [])
+        ≡ zip_with (λ i t. specs.import_of (key i).0 (key i).1 t) is ts
+  unfolding zip_with func_imports cond
+  imports-of-zip [] ts true min max = refl
+  imports-of-zip [] ts false min max = refl
+  imports-of-zip (i ∷ is) [] true min max = refl
+  imports-of-zip (i ∷ is) [] false min max = refl
+  imports-of-zip (i ∷ is) (t ∷ ts) shared min max =
+      ap (λ rest. specs.import_of (key i).0 (key i).1 t ∷ rest) (imports-of-zip is ts shared min max)
+
+  pub modeled-zip : (is : List A) (ts : List ℕ) → AllModeled (map key is)
+      → Modeled (zip_with (λ i t. specs.import_of (key i).0 (key i).1 t) is ts)
+  unfolding zip_with map
+  modeled-zip [] ts _ = tt
+  modeled-zip (i ∷ is) [] _ = tt
+  modeled-zip (i ∷ is) (t ∷ ts) all = (call-some _ all.0, modeled-zip is ts all.1)
+
+  pub length-zip : {B : Type 0} (f : A → ℕ → B) (is : List A) (ts : List ℕ) → length ts ≡ length is
+      → length (zip_with f is ts) ≡ length is
+  unfolding zip_with
+  length-zip f [] ts same = refl
+  length-zip f (i ∷ is) [] same = absurd (grind (same))
+  length-zip f (i ∷ is) (t ∷ ts) same = grind (usual, length-zip f is ts (grind (usual, same)))
+
+-- The writer's table has one slot past the elements, and holds them; it is absent only with
+-- no elements.
+pub table-holds : (imported : ℕ) (elements : List ℕ) (table : Option ℕ) (written : Option (List ℕ))
+    → ((table ≡ some (length elements + 1)) ⊎ ((table ≡ none) × (length elements ≡ 0)))
+    → (((written ≡ some elements) × (0 < length elements)) ⊎ ((written ≡ none) × (length elements ≡ 0)))
+    → PastImports imported elements → TableHolds imported table written
+table-holds imported elements table written (inl t) (inl e) past = rw (t, e.0) (omega, past)
+table-holds imported elements table written (inl t) (inr e) past = rw (t, e.0) omega
+table-holds imported elements table written (inr t) (inl e) past = absurd (omega (t.1, e.1))
+table-holds imported elements table written (inr t) (inr e) past = rw (t.0, e.0) tt
+
+-- One more index past the imports keeps every index past them.
+pub past-push : (imported : ℕ) (xs : List ℕ) (x : ℕ) → PastImports imported xs → imported ≤ x
+    → PastImports imported (xs ++ [ x ])
+past-push imported [] x _ le = (le, tt)
+past-push imported (y ∷ ys) x past le = (past.0, past-push imported ys x past.1 le)
+
+mod _ {R : Type 0} (name : R → List ℕ) (function : R → ℕ) where
+  -- Exports written from resolved ones, each past the imports, start with one export per name.
+  pub exports-past : (imported : ℕ) (rs : List R) (names : List (List ℕ)) (rest : List Export)
+      → PastImports imported (map function rs) → map name rs ≡ names
+      → ExportsPast imported names (map (λ r. specs.export_of (name r) (function r)) rs ++ rest)
+  unfolding map
+  exports-past imported [] [] rest _ _ = tt
+  exports-past imported [] (n ∷ ns) rest _ same = absurd (grind (same))
+  exports-past imported (r ∷ rs) [] rest _ same = absurd (grind (same))
+  exports-past imported (r ∷ rs) (n ∷ ns) rest past same =
+      (grind (same), (function r, refl, past.0),
+        exports-past imported rs ns rest past.1 (grind (same)))
+
+pub link-link_with_data-loop-id-preserved {𝓁} : goal.link-link_with_data-loop-id-preserved-goal {𝓁}
+link-link_with_data-loop-id-preserved known =
+    rw known.push-4.ensures.value
+      (past-push _ _ _ known.loop-id.invariant
+        (omega (known.if-index-len.is, known.len-11.ensures.value)))
+
+pub link-link_with_data-loop-i-5-preserved {𝓁} : goal.link-link_with_data-loop-i-5-preserved-goal {𝓁}
+link-link_with_data-loop-i-5-preserved known =
+    let old = known.loop-i-5.invariant in
+    let i = known.loop-i-5.i in
+    let e = known.element-exports.value in
+    let names = map (λ x. x.name.now) known.args.exports.now in
+    let below : i < length known.args.exports.now =
+        omega (known.loop-i-5-test.is, known.len-12.ensures.value) in
+    let lt : i < length names = omega (below, length-map known.args.exports.now (λ x. x.name.now)) in
+    let element : get_or known.args.exports.now i e ≡ e =
+        grind (usual, get_elem?-eq-get_or known.args.exports.now e below, known.element-exports.is) in
+    let at : get_or names i [] ≡ e.name.now =
+        get_or-map_of_lt known.args.exports.now e [] i (λ x. x.name.now) below
+          ∙ ap (λ x. x.name.now) element in
+    let next : (i + 1) % address_space known.target - 0 ≡ suc i =
+        grind (usual, mod-eq_of_lt {n = i + 1} {m = address_space known.target}
+          (omega (known.loop-i-5-test.is, known.len-12.range))) in
+    let grown : take (suc i) names ≡ take i names ++ [ e.name.now ] =
+        take-suc names i [] lt ∙ ap (λ x. take i names ++ [ x ]) at in
+    rw known.push-5.ensures.value
+      (rw (map-append _ _ _)
+         (past-push _ _ _ old.0 (omega (known.if-index-len-2.is, known.len-13.ensures.value))),
+       grind (usual, map-append _ _ _, old.1, next, grown))
+
+pub wasi-used_host_imports-loop-seen-2-preserved {𝓁} : goal.wasi-used_host_imports-loop-seen-2-preserved-goal {𝓁}
+wasi-used_host_imports-loop-seen-2-preserved known =
+    elim known.if-eq-2.branch [
+      | inl way ↦
+          let pushed = way.imports-is ∙ way.push-then-eq.ensures.value in
+          rw (pushed, map-append _ _ _)
+            (all_modeled-push _ _ known.loop-seen-2.invariant (way.host_import_of.ensures.value, tt))
+      | inr way ↦ rw way.imports-is known.loop-seen-2.invariant
+    ]

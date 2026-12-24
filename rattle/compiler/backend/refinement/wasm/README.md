@@ -253,9 +253,8 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   assignment of an operand, unary or binary rvalue; for the other MIR statements it states
   only that the code grows, not what they emit. `compile_program`'s bytes are the `binary_bytes` of a `Binary` that has
   `Fits`, so `decode` gives that `Binary`'s `module_of`, and `decode-some` gives a module when
-  the `Binary` also has `Decodes`. No proof yet shows `Decodes` for it: `compile_program` does
-  not yet state that its bodies are encoded code. The syntax has every instruction and import
-  that a threaded program or one calling `fd_read` needs, so `Decodes` can hold for it.
+  the `Binary` also has `Decodes`. `compile_program` states `Decodes` for its `Binary`, so
+  `decode-some` gives the `Module` of every program it compiles.
 - Of the twelve modules that the backend's tests write, `read_binary` reads all
   twelve and every function body decodes. `decode` gives a `Module` for the one module with a
   `_start` export; the other eleven are library modules, which export their functions by name

@@ -18,6 +18,9 @@ use crate::module::HostImport;
 use crate::object::Object;
 use base::ItemId;
 
+ghost { from Rattle.wasm64_backend.specs.Link use AllModeled, is_modeled };
+ghost { from std.List use map };
+
 /// Reserved `ItemId` bits for the WASI show through no Rattle item. They start above the
 /// runtime's own reserved ids (2003 to 2006).
 const WASI_ID_BASE: u64 = 2100;
@@ -35,6 +38,7 @@ pub struct WasiSpec {
     pub name: &'static str,
     pub params: &'static str,
     pub returns_i32: bool,
+    ghost modeled: { is_modeled module.now name.now ≡ true },
 }
 
 fn spec(
@@ -43,7 +47,9 @@ fn spec(
     name: &'static str,
     params: &'static str,
     returns_i32: bool,
-) -> WasiSpec {
+) -> WasiSpec
+    requires { is_modeled module.now name.now ≡ true }
+{
     // The runtime already imports proc_exit; sharing its id makes the linker merge the two uses.
     let id = if name == "proc_exit" {
         crate::runtime::proc_exit_id()
@@ -184,7 +190,9 @@ pub fn find_by_id(id: ItemId) -> Option<WasiSpec> {
 }
 
 /// Builds the host import for one table entry.
-pub fn host_import_of<'a>(spec: WasiSpec) -> HostImport<'a> {
+pub fn host_import_of<'a>(spec: WasiSpec) -> HostImport<'a>
+    ensures { is_modeled result.module.now result.name.now ≡ true }
+{
     HostImport {
         id: spec.id,
         module: spec.module,
@@ -206,7 +214,9 @@ pub fn host_imports<'a>() -> Vec<HostImport<'a>> {
 /// The host imports used by any object import in `objects`, in table order. Linking only these
 /// keeps a module from importing WASI calls it does not use and a runtime from needing
 /// proposals such as wasi-threads for a program without threads.
-pub fn used_host_imports<'a>(objects: &[Object]) -> Vec<HostImport<'a>> {
+pub fn used_host_imports<'a>(objects: &[Object]) -> Vec<HostImport<'a>>
+    ensures { AllModeled (map (λ i. (i.module.now, i.name.now)) result) }
+{
     let mut used_specs: Vec<WasiSpec> = Vec::new();
     for object in objects {
         for import in &object.imports {
