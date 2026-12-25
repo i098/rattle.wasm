@@ -13,7 +13,7 @@ from std.Option use Option, none, some, none-ne-some
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from native.List use get_elem?, length, set
-from native.Bool use eqb, ltb
+from native.Bool use eqb, eqb-eq-true_iff, ltb
 from RattleDenotation.Expressions use Locals, update
 from RattleMemory.Memory use Block, has_address, Memory as MirMemory
 from RattleWasm.Aggregates use AggregateHome, AggregateMatches, Aggregates, Stored, aggregate_matches_write, in_slot, slot_apart
@@ -21,8 +21,8 @@ from RattleWasm.Execution use Executes, exec_const, exec_drop, exec_i32_wrap_i64
 from RattleWasm.Encoding use float_bytes
 from RattleWasm.Machine use State, eval_i64, valid_width, vfloat
 from RattleWasm.Matching use Encodes, Home, Homes, Matches, matches_keep, word_of
-from RattleWasm.Memory use Memory as WasmMemory, copy, in_bounds, load_byte, load_le, store_le
-from RattleWasm.Proofs.Memory use copy_outside, copy_pages, load_le_same, store_le_outside, store_le_pages
+from RattleWasm.Memory use Memory as WasmMemory, copy, fill, in_bounds, load_byte, load_le, store_byte, store_le
+from RattleWasm.Proofs.Memory use byte_at, byte_elsewhere, copy_outside, copy_pages, load_le_same, pages_unchanged, store_le_outside, store_le_pages
 from RattleWasm.Simulation use address_code, push_address
 from RattleWasm.Syntax use Instr, Module, b_add, b_eq, cnil, code_of, const, drop, i32_wrap_i64, if_else, i64_binop, load_i64, local_get, local_set, memory_copy, memory_fill, store_f, store_i64, unreachable
 from RattleWasm.Values use Val, i64_eq, two64, vi32, vi64
@@ -892,3 +892,52 @@ variant_untagged_runs m s address otherwise below top matched =
     exec_const m dropped (vi64 otherwise) in
   ( executes_cons drop_run const_run
   , matches_keep matched refl refl refl )
+
+-- ## Bulk fill
+
+bool_choices : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_choices true = inl refl
+bool_choices false = inr refl
+
+eqb_false_neq : (a b : ℕ) → eqb a b ≡ false → a ≡ b → false ≡ true
+eqb_false_neq a b diff same =
+  sym (sym ((eqb-eq-true_iff a b).1 same) ∙ diff)
+
+pub fill_pages : (mem : WasmMemory) (start value length : ℕ)
+    → (fill mem start value length).pages ≡ mem.pages
+fill_pages mem start value zero = refl
+fill_pages mem start value (suc length) =
+  fill_pages (store_byte mem start value) (start + 1) value length
+    ∙ pages_unchanged mem start value
+
+pub fill_outside : (mem : WasmMemory) (start value length a : ℕ)
+    → in_slot start length a ≡ false
+    → (fill mem start value length).read a ≡ mem.read a
+fill_outside mem start value zero a outside = refl
+fill_outside mem start value (suc length) a outside =
+  let away : in_slot (start + 1) length a ≡ false = grind_qf (outside) in
+  let inner = fill_outside (store_byte mem start value) (start + 1) value length a away in
+  let diff : eqb a start ≡ false = grind_qf (outside) in
+  inner ∙ byte_elsewhere mem start a value diff
+
+pub fill_read_back : (mem : WasmMemory) (start value length a : ℕ)
+    → start ≤ a → a < start + length
+    → (fill mem start value length).read a ≡ value % 256
+fill_read_back mem start value zero a le lt =
+  absurd (false≢true (grind_qf (le, lt)))
+fill_read_back mem start value (suc length) a le lt =
+  elim (bool_choices (eqb a start)) [
+  | inl same ↦
+      let eq : a ≡ start = (eqb-eq-true_iff a start).0 same in
+      let away : in_slot (start + 1) length a ≡ false = grind_qf (eq, lt) in
+      let kept = fill_outside (store_byte mem start value) (start + 1) value length a away in
+      let written : (store_byte mem start value).read start ≡ value % 256 =
+        byte_at mem start value in
+      let written' : (store_byte mem start value).read a ≡ value % 256 =
+        subst (λ x. (store_byte mem start value).read x ≡ value % 256) (sym eq) written in
+      kept ∙ written'
+  | inr diff ↦
+      let neq : a ≡ start → false ≡ true = eqb_false_neq a start diff in
+      let next_lt : a < start + 1 + length = grind (le, diff, lt, neq) in
+      let next_le : start + 1 ≤ a = grind (le, neq) in
+      fill_read_back (store_byte mem start value) (start + 1) value length a next_le next_lt ]
