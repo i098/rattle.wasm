@@ -6,25 +6,26 @@
 -- each one emits computes the i64 of MIR's result.
 
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleIntegers.Integer use floor_div, neg_ℤ, ◌-ℤ◌, positive_part, modulo, negsuc, pos, ℤ, ◌*ℤ◌
+from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ, floor_div, magnitude, neg_ℤ, ◌-ℤ◌, positive_part, modulo, negsuc, pos, ℤ, ◌*ℤ◌
 from RattleIntegers.Proofs.Modulo use modulo-lt, modulo-mul
-from RattleLanguage.Operators use binary_value, unary_value, wrap
+from RattleLanguage.Operators use int_result, clamp, binary_value, unary_value, wrap
+from RattleLanguage.Options use only_if
 from RattleLanguage.Proofs.Options use only_if_found
 from RattleLanguage.Proofs.Value use eqb_IntTy_refl, fits_iff
-from RattleLanguage.Syntax use BinaryOp, IntTy, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, bit_and as mir_and, bit_or as mir_or, bit_xor as mir_xor, not as mir_not, neg, shl, shr, wrapping
-from RattleLanguage.Value use Value, fits, is_signed, max_value, from_bits, int, to_bits, width
-from RattleWasm.Execution use Executes, exec_const, exec_if_skip, exec_local_get, exec_local_set, get_elem?-set_same, exec_i64_binop, executes_append, executes_cons, executes_nil, executes_to
+from RattleLanguage.Syntax use BinaryOp, IntTy, Mode, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, bit_and as mir_and, bit_or as mir_or, bit_xor as mir_xor, not as mir_not, neg, abs, strict, saturating, min, max, shl, shr, wrapping
+from RattleLanguage.Value use Value, min_value, fits, is_signed, max_value, from_bits, int, to_bits, width
+from RattleWasm.Execution use Executes, length_set_inside, exec_select, vi64_cond, exec_const, exec_if_skip, exec_local_get, exec_local_set, get_elem?-set_same, exec_i64_binop, executes_append, executes_cons, executes_nil, executes_to
 from RattleWasm.Lowerings use canonical, canonical_lowering, trap_code, stacked_operation
 from RattleWasm.Machine use State, eval_i64, overflows
 from RattleWasm.Matching use word_of
 from RattleWasm.WideArith use fill, fits_floor, sar, shr_s_sar
-from RattleWasm.Words use sub_word, wrap_fits
+from RattleWasm.Words use below_s_word, below_u_word, equal_word, sub_word, wrap_fits
 from RattleWasm.Pointers use modulo_mod_dvd, modulo_narrow
-from RattleWasm.Syntax use BinOp, Module, b_shl, b_shr_s, b_shr_u, b_eq, b_ne, b_sub, local_get, local_set, cnil, b_and, b_or, b_xor, Instr, const, i64_binop
-from RattleWasm.Values use Val, vi32, i64_and, i64_or, i64_shl, i64_shr_u, i64_xor, shr_s_in, two64, vi64
+from RattleWasm.Syntax use BinOp, Module, b_shl, b_shr_s, b_shr_u, b_eq, b_ne, b_sub, b_lt_s, b_lt_u, b_gt_s, b_gt_u, select, local_get, local_set, cnil, b_and, b_or, b_xor, Instr, const, i64_binop
+from RattleWasm.Values use Val, i64_lt_u, i64_gt_u, i64_eq, below_s, i64_sub, vi32, i64_and, i64_or, i64_shl, i64_shr_u, i64_xor, shr_s_in, two64, vi64
 from native.Bits use bit_and-two-pow-sub-one, bit_not, test_bit, bit_not_of_lt, digit_laws, eq_of_test_bit-eq, two-pow-pos
 from native.Bool use eqb, leb, ltb
-from native.List use get_elem?, length, set
+from native.List use get_elem?, length, set, set-set
 from native.Nat use div-le_self, mod-lt, mod-eq_of_lt, mod-mod, mul-mod-mod
 from std.Bool use Bool, cond, false, false≢true, true
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -436,3 +437,373 @@ neg_lowering m s ty a x v below w fx gives top inside =
                 (executes_to
                   (ap (λ u. record set_state { stack = vi64 (word_of u) ∷ below; code = cnil; outcome = none }) stays)
                   (canonical_lowering m _ ty (neg_ℤ x) below w refl)))))))
+
+-- ## Absolute value
+
+-- The code `emit_abs_int` ends with for a signed value in `a`: it pushes `0 - a` and `a`, keeps the
+-- first where `a` is negative, and makes the result canonical.
+abbrev pub abs_core : IntTy → (a : ℕ) → List Instr
+abs_core ty a = [ const (vi64 0), local_get a, i64_binop b_sub, local_get a, local_get a, const (vi64 0),
+    i64_binop b_lt_s, select ] ++ canonical ty
+
+-- The select keeps the i64 of the magnitude.
+abs_word : (x : ℤ) → fits i64 x ≡ true
+    → cond (eqb (cond (below_s 64 (modulo x two64) 0) 1 0) 0) (modulo x two64) (i64_sub 0 (modulo x two64))
+      ≡ modulo (pos (magnitude x)) two64
+abs_word (pos a) fit =
+    let small : a < 2 ^ 63 = omega only (((fits_iff i64 (pos a)).0 fit).1) in
+    let whole : a % two64 ≡ a = omega only (small) in
+    rw whole (grind_qf (small))
+abs_word (negsuc a) fit =
+    let small : a < 2 ^ 63 = omega only (((fits_iff i64 (negsuc a)).0 fit).0) in
+    let whole : a % two64 ≡ a = omega only (small) in
+    let one : suc a % two64 ≡ suc a = omega only (small) in
+    rw (whole, one) (grind_qf (small))
+
+-- On a signed value of at most 64 bits in `a`, the code pushes the i64 of its magnitude, wrapped
+-- to the type.
+pub abs_core_lowering : (m : Module) (s : State) (ty : IntTy) (a : ℕ) (x : ℤ)
+    → is_signed ty ≡ true → leb (width ty) 64 ≡ true → fits ty x ≡ true
+    → get_elem? s.locals a ≡ some (vi64 (modulo x two64))
+    → Executes m (abs_core ty a) s
+        (record s { stack = vi64 (word_of (int ty (wrap ty (pos (magnitude x))))) ∷ s.stack })
+abs_core_lowering m s ty a x sign w fx at =
+    let wx = modulo x two64 in
+    let difference = i64_sub 0 wx in
+    let flag = cond (below_s 64 wx 0) 1 0 in
+    let picked : cond (eqb flag 0) (vi64 wx) (vi64 difference) ≡ vi64 (modulo (pos (magnitude x)) two64) =
+      vi64_cond (eqb flag 0) wx difference ∙ ap vi64 (abs_word x (widen ty x sign w fx)) in
+    executes_cons (exec_const m s (vi64 0))
+      (executes_cons (exec_local_get m _ a (vi64 wx) at)
+        (executes_cons (exec_i64_binop m _ b_sub 0 wx (vi64 difference) s.stack refl refl refl)
+          (executes_cons (exec_local_get m _ a (vi64 wx) at)
+            (executes_cons (exec_local_get m _ a (vi64 wx) at)
+              (executes_cons (exec_const m _ (vi64 0))
+                (executes_cons (exec_i64_binop m _ b_lt_s wx 0 (vi32 flag) _ refl refl refl)
+                  (executes_cons (exec_select m _ (vi64 difference) (vi64 wx) flag s.stack refl)
+                    (canonical_lowering m _ ty (pos (magnitude x)) s.stack w (ap (λ v. v ∷ s.stack) picked)))))))))
+
+-- MIR's wrapping `abs` on a signed value of at most 64 bits, from its i64 on the stack.
+pub abs_wrapping_lowering : (m : Module) (s : State) (ty : IntTy) (a : ℕ) (x : ℤ) (v : Value) (below : List Val)
+    → leb (width ty) 64 ≡ true → fits ty x ≡ true
+    → unary_value (abs wrapping) (int ty x) ≡ some v
+    → s.stack ≡ vi64 (modulo x two64) ∷ below
+    → ltb a (length s.locals) ≡ true
+    → (sign : is_signed ty ≡ true)
+      × Executes m (local_set a ∷ abs_core ty a) s
+        (record s { locals = set s.locals a (vi64 (modulo x two64)); stack = vi64 (word_of v) ∷ below })
+abs_wrapping_lowering m s ty a x v below w fx gives top inside = by (is_signed ty) refl gives
+  where
+    by : (signed : Bool) → is_signed ty ≡ signed → cond signed (some (int ty (wrap ty (pos (magnitude x))))) none ≡ some v
+      → (sign : is_signed ty ≡ true)
+        × Executes m (local_set a ∷ abs_core ty a) s
+          (record s { locals = set s.locals a (vi64 (modulo x two64)); stack = vi64 (word_of v) ∷ below })
+    by false sign found = absurd (none-ne-some v found)
+    by true sign found =
+      let wx = modulo x two64 in
+      let set_state = record s { locals = set s.locals a (vi64 wx); stack = below } in
+      let at = get_elem?-set_same s.locals a (vi64 wx) inside in
+      ( sign
+      , executes_cons (exec_local_set m s a (vi64 wx) below top inside)
+          (executes_to
+            (ap (λ u. record set_state { stack = vi64 (word_of u) ∷ below; code = cnil; outcome = none })
+              (some-injective _ _ found))
+            (abs_core_lowering m set_state ty a x sign w fx at)) )
+
+-- The i64 of a signed type's least value, as `emit_abs_int` pushes it, and of its greatest.
+abbrev pub low_word : IntTy → ℕ
+low_word ty = two64 - 2 ^ (width ty - 1)
+
+abbrev pub high_word : IntTy → ℕ
+high_word ty = 2 ^ (width ty - 1) - 1
+
+-- Strict `abs` traps on the least value; saturating `abs` puts the greatest in its place.
+abbrev pub abs_check : IntTy → (a : ℕ) → List Instr
+abs_check ty a = [ local_get a, const (vi64 (low_word ty)), i64_binop b_eq ]
+
+abbrev pub abs_clamp : IntTy → (a : ℕ) → List Instr
+abs_clamp ty a = [ const (vi64 (high_word ty)), local_get a, local_get a, const (vi64 (low_word ty)), i64_binop b_eq,
+    select, local_set a ]
+
+-- `emit_abs_int`'s code for a signed value after it sets `a`, by mode.
+abbrev pub abs_body : (trap saturate : Bool) → IntTy → (a : ℕ) → List Instr
+abs_body trap saturate ty a = cond trap (abs_check ty a ++ trap_code) []
+    ++ (cond saturate (abs_clamp ty a) [] ++ abs_core ty a)
+
+-- A signed value whose magnitude fits is not the least value.
+abs_low_word : (ty : IntTy) (x : ℤ) → is_signed ty ≡ true → leb (width ty) 64 ≡ true
+    → fits ty x ≡ true → fits ty (pos (magnitude x)) ≡ true → eqb (modulo x two64) (low_word ty) ≡ false
+abs_low_word i8 (pos n) s w fx fm = grind_qf (fx, fm)
+abs_low_word i8 (negsuc n) s w fx fm = grind_qf (fx, fm)
+abs_low_word i16 (pos n) s w fx fm = grind_qf (fx, fm)
+abs_low_word i16 (negsuc n) s w fx fm = grind_qf (fx, fm)
+abs_low_word i32 (pos n) s w fx fm = grind_qf (fx, fm)
+abs_low_word i32 (negsuc n) s w fx fm = grind_qf (fx, fm)
+abs_low_word i64 (pos n) s w fx fm = grind_qf (fx, fm)
+abs_low_word i64 (negsuc n) s w fx fm = grind_qf (fx, fm)
+abs_low_word u8 x s w fx fm = absurd (false≢true s)
+abs_low_word u16 x s w fx fm = absurd (false≢true s)
+abs_low_word u32 x s w fx fm = absurd (false≢true s)
+abs_low_word u64 x s w fx fm = absurd (false≢true s)
+abs_low_word u128 x s w fx fm = absurd (false≢true s)
+abs_low_word i128 x s w fx fm = absurd (false≢true w)
+
+-- MIR's strict `abs` on a signed value of at most 64 bits, from its i64 on the stack: where the
+-- magnitude fits, the check passes.
+pub abs_strict_lowering : (m : Module) (s : State) (ty : IntTy) (a : ℕ) (x : ℤ) (v : Value) (below : List Val)
+    → leb (width ty) 64 ≡ true → fits ty x ≡ true
+    → unary_value (abs strict) (int ty x) ≡ some v
+    → s.stack ≡ vi64 (modulo x two64) ∷ below
+    → ltb a (length s.locals) ≡ true
+    → (sign : is_signed ty ≡ true)
+      × Executes m (local_set a ∷ abs_body true false ty a) s
+        (record s { locals = set s.locals a (vi64 (modulo x two64)); stack = vi64 (word_of v) ∷ below })
+abs_strict_lowering m s ty a x v below w fx gives top inside = by (is_signed ty) refl gives
+  where
+    by : (signed : Bool) → is_signed ty ≡ signed → cond signed (only_if (fits ty (pos (magnitude x))) (int ty (pos (magnitude x)))) none ≡ some v
+      → (sign : is_signed ty ≡ true)
+        × Executes m (local_set a ∷ abs_body true false ty a) s
+          (record s { locals = set s.locals a (vi64 (modulo x two64)); stack = vi64 (word_of v) ∷ below })
+    by false sign found = absurd (none-ne-some v found)
+    by true sign found =
+      let wx = modulo x two64 in
+      let defined = only_if_found (fits ty (pos (magnitude x))) (int ty (pos (magnitude x))) found in
+      let set_state = record s { locals = set s.locals a (vi64 wx); stack = below } in
+      let at = get_elem?-set_same s.locals a (vi64 wx) inside in
+      let stays : int ty (wrap ty (pos (magnitude x))) ≡ v =
+        ap (int ty) (wrap_fits ty (pos (magnitude x)) defined.0) ∙ defined.1 in
+      ( sign
+      , executes_cons (exec_local_set m s a (vi64 wx) below top inside)
+          (executes_cons (exec_local_get m set_state a (vi64 wx) at)
+            (executes_cons (exec_const m _ (vi64 (low_word ty)))
+              (executes_cons (exec_i64_binop m _ b_eq wx (low_word ty) (vi32 0) below refl
+                  (rw (abs_low_word ty x sign w fx defined.0) refl) refl)
+                (executes_cons (exec_if_skip m _ _ below refl)
+                  (executes_to
+                    (ap (λ u. record set_state { stack = vi64 (word_of u) ∷ below; code = cnil; outcome = none }) stays)
+                    (abs_core_lowering m set_state ty a x sign w fx at)))))) )
+
+-- The value saturating `abs` takes the magnitude of: the greatest in place of the least.
+abbrev pub clamped_low : IntTy → ℤ → ℤ
+clamped_low ty x = cond (eqb_ℤ x (min_value ty)) (max_value ty) x
+
+clamp_pick : (ty : IntTy) (x : ℤ) → is_signed ty ≡ true → leb (width ty) 64 ≡ true → fits ty x ≡ true
+    → cond (eqb (i64_eq (modulo x two64) (low_word ty)) 0) (modulo x two64) (high_word ty)
+      ≡ modulo (clamped_low ty x) two64
+clamp_pick i8 (pos n) s w fx = grind_qf (fx)
+clamp_pick i8 (negsuc n) s w fx = grind_qf (fx)
+clamp_pick i16 (pos n) s w fx = grind_qf (fx)
+clamp_pick i16 (negsuc n) s w fx = grind_qf (fx)
+clamp_pick i32 (pos n) s w fx = grind_qf (fx)
+clamp_pick i32 (negsuc n) s w fx = grind_qf (fx)
+clamp_pick i64 (pos n) s w fx = grind_qf (fx)
+clamp_pick i64 (negsuc n) s w fx = grind_qf (fx)
+clamp_pick u8 x s w fx = absurd (false≢true s)
+clamp_pick u16 x s w fx = absurd (false≢true s)
+clamp_pick u32 x s w fx = absurd (false≢true s)
+clamp_pick u64 x s w fx = absurd (false≢true s)
+clamp_pick u128 x s w fx = absurd (false≢true s)
+clamp_pick i128 x s w fx = absurd (false≢true w)
+
+clamp_fits : (ty : IntTy) (x : ℤ) → is_signed ty ≡ true → leb (width ty) 64 ≡ true → fits ty x ≡ true
+    → fits ty (clamped_low ty x) ≡ true
+clamp_fits i8 (pos n) s w fx = grind_qf (fx)
+clamp_fits i8 (negsuc n) s w fx = grind_qf (fx)
+clamp_fits i16 (pos n) s w fx = grind_qf (fx)
+clamp_fits i16 (negsuc n) s w fx = grind_qf (fx)
+clamp_fits i32 (pos n) s w fx = grind_qf (fx)
+clamp_fits i32 (negsuc n) s w fx = grind_qf (fx)
+clamp_fits i64 (pos n) s w fx = grind_qf (fx)
+clamp_fits i64 (negsuc n) s w fx = grind_qf (fx)
+clamp_fits u8 x s w fx = absurd (false≢true s)
+clamp_fits u16 x s w fx = absurd (false≢true s)
+clamp_fits u32 x s w fx = absurd (false≢true s)
+clamp_fits u64 x s w fx = absurd (false≢true s)
+clamp_fits u128 x s w fx = absurd (false≢true s)
+clamp_fits i128 x s w fx = absurd (false≢true w)
+
+clamp_magnitude : (ty : IntTy) (x : ℤ) → is_signed ty ≡ true → leb (width ty) 64 ≡ true → fits ty x ≡ true
+    → wrap ty (pos (magnitude (clamped_low ty x))) ≡ clamp ty (pos (magnitude x))
+clamp_magnitude i8 (pos n) s w fx = grind_qf (fx)
+clamp_magnitude i8 (negsuc n) s w fx = grind_qf (fx)
+clamp_magnitude i16 (pos n) s w fx = grind_qf (fx)
+clamp_magnitude i16 (negsuc n) s w fx = grind_qf (fx)
+clamp_magnitude i32 (pos n) s w fx = grind_qf (fx)
+clamp_magnitude i32 (negsuc n) s w fx = grind_qf (fx)
+clamp_magnitude i64 (pos n) s w fx = grind_qf (fx)
+clamp_magnitude i64 (negsuc n) s w fx = grind_qf (fx)
+clamp_magnitude u8 x s w fx = absurd (false≢true s)
+clamp_magnitude u16 x s w fx = absurd (false≢true s)
+clamp_magnitude u32 x s w fx = absurd (false≢true s)
+clamp_magnitude u64 x s w fx = absurd (false≢true s)
+clamp_magnitude u128 x s w fx = absurd (false≢true s)
+clamp_magnitude i128 x s w fx = absurd (false≢true w)
+
+-- MIR's saturating `abs` on a signed value of at most 64 bits, from its i64 on the stack.
+pub abs_saturating_lowering : (m : Module) (s : State) (ty : IntTy) (a : ℕ) (x : ℤ) (v : Value) (below : List Val)
+    → leb (width ty) 64 ≡ true → fits ty x ≡ true
+    → unary_value (abs saturating) (int ty x) ≡ some v
+    → s.stack ≡ vi64 (modulo x two64) ∷ below
+    → ltb a (length s.locals) ≡ true
+    → (sign : is_signed ty ≡ true)
+      × Executes m (local_set a ∷ abs_body false true ty a) s
+        (record s { locals = set s.locals a (vi64 (modulo (clamped_low ty x) two64)); stack = vi64 (word_of v) ∷ below })
+abs_saturating_lowering m s ty a x v below w fx gives top inside = by (is_signed ty) refl gives
+  where
+    by : (signed : Bool) → is_signed ty ≡ signed → cond signed (some (int ty (clamp ty (pos (magnitude x))))) none ≡ some v
+      → (sign : is_signed ty ≡ true)
+        × Executes m (local_set a ∷ abs_body false true ty a) s
+          (record s { locals = set s.locals a (vi64 (modulo (clamped_low ty x) two64)); stack = vi64 (word_of v) ∷ below })
+    by false sign found = absurd (none-ne-some v found)
+    by true sign found =
+      let wx = modulo x two64 in
+      let y = clamped_low ty x in
+      let wy = modulo y two64 in
+      let flag = i64_eq wx (low_word ty) in
+      let first = record s { locals = set s.locals a (vi64 wx); stack = below } in
+      let at = get_elem?-set_same s.locals a (vi64 wx) inside in
+      let inside1 = length_set_inside s.locals a (vi64 wx) inside in
+      let picked : cond (eqb flag 0) (vi64 wx) (vi64 (high_word ty)) ≡ vi64 wy =
+        vi64_cond (eqb flag 0) wx (high_word ty) ∙ ap vi64 (clamp_pick ty x sign w fx) in
+      let second = record first { locals = set first.locals a (vi64 wy) } in
+      let same : set first.locals a (vi64 wy) ≡ set s.locals a (vi64 wy) = set-set s.locals a (vi64 wx) (vi64 wy) in
+      let at2 : get_elem? second.locals a ≡ some (vi64 wy) = get_elem?-set_same first.locals a (vi64 wy) inside1 in
+      let stays : int ty (wrap ty (pos (magnitude y))) ≡ v =
+        ap (int ty) (clamp_magnitude ty x sign w fx) ∙ some-injective _ _ found in
+      let result = vi64 (word_of (int ty (wrap ty (pos (magnitude y))))) ∷ below in
+      let landed = ap (λ l. record s { locals = l; stack = result; code = cnil; outcome = none }) same
+        ∙ ap (λ u. record s { locals = set s.locals a (vi64 wy); stack = vi64 (word_of u) ∷ below; code = cnil; outcome = none }) stays in
+      ( sign
+      , executes_cons (exec_local_set m s a (vi64 wx) below top inside)
+          (executes_cons (exec_const m first (vi64 (high_word ty)))
+            (executes_cons (exec_local_get m _ a (vi64 wx) at)
+              (executes_cons (exec_local_get m _ a (vi64 wx) at)
+                (executes_cons (exec_const m _ (vi64 (low_word ty)))
+                  (executes_cons (exec_i64_binop m _ b_eq wx (low_word ty) (vi32 flag) _ refl refl refl)
+                    (executes_cons (exec_select m _ (vi64 (high_word ty)) (vi64 wx) flag below refl)
+                      (executes_cons (exec_local_set m _ a (vi64 wy) below (ap (λ u. u ∷ below) picked) inside1)
+                        (executes_to landed
+                          (abs_core_lowering m (record second { stack = below }) ty a y sign w (clamp_fits ty x sign w fx) at2))))))))) )
+
+-- MIR's `abs` has a value only on a signed integer.
+pub abs_signed : (mode : Mode) (ty : IntTy) (x : ℤ) (v : Value)
+    → unary_value (abs mode) (int ty x) ≡ some v → is_signed ty ≡ true
+abs_signed mode ty x v gives = by (is_signed ty) refl gives
+  where
+    by : (signed : Bool) → is_signed ty ≡ signed → cond signed (int_result mode ty (pos (magnitude x))) none ≡ some v
+      → is_signed ty ≡ true
+    by true sign found = sign
+    by false sign found = absurd (none-ne-some v found)
+
+-- ## Least and greatest
+
+-- The compare `emit_min_max` selects by: `lt` for `min`, `gt` for `max`, by sign.
+abbrev pub pick_op : (signed greatest : Bool) → BinOp
+pick_op signed false = cond signed b_lt_s b_lt_u
+pick_op signed true = cond signed b_gt_s b_gt_u
+
+-- The value MIR's `min` (`greatest` false) or `max` gives.
+abbrev pub extreme : (greatest : Bool) → ℤ → ℤ → ℤ
+extreme false x y = cond (ltb_ℤ y x) y x
+extreme true x y = cond (ltb_ℤ x y) y x
+
+abbrev pub extreme_op : (greatest : Bool) → BinaryOp
+extreme_op false = min strict
+extreme_op true = max strict
+
+abbrev pub min_max_body : (signed greatest : Bool) → IntTy → (a b : ℕ) → List Instr
+min_max_body signed greatest ty a b =
+    [ local_get a, local_get b, local_get a, local_get b, i64_binop (pick_op signed greatest), select ] ++ canonical ty
+
+-- The flag of the compare on two words.
+abbrev pub pick_flag : (signed greatest : Bool) → (wx wy : ℕ) → ℕ
+pick_flag signed false wx wy = cond signed (cond (below_s 64 wx wy) 1 0) (i64_lt_u wx wy)
+pick_flag signed true wx wy = cond signed (cond (below_s 64 wy wx) 1 0) (i64_gt_u wx wy)
+
+pick_eval : (signed greatest : Bool) (wx wy : ℕ)
+    → eval_i64 (pick_op signed greatest) wx wy ≡ some (vi32 (pick_flag signed greatest wx wy))
+pick_eval true false wx wy = refl
+pick_eval false false wx wy = refl
+pick_eval true true wx wy = refl
+pick_eval false true wx wy = refl
+
+-- The select keeps the word of MIR's result.
+pick_word : (ty : IntTy) (greatest : Bool) (x y : ℤ) → leb (width ty) 64 ≡ true
+    → fits ty x ≡ true → fits ty y ≡ true
+    → cond (eqb (pick_flag (is_signed ty) greatest (word_of (int ty x)) (word_of (int ty y))) 0)
+        (word_of (int ty y)) (word_of (int ty x))
+      ≡ word_of (int ty (extreme greatest x y))
+pick_word ty greatest x y w fx fy = by (is_signed ty) refl greatest
+  where
+    wx : ℕ
+    wx = word_of (int ty x)
+    wy : ℕ
+    wy = word_of (int ty y)
+    same : eqb wx wy ≡ eqb_ℤ x y
+    same = equal_word ty x y w fx fy
+    chosen : (b : Bool) (p q : ℤ) → word_of (int ty (cond b q p)) ≡ cond b (word_of (int ty q)) (word_of (int ty p))
+    chosen true p q = refl
+    chosen false p q = refl
+    by : (signed : Bool) → is_signed ty ≡ signed → (g : Bool)
+      → cond (eqb (pick_flag signed g wx wy) 0) wy wx ≡ word_of (int ty (extreme g x y))
+    by true sign false =
+      rw (below_s_word ty x y sign w fx fy, chosen (ltb_ℤ y x) x y) (grind_qf (same))
+    by true sign true =
+      rw (below_s_word ty y x sign w fy fx, chosen (ltb_ℤ x y) x y) (grind_qf (same))
+    by false sign false =
+      rw (below_u_word ty x y sign w fx fy, chosen (ltb_ℤ y x) x y) (grind_qf (same))
+    by false sign true =
+      rw (below_u_word ty y x sign w fy fx, chosen (ltb_ℤ x y) x y) (grind_qf (same))
+
+no_overflow : (signed greatest : Bool) (wx wy : ℕ) → overflows 64 (pick_op signed greatest) wx wy ≡ false
+no_overflow true false wx wy = refl
+no_overflow false false wx wy = refl
+no_overflow true true wx wy = refl
+no_overflow false true wx wy = refl
+
+extreme_fits : (ty : IntTy) (greatest : Bool) (x y : ℤ) → fits ty x ≡ true → fits ty y ≡ true
+    → fits ty (extreme greatest x y) ≡ true
+extreme_fits ty false x y fx fy = by (ltb_ℤ y x)
+  where
+    by : (b : Bool) → fits ty (cond b y x) ≡ true
+    by true = fy
+    by false = fx
+extreme_fits ty true x y fx fy = by (ltb_ℤ x y)
+  where
+    by : (b : Bool) → fits ty (cond b y x) ≡ true
+    by true = fy
+    by false = fx
+
+extreme_value : (ty : IntTy) (greatest : Bool) (x y : ℤ)
+    → binary_value (extreme_op greatest) (int ty x) (int ty y) ≡ some (int ty (extreme greatest x y))
+extreme_value ty false x y = rw (eqb_IntTy_refl ty) refl
+extreme_value ty true x y = rw (eqb_IntTy_refl ty) refl
+
+-- MIR's `min` or `max` on two integers of one type of at most 64 bits in `a` and `b`.
+pub min_max_lowering : (m : Module) (s : State) (ty : IntTy) (greatest : Bool) (a b : ℕ) (x y : ℤ) (v : Value)
+    → leb (width ty) 64 ≡ true → fits ty x ≡ true → fits ty y ≡ true
+    → binary_value (extreme_op greatest) (int ty x) (int ty y) ≡ some v
+    → get_elem? s.locals a ≡ some (vi64 (word_of (int ty x)))
+    → get_elem? s.locals b ≡ some (vi64 (word_of (int ty y)))
+    → Executes m (min_max_body (is_signed ty) greatest ty a b) s (record s { stack = vi64 (word_of v) ∷ s.stack })
+min_max_lowering m s ty greatest a b x y v w fx fy gives at_a at_b =
+    let wx = word_of (int ty x) in
+    let wy = word_of (int ty y) in
+    let flag = pick_flag (is_signed ty) greatest wx wy in
+    let z = extreme greatest x y in
+    let fz : fits ty z ≡ true = extreme_fits ty greatest x y fx fy in
+    let value : int ty z ≡ v = some-injective _ _ (sym (extreme_value ty greatest x y) ∙ gives) in
+    let picked : cond (eqb flag 0) (vi64 wy) (vi64 wx) ≡ vi64 (modulo z two64) =
+      vi64_cond (eqb flag 0) wy wx ∙ ap vi64 (pick_word ty greatest x y w fx fy) in
+    executes_cons (exec_local_get m s a (vi64 wx) at_a)
+      (executes_cons (exec_local_get m _ b (vi64 wy) at_b)
+        (executes_cons (exec_local_get m _ a (vi64 wx) at_a)
+          (executes_cons (exec_local_get m _ b (vi64 wy) at_b)
+            (executes_cons (exec_i64_binop m _ (pick_op (is_signed ty) greatest) wx wy (vi32 flag) _ refl
+                (pick_eval (is_signed ty) greatest wx wy) (no_overflow (is_signed ty) greatest wx wy))
+              (executes_cons (exec_select m _ (vi64 wx) (vi64 wy) flag s.stack refl)
+                (executes_to
+                  (ap (λ u. record s { stack = vi64 (word_of u) ∷ s.stack; code = cnil; outcome = none })
+                    (ap (int ty) (wrap_fits ty z fz) ∙ value))
+                  (canonical_lowering m _ ty z s.stack w (ap (λ u. u ∷ s.stack) picked))))))))
+
