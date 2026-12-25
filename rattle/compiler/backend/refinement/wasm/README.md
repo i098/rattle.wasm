@@ -382,9 +382,12 @@ and the x86-64 and Linux layers.
   (`simulation_of_step_runs`) and to `RunsAs` (`runs_as_of_step_runs`), related-state builders for
   a running or halted MIR state (`related_running`, `related_halted`) and for every mid-statement
   state of a big-step `Executes` run whose snapshot stays quiet (`related_at_time`, `related_at_end`).
-  A quiet wasm run that halts after `suc n` steps has `StepRuns` (`step_runs_of_quiet_halt`):
-  the clean walk to a matching halted MIR state is taken at the halting step, and `suc n - k`
-  drops at each quiet step before it.
+  A wasm step only puts events in front of the state's event list (`EventsSince`, `step_events` in
+  `Machine`), so an `Executes` run whose end has the start's event list keeps the start snapshot at
+  every step (`quiet_of_executes`) and is a quiet stretch (`quiet_steps_of_executes`). A quiet wasm
+  run that halts after `suc n` steps has `StepRuns` (`step_runs_of_quiet_halt`): the clean walk to a
+  matching halted MIR state is taken at the halting step, and `suc n - k` drops at each quiet step
+  before it.
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
