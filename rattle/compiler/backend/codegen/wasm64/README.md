@@ -71,8 +71,16 @@ library to the front end's logic.
   and for a switch, the masked subject's set into the first temporary (`StoresSwitched`), then a
   wasm `block` around each arm's key tests (`EmitsArms`, `EmitsKeys`) and the otherwise body.
   `emit_body` states `EmitsBody`: each statement's code, one after another, as MIR's `body_of`
-  reads the statements. For a call, a constant read, a bulk or vector statement, and every other
-  rvalue and target it states only `Grows`: the code it emits starts with the code before it.
+  reads the statements. For a call it states `EmitsCall`: for a direct call, each argument
+  passed as the callee's signature says (`PassesArguments`), the result address when the result
+  comes back by address, the `call`, the stack the arguments took given back and the result's
+  store (`StoresResult`); for a call through a function pointer or a method's table slot, the
+  same around the slot's push and `call_indirect` (`CallsIndirect`); and for a call of a constant
+  reader, the constant's read. For a constant read it states `ReadsConstant`: nothing for an empty
+  `dest`, else the constant's address from the witness's table, a trap on a null one and the copy
+  into `dest`.
+  For a bulk or vector statement, and every other rvalue and target, it states only `Grows`: the
+  code it emits starts with the code before it.
 - Each lowering that `emit_statement` reaches, and `emit_body`, states that its output only grows
   (`grows`), and that it keeps the frame pointer's local, the locals' list and the first
   temporaries (`keeps`), so a statement's operands are read from the homes that the statement
