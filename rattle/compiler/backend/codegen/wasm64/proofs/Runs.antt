@@ -25,7 +25,7 @@ from RattleWasm.Memory use Memory as WasmMemory, copy, fill, in_bounds, load_byt
 from RattleWasm.Proofs.Memory use byte_at, byte_elsewhere, copy_outside, copy_pages, load_le_same, pages_unchanged, store_le_outside, store_le_pages
 from RattleWasm.Simulation use address_code, push_address
 from RattleWasm.Syntax use Instr, Module, b_add, b_eq, cnil, code_of, const, drop, i32_wrap_i64, if_else, i64_binop, load_i64, local_get, local_set, memory_copy, memory_fill, store_f, store_i64, unreachable
-from RattleWasm.Values use Val, i64_eq, two64, vi32, vi64
+from RattleWasm.Values use Val, i64_eq, two64, vi32, vi64, wrap32
 from Rattle.wasm64_backend.specs use Adds, AddsSome, ConstructsField, ConstructsFields, Emits, PushesOperand, emits_append, emits_cons, emits_nil
 from Rattle.wasm64_backend.crate.proofs.Statements use HomesFit, Supplies, operand_runs, push_val, scalar_format, value_format, value_val
 from Rattle.mir.types use rvalue-Operand as Operand, ty-IntTy as IntTy, ty-Format as MirFormat
@@ -941,3 +941,85 @@ fill_read_back mem start value (suc length) a le lt =
       let next_lt : a < start + 1 + length = grind (le, diff, lt, neq) in
       let next_le : start + 1 ≤ a = grind (le, neq) in
       fill_read_back (store_byte mem start value) (start + 1) value length a next_le next_lt ]
+
+-- The state after a fill of `count` bytes at `dest` with `value`.
+abbrev pub fill_state : (s : State) (dest value count : ℕ) → State
+fill_state s dest value count = record s { mem = fill s.mem dest value count }
+
+-- Bulk FillBytes: push the destination, push the byte, wrap it to i32, push the count and fill.
+pub bulk_fill_runs : {homes : Homes} {frame_local : ℕ} {values : Locals}
+    {memory : MirMemory} {locals : List LocalInfo} {old new a b c d : List ℕ}
+    (m : Module) (s : State) (to byte size : Operand) (v_to v_byte v_size : Value)
+    (dest byteval count : ℕ)
+    → (matched : Matches homes frame_local values memory s)
+    → HomesFit locals homes values
+    → Supplies locals values to v_to
+    → Supplies locals values byte v_byte
+    → Supplies locals values size v_size
+    → value_val v_to ≡ vi64 dest
+    → value_val v_byte ≡ vi64 byteval
+    → value_val v_size ≡ vi64 count
+    → PushesOperand frame_local locals to old a
+    → PushesOperand frame_local locals byte a b
+    → Adds b c i32_wrap_i64
+    → PushesOperand frame_local locals size c d
+    → Adds d new memory_fill
+    → in_bounds s.mem dest count ≡ true
+    → ((local : Local) (home : Home) → homes local ≡ some home
+        → (matched.frame + home.offset + home.width ≤ dest)
+          ⊎ (dest + count ≤ matched.frame + home.offset))
+    → ((id : ℕ) (block : Block) (address : ℕ) → get_elem? memory id ≡ some block
+        → has_address block address ≡ true → in_slot dest count address ≡ false)
+    → (code : List Instr) × Emits old new code
+      × Executes m code s (fill_state s dest (wrap32 byteval) count)
+      × Matches homes frame_local values memory (fill_state s dest (wrap32 byteval) count)
+bulk_fill_runs {homes = homes} {frame_local = frame_local} {values = values} {memory = memory}
+    {locals = locals} {old = old} {new = new} {a = a} {b = b} {c = c} {d = d}
+    m s to byte size v_to v_byte v_size dest byteval count matched fit supply_to supply_byte
+    supply_size dest_is byte_is count_is push1 push2 wrap_adds push3 fill_adds dest_bound
+    apart_write blocks_write =
+  let r1 = operand_runs m s to v_to matched fit supply_to push1 in
+  let c1 : List Instr = r1.0 in
+  let e1 : Emits old a c1 = r1.1 in
+  let run1 : Executes m c1 s (record s { stack = value_val v_to ∷ s.stack }) = r1.2 s matched in
+  let s1 : State = record s { stack = vi64 dest ∷ s.stack } in
+  let run1' : Executes m c1 s s1 =
+    executes_to (ap (λ v. record s { stack = v ∷ s.stack; code = cnil; outcome = none }) dest_is) run1 in
+  let still1 : Matches homes frame_local values memory s1 = matches_keep matched refl refl refl in
+  let r2 = operand_runs m s1 byte v_byte still1 fit supply_byte push2 in
+  let c2 : List Instr = r2.0 in
+  let e2 : Emits a b c2 = r2.1 in
+  let run2 : Executes m c2 s1 (record s1 { stack = value_val v_byte ∷ s1.stack }) =
+    r2.2 s1 still1 in
+  let s2 : State = record s { stack = vi64 byteval ∷ vi64 dest ∷ s.stack } in
+  let run2' : Executes m c2 s1 s2 =
+    executes_to (ap (λ v. record s1 { stack = v ∷ vi64 dest ∷ s.stack; code = cnil; outcome = none }) byte_is) run2 in
+  let s3 : State = record s { stack = vi32 (wrap32 byteval) ∷ vi64 dest ∷ s.stack } in
+  let wrap_run : Executes m [ i32_wrap_i64 ] s2 s3 =
+    exec_i32_wrap_i64 m s2 byteval (vi64 dest ∷ s.stack) refl in
+  let still3 : Matches homes frame_local values memory s3 = matches_keep matched refl refl refl in
+  let r3 = operand_runs m s3 size v_size still3 fit supply_size push3 in
+  let c3 : List Instr = r3.0 in
+  let e3 : Emits c d c3 = r3.1 in
+  let run3 : Executes m c3 s3 (record s3 { stack = value_val v_size ∷ s3.stack }) =
+    r3.2 s3 still3 in
+  let s4 : State = record s { stack = vi64 count ∷ vi32 (wrap32 byteval) ∷ vi64 dest ∷ s.stack } in
+  let run3' : Executes m c3 s3 s4 =
+    executes_to (ap (λ v. record s3 { stack = v ∷ vi32 (wrap32 byteval) ∷ vi64 dest ∷ s.stack; code = cnil; outcome = none }) count_is) run3 in
+  let fill_run : Executes m [ memory_fill ] s4 (fill_state s dest (wrap32 byteval) count) =
+    exec_memory_fill m s4 dest (wrap32 byteval) count s.stack refl dest_bound in
+  let code : List Instr = c1 ++ (c2 ++ ([ i32_wrap_i64 ] ++ (c3 ++ [ memory_fill ]))) in
+  let wrap_emits : Emits b c [ i32_wrap_i64 ] = emits_cons wrap_adds (emits_nil c) in
+  let fill_emits : Emits d new [ memory_fill ] = emits_cons fill_adds (emits_nil new) in
+  let code_emits : Emits old new code =
+    emits_append c1 e1 (emits_append c2 e2
+      (emits_append [ i32_wrap_i64 ] wrap_emits (emits_append c3 e3 fill_emits))) in
+  let run : Executes m code s (fill_state s dest (wrap32 byteval) count) =
+    executes_append run1' (executes_append run2'
+      (executes_append wrap_run (executes_append run3' fill_run))) in
+  let kept : Matches homes frame_local values memory (fill_state s dest (wrap32 byteval) count) =
+    matches_outside dest count matched refl refl
+      (fill_pages s.mem dest (wrap32 byteval) count)
+      (λ a out. fill_outside s.mem dest (wrap32 byteval) count a out)
+      apart_write blocks_write in
+  (code, code_emits, run, kept)
