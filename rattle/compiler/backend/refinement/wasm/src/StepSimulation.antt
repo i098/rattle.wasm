@@ -5,7 +5,7 @@
 -- related MIR state at every single wasm step, and the finite rank that bounds quiet steps
 -- while a thread is runnable.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleBehavior.Behavior use HangingCalls, Shows, Source, StartsIn, Status
 from RattleBehavior.Behavior use running as status_running, is_running
 from RattleDenotation.Platform use Event as PlatformEvent, calls_in
@@ -14,16 +14,17 @@ from RattleMachine.Machine use
     Outcome as MirOutcome, State as MirState, halted, pauses, running
 from RattleMachine.Thread use Thread
 from RattleMachine.World use World
-from RattleWasm.Execution use Executes, prepend, with_code
+from RattleWasm.Execution use Executes, prepend, run_for_add, with_code
 from RattleWasm.Machine use State as WasmState, run_for, starting, step
 from RattleWasm.Refinement use
     RequestOf, RunsAs, matched_events, outcome_status, snapshot_of_state
-from RattleWasm.Syntax use Code, Instr, Module
+from RattleWasm.Syntax use Code, Instr, Module, Outcome as WasmOutcome
 from native.List use length
-from native.Nat use add-zero
+from native.Nat use add-zero, le_dest, le_antisymm, lt_of_not-le, le_of_suc-le-suc, not-suc-le-zero
+from native.Decide use dec_le
 from std.Bool use Bool, false, false≢true, true
 from std.List use List, Subset, map
-from std.Option use none
+from std.Option use none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from RattleWasm.RunsAs use
     CleanWalk, IsStay, Related, Segment, ShowOf, Simulation, cw_nil, cw_step, halted_shape,
@@ -249,3 +250,254 @@ related_at_end {mir} {m} {instrs} {s} {t} {rest} run base quiet =
     related_same_snapshot
       (related_at_time run base quiet run.steps omega)
       (sym (ap snapshot_of_state (run.lands rest)))
+
+-- ## Quiet stretches as steps with a falling rank
+
+-- One big-step run whose snapshot stays at its start's snapshot supplies the per-step fields of
+-- `StepRuns` for a constant related MIR state: every intermediate state is related to that state,
+-- the walk between consecutive states is empty, and the number of steps left in the run falls at
+-- each step.
+pub record QuietSteps (source : Source) (m : Module) (mir : MirState)
+    (instrs : List Instr) (s t : WasmState) (rest : Code) : Type 0 where
+  pub run : Executes m instrs s t
+  pub base : Related (with_code s (prepend instrs rest)) mir
+  pub quiet : (k : ℕ) → k ≤ run.steps
+      → snapshot_of_state (run_for k m (with_code s (prepend instrs rest)))
+          ≡ snapshot_of_state (with_code s (prepend instrs rest))
+
+-- Every state the run passes through is related to the same MIR state.
+pub quiet_related :
+    {source : Source} {m : Module} {mir : MirState} {instrs : List Instr} {s t : WasmState}
+    {rest : Code}
+    (q : QuietSteps source m mir instrs s t rest) (k : ℕ) → k ≤ q.run.steps
+    → Related (run_for k m (with_code s (prepend instrs rest))) mir
+quiet_related q k le = related_at_time q.run q.base q.quiet k le
+
+-- The state at the end of the run holds the same relation.
+pub quiet_related_end :
+    {source : Source} {m : Module} {mir : MirState} {instrs : List Instr} {s t : WasmState}
+    {rest : Code}
+    (q : QuietSteps source m mir instrs s t rest)
+    → Related (with_code t rest) mir
+quiet_related_end q = related_at_end q.run q.base q.quiet
+
+-- The walk between consecutive states of the run is empty.
+pub quiet_walk :
+    {source : Source} {m : Module} {mir : MirState} {instrs : List Instr} {s t : WasmState}
+    {rest : Code}
+    (q : QuietSteps source m mir instrs s t rest) (k : ℕ) → CleanWalk source.program mir mir
+quiet_walk {mir = mir} q k = cw_nil mir
+
+pub quiet_walk_nil :
+    {source : Source} {m : Module} {mir : MirState} {instrs : List Instr} {s t : WasmState}
+    {rest : Code}
+    (q : QuietSteps source m mir instrs s t rest) (k : ℕ)
+    → IsNilWalk (quiet_walk q k) ≡ true
+unfolding quiet_walk
+quiet_walk_nil q k = refl
+
+-- The rank within the run is the number of wasm steps left before its end.
+abbrev pub quiet_steps_rank :
+    {source : Source} {m : Module} {mir : MirState} {instrs : List Instr} {s t : WasmState}
+    {rest : Code}
+    (q : QuietSteps source m mir instrs s t rest) (k : ℕ) → ℕ
+quiet_steps_rank q k = q.run.steps - k
+
+pub quiet_steps_rank_drops :
+    {source : Source} {m : Module} {mir : MirState} {instrs : List Instr} {s t : WasmState}
+    {rest : Code}
+    (q : QuietSteps source m mir instrs s t rest) (k : ℕ)
+    → k < q.run.steps
+    → IsNilWalk (quiet_walk q k) ≡ true
+    → state_running mir ≡ true
+    → quiet_steps_rank q (suc k) < quiet_steps_rank q k
+quiet_steps_rank_drops q k lt nil run_now = omega only (lt)
+
+-- ## A quiet stretch that ends in a halt
+
+-- The MIR state at a wasm time when the MIR execution is gathered at the halting wasm step:
+-- `first` before the halt and `halt` from the halt on. `n` is the number of wasm steps before
+-- the halting step.
+abbrev halt_switch : (n : ℕ) (first halt : MirState) → ℕ → MirState
+halt_switch zero first halt k = halt
+halt_switch (suc n) first halt zero = first
+halt_switch (suc n) first halt (suc k) = halt_switch n first halt k
+
+pub halt_switch_before :
+    (n k : ℕ) (first halt : MirState) → k < n
+    → halt_switch n first halt k ≡ first
+halt_switch_before zero k first halt lt = absurd (not-suc-le-zero lt)
+halt_switch_before (suc n) zero first halt lt = refl
+halt_switch_before (suc n) (suc k) first halt lt =
+    halt_switch_before n k first halt (le_of_suc-le-suc lt)
+
+pub halt_switch_after :
+    (n k : ℕ) (first halt : MirState) → n ≤ k
+    → halt_switch n first halt k ≡ halt
+halt_switch_after zero k first halt le = refl
+halt_switch_after (suc n) zero first halt le = absurd (not-suc-le-zero le)
+halt_switch_after (suc n) (suc k) first halt le =
+    halt_switch_after n k first halt (le_of_suc-le-suc le)
+
+-- A clean walk between two equal states is empty.
+nil_walk_same :
+    {program : Program} {a b : MirState} (walk : CleanWalk program a b)
+    → IsNilWalk walk ≡ true → a ≡ b
+nil_walk_same (cw_nil state) nil = refl
+nil_walk_same (cw_step a b c step clean rest) nil = absurd (false≢true nil)
+
+-- The walk from `first` to a halted state is not empty when `first` is running.
+walk_not_nil :
+    {program : Program} {first : MirState} {outcome : MirOutcome}
+    {trace : List PlatformEvent}
+    (walk : CleanWalk program first (halted outcome trace))
+    → state_running first ≡ true
+    → IsNilWalk walk ≡ true → ⊥
+walk_not_nil walk run_now nil =
+    let same = nil_walk_same walk nil in
+    absurd (false≢true (subst (λ s. state_running s ≡ true) same run_now))
+
+-- The walks of `halt_switch`: empty except at the step that reaches the halt.
+abbrev quiet_walks :
+    {program : Program} (first halt : MirState) (n : ℕ)
+    (walk : CleanWalk program first halt) (k : ℕ)
+    → CleanWalk program (halt_switch (suc n) first halt k)
+        (halt_switch (suc n) first halt (suc k))
+quiet_walks first halt zero walk zero = walk
+quiet_walks first halt zero walk (suc k) = cw_nil halt
+quiet_walks first halt (suc n) walk zero = cw_nil first
+quiet_walks first halt (suc n) walk (suc k) = quiet_walks first halt n walk k
+
+pub quiet_walks_before :
+    {program : Program} (first halt : MirState) (n : ℕ)
+    (walk : CleanWalk program first halt) (k : ℕ)
+    → suc k < suc n
+    → IsNilWalk (quiet_walks first halt n walk k) ≡ true
+quiet_walks_before first halt zero walk k lt =
+    absurd (not-suc-le-zero (le_of_suc-le-suc lt))
+quiet_walks_before first halt (suc n) walk zero lt = refl
+quiet_walks_before first halt (suc n) walk (suc k) lt =
+    quiet_walks_before first halt n walk k (le_of_suc-le-suc lt)
+
+pub quiet_walks_after :
+    {program : Program} (first halt : MirState) (n : ℕ)
+    (walk : CleanWalk program first halt) (k : ℕ)
+    → suc n ≤ k
+    → IsNilWalk (quiet_walks first halt n walk k) ≡ true
+quiet_walks_after first halt zero walk zero le = absurd (not-suc-le-zero le)
+quiet_walks_after first halt zero walk (suc k) le = refl
+quiet_walks_after first halt (suc n) walk zero le = absurd (not-suc-le-zero le)
+quiet_walks_after first halt (suc n) walk (suc k) le =
+    quiet_walks_after first halt n walk k (le_of_suc-le-suc le)
+
+-- The boundary walk `quiet_walks` takes at the last quiet step has the nilness of the given walk.
+pub quiet_walks_boundary_nil :
+    {program : Program} (first halt : MirState) (n : ℕ)
+    (walk : CleanWalk program first halt)
+    → IsNilWalk (quiet_walks first halt n walk n) ≡ IsNilWalk walk
+quiet_walks_boundary_nil first halt zero walk = refl
+quiet_walks_boundary_nil first halt (suc n) walk =
+    quiet_walks_boundary_nil first halt n walk
+
+-- A halted wasm state does not move.
+step_of_halted :
+    (m : Module) (s : WasmState) (outcome : WasmOutcome)
+    → s.outcome ≡ some outcome → step m s ≡ s
+step_of_halted m s outcome is = grind_qf (is)
+
+pub run_for_halted_stays :
+    (m : Module) (s : WasmState) (outcome : WasmOutcome)
+    → s.outcome ≡ some outcome
+    → (k : ℕ) → run_for k m s ≡ s
+run_for_halted_stays m s outcome is zero = refl
+run_for_halted_stays m s outcome is (suc k) =
+    ap (λ t. run_for k m t) (step_of_halted m s outcome is)
+      ∙ run_for_halted_stays m s outcome is k
+
+
+-- A module run that stays at its starting wasm snapshot for `suc n` steps and then halts has
+-- `StepRuns`: the MIR state stays at `first` through the quiet steps, the whole clean walk to a
+-- matching `halted` MIR state is taken at the halting step, and the remaining wasm steps are the
+-- rank that drops at every quiet step.
+pub step_runs_of_quiet_halt :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    (n : ℕ) (first : MirState)
+    (outcome : MirOutcome) (trace : List PlatformEvent)
+    (halted_outcome : WasmOutcome)
+    (starts : StartsIn source first)
+    (first_running : state_running first ≡ true)
+    (walk : CleanWalk source.program first (halted outcome trace))
+    (base : Related (starting m) first)
+    (halted_base : Related (run_for (suc n) m (starting m)) (halted outcome trace))
+    (halted_is : (run_for (suc n) m (starting m)).outcome ≡ some halted_outcome)
+    (quiet_before : (k : ℕ) → k < suc n
+        → snapshot_of_state (run_for k m (starting m))
+            ≡ snapshot_of_state (starting m))
+    → StepRuns source m may_hang
+step_runs_of_quiet_halt {source} {m} {may_hang} n first outcome trace halted_outcome
+    starts first_running walk base halted_base halted_is quiet_before = record {
+  mir_at = mir_at;
+  starts = starts;
+  related = related;
+  walks = walks;
+  rank = rank;
+  rank_drops = rank_drops;
+}
+  where
+    mir_at : ℕ → MirState
+    mir_at k = halt_switch (suc n) first (halted outcome trace) k
+
+    related : (k : ℕ) → Related (run_for k m (starting m)) (mir_at k)
+    related k = elim (dec_le (suc n) k) [
+      | yes after ↦
+          let dest = le_dest after in
+          let same_run : run_for k m (starting m) ≡ run_for (suc n) m (starting m) =
+            ap (λ j. run_for j m (starting m)) (sym dest.1)
+              ∙ run_for_add (suc n) dest.0 m (starting m)
+              ∙ run_for_halted_stays m (run_for (suc n) m (starting m)) halted_outcome halted_is dest.0 in
+          let same_mir = halt_switch_after (suc n) k first (halted outcome trace) after in
+          subst (λ mir. Related (run_for k m (starting m)) mir) (sym same_mir)
+            (related_same_snapshot halted_base (ap snapshot_of_state same_run))
+      | no before ↦
+          let lt = lt_of_not-le before in
+          let same_mir = halt_switch_before (suc n) k first (halted outcome trace) lt in
+          subst (λ mir. Related (run_for k m (starting m)) mir) (sym same_mir)
+            (related_same_snapshot base (quiet_before k lt))
+    ]
+
+    walks : (k : ℕ) → CleanWalk source.program (mir_at k) (mir_at (suc k))
+    walks k = quiet_walks first (halted outcome trace) n walk k
+
+    rank : ℕ → ℕ
+    rank k = suc n - k
+
+    rank_drops :
+        (k : ℕ)
+        → IsNilWalk (walks k) ≡ true
+        → state_running (mir_at k) ≡ true
+        → rank (suc k) < rank k
+    rank_drops k nil run_now =
+        elim (dec_le (suc n) k) [
+          | yes after ↦
+              absurd (false≢true
+                (subst (λ mir. state_running mir ≡ true)
+                  (halt_switch_after (suc n) k first (halted outcome trace) after) run_now))
+          | no before ↦
+              elim (dec_le (suc n) (suc k)) [
+                | yes boundary ↦
+                    let same_kn : k ≡ n =
+                      le_antisymm (le_of_suc-le-suc (lt_of_not-le before))
+                        (le_of_suc-le-suc boundary) in
+                    let walk_nil :
+                        IsNilWalk (quiet_walks first (halted outcome trace) n walk n) ≡ true =
+                      subst (λ j. IsNilWalk (quiet_walks first (halted outcome trace) n walk j) ≡ true)
+                        same_kn nil in
+                    let on_walk : IsNilWalk walk ≡ true =
+                      subst (λ b. b ≡ true)
+                        (quiet_walks_boundary_nil first (halted outcome trace) n walk)
+                        walk_nil in
+                    absurd (walk_not_nil walk first_running on_walk)
+                | no inside ↦
+                    omega only (lt_of_not-le inside)
+              ]
+        ]
