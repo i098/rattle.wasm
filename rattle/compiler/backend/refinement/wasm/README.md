@@ -208,7 +208,8 @@ and the x86-64 and Linux layers.
   frame. `stack_slot` gives it for a slot in wasm64's stack below `stack_top` (8 MiB), past the
   frame pointer that `aligned_prologue` makes, from a type's alignment that is a power of two no
   larger than the frame's `2 ^ k`, as `emit_prologue`'s contract states for each local and
-  `emit_with_storage`'s `slot` contract states for the slot, with its offset a multiple of it. At a free slot, MIR's tests pass and the allocation is defined (`slot_allocates`), it
+  `emit_with_storage`'s `slot` contract states for the slot (the type's alignment in the active
+  layouts, `active_align`), with its offset a multiple of it. At a free slot, MIR's tests pass and the allocation is defined (`slot_allocates`), it
   keeps the match (`matches_allocate`), and the space above the slot stays clear for a nested
   slot (`slot_clear_above`). The new block keeps the blocks clear below the frame
   (`allocate_keeps_clear`); a store through a pointer (`store_keeps_clear`) and a free
@@ -334,7 +335,8 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `Codegen::new` and through each witness scope, and `emit_prologue` states that it emits the
   masked prologue with that alignment. `emit_with_storage` refuses a slot that is aligned more than
   the storage that `storage_extent` found in `Codegen::new`, which the invariant keeps no larger than
-  the frame's alignment, so its `slot` contract bounds the slot's alignment by it. No lemma yet joins the backend's emitted bytes to `aligned_prologue`'s run. An aggregate argument
+  the frame's alignment, so its `slot` contract bounds the slot's alignment by it and names the
+  type's alignment in the active layouts. No lemma yet joins the backend's emitted bytes to `aligned_prologue`'s run. An aggregate argument
   other than a 128-bit integer is copied by `copy_argument`, and `aggregate_argument` gives the
   callee's MIR local its value from that copy, and `call_argument` ties a call's homes to the
   callee's `AggregateMatches`. Its premises are the facts that the codegen's contracts give:
