@@ -15,16 +15,16 @@ from RattleMachine.Machine use
 from RattleMachine.Thread use Thread
 from RattleMachine.World use World
 from RattleWasm.Execution use Executes, prepend, run_for_add, with_code
-from RattleWasm.Machine use State as WasmState, run_for, starting, step
+from RattleWasm.Machine use EventsSince, State as WasmState, run_for, since_more, since_now, starting, step, step_events, trace_of
 from RattleWasm.Refinement use
     RequestOf, RunsAs, matched_events, outcome_status, snapshot_of_state
-from RattleWasm.Syntax use Code, Instr, Module, Outcome as WasmOutcome
+from RattleWasm.Syntax use Code, Event as WasmEvent, Instr, Module, Outcome as WasmOutcome
 from native.List use length
-from native.Nat use add-zero, le_dest, le_antisymm, lt_of_not-le, le_of_suc-le-suc, not-suc-le-zero
+from native.Nat use add-zero, le_dest, le_antisymm, le_refl, le_step, lt_of_not-le, le_of_suc-le-suc, not-suc-le-zero, not-suc-le_self
 from native.Decide use dec_le
 from std.Bool use Bool, false, false≢true, true
-from std.List use List, Subset, map
-from std.Option use none, some
+from std.List use List, Subset, map, reverse
+from std.Option use Option, none, none-ne-some, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from RattleWasm.RunsAs use
     CleanWalk, IsStay, Related, Segment, ShowOf, Simulation, cw_nil, cw_step, halted_shape,
@@ -414,6 +414,121 @@ run_for_halted_stays m s outcome is (suc k) =
     ap (λ t. run_for k m t) (step_of_halted m s outcome is)
       ∙ run_for_halted_stays m s outcome is k
 
+
+-- ## Events grow over a run
+
+pub events_since_trans :
+    {a b c : List WasmEvent} → EventsSince a b → EventsSince b c → EventsSince a c
+events_since_trans {a = a} first (since_now b) = first
+events_since_trans {a = a} first (since_more e b c rest) =
+    since_more e a c (events_since_trans first rest)
+
+pub events_since_length_le :
+    {a b : List WasmEvent} → EventsSince a b → length a ≤ length b
+events_since_length_le (since_now xs) = le_refl (length xs)
+events_since_length_le (since_more e xs ys rest) =
+    le_step (events_since_length_le rest)
+
+pub events_since_eq_of_length :
+    {a b : List WasmEvent} (grow : EventsSince a b)
+    → length a ≡ length b → a ≡ b
+events_since_eq_of_length (since_now xs) same = refl
+events_since_eq_of_length {a = a} {b = b} (since_more e xs ys rest) same =
+    absurd (not-suc-le_self (length ys)
+      (subst (λ k. k ≤ length ys) same (events_since_length_le rest)))
+
+pub run_for_events :
+    (k : ℕ) (m : Module) (s : WasmState)
+    → EventsSince s.events (run_for k m s).events
+run_for_events zero m s = since_now s.events
+run_for_events (suc k) m s =
+    events_since_trans (step_events m s) (run_for_events k m (step m s))
+
+pub run_for_events_at :
+    (k : ℕ) (m : Module) (s : WasmState)
+    → (run_for k m s).events ≡ s.events
+    → (i : ℕ) → i ≤ k → (run_for i m s).events ≡ s.events
+run_for_events_at k m s same i le =
+    let dest = le_dest le in
+    let moved : run_for k m s ≡ run_for dest.0 m (run_for i m s) =
+      ap (λ j. run_for j m s) (sym dest.1) ∙ run_for_add i dest.0 m s in
+    let rest : EventsSince (run_for i m s).events (run_for k m s).events =
+      subst (λ st. EventsSince (run_for i m s).events st.events) (sym moved)
+        (run_for_events dest.0 m (run_for i m s)) in
+    let before = run_for_events i m s in
+    let len_low : length s.events ≤ length (run_for i m s).events =
+      events_since_length_le before in
+    let len_high : length (run_for i m s).events ≤ length (run_for k m s).events =
+      events_since_length_le rest in
+    let len_end : length (run_for k m s).events ≡ length s.events =
+      ap length same in
+    let len_eq : length (run_for i m s).events ≡ length s.events =
+      omega only (len_low, len_high, len_end) in
+    sym (events_since_eq_of_length before (sym len_eq))
+
+pub run_for_some_keeps :
+    (k : ℕ) (m : Module) (s : WasmState) (outcome : WasmOutcome)
+    → (run_for k m s).outcome ≡ some outcome
+    → (i : ℕ) → k ≤ i → (run_for i m s).outcome ≡ some outcome
+run_for_some_keeps k m s outcome is i le =
+    let dest = le_dest le in
+    let moved : run_for i m s ≡ run_for dest.0 m (run_for k m s) =
+      ap (λ j. run_for j m s) (sym dest.1) ∙ run_for_add k dest.0 m s in
+    subst (λ st. st.outcome ≡ some outcome) (sym moved)
+      (ap (λ st. st.outcome)
+        (run_for_halted_stays m (run_for k m s) outcome is dest.0) ∙ is)
+
+pub run_for_outcome_none_before :
+    (k : ℕ) (m : Module) (s : WasmState)
+    → (run_for k m s).outcome ≡ none
+    → (i : ℕ) → i ≤ k → (run_for i m s).outcome ≡ none
+run_for_outcome_none_before k m s none_at i le =
+    by_outcome (run_for i m s).outcome refl
+  where
+    by_outcome : (o : Option WasmOutcome)
+        → (run_for i m s).outcome ≡ o → (run_for i m s).outcome ≡ none
+    by_outcome none same = same
+    by_outcome (some outcome) same =
+        absurd (none-ne-some outcome (sym none_at ∙ run_for_some_keeps i m s outcome same k le))
+
+-- An `Executes` run whose end has the start's event list stays at the start snapshot at every
+-- step up to its end.
+pub quiet_of_executes :
+    {m : Module} {instrs : List Instr} {s t : WasmState} (rest : Code)
+    → (run : Executes m instrs s t)
+    → t.events ≡ s.events
+    → (k : ℕ) → k ≤ run.steps
+    → snapshot_of_state (run_for k m (with_code s (prepend instrs rest)))
+        ≡ snapshot_of_state (with_code s (prepend instrs rest))
+quiet_of_executes {m} {instrs} {s} {t} rest run same k le =
+    let start : WasmState = with_code s (prepend instrs rest) in
+    let landed : run_for run.steps m start ≡ with_code t rest = run.lands rest in
+    let final_events : (run_for run.steps m start).events ≡ start.events =
+      ap (λ st. st.events) landed ∙ same in
+    let mid_events : (run_for k m start).events ≡ start.events =
+      run_for_events_at run.steps m start final_events k le in
+    let final_none : (run_for run.steps m start).outcome ≡ none =
+      ap (λ st. st.outcome) landed in
+    let mid_none : (run_for k m start).outcome ≡ none =
+      run_for_outcome_none_before run.steps m start final_none k le in
+    let mid_trace : trace_of (run_for k m start) ≡ trace_of start =
+      ap reverse mid_events in
+    let start_none : start.outcome ≡ none = refl in
+    grind_qf (mid_none, mid_trace, start_none)
+
+-- Such a run fills the quiet field of `QuietSteps`.
+pub quiet_steps_of_executes :
+    {source : Source} {m : Module} {mir : MirState} {instrs : List Instr}
+    {s t : WasmState} {rest : Code}
+    (run : Executes m instrs s t)
+    (base : Related (with_code s (prepend instrs rest)) mir)
+    → t.events ≡ s.events
+    → QuietSteps source m mir instrs s t rest
+quiet_steps_of_executes run base same = record {
+  run = run;
+  base = base;
+  quiet = λ k le. quiet_of_executes _ run same k le;
+}
 
 -- A module run that stays at its starting wasm snapshot for `suc n` steps and then halts has
 -- `StepRuns`: the MIR state stays at `first` through the quiet steps, the whole clean walk to a

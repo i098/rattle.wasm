@@ -45,7 +45,7 @@ from native.List use drop as list_drop, get_elem?, length, set, take
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, reverse, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
-from std.Path use ◌≡◌
+from std.Path use refl, ◌∙◌, ◌≡◌
 
 -- ## Lists of values
 
@@ -1208,3 +1208,196 @@ is_halted s =
       | some _ ↦ true
       | none ↦ false
     ]
+
+-- ## Growth of the event list
+
+-- The events list only grows, by events put in front, at each wasm step.
+pub data EventsSince : List Event → List Event → Type 0 where
+  since_now : (xs : List Event) → EventsSince xs xs
+  since_more : (e : Event) (xs ys : List Event) → EventsSince xs ys → EventsSince xs (e ∷ ys)
+
+pub host_exit_events : (s : State)
+    → EventsSince s.events (step_host s proc_exit).events
+host_exit_events s = by_stack s s.stack refl
+  where
+    by_val : (s : State) (v : Val) (rest : List Val)
+        → s.stack ≡ v ∷ rest
+        → EventsSince s.events (step_host s proc_exit).events
+    by_val s (vi32 code) rest same =
+        rw same (since_more (proc_exit_event code) s.events s.events (since_now s.events))
+    by_val s (vi64 n) rest same = rw same (since_now s.events)
+    by_val s (vf32 n) rest same = rw same (since_now s.events)
+    by_val s (vf64 n) rest same = rw same (since_now s.events)
+    by_stack : (s : State) (stack : List Val)
+        → s.stack ≡ stack
+        → EventsSince s.events (step_host s proc_exit).events
+    by_stack s [] same = rw same (since_now s.events)
+    by_stack s (v ∷ rest) same = by_val s v rest same
+
+abbrev step_errno_of_result : (s : State) (code : ℕ) → PopResult → State
+step_errno_of_result s code (pop_ok values rest) = record s { stack = vi32 code ∷ rest }
+step_errno_of_result s code (pop_fails trap) = trap_state s trap
+
+pub step_errno_of_result_events : (s : State) (code : ℕ) (r : PopResult)
+    → EventsSince s.events (step_errno_of_result s code r).events
+step_errno_of_result_events s code (pop_ok values rest) = since_now s.events
+step_errno_of_result_events s code (pop_fails trap) = since_now s.events
+
+pub step_errno_host_events : (s : State) (types : List ValType) (code : ℕ)
+    → EventsSince s.events (step_errno_host s types code).events
+step_errno_host_events s types code =
+    step_errno_of_result_events s code (pop_params types s.stack [])
+
+abbrev fd_write_iovecs_result : (s : State) (fd iovs iovs_len nwritten : ℕ)
+    (rest : List Val) → Option (List ℕ) → State
+fd_write_iovecs_result s fd iovs iovs_len nwritten rest (some bytes) = record s {
+    stack = vi32 0 ∷ rest;
+    mem = store_le 4 (length bytes) s.mem nwritten;
+    events = wrote fd iovs iovs_len nwritten bytes ∷ s.events;
+  }
+fd_write_iovecs_result s fd iovs iovs_len nwritten rest none =
+    trap_state s trap_out_of_bounds
+
+pub fd_write_iovecs_events : (s : State) (fd iovs iovs_len nwritten : ℕ)
+    (rest : List Val) (found : Option (List ℕ))
+    → EventsSince s.events (fd_write_iovecs_result s fd iovs iovs_len nwritten rest found).events
+fd_write_iovecs_events s fd iovs iovs_len nwritten rest (some bytes) =
+    since_more (wrote fd iovs iovs_len nwritten bytes) s.events s.events (since_now s.events)
+fd_write_iovecs_events s fd iovs iovs_len nwritten rest none = since_now s.events
+
+abbrev fd_write_cond_result : (s : State) (fd iovs iovs_len nwritten : ℕ)
+    (rest : List Val) (ok : Bool) → State
+fd_write_cond_result s fd iovs iovs_len nwritten rest ok =
+    cond ok
+      (fd_write_iovecs_result s fd iovs iovs_len nwritten rest
+        (iovecs_bytes? s.mem iovs iovs_len))
+      (trap_state s trap_out_of_bounds)
+
+pub fd_write_cond_events : (s : State) (fd iovs iovs_len nwritten : ℕ)
+    (rest : List Val) (ok : Bool)
+    → EventsSince s.events (fd_write_cond_result s fd iovs iovs_len nwritten rest ok).events
+fd_write_cond_events s fd iovs iovs_len nwritten rest true =
+    fd_write_iovecs_events s fd iovs iovs_len nwritten rest
+      (iovecs_bytes? s.mem iovs iovs_len)
+fd_write_cond_events s fd iovs iovs_len nwritten rest false = since_now s.events
+
+pub step_fd_write_args_events : (s : State) (values : List ℕ) (rest : List Val)
+    → EventsSince s.events (step_fd_write_args s values rest).events
+step_fd_write_args_events s (fd ∷ iovs ∷ iovs_len ∷ nwritten ∷ []) rest =
+    fd_write_cond_events s fd iovs iovs_len nwritten rest
+      (in_bounds s.mem iovs (iovs_len * 8) && in_bounds s.mem nwritten 4)
+step_fd_write_args_events s values rest = since_now s.events
+
+abbrev step_fd_write_of_result : (s : State) → PopResult → State
+step_fd_write_of_result s (pop_ok values rest) = step_fd_write_args s values rest
+step_fd_write_of_result s (pop_fails trap) = trap_state s trap
+
+pub step_fd_write_of_result_events : (s : State) (r : PopResult)
+    → EventsSince s.events (step_fd_write_of_result s r).events
+step_fd_write_of_result_events s (pop_ok values rest) =
+    step_fd_write_args_events s values rest
+step_fd_write_of_result_events s (pop_fails trap) = since_now s.events
+
+pub step_host_events : (s : State) (h : HostCall)
+    → EventsSince s.events (step_host s h).events
+step_host_events s proc_exit = host_exit_events s
+step_host_events s args_sizes_get = step_errno_host_events s [ t_i32, t_i32 ] host_error
+step_host_events s args_get = step_errno_host_events s [ t_i32, t_i32 ] host_error
+step_host_events s environ_sizes_get = step_errno_host_events s [ t_i32, t_i32 ] host_error
+step_host_events s environ_get = step_errno_host_events s [ t_i32, t_i32 ] host_error
+step_host_events s fd_write = step_fd_write_of_result_events s (pop_params [ t_i32, t_i32, t_i32, t_i32 ] s.stack [])
+step_host_events s clock_time_get = step_errno_host_events s [ t_i32, t_i64, t_i32 ] host_error
+step_host_events s random_get = step_errno_host_events s [ t_i32, t_i32 ] host_error
+step_host_events s poll_oneoff = step_errno_host_events s [ t_i32, t_i32, t_i32, t_i32 ] host_error
+step_host_events s thread_spawn = step_errno_host_events s [ t_i32 ] (two32 - host_error)
+step_host_events s (other_call params) = step_errno_host_events s (reverse params) host_error
+
+pub finish_frames_events : (s : State) (frames : List Frame)
+    → (finish_frames s frames).events ≡ s.events
+finish_frames_events s [] = refl
+finish_frames_events s (frame_block entry results after ∷ rest) = refl
+finish_frames_events s (frame_loop entry body after ∷ rest) = refl
+finish_frames_events s (frame_function count caller_locals caller_stack caller_code ∷ rest) = refl
+
+pub do_return_events : (s : State) (frames : List Frame)
+    → (do_return s frames).events ≡ s.events
+do_return_events s [] = refl
+do_return_events s (frame_block entry results after ∷ rest) = do_return_events s rest
+do_return_events s (frame_loop entry body after ∷ rest) = do_return_events s rest
+do_return_events s (frame_function count caller_locals caller_stack caller_code ∷ rest) = refl
+
+pub do_branch_events : (s : State) (depth : ℕ) (frames : List Frame)
+    → (do_branch s depth frames).events ≡ s.events
+do_branch_events s zero (frame_block entry results after ∷ rest) = refl
+do_branch_events s zero (frame_loop entry body after ∷ rest) = refl
+do_branch_events s zero (frame_function count caller_locals caller_stack caller_code ∷ rest) =
+    do_return_events s (frame_function count caller_locals caller_stack caller_code ∷ rest)
+do_branch_events s (suc depth) (frame_block entry results after ∷ rest) =
+    do_branch_events s depth rest
+do_branch_events s (suc depth) (frame_loop entry body after ∷ rest) =
+    do_branch_events s depth rest
+do_branch_events s (suc depth) (frame_function count caller_locals caller_stack caller_code ∷ rest) = refl
+do_branch_events s depth [] = refl
+
+pub cond_br_if_events : (ok : Bool) (s : State) (depth : ℕ) (after : State)
+    → after.events ≡ s.events
+    → (cond ok after (do_branch after depth after.frames)).events ≡ s.events
+cond_br_if_events true s depth after same = same
+cond_br_if_events false s depth after same =
+    do_branch_events after depth after.frames ∙ same
+
+pub step_br_if_events : (s : State) (depth : ℕ)
+    → (step_br_if s depth).events ≡ s.events
+step_br_if_events s depth = by_stack s depth s.stack refl
+  where
+    by_val : (s : State) (depth : ℕ) (v : Val) (rest : List Val)
+        → s.stack ≡ v ∷ rest
+        → (step_br_if s depth).events ≡ s.events
+    by_val s depth (vi32 flag) rest same =
+        rw same (cond_br_if_events (eqb flag 0) s depth (record s { stack = rest }) refl)
+    by_val s depth (vi64 n) rest same = rw same refl
+    by_val s depth (vf32 n) rest same = rw same refl
+    by_val s depth (vf64 n) rest same = rw same refl
+    by_stack : (s : State) (depth : ℕ) (stack : List Val)
+        → s.stack ≡ stack
+        → (step_br_if s depth).events ≡ s.events
+    by_stack s depth [] same = rw same refl
+    by_stack s depth (v ∷ rest) same = by_val s depth v rest same
+
+pub exec_ins_events : (m : Module) (s : State) (ins : Instr)
+    → EventsSince s.events (exec_ins m s ins).events
+exec_ins_events m s (host h) = step_host_events s h
+exec_ins_events m s return =
+    rw (do_return_events s s.frames) (since_now s.events)
+exec_ins_events m s (br depth) =
+    rw (do_branch_events s depth s.frames) (since_now s.events)
+exec_ins_events m s (br_if depth) =
+    rw (step_br_if_events s depth) (since_now s.events)
+exec_ins_events m s ins =
+    let same : (exec_ins m s ins).events ≡ s.events = grind_qf in
+    rw same (since_now s.events)
+
+pub step_code_events : (m : Module) (s : State) (code : Code)
+    → EventsSince s.events (step_code m s code).events
+step_code_events m s cnil =
+    rw (finish_frames_events s s.frames) (since_now s.events)
+step_code_events m s (ccons ins rest) = exec_ins_events m (record s { code = rest }) ins
+
+pub step_none : (m : Module) (s : State)
+    → s.outcome ≡ none → step m s ≡ step_code m s s.code
+step_none m s same = grind_qf (same)
+
+pub step_some : (m : Module) (s : State) (outcome : Outcome)
+    → s.outcome ≡ some outcome → step m s ≡ s
+step_some m s outcome same = grind_qf (same)
+
+pub step_events : (m : Module) (s : State)
+    → EventsSince s.events (step m s).events
+step_events m s = by_outcome m s s.outcome refl
+  where
+    by_outcome : (m : Module) (s : State) (o : Option Outcome)
+        → s.outcome ≡ o → EventsSince s.events (step m s).events
+    by_outcome m s none same =
+        rw (step_none m s same) (step_code_events m s s.code)
+    by_outcome m s (some outcome) same =
+        rw (step_some m s outcome same) (since_now s.events)
