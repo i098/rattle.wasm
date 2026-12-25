@@ -197,7 +197,8 @@ and the x86-64 and Linux layers.
   aligned, inside the address space, and inside a range that no block has a byte in.
   `slot_aligned` and `frame_slot` give a `FreeSlot` for the slot of `emit_with_storage`, from the
   frame pointer's alignment, the offset's alignment from `align_up` and a clear range of the
-  frame. At a free slot, MIR's tests pass and the allocation is defined (`slot_allocates`), it
+  frame. `stack_slot` gives it for a slot in wasm64's stack below `stack_top` (8 MiB), from a
+  type's alignment that is a power of two no larger than the frame's `2 ^ k`. At a free slot, MIR's tests pass and the allocation is defined (`slot_allocates`), it
   keeps the match (`matches_allocate`), and the space above the slot stays clear for a nested
   slot (`slot_clear_above`). The new block keeps the blocks clear below the frame
   (`allocate_keeps_clear`); a store through a pointer (`store_keeps_clear`) and a free
@@ -207,7 +208,9 @@ and the x86-64 and Linux layers.
 - `FirstFrame`: the first frame. When the placement puts each static at or above the stack's
   top, as the backend does with its data above the 8 MiB stack, no block of MIR's first memory
   has a byte below that top (`first_clear`), and a mapping of pages at or above it keeps the
-  range clear (`map_keeps_clear`).
+  range clear (`map_keeps_clear`). `placed_first_clear` gives `first_clear` for a placement
+  read from a list of addresses at or above the top (`place_of`), which `data::place` gives
+  from its base (its `above` contract).
 - `BodyWrites`: a body's writes. `RunsWithin` is a `RunsUnder` run with its `FrameWrites`, beside
   `ExitsWithin` and `ReturnsWithin`. Each
   join of `Bodies` carries the writes of its parts (`within_then`, `within_block`,
@@ -265,13 +268,13 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   from them carries its writes; the leaves still take their own runs as premises, as below.
   `callee_keeps_blocks`, `callee_frame_keeps_blocks` and `callee_run_keeps_blocks` cover a callee
   that stores through a pointer into a caller's block when its updated memory's bytes match linear
-  memory and came from the caller's entry memory. `first_clear` takes the backend's placement of
-  each static at or
-  above the stack's top as a premise: no lemma yet ties `Placement.of_static` to the addresses
-  that `data::place` gives from `STACK_SIZE` up, nor ties a mapping's address to the page
-  allocator. `frame_slot` takes the frame's clear range and the frame pointer's alignment as
-  premises, and no lemma yet ties the type's alignment to the frame's (`max_align` in
-  `compile_function`) or the stack's lowest address to the address space. An aggregate argument
+  memory and came from the caller's entry memory. `placed_first_clear` takes as premises that the
+  placement is `place_of` the addresses that `data::place` gives, and that `compile_program`
+  calls it with `STACK_SIZE` as its base; no lemma yet ties a mapping's address to the page
+  allocator. `stack_slot` takes the frame's clear range, the frame pointer's alignment to
+  `2 ^ k`, and the type's alignment as a power of two no larger than `2 ^ k` as premises: no
+  contract yet says that `Codegen::new` makes the frame's alignment at least each local's
+  (`max_align`) or that the prologue aligns the frame pointer to it. An aggregate argument
   other than a 128-bit integer is copied by `copy_argument`; no state relation holds aggregate locals yet, so
   no lemma says the callee's MIR local holds it. `Bodies` joins the runs of a body's code for
   blocks, `Cond`, a switch's arms, loop passes, exits and returns past each of them, and

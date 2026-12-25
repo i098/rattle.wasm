@@ -12,7 +12,9 @@ from RattleLanguage.Bytes use Bytes, overlap, range
 from RattleLanguage.MemoryOp use allocate_stack
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use Local
-from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Proofs.Usable.Conditions use IsPowerOfTwo
+from RattleLanguage.Proofs.Usable.Numbers use power_divides
+from RattleLanguage.Target use Target, address_space, wasm64
 from RattleLanguage.Value use BlockId, Pointer, Value, uninit
 from RattleMemory.Memory use
     Block, BlockKind, Memory as MirMemory, access, deallocate, has_address, is_clear_of, new_block,
@@ -462,6 +464,25 @@ frame_slot target memory frame offset size align k low high framed divides place
   lower = lower;
   higher = higher;
 }
+
+-- The wasm stack's top, `STACK_SIZE` in the backend: the stack grows down from it, and
+-- `data::place` puts the statics' data from it up.
+abbrev pub stack_top : ℕ
+stack_top = 8388608
+
+-- `frame_slot` on wasm64 for a slot in the stack: the type's alignment is a power of two no larger
+-- than the frame's `2 ^ k`, which the backend makes at least the largest alignment of its locals
+-- and storage, so it divides the frame's; and the stack's top is far inside the address space.
+pub stack_slot : (memory : MirMemory) (frame offset size align k low : ℕ)
+    → frame % 2 ^ k ≡ 0 → IsPowerOfTwo align → align ≤ 2 ^ k → offset % align ≡ 0
+    → 0 < frame + offset
+    → ClearBelow low stack_top memory → low ≤ frame + offset → frame + offset + size ≤ stack_top
+    → FreeSlot wasm64 memory (frame + offset) size align
+stack_slot memory frame offset size align k low framed power small placed positive clear lower
+    higher =
+    frame_slot wasm64 memory frame offset size align k low stack_top framed
+      (power_divides align (2 ^ k) power (k, refl) small) placed positive clear lower higher
+      omega
 
 -- After the slot's allocation, the space above the slot is still clear, which is where a nested
 -- `WithStorage` puts its slot.
