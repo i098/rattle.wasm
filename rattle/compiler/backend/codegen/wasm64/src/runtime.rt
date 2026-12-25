@@ -42,8 +42,9 @@ ghost { from RattleWasm.Decoding use ascii };
 ghost { from RattleWasm.Encoding use sleb, uleb };
 ghost {
     from Rattle.wasm64_backend.specs.Runtime use
-        IsFreePages, IsMapPages, IsUnmapWrapper, grow_code, lock_code, room_code, round_up_code, search_code, take_code,
-        unlock_code, when_locked
+        IsFreePages, IsMapPages, IsUnmapWrapper, grow_code, lock_code, prep_arguments_bytes, room_code,
+        round_up_code, search_code, store_bound_bytes, take_code, unlock_code, when_locked,
+        widen_pointers_bytes, ObjectStartsWith, start_body_bytes
 };
 
 const START_ID: u64 = 2003;
@@ -172,7 +173,9 @@ pub fn object_with_data(
     segment: Option<Segment<'_>>,
     free_pages: u64,
     input_bounds: Option<u64>,
-) -> Object {
+) -> Object
+    ensures { ObjectStartsWith segment input_bounds result }
+{
     build(main, segment, Some(free_pages), input_bounds, None)
 }
 
@@ -185,8 +188,49 @@ pub fn object_with_threads(
     free_pages: u64,
     input_bounds: Option<u64>,
     threads: ThreadConfig,
-) -> Object {
+) -> Object
+    ensures { ObjectStartsWith segment input_bounds result }
+{
     build(main, segment, Some(free_pages), input_bounds, Some(threads))
+}
+
+// Emits the instruction bytes of `_start`: the data prefix for `segment`, `prep_arguments` for
+// `input_bounds`, the call to `main`, its i64 to i32 result wrap, the call to `proc_exit`, and
+// the function's end.
+fn start_body(
+    out: &mut Emit,
+    calls: &mut Vec<CallSite>,
+    main: ItemId,
+    segment: Option<Segment<'_>>,
+    input_bounds: Option<u64>,
+)
+    ensures { out.new ≡ out.old ++ start_body_bytes segment input_bounds }
+{
+    if let Some(segment) = segment {
+        // memory.init of segment 0 into memory 0: the address, the offset in the segment and the
+        // length. The offset and the length are i32 values, also in a memory64 memory.
+        out.byte(0x42);
+        out.i64_bits(segment.address);
+        out.byte(0x41);
+        out.i64(0);
+        out.byte(0x41);
+        out.i64((((segment.bytes.len() as u64 & 0xffff_ffff) as u32).cast_signed()) as i64);
+        out.byte(0xfc);
+        out.u32(8);
+        out.u32(0);
+        out.byte(0x00);
+        // data.drop: the segment is not used again.
+        out.byte(0xfc);
+        out.u32(9);
+        out.u32(0);
+    }
+    if let Some(bounds) = input_bounds {
+        prep_arguments(out, calls, bounds);
+    }
+    call(out, calls, main);
+    out.byte(0xa7);
+    call(out, calls, proc_exit_id());
+    out.byte(0x0b);
 }
 
 fn build(
@@ -195,34 +239,12 @@ fn build(
     free_pages: Option<u64>,
     input_bounds: Option<u64>,
     threads: Option<ThreadConfig>,
-) -> Object {
+) -> Object
+    ensures { ObjectStartsWith segment input_bounds result }
+{
     let mut start_code = Emit::new();
     let mut start_calls: Vec<CallSite> = Vec::new();
-    if let Some(segment) = segment {
-        // memory.init of segment 0 into memory 0: the address, the offset in the segment and the
-        // length. The offset and the length are i32 values, also in a memory64 memory.
-        start_code.byte(0x42);
-        start_code.i64_bits(segment.address);
-        start_code.byte(0x41);
-        start_code.i64(0);
-        start_code.byte(0x41);
-        start_code.i64((segment.bytes.len() as u64 & 0xffff_ffff).cast_signed());
-        start_code.byte(0xfc);
-        start_code.u32(8);
-        start_code.u32(0);
-        start_code.byte(0x00);
-        // data.drop: the segment is not used again.
-        start_code.byte(0xfc);
-        start_code.u32(9);
-        start_code.u32(0);
-    }
-    if let Some(bounds) = input_bounds {
-        prep_arguments(&mut start_code, &mut start_calls, bounds);
-    }
-    call(&mut start_code, &mut start_calls, main);
-    start_code.byte(0xa7);
-    call(&mut start_code, &mut start_calls, proc_exit_id());
-    start_code.byte(0x0b);
+    start_body(&mut start_code, &mut start_calls, main, segment, input_bounds);
 
     let mut imports: Vec<Import> = Vec::new();
     imports.push(Import {
@@ -268,7 +290,8 @@ fn build(
         calls: start_calls,
         indirect: Vec::new(),
     });
-    definitions.push(FunctionObject {
+    let mut rest: Vec<FunctionObject> = Vec::new();
+    rest.push(FunctionObject {
         id: panic_id(),
         params: Vec::new(),
         results: Vec::new(),
@@ -277,7 +300,7 @@ fn build(
         calls: Vec::new(),
         indirect: Vec::new(),
     });
-    definitions.push(FunctionObject {
+    rest.push(FunctionObject {
         id: overflow_id(),
         params: Vec::new(),
         results: Vec::new(),
@@ -288,7 +311,7 @@ fn build(
     });
     if let Some(head) = free_pages {
         let mut map_calls: Vec<CallSite> = Vec::new();
-        definitions.push(FunctionObject {
+        rest.push(FunctionObject {
             id: map_pages_id(),
             params: vec![ValType::I64],
             results: vec![ValType::I64],
@@ -298,7 +321,7 @@ fn build(
             indirect: Vec::new(),
         });
         if locked {
-            definitions.push(FunctionObject {
+            rest.push(FunctionObject {
                 id: free_pages_id(),
                 params: vec![ValType::I64, ValType::I64],
                 results: Vec::new(),
@@ -308,7 +331,7 @@ fn build(
                 indirect: Vec::new(),
             });
             let mut unmap_calls: Vec<CallSite> = Vec::new();
-            definitions.push(FunctionObject {
+            rest.push(FunctionObject {
                 id: unmap_pages_id(),
                 params: vec![ValType::I64, ValType::I64],
                 results: Vec::new(),
@@ -318,7 +341,7 @@ fn build(
                 indirect: Vec::new(),
             });
         } else {
-            definitions.push(FunctionObject {
+            rest.push(FunctionObject {
                 id: unmap_pages_id(),
                 params: vec![ValType::I64, ValType::I64],
                 results: Vec::new(),
@@ -330,7 +353,7 @@ fn build(
         }
         if let Some(config) = threads {
             let mut spawn_calls: Vec<CallSite> = Vec::new();
-            definitions.push(FunctionObject {
+            rest.push(FunctionObject {
                 id: spawn_id(),
                 params: vec![ValType::I64, ValType::I64, ValType::I64],
                 results: vec![ValType::I64],
@@ -341,7 +364,7 @@ fn build(
             });
             let mut start_calls: Vec<CallSite> = Vec::new();
             let mut start_indirect: Vec<IndirectSite> = Vec::new();
-            definitions.push(FunctionObject {
+            rest.push(FunctionObject {
                 id: thread_start_id(),
                 params: vec![ValType::I32, ValType::I32],
                 results: Vec::new(),
@@ -353,6 +376,7 @@ fn build(
         }
     }
 
+    definitions.append(&mut rest);
     Object {
         imports,
         definitions,
@@ -407,27 +431,52 @@ pub fn thread_start_export<'a>() -> Export<'a> {
 /// array, the envp array and the end of those arrays. Each array ends with a null pointer. The
 /// pointers and strings live in one mapping that `_map_pages` gives; the sizes come first into
 /// scratch words at `bounds + 48`.
-fn prep_arguments(out: &mut Emit, calls: &mut Vec<CallSite>, bounds: u64) {
+fn prep_arguments(out: &mut Emit, calls: &mut Vec<CallSite>, bounds: u64)
+    ensures { out.new ≡ out.old ++ prep_arguments_bytes bounds }
+{
     let scratch = bounds.wrapping_add(48);
+    let scratch4 = bounds.wrapping_add(52);
+    let next = bounds.wrapping_add(56);
+    let next4 = bounds.wrapping_add(60);
     // Sizes into the scratch words.
-    for (i, target) in [(ARGS_SIZES_GET_ID, scratch), (ENVIRON_SIZES_GET_ID, scratch.wrapping_add(8))] {
-        out.byte(0x41);
-        out.i64(target.cast_signed());
-        out.byte(0x41);
-        out.i64(target.wrapping_add(4).cast_signed());
-        call(out, calls, ItemId::from_bits(i));
-        out.byte(0x1a);
-    }
+    out.byte(0x41);
+    out.i64_bits(scratch);
+    out.byte(0x41);
+    out.i64_bits(scratch4);
+    call(out, calls, ItemId::from_bits(ARGS_SIZES_GET_ID));
+    out.byte(0x1a);
+    out.byte(0x41);
+    out.i64_bits(next);
+    out.byte(0x41);
+    out.i64_bits(next4);
+    call(out, calls, ItemId::from_bits(ENVIRON_SIZES_GET_ID));
+    out.byte(0x1a);
     // Locals: 0 argc, 1 args_bytes, 2 envc, 3 env_bytes, 4 base, 5 argv, 6 envp, 7 args_buf,
     // 8 env_buf, 9 total bytes, 10 pointer bytes, 11 temporary.
-    for (local_index, offset) in [(0u32, 0u64), (1, 4), (2, 8), (3, 12)] {
-        out.byte(0x42);
-        out.i64(scratch.wrapping_add(offset).cast_signed());
-        out.byte(0x35);
-        out.u32(2);
-        out.u64(0);
-        local(out, LOCAL_SET, local_index);
-    }
+    out.byte(0x42);
+    out.i64_bits(scratch);
+    out.byte(0x35);
+    out.u32(2);
+    out.u64(0);
+    local(out, LOCAL_SET, 0);
+    out.byte(0x42);
+    out.i64_bits(scratch4);
+    out.byte(0x35);
+    out.u32(2);
+    out.u64(0);
+    local(out, LOCAL_SET, 1);
+    out.byte(0x42);
+    out.i64_bits(next);
+    out.byte(0x35);
+    out.u32(2);
+    out.u64(0);
+    local(out, LOCAL_SET, 2);
+    out.byte(0x42);
+    out.i64_bits(next4);
+    out.byte(0x35);
+    out.u32(2);
+    out.u64(0);
+    local(out, LOCAL_SET, 3);
     // ptr_bytes = (argc + envc + 2) * 8
     local(out, LOCAL_GET, 0);
     local(out, LOCAL_GET, 2);
@@ -467,17 +516,18 @@ fn prep_arguments(out: &mut Emit, calls: &mut Vec<CallSite>, bounds: u64) {
     out.byte(I64_ADD);
     local(out, LOCAL_SET, 8);
     // Let the host write the pointers and strings.
-    for (id, pointers, buffer) in [
-        (ARGS_GET_ID, 5u32, 7u32),
-        (ENVIRON_GET_ID, 6, 8),
-    ] {
-        local(out, LOCAL_GET, pointers);
-        out.byte(0xa7);
-        local(out, LOCAL_GET, buffer);
-        out.byte(0xa7);
-        call(out, calls, ItemId::from_bits(id));
-        out.byte(0x1a);
-    }
+    local(out, LOCAL_GET, 5);
+    out.byte(0xa7);
+    local(out, LOCAL_GET, 7);
+    out.byte(0xa7);
+    call(out, calls, ItemId::from_bits(ARGS_GET_ID));
+    out.byte(0x1a);
+    local(out, LOCAL_GET, 6);
+    out.byte(0xa7);
+    local(out, LOCAL_GET, 8);
+    out.byte(0xa7);
+    call(out, calls, ItemId::from_bits(ENVIRON_GET_ID));
+    out.byte(0x1a);
     // WASI preview 1 writes pointers as 32-bit offsets, even into a 64-bit memory. Widen each
     // array from 32-bit slots to the 64-bit slots the program reads, from the end back so the
     // wider stores never overwrite a pointer not read yet.
@@ -506,7 +556,9 @@ fn prep_arguments(out: &mut Emit, calls: &mut Vec<CallSite>, bounds: u64) {
 
 /// Widens `count` 32-bit pointer values at `pointers` into 64-bit pointer values in place.
 /// Locals `counter` and `temp` are scratch.
-fn widen_pointers(out: &mut Emit, pointers: u32, count: u32, counter: u32, temp: u32) {
+fn widen_pointers(out: &mut Emit, pointers: u32, count: u32, counter: u32, temp: u32)
+    ensures { out.new ≡ out.old ++ widen_pointers_bytes pointers count counter temp }
+{
     local(out, LOCAL_GET, count);
     local(out, LOCAL_SET, counter);
     out.byte(BLOCK);
@@ -545,9 +597,11 @@ fn widen_pointers(out: &mut Emit, pointers: u32, count: u32, counter: u32, temp:
     out.byte(END);
 }
 
-fn store_bound(out: &mut Emit, bounds: u64, offset: u64, source: u32) {
+fn store_bound(out: &mut Emit, bounds: u64, offset: u64, source: u32)
+    ensures { out.new ≡ out.old ++ store_bound_bytes bounds offset source }
+{
     out.byte(0x42);
-    out.i64(bounds.wrapping_add(offset).cast_signed());
+    out.i64_bits(bounds.wrapping_add(offset));
     local(out, LOCAL_GET, source);
     out.byte(I64_STORE);
     out.u32(3);

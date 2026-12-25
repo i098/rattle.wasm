@@ -125,6 +125,13 @@ library to the front end's logic.
   `WideSimulation` and `Allocator` equal to the code the specs say the arith, float, wide and
   runtime allocator lowerings emit.
   `proofs/Runtime.antt` proves the runtime's contracts.
+  `proofs/Object.antt`, `proofs/Link.antt`, `proofs/Runtime.antt` and `proofs/Program.antt`
+  prove the ties from compiled entries to the emitted module: `compile_named`'s definitions carry
+  the compiled function's locals and code (`EntryObject`), `link_with_data` and `link_with_host`
+  give a module whose function bodies are the relocated definitions' bodies and whose call and
+  indirect-call indices are relocated (`RelocatedFunctions`), and `build`'s first definition is
+  `_start` with `start_body`'s bytes and its twelve locals when the program has input bounds
+  (`ObjectStartsWith`). `compile_program` exposes these in `ProgramFacts` and `SourceFacts`.
   `proofs/CallStatements.antt` proves direct and indirect call statement runs from a callee
   body's fixed-step return, gives well-founded recursion on call depth, and maps the call-stack
   trap to MIR's `stack_overflow` abort status.

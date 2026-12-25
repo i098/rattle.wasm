@@ -8,16 +8,21 @@ from Prim.Native.Nat use ℕ, ◌+◌
 from RattleBehavior.Behavior use Source
 from RattleLanguage.Syntax use Function, FunctionId, Ty, u8
 from RattleLanguage.Target use wasm64
-from RattleWasm.Binary use Binary, Export, FuncType, export_func
+from RattleWasm.Binary use Binary, Body, Export, FuncType, export_func
 from RattleWasm.Decoding use ascii, imports_of, module_of
 from RattleWasm.Refinement use main_id
 from RattleWasm.Syntax use Func, Module
 from RattleWasm.SystemCalls use wasi_calls
-from Rattle.wasm64_backend.specs use functype
-from Rattle.wasm64_backend.types use abi-ValType
+from Rattle.wasm64_backend.specs use EmitsBody, body_of, functype
+from Rattle.wasm64_backend.specs.Link use RelocatedFunctions
+from Rattle.wasm64_backend.specs.Runtime use StartObject
+from Rattle.wasm64_backend.types use
+    abi-ValType, codegen-CompiledFunction as CompiledFunction, codegen-LocalInfo as LocalInfo,
+    module-Entry as Entry, module-ModuleFunction as ModuleFunction, module-Segment as Segment,
+    object-FunctionObject as FunctionObject, object-Object as Object
 from native.List use get_elem?, length
-from std.List use List, [], map, ◌∷◌
-from std.Option use some
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, some
 from std.Path use ◌≡◌
 
 -- Each defined function's type index, where it exists, names a table entry with that function's
@@ -28,6 +33,20 @@ TypedRows types ids rows =
     → get_elem? ids k ≡ some t
     → get_elem? rows k ≡ some row
     → get_elem? types t ≡ some (functype row)
+
+-- A compiled entry becomes an object definition carrying the code and locals that codegen gave it,
+-- and its code is the encoding of an `EmitsBody` lowering of the entry's MIR body.
+abbrev pub EntryObject : Entry → FunctionObject → Type 0
+EntryObject entry d =
+    (compiled : CompiledFunction)
+    × (d.id ≡ entry.id)
+    × (d.locals ≡ compiled.locals)
+    × (d.code ≡ compiled.code)
+    × (d.calls ≡ compiled.calls)
+    × (d.indirect ≡ compiled.indirect)
+    × (prefix middle : List ℕ) × (frame : ℕ) × (locals : List LocalInfo) × (tmp x : ℕ)
+    × (compiled.code ≡ prefix ++ middle ++ [ 0x00, 0x0b ])
+    × EmitsBody frame locals tmp x entry.function.now.body [] middle
 
 -- A resolved export list's first export, when it is `_start`, names a function with no parameters
 -- or results.
@@ -79,3 +98,14 @@ pub record ProgramFacts (source : Source) (m : Module) : Type 0 where
   pub has_start_function :
       (f : Func) → get_elem? m.funcs m.start ≡ some f →
       (f.params ≡ []) × (f.results ≡ [])
+  -- The module decodes from a binary whose bodies are the relocated definitions' code and locals.
+  pub relocated :
+      (b : Binary) × (objects : List Object) × (functions : List ModuleFunction)
+      × (ids : List (ℕ × ℕ)) × (types : List (List abi-ValType × List abi-ValType))
+      × DecodesModule b m
+      × (b.bodies ≡ map (λ f. body_of f.locals f.code) functions)
+      × RelocatedFunctions objects ids types functions
+  -- The runtime's `_start` definition is the start body that `_start` exports.
+  pub runtime_start :
+      (segment : Option Segment) × (bounds : Option ℕ) × (d : FunctionObject)
+      × StartObject segment bounds d
