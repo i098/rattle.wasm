@@ -1,0 +1,251 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes `BodyShape` leaves open, given their backend spec: a leaf's bytes encode the
+-- instructions its clause names, a condition's push runs to the branch flag `i64.ne` reads, and a
+-- switch subject's store puts the masked subject in the scratch local the key tests read.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Open ⦃this_target : ThisTarget⦄ where
+
+from std.Logic use inl, inr, ◌⊎◌
+
+from Rattle.wasm64_backend.specs use Emits, PushesOperand, StoresSwitched, Appends, Grows, switch_mask, scalar_bytes, Adds, AddsAll, AddsSome, constant_val, frame_address, scalar_load, format_of, emits_of_adds_all, emits_append, emits_cons, emits_nil
+from Rattle.wasm64_backend.types use abi-Scalar as Scalar, codegen-LocalInfo as LocalInfo
+from Rattle.mir.types use rvalue-Operand as Operand, ty-IntTy as IntTy, ty-Format as MirFormat
+from RattleMemory.Memory use Memory as MirMemory
+from RattleLanguage.Value use Value, bool
+from RattleDenotation.Expressions use Locals
+from RattleWasm.Encoding use EncodesCode
+from RattleWasm.Execution use Executes, exec_const, exec_i64_binop, exec_local_set, executes_cons, executes_append, executes_nil, executes_to
+from RattleWasm.Machine use Frame, State
+from RattleWasm.Matching use Homes, Matches, matches_keep
+from RattleWasm.Syntax use Instr, Module, b_and, cnil, const, i64_binop, local_set, code_of, load_i64, load_f
+from RattleWasm.Values use Val, two64, vi64, i64_and
+from RattleIntegers.Integer use modulo, ℤ
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌, ◌-◌
+from native.Bits use bit_and-two-pow-sub-one, two-pow-le-two-pow, two-pow-pos
+from native.Nat use mod-eq_of_lt
+from native.Bool use ltb
+from std.Bool use cond
+from std.Bool use Bool, true, false, false≢true
+from std.List use List, [], ◌++◌, ◌∷◌, append_cancel_left
+from native.List use length, set
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.wasm64_backend.crate.proofs.Statements use operand_runs, Supplies, HomesFit, value_val
+from Rattle.wasm64_backend.crate.proofs use grows-from-adds, grows-from-adds-all, grows-from-emits, grows-trans, grows-from-appends
+
+-- `operand_runs` under any outer frames: pushing an operand leaves the stack with its wasm value
+-- and changes nothing else, and its step count does not depend on the outer frames.
+pub operand_runs_under : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory} {locals : List LocalInfo}
+    {old new : List ℕ}
+    (m : Module) (s : State) (operand : Operand) (value : Value)
+    → Matches homes frame values memory s → HomesFit locals homes values
+    → Supplies locals values operand value
+    → PushesOperand frame locals operand old new
+    → (code : List Instr) × Emits old new code
+      × ((t : State) → Matches homes frame values memory t → (fs : List Frame)
+        → Executes m code (record t { frames = fs })
+            (record t { stack = value_val value ∷ t.stack; frames = fs }))
+operand_runs_under m s operand value matched fit supplies pushes =
+  let (code, emits, run) = operand_runs m s operand value matched fit supplies pushes in
+  (code, emits, λ t on fs. run (record t { frames = fs }) (matches_keep on refl refl refl))
+
+-- ## Decoding an operand push
+
+-- Whether an operand's bytes encode a list of instructions, or only grow the output.
+pub data PushDecode (old new : List ℕ) : Type 0 where
+  push_code : (code : List Instr) → Emits old new code → PushDecode old new
+  push_grows : Grows old new → PushDecode old new
+
+-- A scalar load is exact for every scalar narrower than 128 bits, and grows only for the two
+-- 128-bit integer kinds, which have no one scalar load.
+scalar_load_decode : {middle new : List ℕ} (scalar : Scalar) (at : ℕ)
+    → AddsSome middle new (scalar_load scalar at)
+    → ((instr : Instr) × Adds middle new instr) ⊎ Grows middle new
+scalar_load_decode Scalar.Bool at load = inl (load_i64 1 false at, load)
+scalar_load_decode (Scalar.Signed IntTy.U8) at load = inl (load_i64 1 true at, load)
+scalar_load_decode (Scalar.Signed IntTy.U16) at load = inl (load_i64 2 true at, load)
+scalar_load_decode (Scalar.Signed IntTy.U32) at load = inl (load_i64 4 true at, load)
+scalar_load_decode (Scalar.Signed IntTy.U64) at load = inl (load_i64 8 true at, load)
+scalar_load_decode (Scalar.Signed IntTy.U128) at load = inr load
+scalar_load_decode (Scalar.Signed IntTy.I8) at load = inl (load_i64 1 true at, load)
+scalar_load_decode (Scalar.Signed IntTy.I16) at load = inl (load_i64 2 true at, load)
+scalar_load_decode (Scalar.Signed IntTy.I32) at load = inl (load_i64 4 true at, load)
+scalar_load_decode (Scalar.Signed IntTy.I64) at load = inl (load_i64 8 true at, load)
+scalar_load_decode (Scalar.Signed IntTy.I128) at load = inr load
+scalar_load_decode (Scalar.Unsigned IntTy.U8) at load = inl (load_i64 1 false at, load)
+scalar_load_decode (Scalar.Unsigned IntTy.U16) at load = inl (load_i64 2 false at, load)
+scalar_load_decode (Scalar.Unsigned IntTy.U32) at load = inl (load_i64 4 false at, load)
+scalar_load_decode (Scalar.Unsigned IntTy.U64) at load = inl (load_i64 8 false at, load)
+scalar_load_decode (Scalar.Unsigned IntTy.U128) at load = inr load
+scalar_load_decode (Scalar.Unsigned IntTy.I8) at load = inl (load_i64 1 false at, load)
+scalar_load_decode (Scalar.Unsigned IntTy.I16) at load = inl (load_i64 2 false at, load)
+scalar_load_decode (Scalar.Unsigned IntTy.I32) at load = inl (load_i64 4 false at, load)
+scalar_load_decode (Scalar.Unsigned IntTy.I64) at load = inl (load_i64 8 false at, load)
+scalar_load_decode (Scalar.Unsigned IntTy.I128) at load = inr load
+scalar_load_decode (Scalar.Float MirFormat.Binary32) at load = inl (load_f (format_of MirFormat.Binary32) at, load)
+scalar_load_decode (Scalar.Float MirFormat.Binary64) at load = inl (load_f (format_of MirFormat.Binary64) at, load)
+
+-- Decoding the bytes a `PushesOperand` names: exact for a constant and for a scalar load of at
+-- most 64 bits, and growing only where a 128-bit integer has no scalar load.
+pub decode_pushes_operand : {frame : ℕ} {locals : List LocalInfo} {old new : List ℕ} (operand : Operand)
+    → PushesOperand frame locals operand old new → PushDecode old new
+decode_pushes_operand {old = old} {new = new} (Operand.Copy _) (info, _, scalar, at, _, middle, address, load) =
+  let base = emits_of_adds_all (frame_address _ info.offset) address in
+  elim (scalar_load_decode scalar at load) [
+    | inl found ↦
+        let (instr, add) = found in
+        push_code (frame_address _ info.offset ++ [ instr ])
+          (emits_append (frame_address _ info.offset) base (emits_cons add (emits_nil new)))
+    | inr grows ↦
+        push_grows (grows-trans old middle new (grows-from-adds-all (frame_address _ info.offset) address) grows) ]
+decode_pushes_operand {old = old} {new = new} (Operand.Constant _ bits) (scalar, _, adds) =
+  push_code [ const (constant_val scalar bits) ] (emits_cons adds (emits_nil new))
+decode_pushes_operand (Operand.WideConstant _ _) never = absurd (false≢true never)
+
+-- ## Bytes to the instructions they encode
+
+-- The bytes a lowering appends are exactly the bytes that `Emits` states, so they encode its
+-- instructions. A shape's `Appends old new bytes` and the lowering's `Emits old new code` meet
+-- at `new`, and left-cancelling the shared prefix `old` gives the bytes `code` encodes.
+pub coded_of_emits : {old new bytes : List ℕ} (code : List Instr)
+    → Emits old new code → Appends old new bytes
+    → EncodesCode bytes (code_of code)
+unfolding Emits
+coded_of_emits {old = old} {new = new} {bytes = bytes} code emits appends =
+  let (ebytes, enc, eapp) = emits in
+  let same : ebytes ≡ bytes = append_cancel_left old ebytes bytes (sym eapp ∙ appends) in
+  subst (λ bs. EncodesCode bs (code_of code)) same enc
+
+-- The bytes a leaf adds for one instruction encode that instruction.
+pub coded_of_adds : {old new bytes : List ℕ} (instr : Instr)
+    → Adds old new instr → Appends old new bytes
+    → EncodesCode bytes (code_of [ instr ])
+coded_of_adds {new = new} instr adds appends =
+  coded_of_emits [ instr ] (emits_cons adds (emits_nil new)) appends
+
+-- The bytes a clause adds for a fixed list of instructions encode that list.
+pub coded_of_adds_all : {old new bytes : List ℕ} (code : List Instr)
+    → AddsAll old new code → Appends old new bytes
+    → EncodesCode bytes (code_of code)
+coded_of_adds_all code adds appends =
+  coded_of_emits code (emits_of_adds_all code adds) appends
+
+-- An operand's push bytes decode to the instructions `decode_pushes_operand` names, or only grow
+-- the output for a 128-bit integer load.
+pub decode_pushes_operand_bytes : {frame : ℕ} {locals : List LocalInfo} {old new bytes : List ℕ}
+    (operand : Operand)
+    → PushesOperand frame locals operand old new → Appends old new bytes
+    → ((code : List Instr) × Emits old new code × EncodesCode bytes (code_of code)) ⊎ Grows old new
+decode_pushes_operand_bytes operand pushes appends =
+  elim (decode_pushes_operand operand pushes) [
+    | push_code code emits ↦ inl (code, emits, coded_of_emits code emits appends)
+    | push_grows grows ↦ inr grows ]
+
+-- The wasm value of MIR's boolean `holds` is the i64 `cond holds 1 0`, the flag `PushesCondition`
+-- names.
+pub value_val_bool : (holds : Bool) → value_val (bool holds) ≡ vi64 (cond holds 1 0)
+value_val_bool true = refl
+value_val_bool false = refl
+
+-- A switch subject's store bytes decode to the masked subject then `local.set tmp`, or only grow
+-- the output when the subject's load is not exact. `mask_runs_switched` and
+-- `stores_switched_tail_runs` prove the run that leaves the subject's bits in `tmp`.
+pub decode_stores_switched : {frame : ℕ} {locals : List LocalInfo} {tmp : ℕ}
+    {subject : Operand} {scalar : Scalar} {old new bytes : List ℕ}
+    → StoresSwitched frame locals tmp subject scalar old new → Appends old new bytes
+    → ((code : List Instr) × Emits old new code × EncodesCode bytes (code_of code)) ⊎ Grows old new
+decode_stores_switched {frame = frame} {locals = locals} {tmp = tmp} {subject = subject} {scalar = scalar} {old = old} {new = new} {bytes = bytes}
+    (a, b, pushes, mask_adds, set_add) appends =
+  let mask_code : List Instr =
+    cond (ltb (8 * scalar_bytes scalar) 64) [ const (vi64 (switch_mask scalar)), i64_binop b_and ] [] in
+  let mask_emits : Emits a b mask_code = emits_of_adds_all mask_code mask_adds in
+  let set_emits : Emits b new [ local_set tmp ] = emits_cons set_add (emits_nil new) in
+  let tail_emits : Emits a new (mask_code ++ [ local_set tmp ]) =
+    emits_append mask_code mask_emits set_emits in
+  elim (decode_pushes_operand subject pushes) [
+    | push_code pcode pemits ↦
+        let whole_emits : Emits old new (pcode ++ (mask_code ++ [ local_set tmp ])) =
+          emits_append pcode pemits tail_emits in
+        inl (pcode ++ (mask_code ++ [ local_set tmp ]), whole_emits,
+          coded_of_emits (pcode ++ (mask_code ++ [ local_set tmp ])) whole_emits appends)
+    | push_grows grows ↦
+        inr (grows-trans old a new grows
+          (grows-trans a b new
+            (grows-from-adds-all mask_code mask_adds)
+            (grows-from-adds (local_set tmp) set_add))) ]
+
+-- The semantic push a condition needs, from any state that matches MIR's locals: the operand's
+-- pushed value is the boolean's i64 flag.
+pub operand_runs_bool_under : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (condition : Operand) (holds : Bool)
+    → Matches homes frame values memory s → HomesFit locals homes values
+    → Supplies locals values condition (bool holds)
+    → PushesOperand frame locals condition old new
+    → (code : List Instr) × Emits old new code
+      × ((t : State) → Matches homes frame values memory t → (fs : List Frame)
+        → Executes m code (record t { frames = fs })
+            (record t { stack = vi64 (cond holds 1 0) ∷ t.stack; frames = fs }))
+operand_runs_bool_under {homes = homes} {frame = frame} {values = values} {memory = memory}
+    {locals = locals} {old = old} {new = new} m s condition holds matched fit supplies pushes =
+  let (code, emits, run) = operand_runs_under m s condition (bool holds) matched fit supplies pushes in
+  (code, emits, λ t on fs.
+    subst (λ v. Executes m code (record t { frames = fs })
+        (record t { stack = v ∷ t.stack; frames = fs }))
+      (value_val_bool holds) (run t on fs))
+
+-- The switch mask code leaves a subject's bits unchanged when they fit the mask: when the
+-- scalar is narrower than 64 bits they are already below 2^width, and at 64 bits no mask runs.
+pub mask_runs_switched : (m : Module) (s : State) (scalar : Scalar) (bits : ℕ) (below : List Val)
+    → s.stack ≡ vi64 bits ∷ below
+    → bits ≤ switch_mask scalar
+    → Executes m (cond (ltb (8 * scalar_bytes scalar) 64)
+          [ const (vi64 (switch_mask scalar)), i64_binop b_and ] []) s
+        (record s { stack = vi64 bits ∷ below })
+mask_runs_switched m s scalar bits below top fits =
+  by (ltb (8 * scalar_bytes scalar) 64) refl
+  where
+    by : (narrow : Bool) → ltb (8 * scalar_bytes scalar) 64 ≡ narrow
+        → Executes m (cond (ltb (8 * scalar_bytes scalar) 64)
+              [ const (vi64 (switch_mask scalar)), i64_binop b_and ] []) s
+            (record s { stack = vi64 bits ∷ below })
+    by true narrow =
+      let w : ℕ = 8 * scalar_bytes scalar in
+      let ones : ℕ = 2 ^ w - 1 in
+      let mask_eq : switch_mask scalar ≡ ones = rw narrow refl in
+      let fit : bits ≤ ones = subst (λ m. bits ≤ m) mask_eq fits in
+      let upper : bits < 2 ^ w = omega only (fit, two-pow-pos w) in
+      let w_lt : w < 64 = grind_qf only (narrow) in
+      let w_le : w ≤ 64 = omega only (w_lt) in
+      let under64 : bits < two64 = omega only (upper, two-pow-le-two-pow w 64 w_le) in
+      let lower : i64_and bits ones ≡ bits =
+        ap (λ n. n % two64) (bit_and-two-pow-sub-one w bits ∙ mod-eq_of_lt upper)
+          ∙ mod-eq_of_lt under64 in
+      rw narrow
+        (subst (λ n. Executes m [ const (vi64 ones), i64_binop b_and ] s
+              (record s { stack = vi64 n ∷ below })) lower
+          (executes_cons (exec_const m s (vi64 ones))
+            (exec_i64_binop m _ b_and bits ones (vi64 (i64_and bits ones)) below
+              (ap (λ st. vi64 ones ∷ st) top) refl refl)))
+    by false wide =
+      rw wide
+        (executes_to (ap (λ st. record s { stack = st; code = cnil; outcome = none }) top)
+          (executes_nil m s))
+
+-- The switch subject store's masked tail puts the subject's bits in `tmp` and leaves the stack
+-- below them.
+pub stores_switched_tail_runs : (m : Module) (s : State) (scalar : Scalar) (tmp : ℕ) (bits : ℕ)
+    (below : List Val)
+    → s.stack ≡ vi64 bits ∷ below
+    → bits ≤ switch_mask scalar
+    → ltb tmp (length s.locals) ≡ true
+    → Executes m (cond (ltb (8 * scalar_bytes scalar) 64)
+          [ const (vi64 (switch_mask scalar)), i64_binop b_and ] [] ++ [ local_set tmp ]) s
+        (record s { locals = set s.locals tmp (vi64 bits); stack = below })
+stores_switched_tail_runs m s scalar tmp bits below top fits inside =
+  let after : State = record s { stack = vi64 bits ∷ below } in
+  executes_append (mask_runs_switched m s scalar bits below top fits)
+    (exec_local_set m after tmp (vi64 bits) below refl inside)
