@@ -528,8 +528,11 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   source statics apart from the runtime's input bounds, and that the callee of `source.main` is
   the compiled `main` entry that `compile_program` gives the runtime's exported `_start`. Its contract gives the facts
   `IsCompiledFrom` needs about the target, system calls, `main`'s signature, the start function's
-  signature and the source's functions, statics and `main`. `IsCompiledFrom` still needs the
-  body-run hypotheses above, so it is not yet proved.
+  signature and the source's functions, statics and `main`. The backend's `proofs/Theorem.antt`
+  proves `IsCompiledFrom` for the module `compile_program` returns under one premise,
+  `ModuleSteps`: a `StepRuns` for every set of calls that may hang. No lemma builds it yet, since
+  the statement and call runs above are big-step and nothing relates a MIR state to every wasm
+  step between them.
 - Of the twelve modules that the backend's tests write, `read_binary` reads all
   twelve and every function body decodes. `decode` gives a `Module` for the one module with a
   `_start` export; the other eleven are library modules, which export their functions by name
@@ -550,15 +553,14 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `fd_write_step`), but neither says which bytes were written: that needs the raw calls to take
   pointers. `start_calls_main` assumes `_start`'s body is the runtime's `call main; i32.wrap_i64;
   call proc_exit` tail; `start_with_data_calls_main` covers the data-segment prefix before that
-  tail, but the whole argument-preparation sequence (`prep_arguments`, including `widen_pointers`'
-  loop and the `_map_pages` call's branch to the runtime routine) is not joined into one run, and
-  the runtime routines' `Keeps` proofs are not yet lifted into `RunsAs.Simulation`.
+  tail. `PrepArguments` joins the whole argument-preparation sequence (`prep_arguments`, with
+  `widen_pointers`' loop and the `_map_pages` call) into one run, and `RuntimeLift` lifts the
+  runtime routines' `Keeps` proofs to the states `RunsAs.Simulation` relates.
 - `//compiler/backend/codegen/wasm64:wasm64_backend_test` proves the backend's own contracts:
-  no overflow, no lossy cast and no out-of-bounds index, for every input. No Rattle proof crate
-  mounts this library yet, so no `theorem_test` proves `RunsAs` or `IsCompiledFrom` for wasm.
-
-Once the backend has specs and proofs, a Rattle proof crate can mount `RattleWasm` and connect
-the refinement result to `RattleBehavior.Allows` and `RattleBehavior.MayReach`.
+  no overflow, no lossy cast and no out-of-bounds index, for every input. It also checks
+  `proofs/Theorem.antt`'s `compile_program_compiled_from`, which gives `IsCompiledFrom` from
+  `compile_program`'s postcondition and `ModuleSteps`. No proof yet connects that result to
+  `RattleBehavior.Allows` and `RattleBehavior.MayReach`.
 
 ## Checking
 
