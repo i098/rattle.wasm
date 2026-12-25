@@ -9,20 +9,22 @@ mod Fixed ⦃this_target : ThisTarget⦄ where
 
 use Rattle.wasm64_backend.crate.needs as goal
 from Rattle.wasm64_backend.specs use
-    atomic_base, atomic_lane,
+    atomic_base, atomic_lane, atomic_store, AtomicCode, PushesWasiArguments,
     by_op, by_bytes, appends_then, emits_cons, emits_nil, emits_append, emits_block, emits_if, emits_loop, Bulks, PushesOperand, load_byte, compare_loop, scalar_store,
     Adds, AddsAll, AddsSome, Appends, Emits, Grows, ConstructsField, ConstructsFields, PushesOperands, StoresWideConstant, PassesThrough, emits_of_adds_all,
     frame_address, home_offset, tmp_at
 from Rattle.wasm64_backend.types use codegen-Codegen as Codegen
 from Rattle.wasm64_backend.crate.proofs use nil-of-length, grows-from-emits, grows-from-appends, grows-from-adds-all, grows-from-eq, adds-all-then, adds-all-join, on-ok-lift, ◌⨾◌
 from Rattle.wasm64_backend.crate.proofs.Wide use none_of_not_some
-from RattleWasm.Syntax use Instr, atomic_wait32, drop, i64_eqz, br_if, br, select, b_ne, b_lt_u, load_i64, local_set, block, loop, if_else, code_of, cnil, const, i64_binop, b_add, memory_copy, memory_fill, store_i64, i32_wrap_i64, local_get
+from RattleWasm.Syntax use Instr, Lane, atomic_notify, atomic_wait32, drop, host, fd_write, i64_extend_i32_s, i64_extend_i32_u, i64_eqz, br_if, br, select, b_ne, b_lt_u, load_i64, local_set, block, loop, if_else, code_of, cnil, const, i64_binop, b_add, memory_copy, memory_fill, store_i64, i32_wrap_i64, local_get
 from Rattle.mir.types use rvalue-Operand as Operand
 from RattleWasm.Values use vi64
-from RattleWasm.Encoding use uleb
+from RattleWasm.Encoding use uleb, lane_index, lane_align, memarg
+from Rattle.wasm64_backend.types use codegen-Atomic as Atomic
+from std.Option use Option
 from Prim.Native.Nat use ◌+◌
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
-from std.Bool use cond, false, true
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from native.Bool use eqb
@@ -835,3 +837,109 @@ codegen-calls-impl-Codegen-a-emit_report-returns-clause-out known =
       (0x10 ∷ uleb 0, (0, refl),
         appends_then known.borrow-op-4.new.out [ 0x10 ] (uleb 0) known.op-5.ensures.out known.site_index-offset.ensures.out),
       result)
+
+-- The arguments the loop pushed, the call, then its result: extended, or a 0 for `proc_exit`.
+pub codegen-calls-impl-Codegen-a-emit_wasi_call-returns-clause-out {𝓁}
+    : goal.codegen-calls-impl-Codegen-a-emit_wasi_call-returns-clause-out-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_wasi_call-returns-clause-out known =
+    let now = known.loop-code.invariant in
+    let codes_done = (rw known.in-None-next-2.is at known.next.ensures.value.lower).0 in
+    let none = none_of_not_some known.next-2.result (sym known.is_some.ensures.value ∙ known.if-is_some.is) in
+    let args_done = (rw none at known.next-2.ensures.value.lower).0 in
+    let empty : PushesWasiArguments known.args.self.old.frame_local.field-0 known.args.self.old.locals
+        known.loop-code.code-iterator known.loop-code.iter known.loop-code.self.out known.loop-code.self.out =
+      rw (codes_done, args_done) refl in
+    let pushed = rw (known.into_iter.ensures.value, known.clone-iter.ensures.value) at
+      (now.5 known.loop-code.self.out empty) in
+    let call : Adds known.loop-code.self.out known.borrow-site_index.new.out (host fd_write) =
+      (0x10 ∷ uleb 0, (0, refl),
+        appends_then known.loop-code.self.out [ 0x10 ] (uleb 0) known.op-2.ensures.out known.site_index-offset.ensures.out) in
+    inr (known.as_bytes.result.now, known.loop-code.self.out, known.borrow-site_index.new.out, pushed, fd_write, call,
+      elim known.if-returns_i32.branch [
+        | inl way ↦
+            let extend : (signed : Bool) × Adds known.borrow-site_index.new.out way.if-eq-then-returns_i32.self.out
+                (cond signed i64_extend_i32_s i64_extend_i32_u) =
+              elim way.if-eq-then-returns_i32.branch [
+                | inl w ↦ rw w.self-is (true, ([ 0xac ], refl, w.op-then-eq.ensures.out))
+                | inr w ↦ rw w.self-is (false, ([ 0xad ], refl, w.op-else-eq.ensures.out)) ] in
+            inl (extend.0, way.if-eq-then-returns_i32.self.out, extend.1,
+              elim way.after-match-dest.branch [
+                | inl d ↦ rw d.in-Some-dest.is d.canonicalize.ensures.out
+                | inr d ↦ rw (d.in-None-dest.is, ap (λ it. it.out) d.end-self) (emits_nil _) ])
+        | inr way ↦ inr way.i64_const.ensures.out
+      ])
+
+-- `atomic_op`'s store code is the atomic store instruction's encoding: 0x17 is the store group's
+-- first code past 0x10.
+store-of-code : (lane : Option Lane) (old new : List ℕ) → AtomicCode Atomic.Store lane old new
+    → AddsSome old new (atomic_store lane)
+store-of-code (some lane) old new code =
+    (0xfe ∷ uleb (0x17 + lane_index lane) ++ memarg (lane_align lane) 0,
+      ap (λ n. 0xfe ∷ uleb n ++ memarg (lane_align lane) 0) omega, code)
+store-of-code none _ _ code = code
+
+-- One case per intrinsic, each read from the helper it calls.
+pub codegen-calls-impl-Codegen-a-emit_unit_intrinsic-returns-clause-out {𝓁}
+    : goal.codegen-calls-impl-Codegen-a-emit_unit_intrinsic-returns-clause-out-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_unit_intrinsic-returns-clause-out known =
+    elim known.match-intrinsic.branch [
+      | inl w ↦ rw w.value-is (elim w.in-Prefetch.is [
+          | inl p ↦ rw p.is (ap (λ it. it.out) w.end-self)
+          | inr p ↦ rw p.is (ap (λ it. it.out) w.end-self) ])
+      | inr (inl w) ↦ rw (w.value-is, w.in-UnmapPages.is)
+          (w.borrow-emit_operands_scalar.new.out, 0,
+            rw w.in_ok-emit_operands_scalar.is at w.emit_operands_scalar.ensures.out,
+            (0x10 ∷ uleb 0, refl, rw w.in_ok-call_routine.is at w.call_routine.ensures.out))
+      | inr (inr (inl w)) ↦ rw (w.value-is, w.in-AtomicStore.is)
+          (w.in_ok-scalar.field-0, rw w.in_ok-scalar.is at w.atomic_scalar-scalar.ensures.value,
+            w.borrow-emit_operands_scalar-in-AtomicStore.new.out,
+            rw w.in_ok-emit_operands_scalar-2.is at w.emit_operands_scalar-in-AtomicStore.ensures.out,
+            store-of-code _ _ _ w.atomic_op.ensures.out)
+      | inr (inr (inr (inl w))) ↦ rw (w.value-is, w.in-Fence.is)
+          ([ 0xfe, 0x03, 0x00 ], refl,
+            appends_then known.args.self.old.out [ 0xfe ] [ 0x03, 0x00 ] w.op.ensures.out
+              (appends_then w.borrow-op.new.out (uleb 3) [ 0x00 ] w.uleb32.ensures.out w.op-in-Fence.ensures.out))
+      | inr (inr (inr (inr (inl w)))) ↦ rw (w.value-is, w.in-SystemCall.is)
+          (w.borrow-emit_wasi_call.new.out,
+            rw w.name.ensures.value at (rw w.in_ok-emit_wasi_call.is at w.emit_wasi_call.ensures.out),
+            ([ 0x1a ], refl, w.op-in-SystemCall.ensures.out))
+      | inr (inr (inr (inr (inr (inl w))))) ↦ rw (w.value-is, w.in-Wait.is)
+          (elim w.after-match-len.branch [
+            | inl v ↦ rw v.value-is
+                (inl (sym w.len.ensures.value ∙ v.in_2.is, ap (λ it. it.out) v.end-self))
+            | inr (inl v) ↦ rw v.value-is (on-ok-lift _ (λ x. inr (inl x)) v.emit_lone_timed_wait.ensures.out)
+            | inr (inr (inl v)) ↦ rw v.value-is (on-ok-lift _ (λ x. inr (inr x)) v.emit_shared_wait.ensures.out)
+            | inr (inr (inr v)) ↦ rw v.value-is tt ])
+      | inr (inr (inr (inr (inr (inr (inl w)))))) ↦
+          let ok1 = w.in_ok-emit_operand_scalar.is in
+          let k1 : Kept w.borrow-emit_operand_scalar.new known.args.self.old =
+            kept-rec (rw ok1 at w.emit_operand_scalar.ensures.same) in
+          let word = rw ok1 at w.emit_operand_scalar.ensures.out in
+          let front = sym w.clone-iter.ensures.value ∙ rw w.in-Some.is at w.next-word.ensures.value.lower in
+          let ended = none_of_not_some w.next-in-Wake.result (sym w.is_some.ensures.value ∙ w.if-is_some.is) in
+          let notify = by_bytes (atomic_notify 0)
+              (appends_then w.match-next-in-Wake.self.out [ 0xfe ] _ w.op-in-Wake.ensures.out
+                (appends_then w.borrow-op-in-Wake.new.out (uleb 0) _ w.uleb32-in-Wake.ensures.out
+                  (appends_then w.borrow-uleb32-in-Wake.new.out (uleb 2) (uleb 0)
+                    w.uleb32-in-Wake-2.ensures.out w.uleb64.ensures.out)))
+              refl (by_op drop w.op-in-Wake-2.ensures.out refl (emits_nil _)) in
+          rw (w.value-is, w.in-Wake.is) (elim w.match-next-in-Wake.branch [
+            | inl v ↦
+                let rest = rw v.in-Some-next.is at w.next.ensures.value.lower in
+                let last = (rw ended at w.next-in-Wake.ensures.value.lower).0 in
+                (w.in-Some.field-0, some v.in-Some-next.field-0,
+                  front ∙ ap (λ l. w.in-Some.field-0 ∷ l) (rest ∙ ap (λ l. v.in-Some-next.field-0 ∷ l) last),
+                  w.borrow-emit_operand_scalar.new.out, w.match-next-in-Wake.self.out, word,
+                  rw v.self-is (v.borrow-emit_operand_scalar-in-Some.new.out,
+                    rw (k1.frame, k1.locals) at (rw v.in_ok-emit_operand_scalar-2.is at v.emit_operand_scalar-in-Some.ensures.out),
+                    ([ 167 ], refl, v.op-in-Some.ensures.out)),
+                  notify)
+            | inr v ↦
+                (w.in-Some.field-0, none, front ∙ ap (λ l. w.in-Some.field-0 ∷ l)
+                    (rw v.in-None-next.is at w.next.ensures.value.lower).0,
+                  w.borrow-emit_operand_scalar.new.out, w.match-next-in-Wake.self.out, word,
+                  rw v.self-is v.i32_const.ensures.out, notify) ])
+      | inr (inr (inr (inr (inr (inr (inr (inl w))))))) ↦
+          rw (w.value-is, w.in-BlackBox.is) (ap (λ it. it.out) w.end-self)
+      | inr (inr (inr (inr (inr (inr (inr (inr w))))))) ↦ rw w.value-is tt
+    ]
