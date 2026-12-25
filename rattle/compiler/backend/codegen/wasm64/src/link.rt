@@ -21,6 +21,7 @@ ghost { from RattleWasm.Binary use Binary, binary_bytes };
 ghost { from RattleWasm.Proofs.Modules use AreFuncs, Modeled, TableHolds };
 ghost { from RattleWasm.Decoding use imports_of };
 ghost { from Rattle.wasm64_backend.specs.Link use AllModeled, ExportsPast };
+ghost { from Rattle.wasm64_backend.specs.Program use FirstStartEmpty, FirstStartTyped };
 ghost { from std.List use map };
 ghost { from native.List use length };
 
@@ -141,6 +142,36 @@ fn valid_index_bytes(code: &[u8], start: usize, expected: u32) -> bool {
     false
 }
 
+// The `_start` export, when it is first, must name a function with no parameters or results.
+fn start_export_empty(
+    functions: &[ModuleFunction],
+    resolved: &[ResolvedExport<'_>],
+    host_len: usize,
+) -> bool
+    ensures {
+        result ≡ true → FirstStartEmpty host_len
+            (map (λ f. (f.params, f.results)) functions.now)
+            (map (λ e. (e.name.now, e.function)) resolved.now)
+    }
+{
+    if resolved.len() == 0 {
+        return true;
+    }
+    let export = &resolved[0];
+    if export.name != "_start" {
+        return true;
+    }
+    let index = export.function as usize;
+    if index < host_len {
+        return false;
+    }
+    let pos = index - host_len;
+    let Some(function) = functions.get(pos) else {
+        return false;
+    };
+    function.params.len() == 0 && function.results.len() == 0
+}
+
 /// Links `objects` into one wasm64 (memory64) module, with host functions available as imports.
 ///
 /// Function indices count `host` first and then object definitions. `exports` names functions a
@@ -179,6 +210,7 @@ pub fn link_with_data(
               → Modeled (imports_of b.imports))
           × ExportsPast (length (imports_of b.imports)) (map (λ e. e.name.now) exports.now) b.exports
           × TableHolds (length (imports_of b.imports)) b.table b.elements
+          × FirstStartTyped b
     }
 {
     let mut ids: Vec<(ItemId, u32)> = Vec::new();
@@ -340,6 +372,9 @@ pub fn link_with_data(
         });
     }
 
+    if !start_export_empty(&functions, &resolved, host.len()) {
+        return Err(LinkError::BadExport);
+    }
     // The generator's code is not proved to be well formed, so each linked body is checked here.
     if !check::all_bodies(&functions) {
         return Err(LinkError::Malformed);

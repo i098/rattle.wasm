@@ -1,0 +1,81 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a compiled program is: its module's start function takes and returns nothing, and the
+-- facts `IsCompiledFrom` keeps about its target, system calls and `main`.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleBehavior.Behavior use Source
+from RattleLanguage.Syntax use Function, FunctionId, Ty, u8
+from RattleLanguage.Target use wasm64
+from RattleWasm.Binary use Binary, Export, FuncType, export_func
+from RattleWasm.Decoding use ascii, imports_of, module_of
+from RattleWasm.Refinement use main_id
+from RattleWasm.Syntax use Func, Module
+from RattleWasm.SystemCalls use wasi_calls
+from Rattle.wasm64_backend.specs use functype
+from Rattle.wasm64_backend.types use abi-ValType
+from native.List use get_elem?, length
+from std.List use List, [], map, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- Each defined function's type index, where it exists, names a table entry with that function's
+-- parameters and results.
+abbrev pub TypedRows : List FuncType → List ℕ → List (List abi-ValType × List abi-ValType) → Type 0
+TypedRows types ids rows =
+    (k : ℕ) (t : ℕ) (row : List abi-ValType × List abi-ValType)
+    → get_elem? ids k ≡ some t
+    → get_elem? rows k ≡ some row
+    → get_elem? types t ≡ some (functype row)
+
+-- A resolved export list's first export, when it is `_start`, names a function with no parameters
+-- or results.
+abbrev pub FirstStartEmpty : ℕ → List (List abi-ValType × List abi-ValType) → List (List ℕ × ℕ) → Type 0
+FirstStartEmpty host_len rows resolved =
+    (name : List ℕ) (function pos : ℕ) (row : List abi-ValType × List abi-ValType)
+    → get_elem? resolved 0 ≡ some (name, function)
+    → name ≡ ascii "_start"
+    → function ≡ host_len + pos
+    → get_elem? rows pos ≡ some row
+    → row ≡ ([], [])
+
+-- In a binary, the first export when it is `_start` names a defined function whose type is
+-- `[] -> []`.
+abbrev pub FirstStartTyped : Binary → Type 0
+FirstStartTyped b =
+    (e : Export) (index pos t : ℕ) (ty : FuncType)
+    → get_elem? b.exports 0 ≡ some e
+    → e.name ≡ ascii "_start"
+    → e.desc ≡ export_func index
+    → index ≡ length (imports_of b.imports) + pos
+    → get_elem? b.funcs pos ≡ some t
+    → get_elem? b.types t ≡ some ty
+    → ty ≡ functype ([], [])
+
+-- The program is for wasm64 and uses the WASI system calls.
+abbrev pub IsForWasm64 : Source → Type 0
+IsForWasm64 source =
+    (source.program.declarations.target ≡ wasm64) × (source.program.system_calls ≡ wasi_calls)
+
+-- `main` takes no arguments and returns the status byte.
+abbrev pub HasSignature : Source → Type 0
+HasSignature source =
+    (id : FunctionId) (f : Function)
+    → main_id source.main ≡ some id
+    → source.program.functions id ≡ some f
+    → (f.generics.parameter_count ≡ 0) × (f.parameters ≡ []) × (f.result ≡ Ty.int u8)
+
+abbrev pub ProgramRequires : Source → Type 0
+ProgramRequires source = IsForWasm64 source × HasSignature source
+
+-- The module `m` is the one `b` decodes to.
+abbrev pub DecodesModule : Binary → Module → Type 0
+DecodesModule b m = module_of b ≡ some m
+
+pub record ProgramFacts (source : Source) (m : Module) : Type 0 where
+  pub is_for_wasm64 : IsForWasm64 source
+  pub has_signature : HasSignature source
+  pub has_start_function :
+      (f : Func) → get_elem? m.funcs m.start ≡ some f →
+      (f.params ≡ []) × (f.results ≡ [])

@@ -27,13 +27,16 @@ from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌-◌, ◌^◌, ◌<◌
 from native.List use length
 from std.Bool use Bool, cond, false, true
 from std.List use map
-from std.Option use Option, none, some
+from std.Option use Option, none, some, some-injective
 use Rattle.wasm64_backend.specs as specs
 from RattleWasm.Proofs.Encoding use uleb-last
 from Rattle.wasm64_backend.specs.Check use AllCode, Below, Typed, are_funcs
+from Rattle.wasm64_backend.specs.Program use FirstStartEmpty, TypedRows
+from Rattle.wasm64_backend.crate.proofs.Program use first-start-typed-of, get_elem?-exists, get_elem?-map-at, map-map, typed-length, typed-rows-snoc, typed-rows-push, valtype-list-eq
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
 from native.List use get_elem?, get_elem?-eq-get_or, get_or, length-append, length-map, length-zip_with, take-length
-from std.List use List, [], append-nil, append_assoc, zip_with, ◌++◌, ◌∷◌
-from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+from std.List use List, [], append-nil, append_assoc, map-append, zip_with, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from native.Nat use le_refl
 
 mod _ {A B C : Type 0} (f : A → B → C) where
@@ -326,6 +329,7 @@ module-assemble_module_with_data-returns known =
     (b, bytes, refl, small-fits b small values,
       typed-of known.deref-3.result.now known.deref-4.result.now known.args.functions.now same
         (rw (ids_are, types_are) after.1),
+      rw (ids_are, types_are) after.2,
       imports.3.0, imports.3.1, refl,
       λ past. table-holds (length known.args.imports.now) known.args.data.elements.now table.0 elements.0
         table.3 elements.3 past)
@@ -344,21 +348,78 @@ module-assemble_module_with_data-loop-i-2-preserved known =
     let table = known.loop-i-2.type_table in
     let ids = known.loop-i-2.type_indices in
     let old = known.loop-i-2.invariant in
+    let bound : known.loop-i-2.i < length known.args.functions.now =
+        omega (known.loop-i-2-test.is, known.len-4.range, known.len-4.ensures.value) in
+    let found = get_elem?-exists known.args.functions.now bound in
+    let rows = map (λ f. (f.params, f.results)) known.args.functions.now in
+    let len_ids : length ids ≡ known.loop-i-2.i = omega only old.0 in
+    let row_i : get_elem? rows known.loop-i-2.i ≡ some (found.0.params, found.0.results) =
+        get_elem?-map-at (λ f. (f.params, f.results)) known.args.functions.now known.loop-i-2.i found.0 found.1 in
+    let row_len : get_elem? rows (length ids) ≡ some (found.0.params, found.0.results) = rw len_ids row_i in
     elim known.match-found-2.branch [
       | inl way ↦
-          let at : way.in-Some-found-2.field-0 < length table =
-              elim known.after-loop-t-2.branch [
-                | inl w ↦ grind (usual, w.loop-t-2-test.is, known.len-5.ensures.value, w.found-is,
-                    way.in-Some-found-2.is, w.to_index-then-eq.ensures.value, w.in_ok-to_index-2.is)
-                | inr w ↦ absurd (grind (w.found-is, way.in-Some-found-2.is))
-              ] in
           let pushed : known.match-found-2.type_indices ≡ ids ++ [ way.in-Some-found-2.field-0 ] =
               way.type_indices-is ∙ way.push-in-Some.ensures.value in
           let same : known.match-found-2.type_table ≡ table = way.type_table-is in
-          (grind (usual, old.0, known.loop-i-2-test.is, known.len-4.range, known.len-4.ensures.value, pushed, length-append),
-            subst (λ i. Below i (length known.match-found-2.type_table)) (sym pushed)
-              (subst (λ tb. Below (ids ++ [ way.in-Some-found-2.field-0 ]) (length tb)) (sym same)
-                (below-push ids (length table) (length table) _ old.1 (le_refl _) at)))
+          elim known.after-loop-t-2.branch [
+            | inl w ↦
+                let at : way.in-Some-found-2.field-0 < length table =
+                    grind (usual, w.loop-t-2-test.is, known.len-5.ensures.value, w.found-is,
+                      way.in-Some-found-2.is, w.to_index-then-eq.ensures.value, w.in_ok-to_index-2.is) in
+                let index_eq : way.in-Some-found-2.field-0 ≡ w.in_ok-to_index-2.field-0 =
+                    grind (usual, w.found-is, way.in-Some-found-2.is) in
+                let loop_eq : w.in_ok-to_index-2.field-0 ≡ known.loop-t-2.t =
+                    grind (usual, w.to_index-then-eq.ensures.value, w.in_ok-to_index-2.is) in
+                let t_is : way.in-Some-found-2.field-0 ≡ known.loop-t-2.t = index_eq ∙ loop_eq in
+                let value_at : get_elem? table known.loop-t-2.t ≡ some w.element-value-2.value =
+                    subst (λ xs. get_elem? xs known.loop-t-2.t ≡ some w.element-value-2.value)
+                      w.deref-then-eq-2.ensures.value w.element-value-2.is in
+                let value1_at : get_elem? table known.loop-t-2.t ≡ some w.element-value.value =
+                    subst (λ xs. get_elem? xs known.loop-t-2.t ≡ some w.element-value.value)
+                      w.deref-2.ensures.value w.element-value.is in
+                let pair_eq : w.element-value.value ≡ w.element-value-2.value =
+                    some-injective w.element-value.value w.element-value-2.value
+                      (sym value1_at ∙ value_at) in
+                let value_here : get_elem? table way.in-Some-found-2.field-0 ≡ some w.element-value-2.value =
+                    subst (λ i. get_elem? table i ≡ some w.element-value-2.value) (sym t_is) value_at in
+                let params_eq : w.element-value.value.0 ≡ known.clone-params-2.result =
+                    valtype-list-eq {𝓁} _ _ (sym w.eq-2.ensures.value ∙ w.if-eq-2.is) in
+                let results_eq : w.element-value-2.value.1 ≡ known.clone-results-2.result =
+                    valtype-list-eq {𝓁} _ _ (sym w.eq-then-eq-2.ensures.value ∙ w.if-eq-then-eq-2.is) in
+                let element_eq : found.0 ≡ known.element-functions.value =
+                    some-injective found.0 known.element-functions.value
+                      (sym found.1 ∙ known.element-functions.is) in
+                let params_is : w.element-value-2.value.0 ≡ found.0.params =
+                    sym (ap (λ p. p.0) pair_eq)
+                    ∙ params_eq
+                    ∙ equal_clones known.element-functions.value.params known.clone-params-2.result
+                        known.clone-params-2.ensures.value
+                    ∙ sym (ap (λ f. f.params) element_eq) in
+                let results_is : w.element-value-2.value.1 ≡ found.0.results =
+                    results_eq
+                    ∙ equal_clones known.element-functions.value.results known.clone-results-2.result
+                        known.clone-results-2.ensures.value
+                    ∙ sym (ap (λ f. f.results) element_eq) in
+                let row_is : w.element-value-2.value ≡ (found.0.params, found.0.results) =
+                    ap (λ p. (p, w.element-value-2.value.1)) params_is
+                    ∙ ap (λ q. (found.0.params, q)) results_is in
+                let at_row : get_elem? table way.in-Some-found-2.field-0
+                      ≡ some (found.0.params, found.0.results) =
+                    subst (λ r. get_elem? table way.in-Some-found-2.field-0 ≡ some r) row_is value_here in
+                let table_at : get_elem? (map specs.functype table) way.in-Some-found-2.field-0
+                      ≡ some (specs.functype (found.0.params, found.0.results)) =
+                    get_elem?-map-at specs.functype table way.in-Some-found-2.field-0
+                      (found.0.params, found.0.results) at_row in
+                (grind (usual, old.0, known.loop-i-2-test.is, known.len-4.range, known.len-4.ensures.value, pushed, length-append),
+                  subst (λ i. Below i (length known.match-found-2.type_table)) (sym pushed)
+                    (subst (λ tb. Below (ids ++ [ way.in-Some-found-2.field-0 ]) (length tb)) (sym same)
+                      (below-push ids (length table) (length table) _ old.1 (le_refl _) at)),
+                  subst (λ i. TypedRows (map specs.functype known.match-found-2.type_table) i rows) (sym pushed)
+                    (subst (λ tb. TypedRows (map specs.functype tb) (ids ++ [ way.in-Some-found-2.field-0 ]) rows) (sym same)
+                      (typed-rows-snoc (map specs.functype table) ids rows way.in-Some-found-2.field-0
+                        (found.0.params, found.0.results) old.2 row_len table_at)))
+            | inr w ↦ absurd (grind (w.found-is, way.in-Some-found-2.is))
+          ]
       | inr way ↦
           let next = way.in_ok-next-2.field-0 in
           let is_len : next ≡ length table = grind (usual, way.to_index-next-in-None.ensures.value,
@@ -367,46 +428,130 @@ module-assemble_module_with_data-loop-i-2-preserved known =
               way.type_indices-is ∙ way.push-in-None-4.ensures.value in
           let longer : length known.match-found-2.type_table ≡ length table + 1 =
               grind (way.type_table-is, way.push-in-None-3.ensures.value, length-append) in
+          let element_eq : found.0 ≡ known.element-functions.value =
+              some-injective found.0 known.element-functions.value
+                (sym found.1 ∙ known.element-functions.is) in
+          let params_found : found.0.params ≡ known.clone-params-2.result =
+              ap (λ f. f.params) element_eq
+              ∙ sym (equal_clones known.element-functions.value.params known.clone-params-2.result
+                  known.clone-params-2.ensures.value) in
+          let results_found : found.0.results ≡ known.clone-results-2.result =
+              ap (λ f. f.results) element_eq
+              ∙ sym (equal_clones known.element-functions.value.results known.clone-results-2.result
+                  known.clone-results-2.ensures.value) in
+          let row_clone : (found.0.params, found.0.results)
+                ≡ (known.clone-params-2.result, known.clone-results-2.result) =
+              ap (λ p. (p, found.0.results)) params_found
+              ∙ ap (λ q. (known.clone-params-2.result, q)) results_found in
+          let row_len_clone : get_elem? rows (length ids)
+                ≡ some (known.clone-params-2.result, known.clone-results-2.result) =
+              subst (λ row. get_elem? rows (length ids) ≡ some row) row_clone row_len in
           (grind (usual, old.0, known.loop-i-2-test.is, known.len-4.range, known.len-4.ensures.value, pushed, length-append),
             subst (λ i. Below i (length known.match-found-2.type_table)) (sym pushed)
-              (below-push ids (length table) _ next old.1 (omega longer) (omega (longer, is_len))))
+              (below-push ids (length table) _ next old.1 (omega longer) (omega (longer, is_len))),
+            subst (λ i. TypedRows (map specs.functype known.match-found-2.type_table) i rows) (sym pushed)
+              (subst (λ tb. TypedRows (map specs.functype tb) (ids ++ [ next ]) rows)
+                (sym (way.type_table-is ∙ way.push-in-None-3.ensures.value))
+                (subst (λ n. TypedRows
+                    (map specs.functype (table ++ [ (known.clone-params-2.result, known.clone-results-2.result) ]))
+                    (ids ++ [ n ]) rows)
+                  (length-map table specs.functype ∙ sym is_len)
+                  (subst (λ ts. TypedRows ts (ids ++ [ length (map specs.functype table) ]) rows)
+                    (sym (map-append specs.functype table
+                      [ (known.clone-params-2.result, known.clone-results-2.result) ]))
+                    (typed-rows-push (map specs.functype table) ids rows
+                      (known.clone-params-2.result, known.clone-results-2.result) old.2 row_len_clone)))))
     ]
 
 pub link-link_with_data-returns {𝓁} : goal.link-link_with_data-returns-goal {𝓁}
 link-link_with_data-returns known =
-    let code : AllCode (map (λ f. specs.body_of f.locals f.code) known.deref-8.result.now) =
+    let code : AllCode (map (λ f. specs.body_of f.locals f.code) known.deref-10.result.now) =
         rw known.if-not-all_bodies.is at known.all_bodies.ensures.value in
     elim known.match-assemble_module_with_data.branch [
       | inl way ↦
           let made = rw way.in-Ok.is at known.assemble_module_with_data.ensures.value in
-          let same : known.deref-9.result.now ≡ known.deref-8.result.now =
-            grind (usual, known.deref-8.ensures.value, known.deref-9.ensures.value) in
-          let resolved : known.loop-i-5.resolved ≡ known.deref-10.result.now =
-            grind (usual, known.deref-10.ensures.value) in
+          let same : known.deref-11.result.now ≡ known.deref-10.result.now =
+            grind (usual, known.deref-10.ensures.value, known.deref-11.ensures.value) in
+          let resolved : known.loop-i-5.resolved ≡ known.deref-12.result.now =
+            grind (usual, known.deref-12.ensures.value) in
           let elements : known.loop-id.elements ≡ known.deref-6.result.now =
             grind (usual, known.deref-6.ensures.value) in
           let all : length known.args.exports.now - 0 ≡ known.loop-i-5.i =
             omega (known.loop-i-5-test.is, known.loop-i-5.is-between, known.len-12.ensures.value) in
-          let names : map (λ r. r.name.now) known.deref-10.result.now
+          let names : map (λ r. r.name.now) known.deref-12.result.now
                 ≡ map (λ e. e.name.now) known.args.exports.now =
             grind (usual, sym resolved, known.loop-i-5.invariant.1, all,
               take-length (map (λ e. e.name.now) known.args.exports.now),
               length-map known.args.exports.now (λ e. e.name.now)) in
+          let pairs = map (λ r. (r.name.now, r.function)) known.deref-12.result.now in
+          let fusion : map (λ p. specs.export_of p.0 p.1) pairs
+                ≡ map (λ e. specs.export_of e.name.now e.function) known.deref-12.result.now =
+              map-map (λ p. specs.export_of p.0 p.1) (λ r. (r.name.now, r.function))
+                known.deref-12.result.now in
+          let hexp : made.0.exports ≡ map (λ p. specs.export_of p.0 p.1) pairs
+                ++ cond known.args.options.export_memory [ specs.memory_export ] [] =
+              subst (λ m. made.0.exports ≡ m
+                  ++ cond known.args.options.export_memory [ specs.memory_export ] [])
+                (sym fusion) made.8 in
+          let f_start : known.deref-8.result.now ≡ known.deref-11.result.now =
+              grind (usual, known.deref-8.ensures.value, known.deref-11.ensures.value) in
+          let r_start : known.deref-9.result.now ≡ known.deref-12.result.now =
+              grind (usual, known.deref-9.ensures.value, known.deref-12.ensures.value) in
+          let empty0raw : FirstStartEmpty known.len-14.result
+                (map (λ f. (f.params, f.results)) known.deref-8.result.now)
+                (map (λ e. (e.name.now, e.function)) known.deref-9.result.now) =
+              known.start_export_empty.ensures.value known.if-not-start_export_empty.is in
+          let empty0 : FirstStartEmpty (length known.args.host.now)
+                (map (λ f. (f.params, f.results)) known.deref-8.result.now)
+                (map (λ e. (e.name.now, e.function)) known.deref-9.result.now) =
+              subst (λ n. FirstStartEmpty n
+                  (map (λ f. (f.params, f.results)) known.deref-8.result.now)
+                  (map (λ e. (e.name.now, e.function)) known.deref-9.result.now))
+                known.len-14.ensures.value empty0raw in
+          let empty_rows : FirstStartEmpty (length known.args.host.now)
+                (map (λ f. (f.params, f.results)) known.deref-11.result.now)
+                (map (λ e. (e.name.now, e.function)) known.deref-9.result.now) =
+              subst (λ rs. FirstStartEmpty (length known.args.host.now)
+                  (map (λ f. (f.params, f.results)) rs)
+                  (map (λ e. (e.name.now, e.function)) known.deref-9.result.now))
+                f_start empty0 in
+          let emptyF : FirstStartEmpty (length known.args.host.now)
+                (map (λ f. (f.params, f.results)) known.deref-11.result.now)
+                (map (λ e. (e.name.now, e.function)) known.deref-12.result.now) =
+              subst (λ rs. FirstStartEmpty (length known.args.host.now)
+                  (map (λ f. (f.params, f.results)) known.deref-11.result.now)
+                  (map (λ e. (e.name.now, e.function)) rs))
+                r_start empty_rows in
+          let len1 : length made.0.funcs ≡ length made.0.bodies =
+              typed-length made.0.types made.0.funcs made.0.bodies made.4 in
+          let len2 : length made.0.bodies
+                ≡ length (map (λ f. specs.body_of f.locals f.code) known.deref-11.result.now) =
+              ap length made.2 in
+          let len3 : length (map (λ f. specs.body_of f.locals f.code) known.deref-11.result.now)
+                ≡ length known.deref-11.result.now =
+              length-map known.deref-11.result.now (λ f. specs.body_of f.locals f.code) in
+          let len4 : length known.deref-11.result.now
+                ≡ length (map (λ f. (f.params, f.results)) known.deref-11.result.now) =
+              sym (length-map known.deref-11.result.now (λ f. (f.params, f.results))) in
+          let hfuncs = len1 ∙ len2 ∙ len3 ∙ len4 in
           rw way.value-2-is
             (made.0, made.1, made.3,
               are_funcs made.0.types made.0.funcs made.0.bodies made.4
                 (rw (made.2, same) code),
-              made.5,
+              made.6,
               subst (λ n. ExportsPast n (map (λ e. e.name.now) known.args.exports.now) made.0.exports)
-                (sym made.6)
+                (sym made.7)
                 (subst (λ es. ExportsPast (length known.args.host.now)
-                    (map (λ e. e.name.now) known.args.exports.now) es) (sym made.7)
+                    (map (λ e. e.name.now) known.args.exports.now) es) (sym made.8)
                   (exports-past (λ r. r.name.now) (λ r. r.function)
-                    (length known.args.host.now) known.deref-10.result.now
+                    (length known.args.host.now) known.deref-12.result.now
                     (map (λ e. e.name.now) known.args.exports.now) _
                     (rw (← resolved) known.loop-i-5.invariant.0) names)),
-              subst (λ n. TableHolds n made.0.table made.0.elements) (sym made.6)
-                (made.8 (rw (← elements) known.loop-id.invariant)))
+              subst (λ n. TableHolds n made.0.table made.0.elements) (sym made.7)
+                (made.9 (rw (← elements) known.loop-id.invariant)),
+              first-start-typed-of made.0 (length known.args.host.now)
+                (map (λ f. (f.params, f.results)) known.deref-11.result.now)
+                pairs known.args.options.export_memory made.5 emptyF made.7 hfuncs hexp)
       | inr way ↦
           rw way.value-2-is
             (elim way.match-assemble_module_with_data-in-Err.branch [

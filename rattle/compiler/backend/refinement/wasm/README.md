@@ -462,7 +462,12 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   emit. `compile_program`'s bytes are the `binary_bytes` of a `Binary` that has
   `Fits`, so `decode` gives that `Binary`'s `module_of`, and `decode-some` gives a module when
   the `Binary` also has `Decodes`. `compile_program` states `Decodes` for its `Binary`, so
-  `decode-some` gives the `Module` of every program it compiles.
+  `decode-some` gives the `Module` of every program it compiles. It also states, for a source
+  that targets wasm64 with `wasi_calls` and whose `main` takes no arguments and returns `u8`,
+  that this module's start function takes and returns nothing.
+  Its contract gives the facts `IsCompiledFrom` needs about the target, system calls, `main`'s
+  signature and the start function's signature. `IsCompiledFrom` still needs the body-run
+  hypotheses above, so it is not yet proved.
 - Of the twelve modules that the backend's tests write, `read_binary` reads all
   twelve and every function body decodes. `decode` gives a `Module` for the one module with a
   `_start` export; the other eleven are library modules, which export their functions by name
