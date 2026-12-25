@@ -6,12 +6,17 @@
 -- 7 the mapping's alignment and 8 its start. A proof about what `_map_pages` returns reads it.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from native.List use get_elem?, length
+from Rattle.wasm64_backend.types use
+    I64, abi-ValType, module-Segment as Segment, object-FunctionObject as FunctionObject,
+    object-Object as Object
+from std.Option use Option, none, some
 from RattleWasm.Syntax use
     Instr, a_cmpxchg, a_store, at_i32, atomic, b_add, b_and, b_eq, b_ge_u, b_gt_u, b_le_u, b_ne,
     b_shl, b_shr_u, b_sub, block, br, br_if, call, cnil, code_of, const, i32_binop, i32_eqz,
     i64_binop, i64_eqz, i64_extend_i32_u, if_else, load_i64, local_get, local_set, local_tee, loop,
     memory_fill, memory_grow, memory_size, return, store_i64, unreachable
-from RattleWasm.Encoding use EncodesCode
+from RattleWasm.Encoding use EncodesCode, sign_extend32_64, sleb, uleb
 from RattleWasm.Values use vi32, vi64
 from std.Bool use Bool, cond, false
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -188,3 +193,180 @@ unmap_wrapper_instrs head =
 abbrev pub IsUnmapWrapper : ℕ → List ℕ → Type 0
 IsUnmapWrapper head bytes =
     (inner : List ℕ) × EncodesCode inner (code_of (unmap_wrapper_instrs head)) × (bytes ≡ inner ++ [ 0x0b ])
+
+
+-- The bytes `widen_pointers` writes: copy the count local into the counter, then a block around a
+-- loop that widens one 32-bit slot at `pointers + 4 * (counter - 1)` to a 64-bit slot at
+-- `pointers + 8 * (counter - 1)` and branches back while the counter is not zero.
+abbrev pub widen_pointers_bytes : (pointers count counter temp : ℕ) → List ℕ
+widen_pointers_bytes pointers count counter temp =
+    ((0x20 ∷ uleb count) ++ (0x21 ∷ uleb counter) ++ [ 0x02, 0x40, 0x03, 0x40 ] ++ (0x20 ∷ uleb counter))
+    ++ (([ 0x50 ] ++ (0x0d ∷ uleb 1) ++ (0x20 ∷ uleb counter))
+    ++ (((0x42 ∷ sleb 1) ++ [ 0x7d ] ++ (0x21 ∷ uleb counter) ++ (0x20 ∷ uleb pointers) ++ (0x20 ∷ uleb counter) ++ (0x42 ∷ sleb 4))
+    ++ (([ 0x7e, 0x7c ] ++ (0x35 ∷ uleb 2 ++ uleb 0) ++ (0x21 ∷ uleb temp))
+    ++ (((0x20 ∷ uleb pointers) ++ (0x20 ∷ uleb counter) ++ (0x42 ∷ sleb 8) ++ [ 0x7e, 0x7c ] ++ (0x20 ∷ uleb temp))
+    ++ ((0x37 ∷ uleb 3 ++ uleb 0) ++ (0x0c ∷ uleb 0) ++ [ 0x0b, 0x0b ])))))
+
+-- The bytes `store_bound` writes: the bound address `(bounds + offset) mod 2^64`, the source
+-- local, and an eight-byte store at offset zero.
+abbrev pub store_bound_bytes : (bounds offset source : ℕ) → List ℕ
+store_bound_bytes bounds offset source =
+    (0x42 ∷ sleb ((bounds + offset) % 2 ^ 64))
+    ++ (0x20 ∷ uleb source)
+    ++ (0x37 ∷ uleb 3 ++ uleb 0)
+
+-- A call to an imported or defined function before relocation names index 0; relocation fills in
+-- the resolved index.
+abbrev pub pending_call_bytes : List ℕ
+pending_call_bytes = 0x10 ∷ uleb 0
+
+-- The bytes `prep_arguments` writes: the two size-query host calls into the scratch words at
+-- `bounds + 48` and `bounds + 56`, four scratch loads, the pointer byte and total byte counts,
+-- the `_map_pages` call, the argv/envp and buffer addresses, the two host pointer writes, the two
+-- `widen_pointers` loops and the six bounds stores.
+abbrev pub prep_arguments_query_bytes : (bounds : ℕ) → List ℕ
+prep_arguments_query_bytes bounds =
+    (0x41 ∷ sleb ((bounds + 48) % 2 ^ 64))
+    ++ (0x41 ∷ sleb ((bounds + 52) % 2 ^ 64))
+    ++ pending_call_bytes
+    ++ [ 0x1a ]
+
+abbrev pub prep_arguments_env_bytes : (bounds : ℕ) → List ℕ
+prep_arguments_env_bytes bounds =
+    (0x41 ∷ sleb ((bounds + 56) % 2 ^ 64))
+    ++ (0x41 ∷ sleb ((bounds + 60) % 2 ^ 64))
+    ++ pending_call_bytes
+    ++ [ 0x1a ]
+
+abbrev pub prep_arguments_loads_bytes : (bounds : ℕ) → List ℕ
+prep_arguments_loads_bytes bounds =
+    ((0x42 ∷ sleb ((bounds + 48) % 2 ^ 64)) ++ (0x35 ∷ uleb 2 ++ uleb 0) ++ (0x21 ∷ uleb 0))
+    ++ (((0x42 ∷ sleb ((bounds + 52) % 2 ^ 64)) ++ (0x35 ∷ uleb 2 ++ uleb 0) ++ (0x21 ∷ uleb 1))
+    ++ (((0x42 ∷ sleb ((bounds + 56) % 2 ^ 64)) ++ (0x35 ∷ uleb 2 ++ uleb 0) ++ (0x21 ∷ uleb 2))
+    ++ ((0x42 ∷ sleb ((bounds + 60) % 2 ^ 64)) ++ (0x35 ∷ uleb 2 ++ uleb 0) ++ (0x21 ∷ uleb 3))))
+
+abbrev pub prep_arguments_work_bytes : List ℕ
+prep_arguments_work_bytes =
+    (0x20 ∷ uleb 0)
+    ++ (0x20 ∷ uleb 2)
+    ++ [ 0x7c ]
+    ++ (0x42 ∷ sleb 2)
+    ++ [ 0x7c ]
+    ++ (0x42 ∷ sleb 8)
+    ++ [ 0x7e ]
+    ++ (0x21 ∷ uleb 10)
+    ++ (0x20 ∷ uleb 10)
+    ++ (0x20 ∷ uleb 1)
+    ++ [ 0x7c ]
+    ++ (0x20 ∷ uleb 3)
+    ++ [ 0x7c ]
+    ++ (0x22 ∷ uleb 9)
+    ++ pending_call_bytes
+    ++ (0x21 ∷ uleb 4)
+
+abbrev pub prep_arguments_frames_bytes : List ℕ
+prep_arguments_frames_bytes =
+    (0x20 ∷ uleb 4)
+    ++ (0x21 ∷ uleb 5)
+    ++ (0x20 ∷ uleb 4)
+    ++ (0x20 ∷ uleb 0)
+    ++ (0x42 ∷ sleb 1)
+    ++ [ 0x7c ]
+    ++ (0x42 ∷ sleb 8)
+    ++ [ 0x7e, 0x7c ]
+    ++ (0x21 ∷ uleb 6)
+    ++ (0x20 ∷ uleb 4)
+    ++ (0x20 ∷ uleb 10)
+    ++ [ 0x7c ]
+    ++ (0x21 ∷ uleb 7)
+    ++ (0x20 ∷ uleb 7)
+    ++ (0x20 ∷ uleb 1)
+    ++ [ 0x7c ]
+    ++ (0x21 ∷ uleb 8)
+
+abbrev pub prep_arguments_writes_bytes : List ℕ
+prep_arguments_writes_bytes =
+    (0x20 ∷ uleb 5)
+    ++ [ 0xa7 ]
+    ++ (0x20 ∷ uleb 7)
+    ++ [ 0xa7 ]
+    ++ pending_call_bytes
+    ++ [ 0x1a ]
+    ++ (0x20 ∷ uleb 6)
+    ++ [ 0xa7 ]
+    ++ (0x20 ∷ uleb 8)
+    ++ [ 0xa7 ]
+    ++ pending_call_bytes
+    ++ [ 0x1a ]
+
+abbrev pub prep_arguments_widen_bytes : List ℕ
+prep_arguments_widen_bytes =
+    widen_pointers_bytes 5 0 9 11
+    ++ widen_pointers_bytes 6 2 9 11
+
+abbrev pub prep_arguments_bounds_bytes : (bounds : ℕ) → List ℕ
+prep_arguments_bounds_bytes bounds =
+    (store_bound_bytes bounds 0 7 ++ store_bound_bytes bounds 8 8)
+    ++ (((0x20 ∷ uleb 8) ++ (0x20 ∷ uleb 3) ++ [ 0x7c ] ++ (0x21 ∷ uleb 11) ++ store_bound_bytes bounds 16 11 ++ store_bound_bytes bounds 24 5 ++ store_bound_bytes bounds 32 6)
+    ++ ((0x20 ∷ uleb 6) ++ (0x20 ∷ uleb 2) ++ (0x42 ∷ sleb 1) ++ [ 0x7c ] ++ (0x42 ∷ sleb 8) ++ [ 0x7e, 0x7c ] ++ (0x21 ∷ uleb 11) ++ store_bound_bytes bounds 40 11))
+
+abbrev pub prep_arguments_bytes : (bounds : ℕ) → List ℕ
+prep_arguments_bytes bounds =
+    prep_arguments_query_bytes bounds ++ (prep_arguments_env_bytes bounds ++ (prep_arguments_loads_bytes bounds ++ (prep_arguments_work_bytes ++ (prep_arguments_frames_bytes ++ (prep_arguments_writes_bytes ++ (prep_arguments_widen_bytes ++ (prep_arguments_bounds_bytes bounds)))))))
+
+
+-- The bytes of the `data_prefix_instrs` instructions: store segment 0 at `address` in a 64-bit
+-- memory, then drop the segment. These are `i64.const address`, `i64.const 0`, `i64.const count`,
+-- `memory.init 0` and `data.drop 0`, with the 32-bit count sign-extended.
+abbrev pub data_prefix_bytes : (address count : ℕ) → List ℕ
+data_prefix_bytes address count =
+    (0x42 ∷ sleb address)
+    ++ ((0x41 ∷ sleb (sign_extend32_64 0))
+    ++ ((0x41 ∷ sleb (sign_extend32_64 count))
+    ++ (((0xfc ∷ uleb 8) ++ (uleb 0 ++ [ 0x00 ]))
+    ++ ((0xfc ∷ uleb 9) ++ uleb 0))))
+
+-- The bytes `_start` copies before calling `main`: the data segment if there is one.
+abbrev pub start_prefix_bytes : Option Segment → List ℕ
+start_prefix_bytes none = []
+start_prefix_bytes (some segment) =
+    data_prefix_bytes segment.address (length segment.bytes.now % 2 ^ 32)
+
+-- The bytes `_start` writes for the input bounds if the program has them.
+abbrev pub start_bounds_bytes : Option ℕ → List ℕ
+start_bounds_bytes none = []
+start_bounds_bytes (some bounds) = prep_arguments_bytes bounds
+
+-- The last instructions of `_start`: call `main`, wrap its `i64` status to the `i32` that
+-- `proc_exit` takes, call `proc_exit`, and end.
+abbrev pub start_tail_bytes : List ℕ
+start_tail_bytes = pending_call_bytes ++ ([ 0xa7 ] ++ (pending_call_bytes ++ [ 0x0b ]))
+
+-- The body bytes of `_start`, before relocation: the data prefix, `prep_arguments`, and the call
+-- to `main` and `proc_exit`.
+abbrev pub start_body_bytes : Option Segment → Option ℕ → List ℕ
+start_body_bytes segment bounds =
+    start_prefix_bytes segment ++ (start_bounds_bytes bounds ++ start_tail_bytes)
+
+abbrev pub start_locals : Option ℕ → List abi-ValType
+start_locals none = []
+start_locals (some _) =
+    [ I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64, I64 ]
+
+-- The runtime's `_start` definition: no parameters or results, its twelve scratch locals when the
+-- program has input bounds, and the start body bytes.
+abbrev pub StartObject :
+    Option Segment → Option ℕ → FunctionObject → Type 0
+StartObject segment bounds d =
+    (d.params ≡ [])
+    × (d.results ≡ [])
+    × (d.locals ≡ start_locals bounds)
+    × (d.code ≡ start_body_bytes segment bounds)
+
+-- An object whose first definition is the runtime's `_start`.
+abbrev pub ObjectStartsWith :
+    Option Segment → Option ℕ → Object → Type 0
+ObjectStartsWith segment bounds object =
+    (d : FunctionObject)
+    × (get_elem? object.definitions 0 ≡ some d)
+    × StartObject segment bounds d

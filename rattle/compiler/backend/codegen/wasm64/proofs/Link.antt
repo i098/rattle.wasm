@@ -17,14 +17,67 @@ from RattleWasm.Decoding use func_imports
 from RattleWasm.Proofs.Modules use Modeled, PastImports, TableHolds
 from std.Logic use ◌⊎◌
 from RattleWasm.Syntax use HostCall
-from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌
-from native.List use get_elem?-eq-get_or, get_or, get_or-map_of_lt, length, length-map, take, take-suc
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌%◌
+from native.List use get_elem?-eq-get_or, get_elem?-eq-none, get_or, get_or-map_of_lt, length, length-append, length-map, take, take-suc, take-length, take_of_length-le
 from RattleLanguage.Target use address_space
-from native.Nat use mod-eq_of_lt
+from native.Nat use mod-eq_of_lt, sub-zero, le_of_suc-le-suc, not-suc-le-zero
 from std.Bool use Bool, cond, false, false≢true, true
 from std.List use List, [], map, map-append, zip_with, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
+from Rattle.wasm64_backend.crate.proofs.Program use get_elem?-append-len, get_elem?-append-left, get_elem?-exists, get_elem?-some-lt
+from Rattle.core.specs.Traits.Clone use AreClones, IsEquality, all_equal, same
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_appends
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.wasm64_backend.crate.proofs.Program use valtype-eq-true, ifok-of-eq, ifok-witness
+from Rattle.wasm64_backend.types use I32, I64, F32, F64, abi-ValType, codegen-CallSite as CallSite, codegen-IndirectSite as IndirectSite, object-FunctionObject as FunctionObject, object-Object as Object, module-ModuleFunction as ModuleFunction
+from native.List use ext_get_or, get_elem?, drop
+from std.Option use some-injective, none-ne-some
+from std.List use append-nil, append_assoc
+from RattleWasm.Encoding use uleb
+from Rattle.core.specs.Sequences.Slice use between
+from Rattle.wasm64_backend.crate.proofs.Object use get_elem?-append-either
+from Rattle.wasm64_backend.specs.Link use Relocation, call_relocation, indirect_relocation, relocation_offset, relocation_length, relocation_index, relocation_calls, relocation_indirect, relocation_cursor, patched_prefix, apply_relocations, RelocationsMatch, CallRelocationsResolved, IndirectRelocationsTyped, TypesPreserved, RelocationsPrefix, RelocationLoop, RelocatedFunction, RelocatedDefinitions, RelocatedObject, RelocatedFunctions, ObjectDefinitions
+from RattleLemmas.Proofs.Lists.Appending use get_elem?-append_from
+from RattleLists.Cases use below_or_beyond
+from Rattle.wasm64_backend.crate.needs use link-same_types-returns-goal, link-type_index-returns-goal
+
+pub link-same_types-returns {𝓁} : link-same_types-returns-goal {𝓁}
+link-same_types-returns known = λ _. let len-eq : length known.args.a.now ≡ length known.args.b.now =
+        sym known.len.ensures.value
+          ∙ known.if-len-len.is
+          ∙ known.len-2.ensures.value in
+    let pointwise : (i : ℕ) → i < length known.args.a.now
+        → get_or known.args.a.now i I32 ≡ get_or known.args.b.now i I32 =
+        λ i h.
+          let hb : i < length known.args.b.now = grind (usual, h, len-eq) in
+          let at-a : get_elem? known.args.a.now i ≡ some (get_or known.args.a.now i I32) =
+              get_elem?-eq-get_or known.args.a.now I32 h in
+          let at-b : get_elem? known.args.b.now i ≡ some (get_or known.args.b.now i I32) =
+              get_elem?-eq-get_or known.args.b.now I32 hb in
+          let below : i < known.loop-i.i =
+              omega (h, known.loop-i-test.is, known.loop-i.is-between, known.len-3.ensures.value) in
+          known.loop-i.invariant i (get_or known.args.a.now i I32)
+            (get_or known.args.b.now i I32) below at-a at-b in
+    ext_get_or I32 known.args.a.now known.args.b.now len-eq pointwise
+
+pub link-type_index-returns {𝓁} : link-type_index-returns-goal {𝓁}
+link-type_index-returns known =
+    let cl1 = all_equal same _ _ known.to_vec.ensures.value in
+    let cl2 = all_equal same _ _ known.to_vec-2.ensures.value in
+    let idx_eq = ifok-witness known.link_index-index.ensures.value known.in_ok-index.is in
+    let shrink = idx_eq ∙ known.len-2.ensures.value in
+    let new_eq = known.push.ensures.value in
+    let at : get_elem? known.args.call_types.new known.in_ok-index.field-0
+          ≡ some (known.args.params.now, known.args.results.now) =
+        rw shrink (rw new_eq (rw (sym cl1, sym cl2)
+          (get_elem?-append-len known.args.call_types.old
+            (known.to_vec.result, known.to_vec-2.result)))) in
+    let kept : TypesPreserved known.args.call_types.old known.args.call_types.new =
+        λ k row old_at.
+          let lt = get_elem?-some-lt known.args.call_types.old old_at in
+          rw new_eq (get_elem?-append-left known.args.call_types.old
+            (known.to_vec.result, known.to_vec-2.result) lt old_at) in
+    (at, kept)
 
 pub call-some : (o : Option HostCall) → is_call o ≡ true → (h : HostCall) × (o ≡ some h)
 call-some none never = absurd (false≢true never)
@@ -97,9 +150,9 @@ mod _ {R : Type 0} (name : R → List ℕ) (function : R → ℕ) where
 
 pub link-link_with_data-loop-id-preserved {𝓁} : goal.link-link_with_data-loop-id-preserved-goal {𝓁}
 link-link_with_data-loop-id-preserved known =
-    rw known.push-4.ensures.value
+    rw known.push-3.ensures.value
       (past-push _ _ _ known.loop-id.invariant
-        (omega (known.if-index-len.is, known.len-11.ensures.value)))
+        (omega (known.if-index-len.is, known.len-7.ensures.value)))
 
 pub link-link_with_data-loop-i-5-preserved {𝓁} : goal.link-link_with_data-loop-i-5-preserved-goal {𝓁}
 link-link_with_data-loop-i-5-preserved known =
@@ -108,7 +161,7 @@ link-link_with_data-loop-i-5-preserved known =
     let e = known.element-exports.value in
     let names = map (λ x. x.name.now) known.args.exports.now in
     let below : i < length known.args.exports.now =
-        omega (known.loop-i-5-test.is, known.len-12.ensures.value) in
+        omega (known.loop-i-5-test.is, known.len-8.ensures.value) in
     let lt : i < length names = omega (below, length-map known.args.exports.now (λ x. x.name.now)) in
     let element : get_or known.args.exports.now i e ≡ e =
         grind (usual, get_elem?-eq-get_or known.args.exports.now e below, known.element-exports.is) in
@@ -117,12 +170,12 @@ link-link_with_data-loop-i-5-preserved known =
           ∙ ap (λ x. x.name.now) element in
     let next : (i + 1) % address_space known.target - 0 ≡ suc i =
         grind (usual, mod-eq_of_lt {n = i + 1} {m = address_space known.target}
-          (omega (known.loop-i-5-test.is, known.len-12.range))) in
+          (omega (known.loop-i-5-test.is, known.len-8.range))) in
     let grown : take (suc i) names ≡ take i names ++ [ e.name.now ] =
         take-suc names i [] lt ∙ ap (λ x. take i names ++ [ x ]) at in
-    rw known.push-5.ensures.value
+    rw known.push-4.ensures.value
       (rw (map-append _ _ _)
-         (past-push _ _ _ old.0 (omega (known.if-index-len-2.is, known.len-13.ensures.value))),
+         (past-push _ _ _ old.0 (omega (known.if-index-len-2.is, known.len-9.ensures.value))),
        grind (usual, map-append _ _ _, old.1, next, grown))
 
 pub wasi-used_host_imports-loop-seen-2-preserved {𝓁} : goal.wasi-used_host_imports-loop-seen-2-preserved-goal {𝓁}
@@ -134,3 +187,769 @@ wasi-used_host_imports-loop-seen-2-preserved known =
             (all_modeled-push _ _ known.loop-seen-2.invariant (way.host_import_of.ensures.value, tt))
       | inr way ↦ rw way.imports-is known.loop-seen-2.invariant
     ]
+
+pub relocation_calls-append : (rs more : List Relocation)
+    → relocation_calls (rs ++ more) ≡ relocation_calls rs ++ relocation_calls more
+unfolding relocation_calls
+relocation_calls-append [] more = refl
+relocation_calls-append (call_relocation site index ∷ rs) more =
+    ap (λ rest. (site, index) ∷ rest) (relocation_calls-append rs more)
+relocation_calls-append (indirect_relocation site index ∷ rs) more =
+    relocation_calls-append rs more
+
+pub relocation_indirect-append : (rs more : List Relocation)
+    → relocation_indirect (rs ++ more) ≡ relocation_indirect rs ++ relocation_indirect more
+unfolding relocation_indirect
+relocation_indirect-append [] more = refl
+relocation_indirect-append (call_relocation site index ∷ rs) more =
+    relocation_indirect-append rs more
+relocation_indirect-append (indirect_relocation site index ∷ rs) more =
+    ap (λ rest. (site, index) ∷ rest) (relocation_indirect-append rs more)
+
+pub relocation_cursor-append : (rs more : List Relocation) (cursor : ℕ)
+    → relocation_cursor (rs ++ more) cursor ≡ relocation_cursor more (relocation_cursor rs cursor)
+unfolding relocation_cursor
+relocation_cursor-append [] more cursor = refl
+relocation_cursor-append (r ∷ rs) more cursor = relocation_cursor-append rs more _
+
+pub patched_prefix-snoc : (code : List ℕ) (rs : List Relocation) (r : Relocation) (cursor : ℕ)
+    → patched_prefix (rs ++ [ r ]) code cursor
+      ≡ patched_prefix rs code cursor
+        ++ between code (relocation_cursor rs cursor) (relocation_offset r)
+        ++ uleb (relocation_index r)
+unfolding patched_prefix relocation_cursor relocation_offset relocation_length relocation_index
+patched_prefix-snoc code [] r cursor =
+    append-nil (between code cursor (relocation_offset r) ++ uleb (relocation_index r))
+patched_prefix-snoc code (s ∷ rs) r cursor =
+    let c1 = relocation_offset s + relocation_length s in
+    let seg = between code cursor (relocation_offset s) ++ uleb (relocation_index s) in
+    let pf = patched_prefix rs code c1 in
+    let tail = between code (relocation_cursor rs c1) (relocation_offset r)
+        ++ uleb (relocation_index r) in
+    let ih = patched_prefix-snoc code rs r c1 in
+    let widened = ap (λ rest. seg ++ rest) ih in
+    let assoc : ((seg ++ pf) ++ between code (relocation_cursor rs c1) (relocation_offset r))
+            ++ uleb (relocation_index r)
+        ≡ seg ++ ((pf ++ between code (relocation_cursor rs c1) (relocation_offset r))
+            ++ uleb (relocation_index r)) =
+        ap (λ rest. rest ++ uleb (relocation_index r))
+          (append_assoc seg pf (between code (relocation_cursor rs c1) (relocation_offset r)))
+        ∙ append_assoc seg (pf ++ between code (relocation_cursor rs c1) (relocation_offset r))
+            (uleb (relocation_index r)) in
+    rw assoc widened
+
+pub types-preserved-trans : {old mid new : List (List abi-ValType × List abi-ValType)}
+    → TypesPreserved old mid → TypesPreserved mid new → TypesPreserved old new
+types-preserved-trans p q k row at = q k row (p k row at)
+
+pub indirect-typed-preserved : {relocs : List Relocation}
+    {old new : List (List abi-ValType × List abi-ValType)}
+    → TypesPreserved old new → IndirectRelocationsTyped relocs old
+    → IndirectRelocationsTyped relocs new
+indirect-typed-preserved p h k site index at =
+    p index (site.params, site.results) (h k site index at)
+
+pub call-resolved-push : (rs : List Relocation) (ids : List (ℕ × ℕ))
+    (site : CallSite) (index j : ℕ)
+    → CallRelocationsResolved rs ids
+    → get_elem? ids j ≡ some (site.target, index)
+    → CallRelocationsResolved (rs ++ [ call_relocation site index ]) ids
+unfolding relocation_calls
+call-resolved-push rs ids site index j old at k site' index' found =
+    let expanded : get_elem? (relocation_calls rs ++ [ (site, index) ]) k ≡ some (site', index') =
+        subst (λ xs. get_elem? xs k ≡ some (site', index'))
+          (relocation_calls-append rs [ call_relocation site index ]) found in
+    elim (get_elem?-append-either (relocation_calls rs) (site, index) expanded) [
+      | inl earlier ↦ old k site' index' earlier
+      | inr later ↦
+          let same-site : site' ≡ site = ap (λ p. p.0) later.1 in
+          let same-index : index' ≡ index = ap (λ p. p.1) later.1 in
+          let hit : get_elem? ids j ≡ some (site'.target, index') =
+              rw (same-site, same-index) at in
+          (j, hit)
+    ]
+
+pub indirect-typed-push : (rs : List Relocation)
+    (types : List (List abi-ValType × List abi-ValType))
+    (site : IndirectSite) (index : ℕ)
+    → IndirectRelocationsTyped rs types
+    → get_elem? types index ≡ some (site.params, site.results)
+    → IndirectRelocationsTyped (rs ++ [ indirect_relocation site index ]) types
+unfolding relocation_indirect
+indirect-typed-push rs types site index old at k site' index' found =
+    let expanded : get_elem? (relocation_indirect rs ++ [ (site, index) ]) k ≡ some (site', index') =
+        subst (λ xs. get_elem? xs k ≡ some (site', index'))
+          (relocation_indirect-append rs [ indirect_relocation site index ]) found in
+    elim (get_elem?-append-either (relocation_indirect rs) (site, index) expanded) [
+      | inl earlier ↦ old k site' index' earlier
+      | inr later ↦
+          let same-site : site' ≡ site = ap (λ p. p.0) later.1 in
+          let same-index : index' ≡ index = ap (λ p. p.1) later.1 in
+          rw (same-site, same-index) at
+    ]
+
+pub link-relocate_definition-loop-next_call-init {𝓁} :
+    goal.link-relocate_definition-loop-next_call-init-goal {𝓁}
+unfolding relocation_calls relocation_indirect patched_prefix relocation_cursor relocation_offset relocation_length relocation_index
+link-relocate_definition-loop-next_call-init known =
+    ([], (grind_qf, grind_qf, grind_qf, grind_qf, grind_qf, grind_qf))
+
+
+-- Adding one call relocation extends the prefix of call sites read so far.
+pub relocations-prefix-call : (d : FunctionObject) (rs : List Relocation)
+    (next_call next_indirect : ℕ) (site : CallSite) (index : ℕ)
+    → next_call < length d.calls
+    → get_elem? d.calls next_call ≡ some site
+    → RelocationsPrefix d rs next_call next_indirect
+    → RelocationsPrefix d (rs ++ [ call_relocation site index ]) (next_call + 1) next_indirect
+unfolding RelocationsPrefix relocation_calls relocation_indirect
+relocations-prefix-call d rs next_call next_indirect site index lt at old =
+    let (le_call, le_indirect, old_calls, old_indirect) = old in
+    let calls_app = relocation_calls-append rs [ call_relocation site index ] in
+    let indirect_app = relocation_indirect-append rs [ call_relocation site index ] in
+    let map_app = map-append (λ p. p.0) (relocation_calls rs)
+        (relocation_calls [ call_relocation site index ]) in
+    let take_step = take-suc d.calls next_call site lt in
+    let or_site : get_or d.calls next_call site ≡ site =
+        sym (some-injective site (get_or d.calls next_call site)
+          (sym at ∙ get_elem?-eq-get_or d.calls site lt)) in
+    let calls_new : map (λ p. p.0) (relocation_calls (rs ++ [ call_relocation site index ]))
+            ≡ take (next_call + 1) d.calls =
+        grind (usual, calls_app, map_app, old_calls, take_step, or_site) in
+    let indirect_new : map (λ p. p.0)
+              (relocation_indirect (rs ++ [ call_relocation site index ]))
+            ≡ take next_indirect d.indirect =
+        grind (usual, indirect_app, old_indirect, append-nil (relocation_indirect rs)) in
+    (omega lt, le_indirect, calls_new, indirect_new)
+
+-- Adding one indirect relocation extends the prefix of indirect sites read so far.
+pub relocations-prefix-indirect : (d : FunctionObject) (rs : List Relocation)
+    (next_call next_indirect : ℕ) (site : IndirectSite) (index : ℕ)
+    → next_indirect < length d.indirect
+    → get_elem? d.indirect next_indirect ≡ some site
+    → RelocationsPrefix d rs next_call next_indirect
+    → RelocationsPrefix d (rs ++ [ indirect_relocation site index ]) next_call (next_indirect + 1)
+unfolding RelocationsPrefix relocation_calls relocation_indirect
+relocations-prefix-indirect d rs next_call next_indirect site index lt at old =
+    let (le_call, le_indirect, old_calls, old_indirect) = old in
+    let calls_app = relocation_calls-append rs [ indirect_relocation site index ] in
+    let indirect_app = relocation_indirect-append rs [ indirect_relocation site index ] in
+    let map_app = map-append (λ p. p.0) (relocation_indirect rs)
+        (relocation_indirect [ indirect_relocation site index ]) in
+    let take_step = take-suc d.indirect next_indirect site lt in
+    let or_site : get_or d.indirect next_indirect site ≡ site =
+        sym (some-injective site (get_or d.indirect next_indirect site)
+          (sym at ∙ get_elem?-eq-get_or d.indirect site lt)) in
+    let calls_new : map (λ p. p.0)
+              (relocation_calls (rs ++ [ indirect_relocation site index ]))
+            ≡ take next_call d.calls =
+        grind (usual, calls_app, old_calls, append-nil (relocation_calls rs)) in
+    let indirect_new : map (λ p. p.0)
+              (relocation_indirect (rs ++ [ indirect_relocation site index ]))
+            ≡ take (next_indirect + 1) d.indirect =
+        grind (usual, indirect_app, map_app, old_indirect, take_step, or_site) in
+    (le_call, omega lt, calls_new, indirect_new)
+
+-- An indirect relocation leaves the resolved call targets unchanged.
+pub call-resolved-indirect-push : (rs : List Relocation) (ids : List (ℕ × ℕ))
+    (site : IndirectSite) (index : ℕ)
+    → CallRelocationsResolved rs ids
+    → CallRelocationsResolved (rs ++ [ indirect_relocation site index ]) ids
+unfolding relocation_calls
+call-resolved-indirect-push rs ids site index old k site' index' found =
+    let same : relocation_calls (rs ++ [ indirect_relocation site index ]) ≡ relocation_calls rs =
+        relocation_calls-append rs [ indirect_relocation site index ]
+        ∙ append-nil (relocation_calls rs) in
+    old k site' index'
+      (subst (λ xs. get_elem? xs k ≡ some (site', index')) same found)
+
+-- A call relocation leaves the indirect types checked so far unchanged.
+pub indirect-typed-call-push : (rs : List Relocation)
+    (types : List (List abi-ValType × List abi-ValType))
+    (site : CallSite) (index : ℕ)
+    → IndirectRelocationsTyped rs types
+    → IndirectRelocationsTyped (rs ++ [ call_relocation site index ]) types
+unfolding relocation_indirect
+indirect-typed-call-push rs types site index old k site' index' found =
+    let same : relocation_indirect (rs ++ [ call_relocation site index ]) ≡ relocation_indirect rs =
+        relocation_indirect-append rs [ call_relocation site index ]
+        ∙ append-nil (relocation_indirect rs) in
+    old k site' index'
+      (subst (λ xs. get_elem? xs k ≡ some (site', index')) same found)
+
+-- One more relocation extends both the patched prefix and the cursor.
+pub relocation-code-cursor-step : (d : FunctionObject) (rs : List Relocation)
+    (r : Relocation) (code new_code : List ℕ) (cursor new_cursor : ℕ)
+    → code ≡ patched_prefix rs d.code 0
+    → cursor ≡ relocation_cursor rs 0
+    → new_code ≡ (patched_prefix rs d.code 0
+        ++ between d.code (relocation_cursor rs 0) (relocation_offset r))
+        ++ uleb (relocation_index r)
+    → new_cursor ≡ relocation_offset r + relocation_length r
+    → (new_code ≡ patched_prefix (rs ++ [ r ]) d.code 0)
+      × (new_cursor ≡ relocation_cursor (rs ++ [ r ]) 0)
+unfolding patched_prefix relocation_cursor relocation_offset relocation_length relocation_index
+relocation-code-cursor-step d rs r code new_code cursor new_cursor code_eq cursor_eq step cur_eq =
+    let snoc = patched_prefix-snoc d.code rs r 0 in
+    let cur = relocation_cursor-append rs [ r ] 0 in
+    let code_new : new_code ≡ patched_prefix (rs ++ [ r ]) d.code 0 = step ∙ sym snoc in
+    let cur_new : new_cursor ≡ relocation_cursor (rs ++ [ r ]) 0 =
+        cur_eq ∙ sym cur in
+    (code_new, cur_new)
+
+pub link-relocate_definition-loop-next_call-preserved {𝓁} :
+    goal.link-relocate_definition-loop-next_call-preserved-goal {𝓁}
+unfolding relocation_calls relocation_indirect patched_prefix relocation_cursor relocation_offset relocation_length relocation_index
+link-relocate_definition-loop-next_call-preserved known =
+    let inv = known.loop-next_call.invariant in
+    let rs = inv.0 in
+    let rl = inv.1 in
+    let (prefix, code_eq, cursor_eq, call_res, indirect_typ, types_pres) = rl in
+    let d = known.args.definition.now in
+    let code = known.loop-next_call.code in
+    let cursor = known.loop-next_call.cursor in
+    let offset = known.if-is_call.value-field-0 in
+    let len = known.if-is_call.value-field-1 in
+    let index = known.if-is_call-then-next_indirect-len.index in
+    let new_code = known.borrow-extend_from_slice-then-next_indirect-len.new in
+    let new_cursor = known.cursor.result in
+    let new_types = known.if-is_call-then-next_indirect-len.call_types in
+    let ext1 : known.borrow-extend_from_slice.new ≡ code ++ known.index-chunk.result.now =
+        equal_appends known.extend_from_slice.ensures.value in
+    let ext2 : new_code ≡ known.borrow-extend_from_slice.new ++ known.bytes.result.now =
+        equal_appends known.extend_from_slice-then-next_indirect-len.ensures.value in
+    let bytes_eq : known.bytes.result.now ≡ known.borrow-u32.new =
+        known.bytes.ensures.value in
+    let u32_eq : known.borrow-u32.new ≡ known.new-encoded.result ++ uleb index =
+        known.u32.ensures.value in
+    let enc_eq : known.new-encoded.result ≡ [] = known.new-encoded.ensures.value in
+    let combined : new_code ≡ (code ++ known.index-chunk.result.now) ++ uleb index =
+        grind (usual, ext2, bytes_eq, u32_eq, enc_eq, ext1) in
+    elim known.if-is_call-then-next_indirect-len.branch [
+      | inl way ↦
+          let site = way.element-value-2.value in
+          let at : get_elem? d.calls known.loop-next_call.next_call ≡ some site =
+              subst (λ xs. get_elem? xs known.loop-next_call.next_call ≡ some site)
+                way.deref-target.ensures.value way.element-value-2.is in
+          let lt : known.loop-next_call.next_call < length d.calls =
+              get_elem?-some-lt d.calls at in
+          let wc_eq : known.if-is_call-then-next_indirect-len.next_call
+                  ≡ known.loop-next_call.next_call + 1 =
+              way.next_call-is ∙ way.next_call.is in
+          let wi_eq : known.if-is_call-then-next_indirect-len.next_indirect
+                  ≡ known.loop-next_call.next_indirect =
+              way.next_indirect-is in
+          let base_prefix : RelocationsPrefix d
+                (rs ++ [ call_relocation site index ])
+                (known.loop-next_call.next_call + 1)
+                known.loop-next_call.next_indirect =
+              relocations-prefix-call d rs known.loop-next_call.next_call
+                known.loop-next_call.next_indirect site index lt at prefix in
+          let step_prefix : RelocationsPrefix d
+                (rs ++ [ call_relocation site index ])
+                (known.loop-next_call.next_call + 1)
+                known.if-is_call-then-next_indirect-len.next_indirect =
+              subst (λ y. RelocationsPrefix d
+                  (rs ++ [ call_relocation site index ])
+                  (known.loop-next_call.next_call + 1) y)
+                (sym wi_eq) base_prefix in
+          let prefix_new : RelocationsPrefix d
+                (rs ++ [ call_relocation site index ])
+                known.if-is_call-then-next_indirect-len.next_call
+                known.if-is_call-then-next_indirect-len.next_indirect =
+              subst (λ x. RelocationsPrefix d
+                  (rs ++ [ call_relocation site index ])
+                  x known.if-is_call-then-next_indirect-len.next_indirect)
+                (sym wc_eq) step_prefix in
+          let (off_eq, len_eq) : (site.offset ≡ offset) × (site.length ≡ len) =
+              elim known.if-is_call.branch [
+                | inl w2 ↦
+                    let at2 : get_elem? d.calls known.loop-next_call.next_call
+                          ≡ some w2.element-value.value =
+                        subst (λ xs. get_elem? xs known.loop-next_call.next_call
+                          ≡ some w2.element-value.value)
+                          w2.deref-call.ensures.value w2.element-value.is in
+                    let same : w2.element-value.value ≡ site =
+                        some-injective w2.element-value.value site
+                          (sym at2 ∙ at) in
+                    let o : site.offset ≡ offset =
+                        ap (λ s. s.offset) (sym same) ∙ sym w2.value-field-0-is in
+                    let l : site.length ≡ len =
+                        ap (λ s. s.length) (sym same) ∙ sym w2.value-field-1-is in
+                    (o, l)
+                | inr w2 ↦
+                    absurd (false≢true
+                      (sym w2.if-is_call.is ∙ way.if-is_call-then-next_indirect-len.is))
+              ] in
+          let chunk : known.index-chunk.result.now ≡ between d.code cursor offset =
+              grind (usual, known.index-chunk.ensures.value,
+                known.deref-then-next_indirect-len-4.ensures.value) in
+          let r = call_relocation site index in
+          let step : new_code ≡ (patched_prefix rs d.code 0
+                ++ between d.code (relocation_cursor rs 0) (relocation_offset r))
+                ++ uleb (relocation_index r) =
+              grind (usual, combined, chunk, code_eq, cursor_eq, off_eq) in
+          let cur_eq : new_cursor ≡ relocation_offset r + relocation_length r =
+              grind (usual, known.cursor.is, off_eq, len_eq) in
+          let (code_new, cursor_new) =
+              relocation-code-cursor-step d rs r code new_code cursor new_cursor
+                code_eq cursor_eq step cur_eq in
+          let jf = way.find_index.ensures.value way.in-Some-find_index.field-0
+                way.in-Some-find_index.is in
+          let at_ids : get_elem? known.args.ids.now jf.0
+                ≡ some (site.target, index) =
+              grind (usual, jf.1, way.index-is) in
+          let call_new : CallRelocationsResolved
+                (rs ++ [ call_relocation site index ]) known.args.ids.now =
+              call-resolved-push rs known.args.ids.now site index jf.0 call_res at_ids in
+          let old_typed : IndirectRelocationsTyped rs new_types =
+              subst (λ x. IndirectRelocationsTyped rs x) (sym way.call_types-is) indirect_typ in
+          let indirect_new : IndirectRelocationsTyped
+                (rs ++ [ call_relocation site index ]) new_types =
+              indirect-typed-call-push rs new_types site index old_typed in
+          let types_new : TypesPreserved known.args.call_types.old new_types =
+              subst (λ x. TypesPreserved known.args.call_types.old x) (sym way.call_types-is) types_pres in
+          (rs ++ [ r ], (prefix_new, code_new, cursor_new, call_new, indirect_new, types_new))
+      | inr way ↦
+          let site = way.element-value-2.value in
+          let at : get_elem? d.indirect known.loop-next_call.next_indirect ≡ some site =
+              subst (λ xs. get_elem? xs known.loop-next_call.next_indirect ≡ some site)
+                way.deref-site-else-is_call.ensures.value way.element-value-2.is in
+          let lt : known.loop-next_call.next_indirect < length d.indirect =
+              get_elem?-some-lt d.indirect at in
+          let wnc_eq : known.if-is_call-then-next_indirect-len.next_call
+                  ≡ known.loop-next_call.next_call =
+              way.next_call-is in
+          let wni_eq : known.if-is_call-then-next_indirect-len.next_indirect
+                  ≡ known.loop-next_call.next_indirect + 1 =
+              way.next_indirect-is ∙ way.next_indirect.is in
+          let base_prefix : RelocationsPrefix d
+                (rs ++ [ indirect_relocation site index ])
+                known.loop-next_call.next_call
+                (known.loop-next_call.next_indirect + 1) =
+              relocations-prefix-indirect d rs known.loop-next_call.next_call
+                known.loop-next_call.next_indirect site index lt at prefix in
+          let step_prefix : RelocationsPrefix d
+                (rs ++ [ indirect_relocation site index ])
+                known.if-is_call-then-next_indirect-len.next_call
+                (known.loop-next_call.next_indirect + 1) =
+              subst (λ x. RelocationsPrefix d
+                  (rs ++ [ indirect_relocation site index ])
+                  x (known.loop-next_call.next_indirect + 1))
+                (sym wnc_eq) base_prefix in
+          let prefix_new : RelocationsPrefix d
+                (rs ++ [ indirect_relocation site index ])
+                known.if-is_call-then-next_indirect-len.next_call
+                known.if-is_call-then-next_indirect-len.next_indirect =
+              subst (λ y. RelocationsPrefix d
+                  (rs ++ [ indirect_relocation site index ])
+                  known.if-is_call-then-next_indirect-len.next_call y)
+                (sym wni_eq) step_prefix in
+          let (off_eq, len_eq) : (site.offset ≡ offset) × (site.length ≡ len) =
+              elim known.if-is_call.branch [
+                | inl w2 ↦
+                    absurd (false≢true
+                      (sym (sym w2.if-is_call.is ∙ way.if-is_call-then-next_indirect-len.is)))
+                | inr w2 ↦
+                    let at2 : get_elem? d.indirect known.loop-next_call.next_indirect
+                          ≡ some w2.element-value.value =
+                        subst (λ xs. get_elem? xs known.loop-next_call.next_indirect
+                          ≡ some w2.element-value.value)
+                          w2.deref-site.ensures.value w2.element-value.is in
+                    let same : w2.element-value.value ≡ site =
+                        some-injective w2.element-value.value site
+                          (sym at2 ∙ at) in
+                    let o : site.offset ≡ offset =
+                        ap (λ s. s.offset) (sym same) ∙ sym w2.value-field-0-is in
+                    let l : site.length ≡ len =
+                        ap (λ s. s.length) (sym same) ∙ sym w2.value-field-1-is in
+                    (o, l)
+              ] in
+          let chunk : known.index-chunk.result.now ≡ between d.code cursor offset =
+              grind (usual, known.index-chunk.ensures.value,
+                known.deref-then-next_indirect-len-4.ensures.value) in
+          let r = indirect_relocation site index in
+          let step : new_code ≡ (patched_prefix rs d.code 0
+                ++ between d.code (relocation_cursor rs 0) (relocation_offset r))
+                ++ uleb (relocation_index r) =
+              grind (usual, combined, chunk, code_eq, cursor_eq, off_eq) in
+          let cur_eq : new_cursor ≡ relocation_offset r + relocation_length r =
+              grind (usual, known.cursor.is, off_eq, len_eq) in
+          let (code_new, cursor_new) =
+              relocation-code-cursor-step d rs r code new_code cursor new_cursor
+                code_eq cursor_eq step cur_eq in
+          let call_new : CallRelocationsResolved
+                (rs ++ [ indirect_relocation site index ]) known.args.ids.now =
+              call-resolved-indirect-push rs known.args.ids.now site index call_res in
+          let ti = ifok-witness way.type_index-index.ensures.value way.in_ok-index.is in
+          let at_borrow : get_elem? way.borrow-type_index.new way.in_ok-index.field-0
+                ≡ some (site.params, site.results) =
+              grind (usual, ti.0, way.deref-else-is_call.ensures.value,
+                way.deref-else-is_call-2.ensures.value) in
+          let at_types : get_elem? new_types index ≡ some (site.params, site.results) =
+              grind (usual, at_borrow, way.call_types-is, way.index-is) in
+          let typed_new : IndirectRelocationsTyped rs new_types =
+              subst (λ x. IndirectRelocationsTyped rs x) (sym way.call_types-is)
+                (indirect-typed-preserved {relocs = rs} ti.1 indirect_typ) in
+          let indirect_new : IndirectRelocationsTyped
+                (rs ++ [ indirect_relocation site index ]) new_types =
+              indirect-typed-push rs new_types site index typed_new at_types in
+          let types_new : TypesPreserved known.args.call_types.old new_types =
+              subst (λ x. TypesPreserved known.args.call_types.old x) (sym way.call_types-is)
+                (types-preserved-trans types_pres ti.1) in
+          (rs ++ [ r ], (prefix_new, code_new, cursor_new, call_new, indirect_new, types_new))
+    ]
+
+
+pub link-relocate_definition-returns {𝓁} :
+    goal.link-relocate_definition-returns-goal {𝓁}
+unfolding relocation_calls relocation_indirect patched_prefix relocation_cursor relocation_offset relocation_length relocation_index
+link-relocate_definition-returns known =
+    let inv = known.loop-next_call.invariant in
+    let relocs = inv.0 in
+    let rl = inv.1 in
+    let (prefix, code_eq, cursor_eq, call_res, indirect_typ, types_pres) = rl in
+    let (le_call, le_indirect, calls_eq, indirect_eq) = prefix in
+    let d = known.args.definition.now in
+    let final = known.borrow-extend_from_slice-2.new in
+    let ext : final ≡ known.loop-next_call.code ++ known.index.result.now =
+        equal_appends known.extend_from_slice-2.ensures.value in
+    let piece : known.index.result.now ≡ drop known.loop-next_call.cursor d.code =
+        grind (usual, known.index.ensures.value, known.deref-2.ensures.value,
+          known.len-3.ensures.value, take-length d.code) in
+    let code_tie : final ≡ apply_relocations relocs d.code 0 =
+        grind (usual, ext, piece, code_eq, cursor_eq) in
+    let h_calls : length d.calls ≤ known.loop-next_call.next_call =
+        grind (usual, known.len.ensures.value, known.if-next_call-len.is) in
+    let h_ind : length d.indirect ≤ known.loop-next_call.next_indirect =
+        grind (usual, known.len-else-next_call-len.ensures.value,
+          known.if-next_indirect-len.is) in
+    let calls_final : map (λ p. p.0) (relocation_calls relocs) ≡ d.calls =
+        calls_eq ∙ take_of_length-le d.calls h_calls in
+    let ind_final : map (λ p. p.0) (relocation_indirect relocs) ≡ d.indirect =
+        indirect_eq ∙ take_of_length-le d.indirect h_ind in
+    let match_tie : RelocationsMatch d relocs = (calls_final, ind_final) in
+    let indirect_tie : IndirectRelocationsTyped relocs known.args.call_types.new =
+        subst (λ x. IndirectRelocationsTyped relocs x) (sym known.end-call_types) indirect_typ in
+    let types_tie : TypesPreserved known.args.call_types.old known.args.call_types.new =
+        subst (λ x. TypesPreserved known.args.call_types.old x) (sym known.end-call_types) types_pres in
+    (relocs, code_tie, match_tie, call_res, indirect_tie, types_tie)
+
+
+pub relocated-function-preserved :
+    (d : FunctionObject) → (ids : List (ℕ × ℕ))
+    → (old : List (List abi-ValType × List abi-ValType))
+    → (types : List (List abi-ValType × List abi-ValType))
+    → (f : ModuleFunction)
+    → RelocatedFunction d ids old f → TypesPreserved old types
+    → RelocatedFunction d ids types f
+relocated-function-preserved d ids old types f rf pres =
+    let (relocs, peq, req, leq, ceq, match, calls, ind) = rf in
+    (relocs, peq, req, leq, ceq, match, calls, indirect-typed-preserved pres ind)
+
+pub link-link_object_definitions-loop-j-preserved {𝓁} :
+    goal.link-link_object_definitions-loop-j-preserved-goal {𝓁}
+link-link_object_definitions-loop-j-preserved known =
+    let old = known.loop-j.invariant in
+    let relocated : RelocatedDefinitions
+          (take (known.loop-j.j - 0) known.args.object.now.definitions)
+          known.args.ids.now known.loop-j.call_types known.loop-j.functions = old.0 in
+    let types_old : TypesPreserved known.args.call_types.old known.loop-j.call_types =
+        old.1 in
+    let old_len : length
+          (take (known.loop-j.j - 0) known.args.object.now.definitions)
+          ≡ length known.loop-j.functions = relocated.0 in
+    let old_point = relocated.1 in
+    let defs = known.args.object.now.definitions in
+    let ids = known.args.ids.now in
+    let j = known.loop-j.j in
+    let elem = known.element-value.value in
+    let funcs = known.loop-j.functions in
+    let loop_types = known.loop-j.call_types in
+    let new_types = known.borrow-relocate_definition.new in
+    let cf = ifok-witness known.relocate_definition-code.ensures.value
+          known.in_ok-code.is in
+    let (relocs, code_eq, match_eq, call_res, ind_tie, types_tie) = cf in
+    let fnew : ModuleFunction = record {
+        params = known.clone.result;
+        results = known.clone-2.result;
+        locals = known.clone-3.result;
+        code = known.in_ok-code.field-0;
+      } in
+    let cl1 = all_equal same _ _ known.clone.ensures.value in
+    let cl2 = all_equal same _ _ known.clone-2.ensures.value in
+    let cl3 = all_equal same _ _ known.clone-3.ensures.value in
+    let rf : RelocatedFunction elem ids new_types fnew =
+        (relocs, cl1, cl2, cl3, code_eq, match_eq, call_res, ind_tie) in
+    let at_def : get_elem? defs j ≡ some elem =
+        subst (λ xs. get_elem? xs j ≡ some elem)
+          known.deref-definition.ensures.value known.element-value.is in
+    let lt_def : j < length defs = get_elem?-some-lt defs at_def in
+    let or_elem : get_or defs j elem ≡ elem =
+        sym (some-injective elem (get_or defs j elem)
+          (sym at_def ∙ get_elem?-eq-get_or defs elem lt_def)) in
+    let grown_defs : take (suc j) defs ≡ take j defs ++ [ elem ] =
+        take-suc defs j elem lt_def
+          ∙ ap (λ x. take j defs ++ [ x ]) or_elem in
+    let next_j : (j + 1) % address_space known.target - 0 ≡ suc j =
+        grind (usual, mod-eq_of_lt {n = j + 1}
+          {m = address_space known.target}
+          (omega (known.loop-j-test.is, known.len.range))) in
+    let defs_step : take ((j + 1) % address_space known.target - 0) defs
+          ≡ take j defs ++ [ elem ] =
+        ap (λ n. take n defs) next_j ∙ grown_defs in
+    let pre_eq : take (j - 0) defs ≡ take j defs =
+        ap (λ n. take n defs) (sub-zero j) in
+    let len_pre : length (take j defs) ≡ length funcs =
+        sym (ap length pre_eq) ∙ old_len in
+    let pushed : known.borrow-push.new ≡ funcs ++ [ fnew ] =
+        known.push.ensures.value in
+    let len_new : length
+          (take ((j + 1) % address_space known.target - 0) defs)
+          ≡ length known.borrow-push.new =
+        grind (usual, defs_step, pushed, len_pre, length-append) in
+    let point_new :
+          (k : ℕ) (d' : FunctionObject) (f' : ModuleFunction)
+          → get_elem? (take ((j + 1) % address_space known.target - 0) defs) k
+              ≡ some d'
+          → get_elem? known.borrow-push.new k ≡ some f'
+          → RelocatedFunction d' ids new_types f' =
+        λ k d' f' h1 h2.
+          let h1' : get_elem? (take j defs ++ [ elem ]) k ≡ some d' =
+              subst (λ xs. get_elem? xs k ≡ some d') defs_step h1 in
+          let h2' : get_elem? (funcs ++ [ fnew ]) k ≡ some f' =
+              subst (λ xs. get_elem? xs k ≡ some f') pushed h2 in
+          elim (get_elem?-append-either (take j defs) elem h1') [
+            | inl d_old ↦
+                let h_lt_pre : k < length (take j defs) =
+                    get_elem?-some-lt (take j defs) d_old in
+                let h_lt_func : k < length funcs =
+                    subst (λ n. k < n) len_pre h_lt_pre in
+                let f0 = get_elem?-exists funcs h_lt_func in
+                let left_f : get_elem? (funcs ++ [ fnew ]) k ≡ some f0.0 =
+                    get_elem?-append-left funcs fnew h_lt_func f0.1 in
+                let same_f : f0.0 ≡ f' =
+                    some-injective f0.0 f' (sym left_f ∙ h2') in
+                let old_h1 : get_elem? (take (j - 0) defs) k ≡ some d' =
+                    subst (λ xs. get_elem? xs k ≡ some d') (sym pre_eq) d_old in
+                let old_rf : RelocatedFunction d' ids loop_types f0.0 =
+                    old_point k d' f0.0 old_h1 f0.1 in
+                let kept : RelocatedFunction d' ids new_types f0.0 =
+                    relocated-function-preserved d' ids loop_types new_types
+                      f0.0 old_rf types_tie in
+                subst (λ x. RelocatedFunction d' ids new_types x) same_f kept
+            | inr d_later ↦
+                let k_len_pre : k ≡ length (take j defs) = d_later.0 in
+                let k_func : k ≡ length funcs = k_len_pre ∙ len_pre in
+                let at_f_len : get_elem? (funcs ++ [ fnew ]) (length funcs)
+                        ≡ some fnew =
+                    get_elem?-append-len funcs fnew in
+                let at_f_k : get_elem? (funcs ++ [ fnew ]) k ≡ some fnew =
+                    subst (λ n. get_elem? (funcs ++ [ fnew ]) n ≡ some fnew)
+                      (sym k_func) at_f_len in
+                let same_f : f' ≡ fnew =
+                    some-injective f' fnew (sym h2' ∙ at_f_k) in
+                let same_d : d' ≡ elem = d_later.1 in
+                let step1 : RelocatedFunction elem ids new_types f' =
+                    subst (λ x. RelocatedFunction elem ids new_types x)
+                      (sym same_f) rf in
+                subst (λ x. RelocatedFunction x ids new_types f')
+                  (sym same_d) step1
+          ] in
+    let new_relocated : RelocatedDefinitions
+          (take ((j + 1) % address_space known.target - 0) defs)
+          ids new_types known.borrow-push.new = (len_new, point_new) in
+    let new_types_pres : TypesPreserved known.args.call_types.old new_types =
+        types-preserved-trans types_old types_tie in
+    (new_relocated, new_types_pres)
+
+pub link-link_object_definitions-returns {𝓁} :
+    goal.link-link_object_definitions-returns-goal {𝓁}
+link-link_object_definitions-returns known =
+    let old = known.loop-j.invariant in
+    let relocated : RelocatedDefinitions
+          (take (known.loop-j.j - 0) known.args.object.now.definitions)
+          known.args.ids.now known.loop-j.call_types known.loop-j.functions = old.0 in
+    let types_old : TypesPreserved known.args.call_types.old known.loop-j.call_types =
+        old.1 in
+    let len_inv : length
+          (take (known.loop-j.j - 0) known.args.object.now.definitions)
+          ≡ length known.loop-j.functions = relocated.0 in
+    let point_inv = relocated.1 in
+    let defs = known.args.object.now.definitions in
+    let ids = known.args.ids.now in
+    let j = known.loop-j.j in
+    let j_eq_len : j ≡ known.len.result =
+        omega (known.loop-j.is-between, known.loop-j-test.is) in
+    let j_eq : j ≡ length defs = j_eq_len ∙ known.len.ensures.value in
+    let take_eq : take (j - 0) defs ≡ defs =
+        ap (λ n. take n defs) (sub-zero j ∙ j_eq) ∙ take-length defs in
+    let len_loop : length defs ≡ length known.loop-j.functions =
+        sym (ap length take_eq) ∙ len_inv in
+    let point_loop :
+          (k : ℕ) (d : FunctionObject) (f : ModuleFunction)
+          → get_elem? defs k ≡ some d
+          → get_elem? known.loop-j.functions k ≡ some f
+          → RelocatedFunction d ids known.loop-j.call_types f =
+        λ k d f at_d at_f.
+          point_inv k d f
+            (subst (λ xs. get_elem? xs k ≡ some d) (sym take_eq) at_d) at_f in
+    let relocated_loop : RelocatedDefinitions defs ids
+          known.loop-j.call_types known.loop-j.functions =
+        (len_loop, point_loop) in
+    let first : RelocatedObject known.args.object.now ids known.args.call_types.new
+          known.loop-j.functions =
+        subst (λ x. RelocatedDefinitions defs ids x known.loop-j.functions)
+          (sym known.end-call_types) relocated_loop in
+    let second : TypesPreserved known.args.call_types.old known.args.call_types.new =
+        subst (λ x. TypesPreserved known.args.call_types.old x)
+          (sym known.end-call_types) types_old in
+    (first, second)
+
+-- Looking up in the left part of an append is the same lookup there.
+pub get_elem?-append-left-eq : {A : Type 0} (xs ys : List A) (i : ℕ)
+    → i < length xs → get_elem? (xs ++ ys) i ≡ get_elem? xs i
+get_elem?-append-left-eq [] ys i h = absurd (not-suc-le-zero h)
+get_elem?-append-left-eq (x ∷ xs) ys zero _ = refl
+get_elem?-append-left-eq (x ∷ xs) ys (suc i) h =
+    get_elem?-append-left-eq xs ys i (le_of_suc-le-suc h)
+
+-- `ObjectDefinitions` distributes over list append.
+pub object-definitions-append : (xs ys : List Object)
+    → ObjectDefinitions (xs ++ ys) ≡ ObjectDefinitions xs ++ ObjectDefinitions ys
+object-definitions-append [] ys = refl
+object-definitions-append (object ∷ xs) ys =
+    ap (λ r. object.definitions ++ r) (object-definitions-append xs ys)
+    ∙ sym (append_assoc object.definitions (ObjectDefinitions xs) (ObjectDefinitions ys))
+
+-- Relocated definitions of an appended list are the appended relocated definitions.
+pub relocated-definitions-append :
+    (ds1 : List FunctionObject) (ds2 : List FunctionObject)
+    (ids : List (ℕ × ℕ))
+    (types : List (List abi-ValType × List abi-ValType))
+    (fs1 : List ModuleFunction) (fs2 : List ModuleFunction)
+    → RelocatedDefinitions ds1 ids types fs1
+    → RelocatedDefinitions ds2 ids types fs2
+    → RelocatedDefinitions (ds1 ++ ds2) ids types (fs1 ++ fs2)
+relocated-definitions-append ds1 ds2 ids types fs1 fs2 r1 r2 =
+    let len : length (ds1 ++ ds2) ≡ length (fs1 ++ fs2) =
+        grind (usual, r1.0, r2.0, length-append ds1 ds2, length-append fs1 fs2) in
+    let point : (k : ℕ) (d : FunctionObject) (f : ModuleFunction)
+          → get_elem? (ds1 ++ ds2) k ≡ some d
+          → get_elem? (fs1 ++ fs2) k ≡ some f
+          → RelocatedFunction d ids types f =
+        λ k d f at_d at_f.
+          elim (below_or_beyond k (length ds1)) [
+            | inl below ↦
+                let at_d1 : get_elem? ds1 k ≡ some d =
+                    sym (get_elem?-append-left-eq ds1 ds2 k below) ∙ at_d in
+                let below_f : k < length fs1 =
+                    subst (λ n. k < n) r1.0 below in
+                let at_f1 : get_elem? fs1 k ≡ some f =
+                    sym (get_elem?-append-left-eq fs1 fs2 k below_f) ∙ at_f in
+                r1.1 k d f at_d1 at_f1
+            | inr beyond ↦
+                let at_d2 : get_elem? ds2 (k - length ds1) ≡ some d =
+                    sym (get_elem?-append_from ds1 ds2 (length ds1) k refl beyond)
+                    ∙ at_d in
+                let beyond_f : length fs1 ≤ k =
+                    subst (λ n. n ≤ k) r1.0 beyond in
+                let look_f : get_elem? (fs1 ++ fs2) k
+                      ≡ get_elem? fs2 (k - length fs1) =
+                    get_elem?-append_from fs1 fs2 (length fs1) k refl beyond_f in
+                let at_f2 : get_elem? fs2 (k - length ds1) ≡ some f =
+                    let rhs : get_elem? fs2 (k - length fs1) ≡ some f =
+                        sym look_f ∙ at_f in
+                    subst (λ n. get_elem? fs2 n ≡ some f)
+                      (ap (λ n. k - n) (sym r1.0)) rhs in
+                r2.1 (k - length ds1) d f at_d2 at_f2
+          ] in
+    (len, point)
+
+-- Relocated definitions stay relocated against a larger type table.
+pub relocated-definitions-preserved :
+    (ds : List FunctionObject) (ids : List (ℕ × ℕ))
+    (old_types : List (List abi-ValType × List abi-ValType))
+    (new_types : List (List abi-ValType × List abi-ValType))
+    (fs : List ModuleFunction)
+    → RelocatedDefinitions ds ids old_types fs
+    → TypesPreserved old_types new_types
+    → RelocatedDefinitions ds ids new_types fs
+relocated-definitions-preserved ds ids old_types new_types fs r pres =
+    (r.0, λ k d f at_d at_f. relocated-function-preserved d ids old_types new_types f
+      (r.1 k d f at_d at_f) pres)
+
+pub link-link_with_data-loop-i-4-preserved {𝓁} :
+    goal.link-link_with_data-loop-i-4-preserved-goal {𝓁}
+link-link_with_data-loop-i-4-preserved known =
+    let old = known.loop-i-4.invariant in
+    let old_reloc : RelocatedFunctions
+          (take (known.loop-i-4.i - 0) known.args.objects.now)
+          known.loop-i-2.ids known.loop-i-4.call_types known.loop-i-4.functions = old.0 in
+    let old_types : TypesPreserved known.new-call_types.result
+          known.loop-i-4.call_types = old.1 in
+    let objects = known.args.objects.now in
+    let ids = known.loop-i-2.ids in
+    let loop_types = known.loop-i-4.call_types in
+    let funcs = known.loop-i-4.functions in
+    let i = known.loop-i-4.i in
+    let elem = known.element-objects.value in
+    let new_types = known.borrow-link_object_definitions.new in
+    let linked = known.in_ok-linked.field-0 in
+    let cf = ifok-witness known.link_object_definitions-linked.ensures.value
+          known.in_ok-linked.is in
+    let reloc_elem_deref : RelocatedObject elem known.deref-3.result.now
+          new_types linked = cf.0 in
+    let types_tie : TypesPreserved loop_types new_types = cf.1 in
+    let ids_are : known.deref-3.result.now ≡ ids =
+        grind (usual, known.deref-3.ensures.value) in
+    let reloc_elem : RelocatedObject elem ids new_types linked =
+        subst (λ xs. RelocatedObject elem xs new_types linked) ids_are reloc_elem_deref in
+    let old_at_new : RelocatedFunctions (take (i - 0) objects) ids new_types funcs =
+        relocated-definitions-preserved (ObjectDefinitions (take (i - 0) objects))
+          ids loop_types new_types funcs old_reloc types_tie in
+    let at_obj : get_elem? objects i ≡ some elem = known.element-objects.is in
+    let lt_obj : i < length objects = get_elem?-some-lt objects at_obj in
+    let or_elem : get_or objects i elem ≡ elem =
+        sym (some-injective elem (get_or objects i elem)
+          (sym at_obj ∙ get_elem?-eq-get_or objects elem lt_obj)) in
+    let grown : take (suc i) objects ≡ take i objects ++ [ elem ] =
+        take-suc objects i elem lt_obj
+          ∙ ap (λ x. take i objects ++ [ x ]) or_elem in
+    let next_i : (i + 1) % address_space known.target - 0 ≡ suc i =
+        grind (usual, mod-eq_of_lt {n = i + 1}
+          {m = address_space known.target}
+          (omega (known.loop-i-4-test.is, known.len-6.range))) in
+    let pre_eq : take (i - 0) objects ≡ take i objects =
+        ap (λ n. take n objects) (sub-zero i) in
+    let objects_step : take ((i + 1) % address_space known.target - 0) objects
+          ≡ take (i - 0) objects ++ [ elem ] =
+        ap (λ n. take n objects) next_i ∙ grown
+          ∙ ap (λ xs. xs ++ [ elem ]) (sym pre_eq) in
+    let od_step : ObjectDefinitions
+          (take ((i + 1) % address_space known.target - 0) objects)
+          ≡ ObjectDefinitions (take (i - 0) objects) ++ elem.definitions =
+        grind (usual, objects_step,
+          object-definitions-append (take (i - 0) objects) [ elem ],
+          append-nil elem.definitions) in
+    let combined : RelocatedDefinitions
+          (ObjectDefinitions (take (i - 0) objects) ++ elem.definitions)
+          ids new_types (funcs ++ linked) =
+        relocated-definitions-append (ObjectDefinitions (take (i - 0) objects))
+          elem.definitions ids new_types funcs linked old_at_new reloc_elem in
+    let pushed : known.borrow-append-2.new ≡ funcs ++ linked =
+        known.append.ensures.elements in
+    let combined_funcs : RelocatedDefinitions
+          (ObjectDefinitions (take (i - 0) objects) ++ elem.definitions)
+          ids new_types known.borrow-append-2.new =
+        subst (λ fs. RelocatedDefinitions
+            (ObjectDefinitions (take (i - 0) objects) ++ elem.definitions)
+            ids new_types fs) (sym pushed) combined in
+    let new_relocated : RelocatedFunctions
+          (take ((i + 1) % address_space known.target - 0) objects)
+          ids new_types known.borrow-append-2.new =
+        subst (λ ds. RelocatedDefinitions ds ids new_types
+            known.borrow-append-2.new) (sym od_step) combined_funcs in
+    let new_types_pres : TypesPreserved known.new-call_types.result new_types =
+        types-preserved-trans old_types types_tie in
+    (new_relocated, new_types_pres)

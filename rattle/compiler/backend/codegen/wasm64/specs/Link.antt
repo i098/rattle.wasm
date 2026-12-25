@@ -4,14 +4,21 @@
 -- What the linker shows of a module's imports and exports, for `RattleWasm.Decoding`'s
 -- `module_of`.
 
-from Prim.Native.Nat use ℕ, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from Rattle.core.specs.Sequences.Slice use between
+from Rattle.wasm64_backend.types use
+    abi-ValType, codegen-CallSite as CallSite, codegen-IndirectSite as IndirectSite,
+    module-ModuleFunction as ModuleFunction, object-FunctionObject as FunctionObject,
+    object-Object as Object
 from RattleWasm.Binary use Export, ExportDesc, export_func
 from RattleWasm.Decoding use host_of
+from RattleWasm.Encoding use uleb
 from RattleWasm.Syntax use HostCall
 from std.Bool use Bool, false, true
-from std.List use List, [], ◌∷◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
+from native.List use drop, get_elem?, length, take
 
 abbrev pub is_call : Option HostCall → Bool
 is_call none = false
@@ -34,3 +41,162 @@ ExportsPast imported (name ∷ names) [] = ⊥
 ExportsPast imported (name ∷ names) (e ∷ rest) =
     (e.name ≡ name) × ((index : ℕ) × (e.desc ≡ export_func index) × (imported ≤ index))
       × ExportsPast imported names rest
+
+-- A call or indirect call site whose placeholder index the linker replaced, and the index it
+-- wrote in its place.
+pub data Relocation : Type 0 where
+  call_relocation : CallSite → ℕ → Relocation
+  indirect_relocation : IndirectSite → ℕ → Relocation
+
+unfoldable pub relocation_offset : Relocation → ℕ
+relocation_offset (call_relocation site _) = site.offset
+relocation_offset (indirect_relocation site _) = site.offset
+
+unfoldable pub relocation_length : Relocation → ℕ
+relocation_length (call_relocation site _) = site.length
+relocation_length (indirect_relocation site _) = site.length
+
+unfoldable pub relocation_index : Relocation → ℕ
+relocation_index (call_relocation _ index) = index
+relocation_index (indirect_relocation _ index) = index
+
+-- The call sites of the relocations, with the index each was given, in order.
+unfoldable pub relocation_calls : List Relocation → List (CallSite × ℕ)
+relocation_calls [] = []
+relocation_calls (call_relocation site index ∷ rest) =
+    (site, index) ∷ relocation_calls rest
+relocation_calls (indirect_relocation _ _ ∷ rest) = relocation_calls rest
+
+-- The indirect call sites of the relocations, with the index each was given, in order.
+unfoldable pub relocation_indirect : List Relocation → List (IndirectSite × ℕ)
+relocation_indirect [] = []
+relocation_indirect (call_relocation _ _ ∷ rest) = relocation_indirect rest
+relocation_indirect (indirect_relocation site index ∷ rest) =
+    (site, index) ∷ relocation_indirect rest
+
+-- The cursor after following the relocations from `cursor`.
+unfoldable pub relocation_cursor : List Relocation → ℕ → ℕ
+relocation_cursor [] cursor = cursor
+relocation_cursor (r ∷ rs) _ = relocation_cursor rs (relocation_offset r + relocation_length r)
+
+-- The bytes of `code` up to the last relocation's end, with each relocation's placeholder index
+-- replaced by the index it was given. `cursor` is where the next relocation starts in `relocs`'s
+-- code. The relocation list comes first so that the definition reduces by it.
+unfoldable pub patched_prefix :
+    (relocs : List Relocation) → (code : List ℕ) → (cursor : ℕ) → List ℕ
+patched_prefix [] code cursor = []
+patched_prefix (r ∷ rs) code cursor =
+    between code cursor (relocation_offset r) ++ uleb (relocation_index r)
+      ++ patched_prefix rs code (relocation_offset r + relocation_length r)
+
+-- The whole code after the relocations, including the untouched bytes after the last one.
+abbrev pub apply_relocations :
+    (relocs : List Relocation) → (code : List ℕ) → (cursor : ℕ) → List ℕ
+apply_relocations relocs code cursor =
+    patched_prefix relocs code cursor ++ drop (relocation_cursor relocs cursor) code
+
+-- The relocations write one new index for each call site and each indirect call site of `d`, in
+-- the code's order.
+abbrev pub RelocationsMatch : FunctionObject → List Relocation → Type 0
+RelocationsMatch d relocs =
+    (map (λ p. p.0) (relocation_calls relocs) ≡ d.calls)
+      × (map (λ p. p.0) (relocation_indirect relocs) ≡ d.indirect)
+
+-- Every call relocation names the final function index for its target in `ids`.
+abbrev pub CallRelocationsResolved : List Relocation → List (ℕ × ℕ) → Type 0
+CallRelocationsResolved relocs ids =
+    (k : ℕ) (site : CallSite) (index : ℕ)
+    → get_elem? (relocation_calls relocs) k ≡ some (site, index)
+    → (j : ℕ) × (get_elem? ids j ≡ some (site.target, index))
+
+-- Every indirect relocation names a type slot of `types` with its site's signature.
+abbrev pub IndirectRelocationsTyped :
+    List Relocation → List (List abi-ValType × List abi-ValType) → Type 0
+IndirectRelocationsTyped relocs types =
+    (k : ℕ) (site : IndirectSite) (index : ℕ)
+    → get_elem? (relocation_indirect relocs) k ≡ some (site, index)
+    → get_elem? types index ≡ some (site.params, site.results)
+
+-- Every type slot of `old` still holds the same row in `new`.
+abbrev pub TypesPreserved :
+    List (List abi-ValType × List abi-ValType) → List (List abi-ValType × List abi-ValType)
+    → Type 0
+TypesPreserved old new =
+    (k : ℕ) (row : List abi-ValType × List abi-ValType)
+    → get_elem? old k ≡ some row → get_elem? new k ≡ some row
+
+-- The relocations so far name the first `next_call` call sites and the first `next_indirect`
+-- indirect call sites.
+abbrev pub RelocationsPrefix :
+    FunctionObject → List Relocation → ℕ → ℕ → Type 0
+RelocationsPrefix d relocs next_call next_indirect =
+    (next_call ≤ length d.calls) × (next_indirect ≤ length d.indirect)
+    × (map (λ p. p.0) (relocation_calls relocs) ≡ take next_call d.calls)
+    × (map (λ p. p.0) (relocation_indirect relocs) ≡ take next_indirect d.indirect)
+
+-- The state of one relocation pass: the code and cursor from the relocations so far, the sites
+-- already read, each call target found in `ids`, each indirect site's row in `types`, and the
+-- type rows that were there before the pass still present.
+abbrev pub RelocationLoop :
+    FunctionObject → List (ℕ × ℕ) → List (List abi-ValType × List abi-ValType)
+    → List (List abi-ValType × List abi-ValType) → List Relocation → List ℕ → ℕ → ℕ → ℕ
+    → Type 0
+RelocationLoop d ids old_types types relocs code cursor next_call next_indirect =
+    RelocationsPrefix d relocs next_call next_indirect
+    × (code ≡ patched_prefix relocs d.code 0)
+    × (cursor ≡ relocation_cursor relocs 0)
+    × CallRelocationsResolved relocs ids
+    × IndirectRelocationsTyped relocs types
+    × TypesPreserved old_types types
+
+-- One module function is its definition with the call and indirect offsets relocated against
+-- `ids` and `types`, and its parameters, results and locals unchanged.
+abbrev pub RelocatedFunction :
+    FunctionObject → List (ℕ × ℕ) → List (List abi-ValType × List abi-ValType)
+    → ModuleFunction → Type 0
+RelocatedFunction d ids types f =
+    (relocs : List Relocation) ×
+    (f.params ≡ d.params) × (f.results ≡ d.results) × (f.locals ≡ d.locals)
+    × (f.code ≡ apply_relocations relocs d.code 0)
+    × RelocationsMatch d relocs × CallRelocationsResolved relocs ids
+    × IndirectRelocationsTyped relocs types
+
+-- The module functions are one `RelocatedFunction` of each definition in `defs`, in order.
+abbrev pub RelocatedDefinitions :
+    List FunctionObject → List (ℕ × ℕ) → List (List abi-ValType × List abi-ValType)
+    → List ModuleFunction → Type 0
+RelocatedDefinitions defs ids types functions =
+    (length defs ≡ length functions)
+    × ((k : ℕ) (d : FunctionObject) (f : ModuleFunction)
+      → get_elem? defs k ≡ some d → get_elem? functions k ≡ some f
+      → RelocatedFunction d ids types f)
+
+-- The module functions are one `RelocatedFunction` of each definition of `object`, in order.
+abbrev pub RelocatedObject :
+    Object → List (ℕ × ℕ) → List (List abi-ValType × List abi-ValType)
+    → List ModuleFunction → Type 0
+RelocatedObject object ids types functions =
+    RelocatedDefinitions object.definitions ids types functions
+
+-- The module functions are the relocated functions of `objects`, in order.
+abbrev pub RelocatedObjects :
+    List Object → List (ℕ × ℕ) → List (List abi-ValType × List abi-ValType)
+    → List ModuleFunction → Type 0
+RelocatedObjects [] ids types functions = functions ≡ []
+RelocatedObjects (object ∷ rest) ids types functions =
+    (fs : List ModuleFunction) × (others : List ModuleFunction) ×
+    (functions ≡ fs ++ others) × RelocatedObject object ids types fs
+    × RelocatedObjects rest ids types others
+
+-- Every object's definitions, in object order and then definition order.
+abbrev pub ObjectDefinitions : List Object → List FunctionObject
+ObjectDefinitions [] = []
+ObjectDefinitions (object ∷ rest) = object.definitions ++ ObjectDefinitions rest
+
+-- The module functions are the objects' definitions with their call and indirect offsets
+-- relocated against `ids` and `types`.
+abbrev pub RelocatedFunctions :
+    List Object → List (ℕ × ℕ) → List (List abi-ValType × List abi-ValType)
+    → List ModuleFunction → Type 0
+RelocatedFunctions objects ids types functions =
+    RelocatedDefinitions (ObjectDefinitions objects) ids types functions

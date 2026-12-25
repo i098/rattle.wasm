@@ -16,14 +16,17 @@ use crate::refusal::Refusal;
 use base::ItemId;
 
 ghost { from RattleWasm.Proofs.Decoding use Fits };
+ghost { from Rattle.wasm64_backend.types use module-ModuleFunction as ModuleFunction, abi-ValType as ValType, object-Object as Object };
 ghost { from RattleLemmas.Results use IfOk };
 ghost { from RattleWasm.Binary use Binary, binary_bytes };
 ghost { from RattleWasm.Proofs.Modules use AreFuncs, Modeled, TableHolds };
 ghost { from RattleWasm.Decoding use imports_of };
-ghost { from Rattle.wasm64_backend.specs.Link use AllModeled, ExportsPast };
+ghost { from Rattle.wasm64_backend.specs.Link use AllModeled, ExportsPast, TypesPreserved };
+ghost { from Rattle.wasm64_backend.specs.Link use RelocatedFunction, RelocatedObject, RelocatedObjects, RelocatedFunctions, RelocationsMatch };
+ghost { from Rattle.wasm64_backend.specs.Link use CallRelocationsResolved, IndirectRelocationsTyped, apply_relocations, Relocation };
 ghost { from Rattle.wasm64_backend.specs.Program use FirstStartEmpty, FirstStartTyped };
 ghost { from std.List use map };
-ghost { from native.List use length };
+ghost { from native.List use get_elem?, length };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkError {
@@ -47,11 +50,18 @@ pub enum LinkError {
     TooLarge,
 }
 
-fn link_index(value: usize) -> Result<u32, LinkError> {
+fn link_index(value: usize) -> Result<u32, LinkError>
+    ensures { IfOk result λ index. index ≡ value }
+{
     u32::try_from(value).map_err(|_| LinkError::TooLarge)
 }
 
-fn find_index(ids: &[(ItemId, u32)], id: ItemId) -> Option<u32> {
+fn find_index(ids: &[(ItemId, u32)], id: ItemId) -> Option<u32>
+    ensures {
+        (index : ℕ) → result ≡ Some index →
+            (j : ℕ) × (get_elem? ids.now j ≡ Some (id, index))
+    }
+{
     for i in 0..ids.len() {
         if ids[i].0 == id {
             return Some(ids[i].1);
@@ -100,7 +110,9 @@ fn find_host<'a, 'b>(host: &'a [HostImport<'b>], id: ItemId) -> Option<&'a HostI
     None
 }
 
-fn same_types(a: &[ValType], b: &[ValType]) -> bool {
+fn same_types(a: &[ValType], b: &[ValType]) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
     if a.len() != b.len() {
         return false;
     }
@@ -117,7 +129,13 @@ fn type_index(
     call_types: &mut Vec<(Vec<ValType>, Vec<ValType>)>,
     params: &[ValType],
     results: &[ValType],
-) -> Result<u32, LinkError> {
+) -> Result<u32, LinkError>
+    ensures {
+        IfOk result λ index.
+            (get_elem? call_types.new index ≡ Some (params.now, results.now))
+            × TypesPreserved call_types.old call_types.new
+    }
+{
     for i in 0..call_types.len() {
         if same_types(&call_types[i].0, params) && same_types(&call_types[i].1, results) {
             return link_index(i);
@@ -140,6 +158,113 @@ fn valid_index_bytes(code: &[u8], start: usize, expected: u32) -> bool {
         }
     }
     false
+}
+
+/// One definition's body with every call and indirect call index relocated.
+#[inline(never)]
+fn relocate_definition(
+    object: &Object,
+    definition: &FunctionObject,
+    ids: &[(ItemId, u32)],
+    call_types: &mut Vec<(Vec<ValType>, Vec<ValType>)>,
+) -> Result<Vec<u8>, LinkError>
+    ensures {
+        IfOk result λ code.
+            (relocs : List Relocation) ×
+            (code ≡ apply_relocations relocs definition.now.code 0)
+            × RelocationsMatch definition.now relocs
+            × CallRelocationsResolved relocs ids.now
+            × IndirectRelocationsTyped relocs call_types.new
+            × TypesPreserved call_types.old call_types.new
+    }
+{
+    let mut code: Vec<u8> = Vec::new();
+    let mut cursor: usize = 0;
+    // Both lists are in the order of the code, so they are read together.
+    let (mut next_call, mut next_indirect) = (0, 0);
+    while next_call < definition.calls.len() || next_indirect < definition.indirect.len() {
+        let is_call = match (definition.calls.get(next_call), definition.indirect.get(next_indirect)) {
+            (Some(call), Some(site)) => call.offset < site.offset,
+            (_, None) => true,
+            (None, Some(_)) => false,
+        };
+        let (offset, length, opcode) = if is_call {
+            let call = definition.calls[next_call];
+            (call.offset as usize, call.length, 0x10)
+        } else {
+            let site = &definition.indirect[next_indirect];
+            (site.offset as usize, site.length, 0x11)
+        };
+        if offset == 0 || offset > definition.code.len() {
+            return Err(LinkError::Malformed);
+        }
+        if length == 0 || length as usize > definition.code.len() - offset {
+            return Err(LinkError::Malformed);
+        }
+        if offset <= cursor {
+            return Err(LinkError::Malformed);
+        }
+        if definition.code[offset - 1] != opcode {
+            return Err(LinkError::Malformed);
+        }
+        if !valid_index_bytes(&definition.code, offset, length) {
+            return Err(LinkError::Malformed);
+        }
+
+        let index = if is_call {
+            let target = definition.calls[next_call].target;
+            next_call += 1;
+            if !is_local(object, target) && !has_import(object, target) {
+                return Err(LinkError::UnknownTarget(target));
+            }
+            match find_index(&ids, target) {
+                Some(index) => index,
+                None => return Err(LinkError::Undefined(target)),
+            }
+        } else {
+            let site = &definition.indirect[next_indirect];
+            next_indirect += 1;
+            type_index(call_types, &site.params, &site.results)?
+        };
+        let chunk = &definition.code[cursor..offset];
+        code.extend_from_slice(chunk);
+        let mut encoded = Emit::new();
+        encoded.u32(index);
+        code.extend_from_slice(encoded.bytes());
+        cursor = offset + length as usize;
+    }
+    if cursor > definition.code.len() {
+        return Err(LinkError::Malformed);
+    }
+    code.extend_from_slice(&definition.code[cursor..definition.code.len()]);
+    Ok(code)
+}
+
+/// One object's definitions, each with its body relocated.
+#[inline(never)]
+fn link_object_definitions(
+    object: &Object,
+    ids: &[(ItemId, u32)],
+    call_types: &mut Vec<(Vec<ValType>, Vec<ValType>)>,
+) -> Result<Vec<ModuleFunction>, LinkError>
+    ensures {
+        IfOk result λ functions.
+            RelocatedObject object.now ids.now call_types.new functions
+            × TypesPreserved call_types.old call_types.new
+    }
+{
+    let mut functions: Vec<ModuleFunction> = Vec::new();
+    for j in 0..object.definitions.len() {
+        let definition = &object.definitions[j];
+        let code = relocate_definition(object, definition, ids, call_types)?;
+        functions.push(ModuleFunction {
+            params: definition.params.clone(),
+            results: definition.results.clone(),
+            locals: definition.locals.clone(),
+            code,
+        });
+    }
+    Ok(functions)
 }
 
 // The `_start` export, when it is first, must name a function with no parameters or results.
@@ -187,6 +312,11 @@ pub fn link_with_host(
     ensures {
         IfOk result λ bytes. (b : Binary) × (bytes ≡ binary_bytes b) × Fits b
           × AreFuncs b.types b.funcs b.bodies
+          × (objs : List Object) × (objs ≡ objects.now)
+          × (fs : List ModuleFunction) × (ids : List (ℕ × ℕ))
+          × (types : List (List ValType × List ValType))
+          × RelocatedFunctions objs ids types fs
+          × (b.bodies ≡ map (λ f. specs.body_of f.locals f.code) fs)
     }
 {
     link_with_data(objects, host, exports, Placement::none(), &[], options)
@@ -211,6 +341,11 @@ pub fn link_with_data(
           × ExportsPast (length (imports_of b.imports)) (map (λ e. e.name.now) exports.now) b.exports
           × TableHolds (length (imports_of b.imports)) b.table b.elements
           × FirstStartTyped b
+          × (objs : List Object) × (objs ≡ objects.now)
+          × (fs : List ModuleFunction) × (ids : List (ℕ × ℕ))
+          × (types : List (List ValType × List ValType))
+          × RelocatedFunctions objs ids types fs
+          × (b.bodies ≡ map (λ f. specs.body_of f.locals f.code) fs)
     }
 {
     let mut ids: Vec<(ItemId, u32)> = Vec::new();
@@ -266,74 +401,8 @@ pub fn link_with_data(
     let mut functions: Vec<ModuleFunction> = Vec::new();
     for i in 0..objects.len() {
         let object = &objects[i];
-        for j in 0..object.definitions.len() {
-            let definition = &object.definitions[j];
-            let mut code: Vec<u8> = Vec::new();
-            let mut cursor: usize = 0;
-            // Both lists are in the order of the code, so they are read together.
-            let (mut next_call, mut next_indirect) = (0, 0);
-            while next_call < definition.calls.len() || next_indirect < definition.indirect.len() {
-                let is_call = match (definition.calls.get(next_call), definition.indirect.get(next_indirect)) {
-                    (Some(call), Some(site)) => call.offset < site.offset,
-                    (_, None) => true,
-                    (None, Some(_)) => false,
-                };
-                let (offset, length, opcode) = if is_call {
-                    let call = definition.calls[next_call];
-                    (call.offset as usize, call.length, 0x10)
-                } else {
-                    let site = &definition.indirect[next_indirect];
-                    (site.offset as usize, site.length, 0x11)
-                };
-                if offset == 0 || offset > definition.code.len() {
-                    return Err(LinkError::Malformed);
-                }
-                if length == 0 || length as usize > definition.code.len() - offset {
-                    return Err(LinkError::Malformed);
-                }
-                if offset <= cursor {
-                    return Err(LinkError::Malformed);
-                }
-                if definition.code[offset - 1] != opcode {
-                    return Err(LinkError::Malformed);
-                }
-                if !valid_index_bytes(&definition.code, offset, length) {
-                    return Err(LinkError::Malformed);
-                }
-
-                let index = if is_call {
-                    let target = definition.calls[next_call].target;
-                    next_call += 1;
-                    if !is_local(object, target) && !has_import(object, target) {
-                        return Err(LinkError::UnknownTarget(target));
-                    }
-                    match find_index(&ids, target) {
-                        Some(index) => index,
-                        None => return Err(LinkError::Undefined(target)),
-                    }
-                } else {
-                    let site = &definition.indirect[next_indirect];
-                    next_indirect += 1;
-                    type_index(&mut call_types, &site.params, &site.results)?
-                };
-                let chunk = &definition.code[cursor..offset];
-                code.extend_from_slice(chunk);
-                let mut encoded = Emit::new();
-                encoded.u32(index);
-                code.extend_from_slice(encoded.bytes());
-                cursor = offset + length as usize;
-            }
-            if cursor > definition.code.len() {
-                return Err(LinkError::Malformed);
-            }
-            code.extend_from_slice(&definition.code[cursor..definition.code.len()]);
-            functions.push(ModuleFunction {
-                params: definition.params.clone(),
-                results: definition.results.clone(),
-                locals: definition.locals.clone(),
-                code,
-            });
-        }
+        let mut linked = link_object_definitions(object, &ids, &mut call_types)?;
+        functions.append(&mut linked);
     }
 
     let mut elements: Vec<u32> = Vec::new();

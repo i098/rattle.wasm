@@ -14,6 +14,7 @@ from Rattle.wasm64_backend.crate.given use
     codegen-impl-Codegen-a-emit_body-given, codegen-impl-Codegen-a-emit_statement-given,
     codegen-calls-impl-Codegen-a-emit_bundle_table-given, codegen-calls-impl-Codegen-a-emit_call-given,
     codegen-generic_argument-given, program-compile_program-given,
+    link-relocate_definition-given, link-link_object_definitions-given,
     codegen-calls-impl-Codegen-a-emit_call_indirect-given, codegen-calls-impl-Codegen-a-emit_wasi_call-given,
     codegen-arith-impl-Codegen-a-emit_operands_scalar-given,
     codegen-memory-impl-Codegen-a-assign_construct-given,
@@ -24,15 +25,16 @@ from Rattle.wasm64_backend.crate.given use
     module-encode_types-given, module-encode_imports-given, module-encode_exports-given,
     module-encode_code-given, module-local_runs-given, module-assemble_module_with_data-given,
     check-check_code-given, wasi-used_host_imports-given, link-link_with_data-given, data-place-given,
+    link-same_types-given,
     codegen-impl-Codegen-a-new-given, codegen-storage_extent-given, codegen-impl-Codegen-a-emit_prologue-given,
-    codegen-impl-Codegen-a-finish-given
+    codegen-impl-Codegen-a-finish-given, object-compile_named-given
 from RattleLanguage.Proofs.Usable.Conditions use IsPowerOfTwo
 from Rattle.wasm64_backend.specs.Check use Below, CodedThen
-from Rattle.wasm64_backend.specs.Link use AllModeled
-from Rattle.wasm64_backend.specs.Program use TypedRows
+from Rattle.wasm64_backend.specs.Link use AllModeled, Relocation, RelocationLoop, TypesPreserved, RelocatedObject, RelocatedDefinitions, RelocatedFunctions
+from Rattle.wasm64_backend.specs.Program use TypedRows, EntryObject
 from RattleWasm.Proofs.Modules use PastImports
 from Rattle.wasm64_backend.specs use Grows, Adds, Appends, BundleParts, PassesArguments
-from Rattle.wasm64_backend.types use abi-Passing as Passing, abi-ValType
+from Rattle.wasm64_backend.types use abi-Passing as Passing, abi-ValType, module-Entry as Entry, object-FunctionObject as FunctionObject
 from RattleWasm.Syntax use const, local_set
 from RattleWasm.Binary use
     body_bytes, elements_bytes, export_bytes, functype_bytes, import_bytes, valtype_code, vec
@@ -428,16 +430,47 @@ codegen-vectors-impl-Codegen-a-emit_to_bitmask = record {
 abbrev pub check-check_code {𝓁} : check-check_code-given {𝓁, _}
 check-check_code = record { loop-rest = λ now. CodedThen now.args.bytes.now now.rest.now; }
 
+-- Each element compared so far is equal.
+abbrev pub link-same_types {𝓁} : link-same_types-given {𝓁, _}
+link-same_types = record {
+  loop-i = λ now.
+    (k : ℕ) (x y : abi-ValType)
+    → k < now.i → get_elem? now.args.a.now k ≡ some x → get_elem? now.args.b.now k ≡ some y
+    → x ≡ y;
+}
+
 -- Each table entry and each export so far names a function past the host imports, and the
 -- exports so far keep their names in order.
 abbrev pub link-link_with_data {𝓁} : link-link_with_data-given {𝓁, _}
 link-link_with_data = record {
   loop-i = λ _. Unit; loop-i-2 = λ _. Unit; loop-j = λ _. Unit; loop-i-3 = λ _. Unit;
-  loop-j-2 = λ _. Unit; loop-i-4 = λ _. Unit; loop-j-3 = λ _. Unit; loop-next_call = λ _. Unit;
+  loop-j-2 = λ _. Unit;
+  loop-i-4 = λ now. RelocatedFunctions (take (now.i - now.i-initial) now.args.objects.now)
+      now.ids now.call_types now.functions
+      × TypesPreserved now.call_types-initial now.call_types;
   loop-id = λ now. PastImports (length now.args.host.now) now.elements;
   loop-i-5 = λ now. PastImports (length now.args.host.now) (map (λ r. r.function) now.resolved)
       × (map (λ r. r.name.now) now.resolved
           ≡ take (now.i - now.i-initial) (map (λ e. e.name.now) now.args.exports.now));
+}
+
+-- The relocation pass has written the relocated prefix of the code and names the sites read so far.
+abbrev pub link-relocate_definition {𝓁} : link-relocate_definition-given {𝓁, _}
+link-relocate_definition = record {
+  loop-next_call = λ now.
+    (relocs : List Relocation) ×
+    RelocationLoop now.args.definition.now now.args.ids.now
+      now.args.call_types.old now.call_types.old relocs now.code now.cursor
+      now.next_call now.next_indirect;
+}
+
+-- The definitions built so far are the relocated prefix of the object's definitions.
+abbrev pub link-link_object_definitions {𝓁} : link-link_object_definitions-given {𝓁, _}
+link-link_object_definitions = record {
+  loop-j = λ now.
+    RelocatedDefinitions (take (now.j - now.j-initial) now.args.object.now.definitions)
+      now.args.ids.now now.call_types.old now.functions
+    × TypesPreserved now.args.call_types.old now.call_types.old;
 }
 
 -- Each address so far is at or above the base, and so is the end, where the next one starts.
@@ -468,6 +501,20 @@ codegen-impl-Codegen-a-emit_prologue = record {
   loop-i = λ now. Grows now.self-initial.old.out now.self.old.out;
 }
 
+
+-- Each compiled definition carries the code and locals of its entry.
+abbrev pub object-compile_named {𝓁} : object-compile_named-given {𝓁, _}
+object-compile_named = record {
+  loop-i = λ _. Unit; loop-existing = λ _. Unit; loop-i-2 = λ _. Unit;
+  loop-existing-2 = λ _. Unit;
+  loop-i-3 = λ now.
+      (length now.definitions ≡ now.i - now.i-initial)
+    × ((k : ℕ) (entry : Entry) (d : FunctionObject) →
+        get_elem? now.args.entries.now k ≡ some entry →
+        get_elem? now.definitions k ≡ some d →
+        EntryObject entry d);
+  loop-call = λ _. Unit; loop-seen = λ _. Unit;
+}
 
 -- Each list so far is the entries' prefix.
 abbrev pub program-compile_program {𝓁} : (ghosts : _) → program-compile_program-given {𝓁, 0} ghosts
