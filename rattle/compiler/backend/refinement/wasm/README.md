@@ -232,8 +232,11 @@ and the x86-64 and Linux layers.
   local's MIR layout encodes its value to (`Stored`). A run that keeps linear memory keeps the
   match (`aggregate_matches_keep`), and a write only inside a home of bytes that encode a new
   value gives the MIR state with that value (`aggregate_matches_write`). The prologue's copy of
-  an argument passed by address gives the callee's local its value (`aggregate_argument`), and
-  the stores of a 128-bit overflowing result's two fields give the local MIR's pair
+  an argument passed by address gives the callee's local its value (`aggregate_argument`). A
+  call's aggregate argument meets that lemma's premises (`call_argument`): the caller pushes the
+  address of its own home of the copied local (`argument_home`), the callee's parameter holds it
+  after `call` (`entered_argument`), and the callee's writes below the caller's frame pointer
+  leave those bytes as they were. The stores of a 128-bit overflowing result's two fields give the local MIR's pair
   (`overflowing_fields_matches`).
 - `Bodies`: whole bodies. `RunsUnder` is a code run that holds under every list of outer
   control frames, with one count of steps, and that leaves a list of inner frames open (none for
@@ -312,8 +315,11 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   masked prologue with that alignment; no contract yet bounds a `WithStorage` slot's alignment
   by it, and no lemma yet joins the backend's emitted bytes to `aligned_prologue`'s run. An aggregate argument
   other than a 128-bit integer is copied by `copy_argument`, and `aggregate_argument` gives the
-  callee's MIR local its value from that copy; no lemma yet ties a call's homes to the callee's
-  `AggregateMatches`. `Bodies` joins the runs of a body's code for
+  callee's MIR local its value from that copy, and `call_argument` ties a call's homes to the
+  callee's `AggregateMatches`. Its premises are the facts that the codegen's contracts give:
+  that the call passes `frame_address` of the caller's home (`PassesArgument`), that the
+  callee's home and the caller's have one layout, and that the callee wrote only below the
+  caller's frame pointer; no lemma yet joins them into a whole call's run. `Bodies` joins the runs of a body's code for
   blocks, `Cond`, a switch's arms, loop passes, exits and returns past each of them, and
   `Induction` builds a body's run from them for every statement kind, related to MIR's
   `run_body`. Its leaves are premises: each leaf statement's run, a condition's push, a switch

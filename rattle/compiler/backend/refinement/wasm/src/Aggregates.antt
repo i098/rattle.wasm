@@ -25,22 +25,23 @@ from RattleLanguage.Types use Concrete, same_type
 from RattleLanguage.Value use Value, aggregate, bool, fits, int, no_provenance, to_bits, to_values, uninit, width
 from RattleMemory.Memory use Block, has_address, Memory as MirMemory
 from RattleWasm.Execution use Executes
-from RattleWasm.Frames use copy_argument
+from RattleWasm.Calls use reverse_onto
+from RattleWasm.Frames use FrameWrites, copy_argument
 from RattleWasm.Machine use State
 from RattleWasm.Matching use Encodes, Home, Homes
 from RattleWasm.Memory use Memory, copy, in_bounds, load_byte, load_le
 from RattleWasm.PointerValues use load_le_digit
 from RattleWasm.Pointers use Holds, digits_are
 from RattleWasm.Proofs.Memory use copy_outside, copy_pages, copy_reads, load_le_same
-from RattleWasm.Simulation use address_code
+from RattleWasm.Simulation use address_code, push_address
 from RattleWasm.Syntax use Module, const, local_get, memory_copy
-from RattleWasm.Values use two64, vi64
+from RattleWasm.Values use Val, two64, vi64
 from RattleWasm.WideMore use word_is_bits
 from RattleWasm.WideSimulation use WideMatches, wide_matches_keep, wide_word
 from native.Bool use eqb, eqb-eq-true_iff, ltb
 from native.List use get_elem?
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
-from std.List use [], ◌++◌, ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -297,6 +298,93 @@ aggregate_argument {frame_local = frame_local} m s target home value param sourc
     aggregate_matches_write target home value am at refl refl (copy_pages s.mem dest source size)
       (λ a out. copy_outside s.mem dest source size a out)
       (held.0, held.1, held.2, λ i below. rw (copy_reads s.mem dest source size i below) (held.3 i below)) )
+
+-- ## A call's arguments passed by address
+
+-- A home's bytes still hold its value after linear memory changed only outside them.
+pub stored_kept : (layout : Layout) (value : Value) (mem other : Memory) (address : ℕ)
+    → ((i : ℕ) → i < layout.size → other.read (address + i) ≡ mem.read (address + i))
+    → Stored layout value mem address → Stored layout value other address
+stored_kept layout value mem other address same held =
+  ( held.0, held.1, held.2,
+    λ i below. rw (same i below) (held.3 i below) )
+
+-- The address a call passes for an aggregate argument: `emit_argument` pushes the caller's home of
+-- the copied local (`frame_address`, the code `address_code` runs), and the caller's match says
+-- that the bytes there hold the local's value inside linear memory.
+pub argument_home : {homes wide : Homes} {fixed : Aggregates} {frame_local : ℕ} {locals : Locals}
+    {memory : MirMemory} (m : Module) (c : State) (source : Local) (home : AggregateHome) (value : Value)
+    → (am : AggregateMatches homes wide fixed frame_local locals memory c)
+    → fixed source ≡ some home → locals source ≡ some value → 0 < home.layout.size
+    → Executes m (address_code frame_local home.offset) c
+        (record c { stack = vi64 (am.wided.matched.frame + home.offset) ∷ c.stack })
+      × (in_bounds c.mem (am.wided.matched.frame + home.offset) home.layout.size ≡ true)
+      × Stored home.layout value c.mem (am.wided.matched.frame + home.offset)
+argument_home {frame_local = frame_local} m c source home value am at has positive =
+  let lives = am.lives source home at in
+  ( push_address m c frame_local am.wided.matched.frame home.offset am.wided.matched.frame_is
+      (omega (lives.1, positive)),
+    lives.0, am.holds source home value at has )
+
+-- The callee's parameters after `call`: the caller pushed its arguments in order, the last on top
+-- (`reverse_onto args []` above the rest of its stack), and `enter_call` makes the callee's locals
+-- `reverse_onto` of that top, so the callee's local `i` is the caller's argument `i`.
+pub reverse_onto_twice : (xs ys zs : List Val) → reverse_onto (reverse_onto xs ys) zs ≡ reverse_onto ys (xs ++ zs)
+reverse_onto_twice [] ys zs = refl
+reverse_onto_twice (x ∷ xs) ys zs = reverse_onto_twice xs (x ∷ ys) zs
+
+pub get_elem?-front : (xs ys : List Val) (i : ℕ) (v : Val) → get_elem? xs i ≡ some v → get_elem? (xs ++ ys) i ≡ some v
+get_elem?-front [] ys i v found = absurd (none-ne-some v found)
+get_elem?-front (x ∷ xs) ys zero v found = found
+get_elem?-front (x ∷ xs) ys (suc i) v found = get_elem?-front xs ys i v found
+
+pub entered_argument : (args rest : List Val) (i : ℕ) (v : Val)
+    → get_elem? args i ≡ some v
+    → get_elem? (reverse_onto (reverse_onto args []) [] ++ rest) i ≡ some v
+entered_argument args rest i v found =
+  subst (λ l. get_elem? (l ++ rest) i ≡ some v) (sym (reverse_onto_twice args [] []))
+    (get_elem?-front (args ++ []) rest i v (get_elem?-front args [] i v found))
+
+-- A call's aggregate argument in the callee's prologue. The caller passed the address of its own
+-- home of the copied local (`argument_home`), and the callee's parameter holds it
+-- (`entered_argument`). From the call on, the callee wrote linear memory only from `low` up to the
+-- caller's frame pointer: its prologue's earlier copies go into its own frame, which
+-- `callee_home_below` puts below that pointer. The caller's home lies at or above the pointer, so
+-- its bytes still hold the value, and the prologue's copy gives the callee's MIR state where the
+-- parameter holds the argument. The parameter has the argument's type, so the two homes have one
+-- layout.
+pub call_argument : {homes wide caller_homes caller_wide : Homes} {fixed caller_fixed : Aggregates}
+    {frame_local caller_frame_local : ℕ} {locals caller_locals : Locals} {memory caller_memory : MirMemory}
+    (m : Module) (c s : State) (low : ℕ) (source target : Local) (caller_home home : AggregateHome)
+    (value : Value) (param : ℕ)
+    → (caller : AggregateMatches caller_homes caller_wide caller_fixed caller_frame_local caller_locals
+        caller_memory c)
+    → caller_fixed source ≡ some caller_home → caller_locals source ≡ some value
+    → (am : AggregateMatches homes wide fixed frame_local locals memory s)
+    → fixed target ≡ some home → home.layout ≡ caller_home.layout → 0 < home.layout.size
+    → get_elem? s.locals param ≡ some (vi64 (caller.wided.matched.frame + caller_home.offset))
+    → FrameWrites low caller.wided.matched.frame c.mem s.mem
+    → let t = record s { mem = copy s.mem (am.wided.matched.frame + home.offset)
+          (caller.wided.matched.frame + caller_home.offset) home.layout.size } in
+      Executes m (address_code frame_local home.offset
+          ++ [ local_get param, const (vi64 home.layout.size), memory_copy ]) s t
+      × AggregateMatches homes wide fixed frame_local (update locals target value) memory t
+call_argument m c s low source target caller_home home value param caller at has am found same_layout
+    positive found_param writes =
+  let frame : ℕ = caller.wided.matched.frame in
+  let address : ℕ = frame + caller_home.offset in
+  let lives = caller.lives source caller_home at in
+  let kept : (i : ℕ) → i < caller_home.layout.size → s.mem.read (address + i) ≡ c.mem.read (address + i) =
+    λ i below.
+      let above : ltb (frame + caller_home.offset + i) frame ≡ false = grind in
+      writes.outside (address + i) (grind_qf (above)) in
+  let room : in_bounds s.mem address home.layout.size ≡ true =
+    subst (λ l. in_bounds s.mem address l.size ≡ true) (sym same_layout)
+      (rw (writes.pages) lives.0) in
+  let held : Stored home.layout value s.mem address =
+    subst (λ l. Stored l value s.mem address) (sym same_layout)
+      (stored_kept caller_home.layout value c.mem s.mem address kept (caller.holds source caller_home value at has)) in
+  aggregate_argument m s target home value param address am found found_param positive room held
 
 -- ## The fields of a 128-bit overflowing result
 
