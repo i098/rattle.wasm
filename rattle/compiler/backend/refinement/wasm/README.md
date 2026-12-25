@@ -303,9 +303,10 @@ and the x86-64 and Linux layers.
 - `Allocator`: unbounded `RattleWasm.Invariant` run proofs for `_free_pages` (`free_pages_keeps`),
   `_unmap_pages` (`unmap_wrapper_keeps`) and `_map_pages` (`map_pages_keeps`,
   `map_pages_keeps_all_steps`, `map_pages_returns_above`). Parameterized by headroom `cap`
-  (`AllocInvCap` / `BigMemCap`), with `cap = huge_align + round_up_val size` for `_map_pages`:
-  `runtime.rt` does not guard `align_up` in the top 2 MiB of `u64` or `start + need` for huge
-  `size` near `page_mask`, so those two wraparound paths remain outside the headroom bound.
+  (`AllocInvCap` / `BigMemCap`), with `cap = huge_align` for all three routines. `_map_pages`
+  refuses a size above `map_limit` (4 MiB below `2 ^ 64`), and before each walk its `room_code`
+  returns 0 unless the memory, 2 MiB and `need` fit below `2 ^ 64` (`room_keeps`), so neither
+  the aligned start nor `start + need` wraps.
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,

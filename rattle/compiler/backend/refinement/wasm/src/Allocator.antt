@@ -4,15 +4,15 @@
 -- Unbounded run-invariant proofs for the wasm64 runtime allocator routines (`_free_pages`,
 -- `_unmap_pages` and `_map_pages`) built on `RattleWasm.Invariant`.
 --
--- Whenever linear memory stays below `2 ^ 64 - cap` (where `cap = huge_align` for `_free_pages`
--- and `_unmap_pages`, and `cap = huge_align + round_up_val size` for `_map_pages`), every step
+-- Whenever linear memory stays below `2 ^ 64 - cap` (where `cap = huge_align` for all three
+-- routines; `_map_pages` itself returns 0 before a walk whose aligned end could wrap), every step
 -- preserves `FreeListStepOk head top floor mem`, every routine entry and exit preserves strict
 -- `FreeListOk head top floor mem`, and `_map_pages` returns either `0` or an aligned non-zero
 -- address at or above `floor` (hence `top`). Once linear memory enters the top `cap` bytes,
 -- `BigMemCap cap` holds permanently because wasm memory only grows, so `AllocInvCap` holds
 -- vacuously.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
 from RattleWasm.Execution use get_elem?-set_other, get_elem?-set_same, with_code
 from RattleWasm.FreeList use
     FreeDisjoint, FreeListAt, FreeListOk, FreeListStepOk, LinksChain, LinksTail, RangesOk,
@@ -139,16 +139,25 @@ grow_code head locked free_idx =
       if_else (code_of (when_locked locked (unlock_code head) ++ [ const (vi64 0), return ])) cnil,
       local_get 5 ] ++ memory_end ++ [ local_get 5, i64_binop b_sub, call free_idx, br 0 ]
 
+abbrev pub map_limit : ℕ
+map_limit = 0xffff_ffff_ffc0_0000
+
+abbrev pub room_code : ℕ → Bool → List Instr
+room_code head locked =
+    [ memory_size, const (vi64 0xffff_ffff_ffe0_0000), local_get 1, i64_binop b_sub, const (vi64 16),
+      i64_binop b_shr_u, i64_binop b_gt_u,
+      if_else (code_of (when_locked locked (unlock_code head) ++ [ const (vi64 0), return ])) cnil ]
+
 abbrev pub map_pages_instrs : ℕ → Bool → ℕ → List Instr
 map_pages_instrs head locked free_idx =
     [ local_get 0, i64_eqz, if_else (code_of [ const (vi64 0), return ]) cnil,
-      local_get 0, const (vi64 page_mask), i64_binop b_gt_u, if_else (code_of [ const (vi64 0), return ]) cnil,
+      local_get 0, const (vi64 map_limit), i64_binop b_gt_u, if_else (code_of [ const (vi64 0), return ]) cnil,
       local_get 0 ] ++ round_up_code
       ++ [ local_set 1, const (vi64 4096), local_set 7, local_get 1, const (vi64 0x20_0000), i64_binop b_ge_u,
       if_else (code_of [ const (vi64 0x20_0000), local_set 7 ]) cnil ]
       ++ when_locked locked (lock_code head)
-      ++ [ loop (code_of (const (vi64 head) ∷ local_set 2 ∷ block (code_of [ loop (code_of (search_code head locked)) ])
-          ∷ grow_code head locked free_idx)),
+      ++ [ loop (code_of (room_code head locked ++ (const (vi64 head) ∷ local_set 2
+          ∷ block (code_of [ loop (code_of (search_code head locked)) ]) ∷ grow_code head locked free_idx))),
         unreachable ]
 
 abbrev pub free_pages_instrs : ℕ → List Instr
@@ -362,8 +371,17 @@ eq_zero_dec : (n : ℕ) → (n ≡ 0) ⊎ (0 < n)
 eq_zero_dec zero = inl refl
 eq_zero_dec (suc _) = inr omega
 
-le_mask_dec : (n : ℕ) → (n ≤ page_mask) ⊎ (page_mask < n)
-le_mask_dec _ = omega
+le_limit_dec : (n : ℕ) → (n ≤ map_limit) ⊎ (map_limit < n)
+le_limit_dec _ = omega
+
+-- The room check's flag is clear only when the memory, 2 MiB and `need` fit below 2^64.
+room_fits : (pages need : ℕ) → need ≤ map_limit
+    → eqb (i64_gt_u pages (i64_shr_u (i64_sub 0xffff_ffff_ffe0_0000 need) 16)) 0 ≡ true
+    → pages * page_bytes + huge_align + need ≤ two64
+room_fits pages need small flag =
+    let sub_eq : i64_sub 0xffff_ffff_ffe0_0000 need ≡ 0xffff_ffff_ffe0_0000 - need = grind (small) in
+    let le : pages ≤ (0xffff_ffff_ffe0_0000 - need) / 65536 = grind_qf (rw sub_eq at flag) in
+    omega (le, small)
 
 append_nil : {A : Type 0} (xs : List A) → xs ++ [] ≡ xs
 append_nil [] = refl
@@ -1023,6 +1041,54 @@ MapRetCap head top floor cap t =
     × (addr : ℕ) × (t.stack ≡ [ vi64 addr ])
     × ((addr ≡ 0) ⊎ ((top ≤ addr) × (floor ≤ addr) × (0 < addr) × (addr % page_size ≡ 0)))
 
+-- The check before each walk: returns 0, giving the lock back, unless the memory's end plus 2 MiB
+-- plus `need` fits below 2^64, and otherwise leaves that fact.
+room_keeps : {m : Module} {head top floor cap need : ℕ} {lk : Bool}
+    {Exit : ℕ → State → Type 0} {s : State}
+    → FreeListOk head top floor s.mem
+    → need ≤ map_limit
+    → s.stack ≡ []
+    → get_elem? s.locals 1 ≡ some (vi64 need)
+    → Keeps m (AllocInvCap head top floor cap)
+        (λ t. (t.mem ≡ s.mem) × (t.locals ≡ s.locals) × (t.stack ≡ [])
+          × (bytes_in s.mem + huge_align + need ≤ two64))
+        Exit (MapRetCap head top floor cap) (room_code head lk) s
+room_keeps {m} {head} {top} {floor} {cap} {need} {lk} {Exit} {s} ok small stk l1 =
+    let rest = i64_sub 0xffff_ffff_ffe0_0000 need in
+    let quot = i64_shr_u rest 16 in
+    let flag = i64_gt_u s.mem.pages quot in
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 s.mem.pages ]}
+      (keeps_memory_size λ _. (refl, refl, ap (λ st. vi64 s.mem.pages ∷ st) stk)) λ _ h1.
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 0xffff_ffff_ffe0_0000, vi64 s.mem.pages ]}
+      (keeps_const (vi64 0xffff_ffff_ffe0_0000) λ _. (h1.0, h1.1, ap (λ st. vi64 _ ∷ st) h1.2)) λ _ h2.
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 need, vi64 0xffff_ffff_ffe0_0000, vi64 s.mem.pages ]}
+      (keeps_local_get 1 (vi64 need) (rw h2.1 l1) λ _. (h2.0, h2.1, ap (λ st. vi64 _ ∷ st) h2.2)) λ _ h3.
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 rest, vi64 s.mem.pages ]}
+      (keeps_i64_binop b_sub 0xffff_ffff_ffe0_0000 need (vi64 rest) [ vi64 s.mem.pages ] h3.2 refl refl
+        λ _. (h3.0, h3.1, refl)) λ _ h4.
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 16, vi64 rest, vi64 s.mem.pages ]}
+      (keeps_const (vi64 16) λ _. (h4.0, h4.1, ap (λ st. vi64 _ ∷ st) h4.2)) λ _ h5.
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 quot, vi64 s.mem.pages ]}
+      (keeps_i64_binop b_shr_u rest 16 (vi64 quot) [ vi64 s.mem.pages ] h5.2 refl refl
+        λ _. (h5.0, h5.1, refl)) λ _ h6.
+    keeps_cons {Mid = Same s.mem s.locals [ vi32 flag ]}
+      (keeps_i64_binop b_gt_u s.mem.pages quot (vi32 flag) [] h6.2 refl refl λ _. (h6.0, h6.1, refl)) λ _ h7.
+    keeps_if_else {BranchPost = λ t. (t.mem ≡ s.mem) × (t.locals ≡ s.locals) × (t.stack ≡ [])
+        × (bytes_in s.mem + huge_align + need ≤ two64)} flag [] h7.2
+      (λ _. keeps_weaken (λ _ x. absurd x) (λ _ _ ex. ex) (λ _ rt. rt)
+        (elim lk as (λ lk0. Keeps m (AllocInvCap head top floor cap) (λ _. ⊥) _ (MapRetCap head top floor cap)
+            (when_locked lk0 (unlock_code head) ++ [ const (vi64 0), return ]) _) [
+          | false ↦ keeps_cons {Mid = Same s.mem s.locals [ vi64 0 ]}
+              (keeps_const (vi64 0) λ _. (h7.0, h7.1, refl)) λ _ f0.
+            keeps_return ((λ _. rw f0.0 ok), 0, f0.2, inl refl)
+          | true ↦ keeps_then (unlock_keeps (rw h7.0 ok)) λ _ pvu.
+            keeps_cons {Mid = λ t. FreeListOk head top floor t.mem × (t.stack ≡ [ vi64 0 ])}
+              (keeps_const (vi64 0) λ _. (pvu.0, ap (λ st. vi64 0 ∷ st) pvu.3)) λ _ f0.
+            keeps_return ((λ _. f0.0), 0, f0.1, inl refl)
+        ]))
+      (λ fits. keeps_nil λ _. (h7.0, h7.1, refl, room_fits s.mem.pages need small fits))
+      (λ _ _ bp. (bp.0, bp.1, refl, bp.3))
+
 take_range_keeps : {m : Module} {head top floor cap need start r e : ℕ} {locked : Bool}
     {Exit : ℕ → State → Type 0} {s : State} {xs ys : List (ℕ × ℕ)}
     → FreeListAt head top floor s.mem (xs ++ (r, e) ∷ ys)
@@ -1278,21 +1344,22 @@ take_range_keeps {m = m} {head = head} {top} {floor} {cap} {need = need} {start}
           (λ _ _. (rw z3.0 refl, z3.1, refl))) λ _ z4.
       finish_take _ (rs', rw z4.0 fill_ok) (rw z4.0 (fill_pages u.mem start 0 need ∙ pg_u)) z4.2 z4.1
 
--- Whole `_map_pages` run proof under headroom `cap = huge_align + round_up_val size`: keeps
+-- Whole `_map_pages` run proof under the free list's own headroom `cap = huge_align`: keeps
 -- `AllocInvCap` at every single step (unbounded lock spin, unbounded free-list walk, unbounded
--- retry-after-grow loop), and returns `MapRetCap`.
+-- retry-after-grow loop), and returns `MapRetCap`. The check before each walk returns 0 when the
+-- memory, 2 MiB and `need` do not fit below 2^64, so no aligned start or end wraps.
 pub map_pages_keeps : {m : Module} {head top floor free_idx size : ℕ} {locked : Bool}
     {Exit : ℕ → State → Type 0} {s : State}
     → get_elem? m.funcs free_idx ≡ some (free_pages_func head)
-    → (bytes_in s.mem + (huge_align + round_up_val size) ≤ two64 → FreeListOk head top floor s.mem)
+    → (bytes_in s.mem + huge_align ≤ two64 → FreeListOk head top floor s.mem)
     → s.stack ≡ []
     → length s.locals ≡ 9
     → get_elem? s.locals 0 ≡ some (vi64 size)
-    → Keeps m (AllocInvCap head top floor (huge_align + round_up_val size))
-        (λ _. ⊥) Exit (MapRetCap head top floor (huge_align + round_up_val size))
+    → Keeps m (AllocInvCap head top floor huge_align)
+        (λ _. ⊥) Exit (MapRetCap head top floor huge_align)
         (map_pages_instrs head locked free_idx) s
 map_pages_keeps {m} {head} {top} {floor} {free_idx} {size} {locked} {Exit} {s} found_f pre stk len l0 =
-    let cap = huge_align + round_up_val size in
+    let cap = huge_align in
     elim (dec_headroom_cap cap s.mem) [
       | inr big ↦ keeps_of_big_cap big
       | inl hr ↦
@@ -1323,17 +1390,17 @@ map_pages_keeps {m} {head} {top} {floor} {free_idx} {size} {locked} {Exit} {s} f
                     (λ bad. absurd (false≢true (sym bad ∙ sz_nz)))
                     (λ _. keeps_nil λ _. (h2.0, h2.1, refl))
                     (λ _ _ bp. bp)) λ _ h3.
-                elim (le_mask_dec size) [
+                elim (le_limit_dec size) [
                   | inr gt_mask ↦
-                      let gt_flag : eqb (i64_gt_u size page_mask) 0 ≡ false = grind_qf (gt_mask) in
+                      let gt_flag : eqb (i64_gt_u size map_limit) 0 ≡ false = grind_qf (gt_mask) in
                       keeps_cons {Mid = Same s.mem s.locals [ vi64 size ]}
                         (keeps_local_get 0 (vi64 size) (rw h3.1 l0) λ _. (h3.0, h3.1, ap (λ st. vi64 _ ∷ st) h3.2)) λ _ m1.
-                      keeps_cons {Mid = Same s.mem s.locals [ vi64 page_mask, vi64 size ]}
-                        (keeps_const (vi64 page_mask) λ _. (m1.0, m1.1, ap (λ st. vi64 _ ∷ st) m1.2)) λ _ m2.
-                      keeps_cons {Mid = Same s.mem s.locals [ vi32 (i64_gt_u size page_mask) ]}
-                        (keeps_i64_binop b_gt_u size page_mask (vi32 (i64_gt_u size page_mask)) [] m2.2 refl refl λ _. (m2.0, m2.1, refl)) λ _ m3.
+                      keeps_cons {Mid = Same s.mem s.locals [ vi64 map_limit, vi64 size ]}
+                        (keeps_const (vi64 map_limit) λ _. (m1.0, m1.1, ap (λ st. vi64 _ ∷ st) m1.2)) λ _ m2.
+                      keeps_cons {Mid = Same s.mem s.locals [ vi32 (i64_gt_u size map_limit) ]}
+                        (keeps_i64_binop b_gt_u size map_limit (vi32 (i64_gt_u size map_limit)) [] m2.2 refl refl λ _. (m2.0, m2.1, refl)) λ _ m3.
                       keeps_cons {Mid = λ _. ⊥}
-                        (keeps_if_else {else_list = []} (i64_gt_u size page_mask) [] m3.2
+                        (keeps_if_else {else_list = []} (i64_gt_u size map_limit) [] m3.2
                           (λ _. keeps_cons {Mid = Same s.mem s.locals [ vi64 0 ]}
                               (keeps_const (vi64 0) λ _. (m3.0, m3.1, refl)) λ _ m4.
                             keeps_return ((λ _. rw m4.0 ok0), 0, m4.2, inl refl))
@@ -1342,8 +1409,9 @@ map_pages_keeps {m} {head} {top} {floor} {free_idx} {size} {locked} {Exit} {s} f
                         λ _ impossible. absurd impossible
                   | inl sz_le ↦
                       let need = round_up_val size in
-                      let nb = round_up_bounds size sz_pos sz_le in
-                      let le_flag : eqb (i64_gt_u size page_mask) 0 ≡ true = grind_qf (sz_le) in
+                      let nb = round_up_bounds size sz_pos (omega (sz_le)) in
+                      let need_le : need ≤ map_limit = omega (round_up_eq size (omega (sz_le)), sz_le) in
+                      let le_flag : eqb (i64_gt_u size map_limit) 0 ≡ true = grind_qf (sz_le) in
                       let ls1 = set (set s.locals 1 (vi64 need)) 7 (vi64 4096) in
                       let len1 : length ls1 ≡ 9 = rw (length-set _ _ _, length-set _ _ _) len in
                       let l1_1 : get_elem? ls1 1 ≡ some (vi64 need) =
@@ -1352,12 +1420,12 @@ map_pages_keeps {m} {head} {top} {floor} {free_idx} {size} {locked} {Exit} {s} f
                         get_elem?-set_same _ 7 _ (rw (length-set _ _ _) (grind_qf (len))) in
                       keeps_cons {Mid = Same s.mem s.locals [ vi64 size ]}
                         (keeps_local_get 0 (vi64 size) (rw h3.1 l0) λ _. (h3.0, h3.1, ap (λ st. vi64 _ ∷ st) h3.2)) λ _ p1.
-                      keeps_cons {Mid = Same s.mem s.locals [ vi64 page_mask, vi64 size ]}
-                        (keeps_const (vi64 page_mask) λ _. (p1.0, p1.1, ap (λ st. vi64 _ ∷ st) p1.2)) λ _ p2.
-                      keeps_cons {Mid = Same s.mem s.locals [ vi32 (i64_gt_u size page_mask) ]}
-                        (keeps_i64_binop b_gt_u size page_mask (vi32 (i64_gt_u size page_mask)) [] p2.2 refl refl λ _. (p2.0, p2.1, refl)) λ _ p3.
+                      keeps_cons {Mid = Same s.mem s.locals [ vi64 map_limit, vi64 size ]}
+                        (keeps_const (vi64 map_limit) λ _. (p1.0, p1.1, ap (λ st. vi64 _ ∷ st) p1.2)) λ _ p2.
+                      keeps_cons {Mid = Same s.mem s.locals [ vi32 (i64_gt_u size map_limit) ]}
+                        (keeps_i64_binop b_gt_u size map_limit (vi32 (i64_gt_u size map_limit)) [] p2.2 refl refl λ _. (p2.0, p2.1, refl)) λ _ p3.
                       keeps_cons {Mid = Same s.mem s.locals []}
-                        (keeps_if_else {then_list = [ const (vi64 0), return ]} (i64_gt_u size page_mask) [] p3.2
+                        (keeps_if_else {then_list = [ const (vi64 0), return ]} (i64_gt_u size map_limit) [] p3.2
                           (λ bad. absurd (false≢true (sym bad ∙ le_flag)))
                           (λ _. keeps_nil λ _. (p3.0, p3.1, refl))
                           (λ _ _ bp. bp)) λ _ p4.
@@ -1407,9 +1475,9 @@ map_pages_keeps {m} {head} {top} {floor} {free_idx} {size} {locked} {Exit} {s} f
                             → get_elem? u.locals 7 ≡ some (vi64 align)
                             → u.stack ≡ []
                             → Keeps m (AllocInvCap head top floor cap) (λ _. ⊥) Exit (MapRetCap head top floor cap)
-                                [ loop (code_of (const (vi64 head) ∷ local_set 2
+                                [ loop (code_of (room_code head lk ++ (const (vi64 head) ∷ local_set 2
                                     ∷ block (code_of [ loop (code_of (search_code head lk)) ])
-                                    ∷ grow_code head lk free_idx)),
+                                    ∷ grow_code head lk free_idx))),
                                   unreachable ] u =
                           λ lk u_lk ok_lk len_lk l1_lk l7_lk stk_lk.
                             let OuterInv : State → Type 0 = λ w.
@@ -1420,10 +1488,15 @@ map_pages_keeps {m} {head} {top} {floor} {free_idx} {size} {locked} {Exit} {s} f
                             keeps_cons {Mid = λ _. ⊥}
                               (keeps_loop {Inv = OuterInv} {BodyPost = λ _. ⊥}
                                 ((λ _. ok_lk), len_lk, l1_lk, l7_lk)
-                                (λ w w_stk oinv.
-                                  elim (dec_headroom_cap cap w.mem) [
+                                (λ w0 w0_stk oinv0.
+                                  elim (dec_headroom_cap cap w0.mem) [
                                     | inr bigw ↦ keeps_of_big_cap bigw
-                                    | inl hrw ↦
+                                    | inl hrw0 ↦
+                                        keeps_then (room_keeps {lk = lk} (oinv0.0 hrw0) need_le (w0_stk ∙ stk_lk) oinv0.2) λ w ro.
+                                        let hrw : bytes_in w.mem + cap ≤ two64 = rw ro.0 hrw0 in
+                                        let room : bytes_in w.mem + huge_align + need ≤ two64 = rw ro.0 ro.3 in
+                                        let oinv : OuterInv w =
+                                          ((λ _. rw ro.0 (oinv0.0 hrw0)), rw ro.1 oinv0.1, rw ro.1 oinv0.2, rw ro.1 oinv0.3) in
                                         let okw = oinv.0 hrw in
                                         let rsw = okw.0 in
                                         let flw = okw.1 in
@@ -1445,7 +1518,7 @@ map_pages_keeps {m} {head} {top} {floor} {free_idx} {size} {locked} {Exit} {s} f
                                           × (get_elem? v.locals 7 ≡ some (vi64 align))
                                           × (get_elem? v.locals 2 ≡ some (vi64 (last_node head rsw))) in
                                         keeps_cons {Mid = Same w.mem w.locals [ vi64 head ]}
-                                          (keeps_const (vi64 head) λ _. (refl, refl, ap (λ st. vi64 _ ∷ st) (w_stk ∙ stk_lk))) λ _ o1.
+                                          (keeps_const (vi64 head) λ _. (refl, refl, ap (λ st. vi64 _ ∷ st) ro.2)) λ _ o1.
                                         keeps_cons {Mid = Same w.mem lw0 []}
                                           (keeps_local_set 2 (vi64 head) [] o1.2 (rw o1.1 (grind_qf (oinv.1)))
                                             λ _. (o1.0, ap (λ ls. set ls 2 (vi64 head)) o1.1, refl)) λ _ o2.
@@ -1519,7 +1592,7 @@ map_pages_keeps {m} {head} {top} {floor} {free_idx} {size} {locked} {Exit} {s} f
                                                             (sym ah) (align_up_bounds_huge r (omega (sp_c.1, sp_c.2, fl_v.headroom)))
                                                       ] in
                                                       let start = align_up_val r align in
-                                                      let hrv : bytes_in v.mem + cap ≤ two64 = rw wiv.0 hrw in
+                                                      let hrv : bytes_in v.mem + huge_align + need ≤ two64 = rw wiv.0 room in
                                                       let sn_no_wrap : start + need < two64 =
                                                         omega (ab.2, sp_c.1, sp_c.2, hrv) in
                                                       let sn_eq : i64_add start need ≡ start + need = mod-eq_of_lt sn_no_wrap in
@@ -1820,9 +1893,9 @@ map_pages_keeps {m} {head} {top} {floor} {free_idx} {size} {locked} {Exit} {s} f
                               keeps_unreachable in
                         elim locked as (λ lk. Keeps m (AllocInvCap head top floor cap) (λ _. ⊥) Exit (MapRetCap head top floor cap)
                             (when_locked lk (lock_code head)
-                              ++ [ loop (code_of (const (vi64 head) ∷ local_set 2
+                              ++ [ loop (code_of (room_code head lk ++ (const (vi64 head) ∷ local_set 2
                                     ∷ block (code_of [ loop (code_of (search_code head lk)) ])
-                                    ∷ grow_code head lk free_idx)),
+                                    ∷ grow_code head lk free_idx))),
                                   unreachable ]) u_al) [
                           | false ↦ after_lock false u_al (rw al.0 ok0) al.2 al.3 al.5 al.1
                           | true ↦
@@ -1837,16 +1910,16 @@ map_pages_keeps {m} {head} {top} {floor} {free_idx} {size} {locked} {Exit} {s} f
 -- ## Clean top-level corollaries
 
 -- Every step of running `_map_pages` from a state satisfying `FreeListOk` (under headroom
--- `huge_align + round_up_val size`) preserves `AllocInvCap`.
+-- `huge_align`) preserves `AllocInvCap`.
 pub map_pages_keeps_all_steps : {m : Module} {head top floor free_idx size : ℕ} {locked : Bool}
     {s : State}
     → get_elem? m.funcs free_idx ≡ some (free_pages_func head)
-    → (bytes_in s.mem + (huge_align + round_up_val size) ≤ two64 → FreeListOk head top floor s.mem)
+    → (bytes_in s.mem + huge_align ≤ two64 → FreeListOk head top floor s.mem)
     → s.stack ≡ []
     → length s.locals ≡ 9
     → get_elem? s.locals 0 ≡ some (vi64 size)
     → (t : ℕ)
-    → AllocInvCap head top floor (huge_align + round_up_val size)
+    → AllocInvCap head top floor huge_align
         (run_for t m (with_code (record s { frames = [] }) (code_of (map_pages_instrs head locked free_idx)))).mem
 map_pages_keeps_all_steps {s = s} found_f pre stk len l0 t =
     keeps_all_steps {Exit = λ _ _. ⊥} {s = s} (map_pages_keeps found_f pre stk len l0)
