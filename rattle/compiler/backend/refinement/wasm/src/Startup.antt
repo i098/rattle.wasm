@@ -1,0 +1,339 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `_start`'s data-segment prefix: the backend's `memory.init` copy of the module's data segment
+-- and `data.drop`, run as MIR's startup. The state after the prefix has the segment's bytes in
+-- linear memory and an empty passive segment, as MIR's first memory does.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleWasm.Execution use
+    Executes, exec_const, executes_cons, executes_to, prepend,
+    prepend_append, run_for_add, with_code
+from RattleWasm.Bodies use ReturnsUnder
+from RattleWasm.Machine use State, run_for, starting, zeroes
+from RattleWasm.Memory use in_bounds, write_bytes
+from RattleWasm.Syntax use
+    Code, Func, Instr, Module, args_sizes_get, call, cnil, code_of, const, data_drop, environ_sizes_get,
+    host, i32_wrap_i64, memory_init,
+    exited as wasm_exited, proc_exit, proc_exit_event
+from RattleWasm.Values use Val, t_i64, vi32, vi64, wrap32
+from RattleWasm.Proofs.RuntimeCalls use start_tail_runs
+from RattleWasm.RuntimeOps use exec_prep_size_queries, size_query_instrs
+from native.Bool use leb, ltb
+from native.List use drop as list_drop, get_elem?, length, set, take, take-length
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+
+-- The prefix that copies passive data segment 0 to `address` and drops it. The backend emits an
+-- i64 address, then the i32 segment offset 0 and the i32 length, all from `runtime.rt`.
+abbrev pub data_prefix_instrs : (address count : ℕ) → List Instr
+data_prefix_instrs address count =
+    [ const (vi64 address), const (vi32 0), const (vi32 count), memory_init 0, data_drop 0 ]
+
+-- One `memory.init segment` instruction copies `count` bytes of the passive segment at `address`,
+-- when the segment holds the range and linear memory is in bounds.
+unfoldable pub exec_memory_init : (m : Module) (s : State) (segment address offset count : ℕ)
+    (bytes : List ℕ) (below : List Val)
+    → get_elem? s.datas segment ≡ some bytes
+    → s.stack ≡ vi32 count ∷ vi32 offset ∷ vi64 address ∷ below
+    → leb (offset + count) (length bytes) ≡ true
+    → in_bounds s.mem address count ≡ true
+    → Executes m [ memory_init segment ] s
+        (record s {
+          stack = below;
+          mem = write_bytes s.mem address (take count (list_drop offset bytes));
+        })
+exec_memory_init m s segment address offset count bytes below found top in_seg in_mem =
+    record { steps = 1; lands = λ rest. rw (found, top, in_seg, in_mem) refl }
+
+
+-- One `data.drop segment` instruction empties a segment that exists.
+unfoldable pub exec_data_drop : (m : Module) (s : State) (segment : ℕ)
+    → ltb segment (length s.datas) ≡ true
+    → Executes m [ data_drop segment ] s (record s { datas = set s.datas segment [] })
+exec_data_drop m s segment in_range =
+    record { steps = 1; lands = λ rest. rw in_range refl }
+
+-- The whole data prefix: three constants, `memory.init 0` and `data.drop 0` copy the segment's
+-- bytes to `address`, drop segment 0, and leave the stack, locals, globals and events unchanged.
+pub start_data_executes :
+    (m : Module) (s : State) (address count : ℕ) (bytes : List ℕ)
+    → get_elem? s.datas 0 ≡ some bytes
+    → length bytes ≡ count
+    → ltb 0 (length s.datas) ≡ true
+    → in_bounds s.mem address count ≡ true
+    → Executes m (data_prefix_instrs address count) s
+        (record s { mem = write_bytes s.mem address bytes; datas = set s.datas 0 [] })
+start_data_executes m s address count bytes found len_eq positive in_mem =
+    let s1 : State = record s { stack = vi64 address ∷ s.stack } in
+    let s2 : State = record s1 { stack = vi32 0 ∷ s1.stack } in
+    let s3 : State = record s2 { stack = vi32 count ∷ s2.stack } in
+    let s4 : State = record s3 {
+        stack = s.stack;
+        mem = write_bytes s.mem address (take count (list_drop 0 bytes));
+      } in
+    let c1 : Executes m [ const (vi64 address) ] s s1 = exec_const m s (vi64 address) in
+    let c2 : Executes m [ const (vi32 0) ] s1 s2 = exec_const m s1 (vi32 0) in
+    let c3 : Executes m [ const (vi32 count) ] s2 s3 = exec_const m s2 (vi32 count) in
+    let in_seg : leb (0 + count) (length bytes) ≡ true =
+      subst (λ n. leb (0 + count) n ≡ true) (sym len_eq) (grind_qf) in
+    let top3 : s3.stack ≡ vi32 count ∷ vi32 0 ∷ vi64 address ∷ s.stack = refl in
+    let c4 : Executes m [ memory_init 0 ] s3 s4 =
+      exec_memory_init m s3 0 address 0 count bytes s.stack found top3 in_seg in_mem in
+    let b4 : State = record s4 { datas = set s.datas 0 [] } in
+    let c5 : Executes m [ data_drop 0 ] s4 b4 =
+      exec_data_drop m s4 0 positive in
+    let c1234 : Executes m (data_prefix_instrs address count) s b4 =
+      executes_cons c1 (executes_cons c2 (executes_cons c3 (executes_cons c4 c5))) in
+    let content : take count (list_drop 0 bytes) ≡ bytes =
+      subst (λ n. take n (list_drop 0 bytes) ≡ bytes) len_eq (take-length bytes) in
+    let target : State = record s { mem = write_bytes s.mem address bytes; datas = set s.datas 0 [] } in
+    let same : with_code b4 cnil ≡ with_code target cnil =
+      grind_qf only (content, len_eq) in
+    executes_to same c1234
+
+
+-- `_start`'s data prefix followed by the runtime's call-main tail. This is `start_calls_main` for
+-- a module with a data segment: the segment is copied into linear memory and dropped before
+-- `main` runs.
+pub start_with_data_calls_main :
+    (m : Module) (fstart : Func) (main_index : ℕ) (fmain : Func) (main_body : List Instr)
+    (main_end : State) (word address count : ℕ) (bytes : List ℕ)
+    → get_elem? m.funcs m.start ≡ some fstart
+    → fstart.body ≡
+        prepend (data_prefix_instrs address count
+          ++ [ call main_index, i32_wrap_i64, host proc_exit ]) cnil
+    → get_elem? m.datas 0 ≡ some bytes
+    → length bytes ≡ count
+    → ltb 0 (length m.datas) ≡ true
+    → in_bounds m.memory address count ≡ true
+    → get_elem? m.funcs main_index ≡ some fmain
+    → fmain.params ≡ []
+    → fmain.results ≡ [ t_i64 ]
+    → fmain.body ≡ code_of main_body
+    → ReturnsUnder m main_body
+        (record
+          (record (starting m) {
+            mem = write_bytes m.memory address bytes;
+            datas = set m.datas 0 [];
+          })
+          { locals = zeroes fmain.locals; stack = [] })
+        main_end 1
+    → main_end.stack ≡ [ vi64 word ]
+    → (steps : ℕ) ×
+      run_for steps m (starting m)
+        ≡ record main_end {
+            locals = (starting m).locals;
+            stack = [];
+            code = cnil;
+            frames = [];
+            events = proc_exit_event (wrap32 word) ∷ main_end.events;
+            outcome = some (wasm_exited (wrap32 word));
+          }
+start_with_data_calls_main m fstart main_index fmain main_body main_end word address count bytes
+    found_start body_eq found_datas len_eq positive in_mem found_main params results body main_run end_stack =
+    let start_stack : (starting m).stack ≡ [] = rw found_start refl in
+    let start_frames : (starting m).frames ≡ [] = rw found_start refl in
+    let start_mem : (starting m).mem ≡ m.memory = rw found_start refl in
+    let start_datas : (starting m).datas ≡ m.datas = rw found_start refl in
+    let content : take count (list_drop 0 bytes) ≡ bytes =
+      subst (λ n. take n (list_drop 0 bytes) ≡ bytes) len_eq (take-length bytes) in
+    let after : State = record (starting m) {
+        mem = write_bytes m.memory address bytes;
+        datas = set m.datas 0 [];
+      } in
+    let raw : Executes m (data_prefix_instrs address count) (starting m)
+        (record (starting m) {
+          mem = write_bytes (starting m).mem address bytes;
+          datas = set (starting m).datas 0 [];
+        }) =
+      start_data_executes m (starting m) address count bytes
+        (subst (λ ds. get_elem? ds 0 ≡ some bytes) (sym start_datas) found_datas)
+        len_eq (subst (λ ds. ltb 0 (length ds) ≡ true) (sym start_datas) positive)
+        (subst (λ mem. in_bounds mem address count ≡ true) (sym start_mem) in_mem) in
+    let drun : Executes m (data_prefix_instrs address count) (starting m) after =
+      executes_to
+        (grind_qf only (start_mem, start_datas))
+        raw in
+    let prefix_run = drun.lands (prepend [ call main_index, i32_wrap_i64, host proc_exit ] cnil) in
+    let tail =
+      start_tail_runs m after main_index fmain main_body main_end [] cnil word
+        found_main params results body
+        (grind_qf only (start_stack)) (grind_qf only (start_frames))
+        main_run end_stack in
+    let start_code : starting m ≡
+        with_code (starting m)
+          (prepend (data_prefix_instrs address count
+            ++ [ call main_index, i32_wrap_i64, host proc_exit ]) cnil) =
+      rw (found_start, body_eq,
+        prepend_append (data_prefix_instrs address count)
+          [ call main_index, i32_wrap_i64, host proc_exit ] cnil) refl in
+    (drun.steps + tail.0,
+      run_for_add drun.steps tail.0 m (starting m)
+        ∙ ap (run_for tail.0 m)
+            (ap (run_for drun.steps m) start_code ∙ prefix_run)
+        ∙ tail.1)
+
+-- A generic prefix insertion for `_start`: if instructions `extra` run from the state after the
+-- data prefix to `middle`, keeping the stack empty and the frame list empty, then `_start` with
+-- the data prefix, `extra`, and the call-main tail runs to the same exit. This is the hook for a
+-- later proof of `prep_arguments`.
+pub start_with_prefix_calls_main :
+    (m : Module) (fstart : Func) (main_index : ℕ) (fmain : Func) (main_body : List Instr)
+    (main_end middle : State) (word address count : ℕ) (bytes : List ℕ) (extra : List Instr)
+    → get_elem? m.funcs m.start ≡ some fstart
+    → fstart.body ≡
+        prepend (data_prefix_instrs address count ++ extra)
+          (prepend [ call main_index, i32_wrap_i64, host proc_exit ] cnil)
+    → get_elem? m.datas 0 ≡ some bytes
+    → length bytes ≡ count
+    → ltb 0 (length m.datas) ≡ true
+    → in_bounds m.memory address count ≡ true
+    → Executes m extra
+        (record (starting m) {
+          mem = write_bytes m.memory address bytes;
+          datas = set m.datas 0 [];
+        }) middle
+    → middle.stack ≡ []
+    → middle.frames ≡ []
+    → get_elem? m.funcs main_index ≡ some fmain
+    → fmain.params ≡ []
+    → fmain.results ≡ [ t_i64 ]
+    → fmain.body ≡ code_of main_body
+    → ReturnsUnder m main_body
+        (record middle { locals = zeroes fmain.locals; stack = [] }) main_end 1
+    → main_end.stack ≡ [ vi64 word ]
+    → (steps : ℕ) ×
+      run_for steps m (starting m)
+        ≡ record main_end {
+            locals = middle.locals;
+            stack = [];
+            code = cnil;
+            frames = [];
+            events = proc_exit_event (wrap32 word) ∷ main_end.events;
+            outcome = some (wasm_exited (wrap32 word));
+          }
+start_with_prefix_calls_main m fstart main_index fmain main_body main_end middle word address
+    count bytes extra found_start body_eq found_datas len_eq positive in_mem extra_run middle_stack
+    middle_frames found_main params results body main_run end_stack =
+    let start_stack : (starting m).stack ≡ [] = rw found_start refl in
+    let start_frames : (starting m).frames ≡ [] = rw found_start refl in
+    let start_mem : (starting m).mem ≡ m.memory = rw found_start refl in
+    let start_datas : (starting m).datas ≡ m.datas = rw found_start refl in
+    let content : take count (list_drop 0 bytes) ≡ bytes =
+      subst (λ n. take n (list_drop 0 bytes) ≡ bytes) len_eq (take-length bytes) in
+    let after : State = record (starting m) {
+        mem = write_bytes m.memory address bytes;
+        datas = set m.datas 0 [];
+      } in
+    let raw : Executes m (data_prefix_instrs address count) (starting m)
+        (record (starting m) {
+          mem = write_bytes (starting m).mem address bytes;
+          datas = set (starting m).datas 0 [];
+        }) =
+      start_data_executes m (starting m) address count bytes
+        (subst (λ ds. get_elem? ds 0 ≡ some bytes) (sym start_datas) found_datas)
+        len_eq (subst (λ ds. ltb 0 (length ds) ≡ true) (sym start_datas) positive)
+        (subst (λ mem. in_bounds mem address count ≡ true) (sym start_mem) in_mem) in
+    let raw_state : State = record (starting m) {
+        mem = write_bytes (starting m).mem address bytes;
+        datas = set (starting m).datas 0 [];
+      } in
+    let same : with_code raw_state cnil ≡ with_code after cnil =
+      grind_qf only (start_mem, start_datas) in
+    let drun : Executes m (data_prefix_instrs address count) (starting m) after =
+      record {
+        steps = raw.steps;
+        lands = λ rest. raw.lands rest ∙ ap (λ r. record r { code = rest }) same;
+      } in
+    let combined_lands : (rest : Code) →
+        run_for (drun.steps + extra_run.steps) m
+          (with_code (starting m) (prepend (data_prefix_instrs address count ++ extra) rest))
+        ≡ with_code middle rest =
+      λ rest.
+        ap (λ cd. run_for (drun.steps + extra_run.steps) m (with_code (starting m) cd))
+          (prepend_append (data_prefix_instrs address count) extra rest)
+        ∙ run_for_add drun.steps extra_run.steps m
+            (with_code (starting m)
+              (prepend (data_prefix_instrs address count) (prepend extra rest)))
+        ∙ ap (run_for extra_run.steps m) (drun.lands (prepend extra rest))
+        ∙ extra_run.lands rest in
+    let prefix_run =
+      combined_lands (prepend [ call main_index, i32_wrap_i64, host proc_exit ] cnil) in
+    let tail =
+      start_tail_runs m middle main_index fmain main_body main_end [] cnil word
+        found_main params results body
+        (grind_qf only (middle_stack)) (grind_qf only (middle_frames))
+        main_run end_stack in
+    let start_code : starting m ≡
+        with_code (starting m)
+          (prepend (data_prefix_instrs address count ++ extra)
+            (prepend [ call main_index, i32_wrap_i64, host proc_exit ] cnil)) =
+      rw (found_start, body_eq) refl in
+    ((drun.steps + extra_run.steps) + tail.0,
+      run_for_add (drun.steps + extra_run.steps) tail.0 m (starting m)
+        ∙ ap (run_for tail.0 m)
+            (ap (run_for (drun.steps + extra_run.steps) m) start_code ∙ prefix_run)
+        ∙ tail.1)
+
+-- `_start`'s data prefix and the two argument-preparation WASI size queries before the call-main
+-- tail: `args_sizes_get` at `bounds + 48` and `environ_sizes_get` at `bounds + 56`. The size
+-- queries pop their parameters, push ENOSYS and drop the errno, so they leave the stack and frames
+-- as the data prefix left them and the tail runs as in `start_with_data_calls_main`.
+pub start_with_size_queries_calls_main :
+    (m : Module) (fstart : Func) (main_index : ℕ) (fmain : Func) (main_body : List Instr)
+    (main_end : State) (word address count bounds : ℕ) (bytes : List ℕ)
+    → get_elem? m.funcs m.start ≡ some fstart
+    → fstart.body ≡
+        prepend (data_prefix_instrs address count
+          ++ (size_query_instrs (bounds + 48) args_sizes_get
+            ++ size_query_instrs (bounds + 56) environ_sizes_get))
+          (prepend [ call main_index, i32_wrap_i64, host proc_exit ] cnil)
+    → get_elem? m.datas 0 ≡ some bytes
+    → length bytes ≡ count
+    → ltb 0 (length m.datas) ≡ true
+    → in_bounds m.memory address count ≡ true
+    → get_elem? m.funcs main_index ≡ some fmain
+    → fmain.params ≡ []
+    → fmain.results ≡ [ t_i64 ]
+    → fmain.body ≡ code_of main_body
+    → ReturnsUnder m main_body
+        (record (record (starting m) {
+          mem = write_bytes m.memory address bytes;
+          datas = set m.datas 0 [];
+        }) { locals = zeroes fmain.locals; stack = [] }) main_end 1
+    → main_end.stack ≡ [ vi64 word ]
+    → (steps : ℕ) ×
+      run_for steps m (starting m)
+        ≡ record main_end {
+            locals = (starting m).locals;
+            stack = [];
+            code = cnil;
+            frames = [];
+            events = proc_exit_event (wrap32 word) ∷ main_end.events;
+            outcome = some (wasm_exited (wrap32 word));
+          }
+start_with_size_queries_calls_main m fstart main_index fmain main_body main_end word address count
+    bounds bytes found_start body_eq found_datas len_eq positive in_mem found_main params results
+    body main_run end_stack =
+    let start_stack : (starting m).stack ≡ [] = rw found_start refl in
+    let start_frames : (starting m).frames ≡ [] = rw found_start refl in
+    let after : State = record (starting m) {
+        mem = write_bytes m.memory address bytes;
+        datas = set m.datas 0 [];
+      } in
+    let middle : State = record after { stack = [] } in
+    let extra_run : Executes m
+        (size_query_instrs (bounds + 48) args_sizes_get
+          ++ size_query_instrs (bounds + 56) environ_sizes_get) after middle =
+      exec_prep_size_queries m after bounds [] (grind_qf only (start_stack)) in
+    let middle_stack : middle.stack ≡ [] = refl in
+    let middle_frames : middle.frames ≡ [] = grind_qf only (start_frames) in
+    start_with_prefix_calls_main m fstart main_index fmain main_body main_end middle word address
+      count bytes
+      (size_query_instrs (bounds + 48) args_sizes_get
+        ++ size_query_instrs (bounds + 56) environ_sizes_get)
+      found_start body_eq found_datas len_eq positive in_mem extra_run middle_stack middle_frames
+      found_main params results body main_run end_stack

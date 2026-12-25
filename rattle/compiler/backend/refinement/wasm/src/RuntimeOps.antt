@@ -1,0 +1,418 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the wasm64 runtime's page routines and `_start`'s argument preparation meet MIR's memory
+-- operations and startup: `_map_pages` gives an address that MIR's `map_pages` operation can
+-- allocate as a zeroed pages block, `_unmap_pages` gives back a range that MIR's `unmap_pages`
+-- operation removes, and argument preparation's WASI size queries and bounds stores run as the
+-- host-call errno steps and eight-byte writes the runtime emits.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleLanguage.Bytes use end_of, range
+from RattleLanguage.MemoryOp use map_pages as op_map_pages, unmap_pages as op_unmap_pages
+from RattleLanguage.Options use all
+from RattleLanguage.Target use address_space, wasm64
+from RattleLanguage.Value use BlockId, Pointer, byte, no_provenance
+from RattleMemory.Memory use
+    Block, Memory as MirMemory, access, is_clear_of, is_pages, new_block,
+    pages, perform_memory, pointer_into
+from RattleMemory.Result use Result, done, impossible
+from RattleWasm.Allocator use FreeValid, MapRetCap, map_pages_returns_above
+from RattleWasm.Execution use Executes, exec_const, exec_i32_wrap_i64, exec_local_get, exec_store_i64, executes_append, executes_cons, executes_to, with_code
+from RattleWasm.FreeList use page_mask, page_size
+from RattleWasm.Machine use State, host_error, step_host, valid_width
+from RattleWasm.Memory use Memory, in_bounds, store_le
+from RattleWasm.Proofs.Memory use store_le_pages
+from RattleWasm.Syntax use
+    HostCall, Instr, Module, args_get, args_sizes_get, cnil, const, drop, environ_get, environ_sizes_get,
+    i32_wrap_i64,
+    host, local_get, store_i64
+from RattleWasm.Values use Val, vi32, vi64, wrap32
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, set
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+
+impossible_not_done : {A : Type 0} (a : A) → impossible ≡ done a → ⊥
+impossible_not_done a same = subst (λ r. elim r [ done _ ↦ ⊥ | _ ↦ Unit ]) same tt
+
+done_injective : {A : Type 0} {a b : A} → done a ≡ done b → a ≡ b
+done_injective {a = a} same = ap (λ r. elim r [ done x ↦ x | _ ↦ a ]) same
+
+done_pair : {A B : Type 0} {a : A} {b : B} {c : A} {d : B}
+    → (◌≡◌ {A = Result (A × B)} (done (a, b)) (done (c, d))) → (a ≡ c) × (b ≡ d)
+done_pair same =
+    let pair = done_injective same in
+    (ap (λ it. it.0) pair, ap (λ it. it.1) pair)
+
+-- A pages block at `address` holding `size` zero bytes, as MIR's `map_pages` allocates.
+abbrev pub pages_block : (address size : ℕ) → Block
+pages_block address size = new_block pages (range address size) λ _. byte 0 no_provenance
+
+-- `perform_memory` for `map_pages` at an address that meets `allocate`'s tests adds one zeroed
+-- pages block after the existing memory.
+pub map_pages_performed :
+    (address size : ℕ) (memory after : MirMemory) (p : Pointer)
+    → ltb 0 address ≡ true
+    → eqb (address % wasm64.page_size) 0 ≡ true
+    → ltb (address + size) (address_space wasm64) ≡ true
+    → all (is_clear_of (range address size)) memory ≡ true
+    → perform_memory wasm64 (op_map_pages size) (some address) memory ≡ done (some p, after)
+    → (after ≡ memory ++ [ pages_block address size ])
+      × (p ≡ pointer_into (length memory) address)
+map_pages_performed address size memory after p at_zero aligned fits clear performed =
+    let both : (ltb 0 address && eqb (address % wasm64.page_size) 0) ≡ true =
+      grind_qf only (at_zero, aligned) in
+    by_tests (ltb 0 address && eqb (address % wasm64.page_size) 0)
+      (ltb (address + size) (address_space wasm64))
+      (all (is_clear_of (range address size)) memory)
+      refl refl refl both fits clear
+  where
+    by_tests : (first second third : Bool)
+        → (ltb 0 address && eqb (address % wasm64.page_size) 0) ≡ first
+        → ltb (address + size) (address_space wasm64) ≡ second
+        → all (is_clear_of (range address size)) memory ≡ third
+        → first ≡ true → second ≡ true → third ≡ true
+        → (after ≡ memory ++ [ pages_block address size ])
+          × (p ≡ pointer_into (length memory) address)
+    by_tests true true true is_first is_second is_third _ _ _ =
+        let same = done_injective (rw (is_first, is_second, is_third) at performed) in
+        (sym (ap (λ it. it.1) same),
+         sym (some-injective (pointer_into (length memory) address) p (ap (λ it. it.0) same)))
+    by_tests false _ _ is_first _ _ _ _ _ =
+        absurd (impossible_not_done (some p, after) (rw is_first at performed))
+    by_tests true false _ is_first is_second _ _ _ _ =
+        absurd (impossible_not_done (some p, after) (rw (is_first, is_second) at performed))
+    by_tests true true false is_first is_second is_third _ _ _ =
+        absurd (impossible_not_done (some p, after) (rw (is_first, is_second, is_third) at performed))
+
+-- The wasm page size and MIR's wasm64 page size are the same 4096 bytes.
+pub page_size_is_wasm64 : (page_size ≡ 4096) × (wasm64.page_size ≡ 4096)
+page_size_is_wasm64 = (refl, refl)
+
+-- The address `_map_pages` returns, when non-zero, is one MIR's `map_pages` can allocate as a
+-- zeroed pages block. Its alignment is the wasm page size, which is `wasm64`'s page size.
+pub map_pages_allocates :
+    {head top floor cap address size : ℕ} {t : State} {memory after : MirMemory} (p : Pointer)
+    → (ret : MapRetCap head top floor cap t)
+    → t.stack ≡ [ vi64 address ]
+    → (address ≡ 0 → ⊥)
+    → ltb (address + size) (address_space wasm64) ≡ true
+    → all (is_clear_of (range address size)) memory ≡ true
+    → perform_memory wasm64 (op_map_pages size) (some address) memory ≡ done (some p, after)
+    → (after ≡ memory ++ [ pages_block address size ])
+      × (p ≡ pointer_into (length memory) address)
+map_pages_allocates {address = address} {size = size} {t = t} {memory = memory} {after = after} p
+    ret stk nz fits clear performed =
+    let above = map_pages_returns_above {t = t} ret stk nz in
+    let eq : ret.1 ≡ address = grind_qf only (ret.2, stk) in
+    let positive : ltb 0 address ≡ true =
+      elim ret.3 [
+        | inl z ↦ absurd (nz (sym eq ∙ z))
+        | inr ok ↦ grind_qf only (ok.2, eq)
+      ] in
+    let aligned : eqb (address % wasm64.page_size) 0 ≡ true =
+      grind_qf only (above.2, page_size_is_wasm64) in
+    map_pages_performed address size memory after p positive aligned fits clear performed
+
+-- One `_start` argument-preparation host call: both parameters are i32 values on the stack, the
+-- call pops them and pushes ENOSYS (`host_error`), and it records no event or other change.
+pub host_args_sizes_get_step :
+    (s : State) (first second : ℕ) (below : List Val)
+    → s.stack ≡ vi32 second ∷ vi32 first ∷ below
+    → step_host s args_sizes_get ≡ record s { stack = vi32 host_error ∷ below }
+host_args_sizes_get_step s first second below top =
+    rw top refl
+
+pub host_args_get_step :
+    (s : State) (first second : ℕ) (below : List Val)
+    → s.stack ≡ vi32 second ∷ vi32 first ∷ below
+    → step_host s args_get ≡ record s { stack = vi32 host_error ∷ below }
+host_args_get_step s first second below top =
+    rw top refl
+
+pub host_environ_sizes_get_step :
+    (s : State) (first second : ℕ) (below : List Val)
+    → s.stack ≡ vi32 second ∷ vi32 first ∷ below
+    → step_host s environ_sizes_get ≡ record s { stack = vi32 host_error ∷ below }
+host_environ_sizes_get_step s first second below top =
+    rw top refl
+
+pub host_environ_get_step :
+    (s : State) (first second : ℕ) (below : List Val)
+    → s.stack ≡ vi32 second ∷ vi32 first ∷ below
+    → step_host s environ_get ≡ record s { stack = vi32 host_error ∷ below }
+host_environ_get_step s first second below top =
+    rw top refl
+
+-- The `_start` argument-preparation size query, as the backend emits it for `args_sizes_get`:
+-- two i32 constants, the host call and a drop. The stack and events after it are those after the
+-- two constants, with the errno dropped.
+pub exec_args_sizes_get :
+    (m : Module) (s : State) (address first_address : ℕ) (below : List Val)
+    → s.stack ≡ below
+    → Executes m
+        [ const (vi32 first_address), const (vi32 address), host args_sizes_get, drop ] s
+        (record s { stack = below })
+exec_args_sizes_get m s address first_address below top =
+    let s1 : State = record s { stack = vi32 first_address ∷ below } in
+    let s2 : State = record s1 { stack = vi32 address ∷ vi32 first_address ∷ below } in
+    let s3 : State = record s2 { stack = vi32 host_error ∷ below } in
+    let s3' : State = record s { stack = below } in
+    let c1 : Executes m [ const (vi32 first_address) ] s s1 =
+      record { steps = 1; lands = λ rest. rw top refl } in
+    let c2 : Executes m [ const (vi32 address) ] s1 s2 = exec_const m s1 (vi32 address) in
+    let c3 : Executes m [ host args_sizes_get ] s2 s3 =
+      record { steps = 1; lands = λ rest. refl } in
+    let c4 : Executes m [ drop ] s3 s3' =
+      record { steps = 1; lands = λ rest. refl } in
+    executes_cons c1 (executes_cons c2 (executes_cons c3 c4))
+
+-- A `store_bound` store: the bound address constant, `local.get` of the source local and an
+-- i64 store of eight bytes at `offset`.
+pub exec_store_bound :
+    (m : Module) (s : State) (source address offset value : ℕ) (below : List Val)
+    → s.stack ≡ below
+    → get_elem? s.locals source ≡ some (vi64 value)
+    → (valid_width 8 && in_bounds s.mem (address + offset) 8) ≡ true
+    → Executes m [ const (vi64 address), local_get source, store_i64 8 offset ] s
+        (record s { stack = below; mem = store_le 8 value s.mem (address + offset) })
+exec_store_bound m s source address offset value below top found fits =
+    let s1 : State = record s { stack = vi64 address ∷ below } in
+    let s2 : State = record s1 { stack = vi64 value ∷ vi64 address ∷ below } in
+    let s3 : State = record s2 { stack = below; mem = store_le 8 value s.mem (address + offset) } in
+    let c1 : Executes m [ const (vi64 address) ] s s1 =
+      record { steps = 1; lands = λ rest. rw top refl } in
+    let c2 : Executes m [ local_get source ] s1 s2 = exec_local_get m s1 source (vi64 value) found in
+    let c3 : Executes m [ store_i64 8 offset ] s2 s3 =
+      exec_store_i64 m s2 8 offset address value below refl fits in
+    executes_cons c1 (executes_cons c2 c3)
+
+-- The instruction shape of one `store_bound` call: the bound address, the source local and the
+-- eight-byte store at offset zero.
+abbrev pub store_bound_instrs : (bounds offset source : ℕ) → List Instr
+store_bound_instrs bounds offset source =
+    [ const (vi64 (bounds + offset)), local_get source, store_i64 8 0 ]
+
+-- A `store_bound` store that writes exactly at `address` (`offset = 0`).
+pub exec_store_bound_zero :
+    (m : Module) (s : State) (source address value : ℕ) (below : List Val)
+    → s.stack ≡ below
+    → get_elem? s.locals source ≡ some (vi64 value)
+    → (valid_width 8 && in_bounds s.mem address 8) ≡ true
+    → Executes m [ const (vi64 address), local_get source, store_i64 8 0 ] s
+        (record s { stack = below; mem = store_le 8 value s.mem address })
+exec_store_bound_zero m s source address value below top found fits =
+    let shifted : (valid_width 8 && in_bounds s.mem (address + 0) 8) ≡ true =
+      grind_qf only (fits) in
+    let raw = exec_store_bound m s source address 0 value below top found shifted in
+    let add0 : address + 0 ≡ address = omega in
+    let same : with_code (record s { stack = below; mem = store_le 8 value s.mem (address + 0) }) cnil
+        ≡ with_code (record s { stack = below; mem = store_le 8 value s.mem address }) cnil =
+      grind_qf only (add0) in
+    executes_to same raw
+
+-- Two `store_bound` stores in a row. The first store leaves the locals alone and the linear
+-- memory's page count alone, so the second finds its local and bound still in place.
+pub exec_store_bound_pair :
+    (m : Module) (s : State) (source1 address1 value1 source2 address2 value2 : ℕ)
+    (below : List Val)
+    → s.stack ≡ below
+    → get_elem? s.locals source1 ≡ some (vi64 value1)
+    → get_elem? s.locals source2 ≡ some (vi64 value2)
+    → (valid_width 8 && in_bounds s.mem address1 8) ≡ true
+    → (valid_width 8 && in_bounds s.mem address2 8) ≡ true
+    → Executes m
+        ([ const (vi64 address1), local_get source1, store_i64 8 0 ]
+          ++ [ const (vi64 address2), local_get source2, store_i64 8 0 ]) s
+        (record s {
+          stack = below;
+          mem = store_le 8 value2 (store_le 8 value1 s.mem address1) address2;
+        })
+exec_store_bound_pair m s source1 address1 value1 source2 address2 value2 below
+    top found1 found2 fits1 fits2 =
+    let s1 : State = record s { stack = below; mem = store_le 8 value1 s.mem address1 } in
+    let s2 : State = record s1 {
+        stack = below;
+        mem = store_le 8 value2 s1.mem address2;
+      } in
+    let c1 : Executes m [ const (vi64 address1), local_get source1, store_i64 8 0 ] s s1 =
+      exec_store_bound_zero m s source1 address1 value1 below top found1 fits1 in
+    let pages_same : s1.mem.pages ≡ s.mem.pages = store_le_pages 8 value1 s.mem address1 in
+    let fits2' : (valid_width 8 && in_bounds s1.mem address2 8) ≡ true =
+      grind_qf only (fits2, pages_same) in
+    let found2' : get_elem? s1.locals source2 ≡ some (vi64 value2) = found2 in
+    let c2 : Executes m [ const (vi64 address2), local_get source2, store_i64 8 0 ] s1 s2 =
+      exec_store_bound_zero m s1 source2 address2 value2 below refl found2' fits2' in
+    executes_append c1 c2
+
+-- The instruction shape of a WASI size query into two scratch words.
+abbrev pub size_query_instrs : (target : ℕ) (call : HostCall) → List Instr
+size_query_instrs target call =
+    [ const (vi32 target), const (vi32 (target + 4)), host call, drop ]
+
+pub exec_environ_sizes_get :
+    (m : Module) (s : State) (address first_address : ℕ) (below : List Val)
+    → s.stack ≡ below
+    → Executes m
+        [ const (vi32 first_address), const (vi32 address), host environ_sizes_get, drop ] s
+        (record s { stack = below })
+exec_environ_sizes_get m s address first_address below top =
+    let s1 : State = record s { stack = vi32 first_address ∷ below } in
+    let s2 : State = record s1 { stack = vi32 address ∷ vi32 first_address ∷ below } in
+    let s3 : State = record s2 { stack = vi32 host_error ∷ below } in
+    let s3' : State = record s { stack = below } in
+    let c1 : Executes m [ const (vi32 first_address) ] s s1 =
+      record { steps = 1; lands = λ rest. rw top refl } in
+    let c2 : Executes m [ const (vi32 address) ] s1 s2 = exec_const m s1 (vi32 address) in
+    let c3 : Executes m [ host environ_sizes_get ] s2 s3 =
+      record { steps = 1; lands = λ rest. refl } in
+    let c4 : Executes m [ drop ] s3 s3' = record { steps = 1; lands = λ rest. refl } in
+    executes_cons c1 (executes_cons c2 (executes_cons c3 c4))
+
+-- The two size queries `prep_arguments` emits first: `args_sizes_get` at `bounds + 48` and
+-- `environ_sizes_get` at `bounds + 56`. Each drops its errno and leaves the stack unchanged.
+pub exec_prep_size_queries :
+    (m : Module) (s : State) (bounds : ℕ) (below : List Val)
+    → s.stack ≡ below
+    → Executes m
+        (size_query_instrs (bounds + 48) args_sizes_get
+          ++ size_query_instrs (bounds + 56) environ_sizes_get) s
+        (record s { stack = below })
+exec_prep_size_queries m s bounds below top =
+    let first = exec_args_sizes_get m s ((bounds + 48) + 4) (bounds + 48) below top in
+    let s1 : State = record s { stack = below } in
+    let second = exec_environ_sizes_get m s1 ((bounds + 56) + 4) (bounds + 56) below refl in
+    executes_append first second
+
+-- The instruction shape of one of `prep_arguments`' host pointer writes, after the two i64
+-- locals holding the pointers and buffers are narrowed to WASI preview 1's i32 parameters.
+abbrev pub host_get_instrs : (pointers buffer : ℕ) (call : HostCall) → List Instr
+host_get_instrs pointers buffer call =
+    [ local_get pointers, i32_wrap_i64, local_get buffer, i32_wrap_i64, host call, drop ]
+
+-- The host pointer call `args_get` on locals `pointers` and `buffer`: both i64 locals are
+-- narrowed, the two i32 parameters are popped by the host call, and the errno is dropped, so the
+-- stack returns to `below` while the state otherwise stays as it was.
+pub exec_args_get :
+    (m : Module) (s : State) (pointers buffer pointer_value buffer_value : ℕ)
+    (below : List Val)
+    → get_elem? s.locals pointers ≡ some (vi64 pointer_value)
+    → get_elem? s.locals buffer ≡ some (vi64 buffer_value)
+    → s.stack ≡ below
+    → Executes m (host_get_instrs pointers buffer args_get) s (record s { stack = below })
+exec_args_get m s pointers buffer pointer_value buffer_value below found_p found_b top =
+    let s1 : State = record s { stack = vi64 pointer_value ∷ below } in
+    let s2 : State = record s1 { stack = vi32 (wrap32 pointer_value) ∷ below } in
+    let s3 : State = record s2 { stack = vi64 buffer_value ∷ vi32 (wrap32 pointer_value) ∷ below } in
+    let s4 : State = record s3 {
+        stack = vi32 (wrap32 buffer_value) ∷ vi32 (wrap32 pointer_value) ∷ below;
+      } in
+    let s5 : State = record s4 { stack = vi32 host_error ∷ below } in
+    let s6 : State = record s { stack = below } in
+    let c1 : Executes m [ local_get pointers ] s s1 =
+      executes_to (grind_qf only (top))
+        (exec_local_get m s pointers (vi64 pointer_value) found_p) in
+    let c2 : Executes m [ i32_wrap_i64 ] s1 s2 =
+      exec_i32_wrap_i64 m s1 pointer_value below refl in
+    let c3 : Executes m [ local_get buffer ] s2 s3 =
+      exec_local_get m s2 buffer (vi64 buffer_value) found_b in
+    let c4 : Executes m [ i32_wrap_i64 ] s3 s4 =
+      exec_i32_wrap_i64 m s3 buffer_value (vi32 (wrap32 pointer_value) ∷ below) refl in
+    let c5 : Executes m [ host args_get ] s4 s5 =
+      record { steps = 1; lands = λ rest. refl } in
+    let c6 : Executes m [ drop ] s5 s6 = record { steps = 1; lands = λ rest. refl } in
+    executes_cons c1 (executes_cons c2 (executes_cons c3 (executes_cons c4 (executes_cons c5 c6))))
+
+-- The host pointer call `environ_get`, with the same narrowing, host-call and drop shape as
+-- `exec_args_get`.
+pub exec_environ_get :
+    (m : Module) (s : State) (pointers buffer pointer_value buffer_value : ℕ)
+    (below : List Val)
+    → get_elem? s.locals pointers ≡ some (vi64 pointer_value)
+    → get_elem? s.locals buffer ≡ some (vi64 buffer_value)
+    → s.stack ≡ below
+    → Executes m (host_get_instrs pointers buffer environ_get) s (record s { stack = below })
+exec_environ_get m s pointers buffer pointer_value buffer_value below found_p found_b top =
+    let s1 : State = record s { stack = vi64 pointer_value ∷ below } in
+    let s2 : State = record s1 { stack = vi32 (wrap32 pointer_value) ∷ below } in
+    let s3 : State = record s2 { stack = vi64 buffer_value ∷ vi32 (wrap32 pointer_value) ∷ below } in
+    let s4 : State = record s3 {
+        stack = vi32 (wrap32 buffer_value) ∷ vi32 (wrap32 pointer_value) ∷ below;
+      } in
+    let s5 : State = record s4 { stack = vi32 host_error ∷ below } in
+    let s6 : State = record s { stack = below } in
+    let c1 : Executes m [ local_get pointers ] s s1 =
+      executes_to (grind_qf only (top))
+        (exec_local_get m s pointers (vi64 pointer_value) found_p) in
+    let c2 : Executes m [ i32_wrap_i64 ] s1 s2 =
+      exec_i32_wrap_i64 m s1 pointer_value below refl in
+    let c3 : Executes m [ local_get buffer ] s2 s3 =
+      exec_local_get m s2 buffer (vi64 buffer_value) found_b in
+    let c4 : Executes m [ i32_wrap_i64 ] s3 s4 =
+      exec_i32_wrap_i64 m s3 buffer_value (vi32 (wrap32 pointer_value) ∷ below) refl in
+    let c5 : Executes m [ host environ_get ] s4 s5 =
+      record { steps = 1; lands = λ rest. refl } in
+    let c6 : Executes m [ drop ] s5 s6 = record { steps = 1; lands = λ rest. refl } in
+    executes_cons c1 (executes_cons c2 (executes_cons c3 (executes_cons c4 (executes_cons c5 c6))))
+
+-- The two `prep_arguments` host pointer calls on the runtime's locals: `args_get` on argv 5 and
+-- args buffer 7, then `environ_get` on envp 6 and environment buffer 8.
+pub exec_prep_host_gets :
+    (m : Module) (s : State) (argv_value envp_value args_value env_value : ℕ)
+    (below : List Val)
+    → get_elem? s.locals 5 ≡ some (vi64 argv_value)
+    → get_elem? s.locals 7 ≡ some (vi64 args_value)
+    → get_elem? s.locals 6 ≡ some (vi64 envp_value)
+    → get_elem? s.locals 8 ≡ some (vi64 env_value)
+    → s.stack ≡ below
+    → Executes m
+        (host_get_instrs 5 7 args_get ++ host_get_instrs 6 8 environ_get) s
+        (record s { stack = below })
+exec_prep_host_gets m s argv_value envp_value args_value env_value below
+    argv args envp env top =
+    let first : Executes m (host_get_instrs 5 7 args_get) s (record s { stack = below }) =
+      exec_args_get m s 5 7 argv_value args_value below argv args top in
+    let s1 : State = record s { stack = below } in
+    let second : Executes m (host_get_instrs 6 8 environ_get) s1
+        (record s1 { stack = below }) =
+      exec_environ_get m s1 6 8 envp_value env_value below envp env refl in
+    executes_append first second
+
+-- When `_map_pages` refuses a size (it returns zero), MIR's `map_pages` choice `none` leaves
+-- memory alone and records a refusal in the trace.
+pub map_pages_refused :
+    (size : ℕ) (memory : MirMemory)
+    → perform_memory wasm64 (op_map_pages size) none memory ≡ done (none, memory)
+map_pages_refused size memory = refl
+
+-- A range MIR's `unmap_pages` removes succeeds when the pointer is inside a live pages block, the
+-- hole starts on a page, and the hole either is a whole page count or ends the block.
+pub unmap_pages_performed :
+    (id : BlockId) (block : Block) (pointer : Pointer) (size : ℕ)
+    (memory after : MirMemory)
+    → access memory pointer size ≡ done (id, block)
+    → is_pages block.kind ≡ true
+    → eqb (pointer.address % wasm64.page_size) 0 ≡ true
+    → (eqb (size % wasm64.page_size) 0
+        || eqb (end_of (range pointer.address size)) (end_of block.addresses)) ≡ true
+    → perform_memory wasm64 (op_unmap_pages pointer size) tt memory
+        ≡ done (tt, set memory id (record block {
+            holes = range pointer.address size ∷ block.holes;
+            live = block.live && ltb size block.addresses.size;
+          }))
+unmap_pages_performed id block pointer size memory after accessed kind aligned ends =
+    rw (accessed, kind, aligned, ends) refl
+
+-- A non-zero range that `free_pages` accepts is a range MIR's `unmap_pages` can remove: it starts
+-- on a page.
+pub free_valid_hole_aligned :
+    (floor : ℕ) (mem : Memory) (rs : List (ℕ × ℕ)) (start size : ℕ)
+    → FreeValid floor mem rs start size
+    → (size ≡ 0) ⊎ ((0 < size) × (start % page_size ≡ 0) × (size ≤ page_mask))
+free_valid_hole_aligned floor mem rs start size (inl zero) = inl zero
+free_valid_hole_aligned floor mem rs start size (inr valid) =
+    inr (valid.0, valid.3, valid.1)
