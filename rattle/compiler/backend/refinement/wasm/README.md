@@ -288,6 +288,13 @@ and the x86-64 and Linux layers.
   reaches; or the code has not stopped after `fuel` steps while `run_body` spins at least `fuel`
   steps, as a loop that MIR repeats without end. Each leaf's run, each condition's push, each
   switch subject's store and each return's run are premises.
+- `WholeRun`: whole function and call runs. `plain_prologue_code` and `aligned_prologue_code` are
+  the stack-pointer save and frame-pointer setup with and without the backend's alignment mask,
+  and `plain_prologue_runs` and `aligned_prologue_runs` run them under any outer frames to the
+  state `enter_call` and `aligned_prologue` give. `call_argument_runs` lifts `call_argument`'s
+  copy run and its `AggregateMatches` result over any outer frames. `call_run` runs `call`, the
+  callee's prologue, a copy and a body that returns through the function frame, ending in the
+  caller state; a tail after the returning body statement is never run.
 - `Shapes`: the bytes `emit_body` writes, by the shape of the code they encode. `BodyBytes`,
   `StatementBytes`, `ArmsBytes` and `KeysBytes` give the exact bytes around each control
   statement's bodies and leave a leaf's bytes, a condition's push and a switch subject's store
@@ -356,13 +363,22 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   masked prologue with that alignment. `emit_with_storage` refuses a slot that is aligned more than
   the storage that `storage_extent` found in `Codegen::new`, which the invariant keeps no larger than
   the frame's alignment, so its `slot` contract bounds the slot's alignment by it and names the
-  type's alignment in the active layouts. No lemma yet joins the backend's emitted bytes to `aligned_prologue`'s run. An aggregate argument
+  type's alignment in the active layouts. The wasm64 proofs' `WholeFunction` joins the emitted bytes
+  of `prologue_code` to the aligned prologue run (`prologue_bytes_run`, through `coded_of_emits`
+  and `prologue_code_runs`), and `function_call_run` runs a call's prologue bytes, an aggregate
+  argument copy and a returning body as the call and return, with the code after the returning
+  statement (`tail`, which `finish` fills with the trailing `unreachable` and `end`) never run.
+  An aggregate argument
   other than a 128-bit integer is copied by `copy_argument`, and `aggregate_argument` gives the
   callee's MIR local its value from that copy, and `call_argument` ties a call's homes to the
   callee's `AggregateMatches`. Its premises are the facts that the codegen's contracts give:
   that the call passes `frame_address` of the caller's home (`PassesArgument`), that the
   callee's home and the caller's have one layout, and that the callee wrote only below the
-  caller's frame pointer; no lemma yet joins them into a whole call's run. `Bodies` joins the runs of a body's code for
+  caller's frame pointer; `call_argument_runs` lifts its copy run under any outer frames, and
+  `argument_function_call_run` joins `call_argument_runs`, the prologue and the returning body
+  into one whole call run, returning the updated `AggregateMatches` beside it. The body's run is
+  still a premise that
+  no emit lemma supplies yet. `Bodies` joins the runs of a body's code for
   blocks, `Cond`, a switch's arms, loop passes, exits and returns past each of them, and
   `Induction` builds a body's run from them for every statement kind, related to MIR's
   `run_body`. Its leaves are premises: each leaf statement's run, a condition's push, a switch
