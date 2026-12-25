@@ -342,11 +342,21 @@ and the x86-64 and Linux layers.
   the aligned start nor `start + need` wraps.
 - `RunsAs`: the lift from a simulation (`Simulation`) of the compiled function's wasm run to
   `RunsAs`. A clean step advances thread 0 while it is awake and passes over no pending write.
+  `Simulation` is time-indexed: at every wasm time it gives a related MIR state, the segment of
+  the walk to the next time (`CleanWalk` wrapped as a `Segment`, empty for a pause), and a finite
+  `rank` that falls on every empty walk while the MIR state is running (`stays_drop`). An earlier
+  draft demanded that an empty walk at a related state have no runnable thread (`no_idle`), which
+  a wasm step that stays inside one MIR statement would refute; the finite rank replaces it, and
+  `no_idle_within_rank` recovers the finite form: no run of stays outlasts the start rank.
   `runs_as_of_simulation` follows each wasm step's clean walk one MIR step at a time: every cursor
   is at a segment start or part-way through a real path (`CursorPlace`), so every runnable thread
   moves (`turn_at`, `fair`) and every checkpoint explains the wasm snapshot (`explains`) at a
-  nondecreasing clock that reaches every target (`arrival_is_late`). When a walk is empty at a
-  related state, no thread is runnable (`no_idle`), so pauses are excluded.
+  nondecreasing clock that reaches every target (`arrival_is_late`).
+- `StepSimulation`: what statement-run proofs supply at each wasm step (`StepRuns`: related MIR
+  state, clean walk, and the rank that drops on empty walks), its lift to `Simulation`
+  (`simulation_of_step_runs`) and to `RunsAs` (`runs_as_of_step_runs`), related-state builders for
+  a running or halted MIR state (`related_running`, `related_halted`) and for every mid-statement
+  state of a big-step `Executes` run whose snapshot stays quiet (`related_at_time`, `related_at_end`).
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,

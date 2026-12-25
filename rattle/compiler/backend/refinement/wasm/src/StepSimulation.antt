@@ -1,0 +1,251 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From statement runs to a timing of the MIR run: the clean walk each wasm step takes, the
+-- related MIR state at every single wasm step, and the finite rank that bounds quiet steps
+-- while a thread is runnable.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use HangingCalls, Shows, Source, StartsIn, Status
+from RattleBehavior.Behavior use running as status_running, is_running
+from RattleDenotation.Platform use Event as PlatformEvent, calls_in
+from RattleDenotation.Program use Program
+from RattleMachine.Machine use
+    Outcome as MirOutcome, State as MirState, halted, pauses, running
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World
+from RattleWasm.Execution use Executes, prepend, with_code
+from RattleWasm.Machine use State as WasmState, run_for, starting, step
+from RattleWasm.Refinement use
+    RequestOf, RunsAs, matched_events, outcome_status, snapshot_of_state
+from RattleWasm.Syntax use Code, Instr, Module
+from native.List use length
+from native.Nat use add-zero
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, Subset, map
+from std.Option use none
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from RattleWasm.RunsAs use
+    CleanWalk, IsStay, Related, Segment, ShowOf, Simulation, cw_nil, cw_step, halted_shape,
+    running_shape, runs_as_of_simulation, seg_stay, seg_step, state_running
+
+-- ## Related states from snapshots
+
+-- A different wasm state with the same snapshot is related to the same MIR state.
+pub related_same_snapshot :
+    {mir : MirState} {before after : WasmState}
+    → Related before mir
+    → snapshot_of_state after ≡ snapshot_of_state before
+    → Related after mir
+related_same_snapshot {mir} {before} {after} rel same =
+    record {
+      shows = subst (λ seen. ShowOf mir seen) (sym same) rel.shows;
+      shape = rel.shape;
+    }
+
+-- A wasm state that has not halted is related to a running MIR state with at most one thread
+-- when its observed requests are among the MIR state's system calls.
+pub related_running :
+    {wasm : WasmState} (threads : List Thread) (world : World)
+    → length threads ≤ 1
+    → (snapshot_of_state wasm).outcome ≡ none
+    → Subset (map RequestOf (matched_events (snapshot_of_state wasm).outcome (snapshot_of_state wasm).trace))
+        (calls_in world.trace)
+    → Related wasm (running threads world)
+related_running {wasm} threads world bound none_out subset =
+    record {
+      shows = (status_running, calls_in world.trace, is_running, ap outcome_status (sym none_out), subset);
+      shape = running_shape threads world refl bound;
+    }
+
+-- A halted wasm state is related to a halted MIR state when the shown status is the wasm
+-- outcome's status and the shown trace contains all of its matched requests.
+pub related_halted :
+    {wasm : WasmState} (outcome : MirOutcome) (trace : List PlatformEvent)
+    (status : Status) (shown : List PlatformEvent)
+    → Shows (halted outcome trace) status shown
+    → status ≡ outcome_status (snapshot_of_state wasm).outcome
+    → Subset (map RequestOf (matched_events (snapshot_of_state wasm).outcome (snapshot_of_state wasm).trace)) shown
+    → Related wasm (halted outcome trace)
+related_halted {wasm} outcome trace status shown shows status_eq subset =
+    record {
+      shows = (status, shown, shows, status_eq, subset);
+      shape = halted_shape outcome trace refl;
+    }
+
+-- ## Clean walks as one segment
+
+-- Whether a clean walk takes no step.
+abbrev pub IsNilWalk : {program : Program} {a b : MirState} → CleanWalk program a b → Bool
+IsNilWalk (cw_nil state) = true
+IsNilWalk (cw_step a b c step clean rest) = false
+
+-- A clean walk is a segment: an empty walk stays at the same state through a MIR pause, and a
+-- non-empty walk starts with its first clean step.
+pub segment_of_walk :
+    {program : Program} {a b : MirState} → CleanWalk program a b → Segment program a b
+segment_of_walk (cw_nil state) = seg_stay refl (pauses state) refl refl
+segment_of_walk (cw_step a b c step clean rest) = seg_step b step clean rest
+
+-- A segment built from a walk is a stay exactly when the walk is empty.
+pub segment_of_walk_is_stay :
+    {program : Program} {a b : MirState} (walk : CleanWalk program a b)
+    → IsStay (segment_of_walk walk) ≡ IsNilWalk walk
+unfolding segment_of_walk
+segment_of_walk_is_stay (cw_nil state) = refl
+segment_of_walk_is_stay (cw_step a b c e clean rest) = refl
+
+-- A stay segment built from a walk has an empty walk.
+pub isnil_of_segment_of_walk :
+    {program : Program} {a b : MirState} (walk : CleanWalk program a b)
+    → IsStay (segment_of_walk walk) ≡ true
+    → IsNilWalk walk ≡ true
+isnil_of_segment_of_walk walk stay =
+    subst (λ b. b ≡ true) (segment_of_walk_is_stay walk) stay
+
+-- ## Step runs: one clean walk per wasm step with a finite rank
+
+-- What the statement-run proofs supply: at every wasm time, a related MIR state, the clean
+-- walk the next wasm step takes, and a finite rank that falls on every empty walk while the
+-- MIR state is running. Unlike an unbounded "empty walks never happen while running" from an
+-- earlier draft, the rank permits a finite number of quiet wasm steps per clean MIR step.
+pub record StepRuns (source : Source) (m : Module) (may_hang : HangingCalls) : Type 0 where
+  pub mir_at : (time : ℕ) → MirState
+  pub starts : StartsIn source (mir_at zero)
+  pub related : (time : ℕ) → Related (run_for time m (starting m)) (mir_at time)
+  pub walks : (time : ℕ) → CleanWalk source.program (mir_at time) (mir_at (suc time))
+  pub rank : (time : ℕ) → ℕ
+  pub rank_drops :
+      (time : ℕ)
+      → IsNilWalk (walks time) ≡ true
+      → state_running (mir_at time) ≡ true
+      → rank (suc time) < rank time
+
+-- Each wasm time's walk becomes a segment of the time-indexed simulation.
+simulation_of_step_runs :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    (sr : StepRuns source m may_hang)
+    → Simulation source m may_hang
+simulation_of_step_runs sr = record {
+  state = sr.mir_at;
+  starts = sr.starts;
+  related = sr.related;
+  walk = λ time. segment_of_walk (sr.walks time);
+  rank = sr.rank;
+  stays_drop = λ time stay run_now.
+      sr.rank_drops time (isnil_of_segment_of_walk (sr.walks time) stay) run_now;
+}
+
+-- From the per-step supply, the full refinement statement.
+pub runs_as_of_step_runs :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    → StepRuns source m may_hang
+    → RunsAs source m may_hang
+runs_as_of_step_runs sr = runs_as_of_simulation (simulation_of_step_runs sr)
+
+-- ## Stays keep the state and so cannot hold forever while running
+
+-- A stay segment relates equal states.
+pub stay_same :
+    {program : Program} {a b : MirState} (seg : Segment program a b)
+    → IsStay seg ≡ true
+    → a ≡ b
+stay_same (seg_stay same pause moved missed) stay = same
+stay_same (seg_step mid first clean rest) stay = absurd (false≢true stay)
+
+-- A stay while running leaves the MIR state running.
+pub stay_keeps_running :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    (d : Simulation source m may_hang) (time : ℕ)
+    → state_running (d.state time) ≡ true
+    → IsStay (d.walk time) ≡ true
+    → state_running (d.state (suc time)) ≡ true
+stay_keeps_running d time run_now stay =
+    subst (λ s. state_running s ≡ true) (stay_same (d.walk time) stay) run_now
+
+-- After `i` stays while running, the state is the start state.
+pub quiet_state :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    (d : Simulation source m may_hang) (start : ℕ)
+    (run_now : state_running (d.state start) ≡ true)
+    (i : ℕ)
+    (stays : (k : ℕ) → k < i → IsStay (d.walk (start + k)) ≡ true)
+    → d.state (start + i) ≡ d.state start
+quiet_state d start run_now zero stays = rw add-zero refl
+quiet_state d start run_now (suc i) stays =
+    let arith : start + suc i ≡ suc (start + i) = omega in
+    let prev : (k : ℕ) → k < i → IsStay (d.walk (start + k)) ≡ true =
+        λ k lt. stays k (omega lt) in
+    let here : IsStay (d.walk (start + i)) ≡ true = stays i (omega) in
+    ap (λ k. d.state k) arith
+      ∙ sym (stay_same (d.walk (start + i)) here)
+      ∙ quiet_state d start run_now i prev
+
+-- Each stay while running lowers the rank by at least one.
+pub quiet_rank :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    (d : Simulation source m may_hang) (start : ℕ)
+    (run_now : state_running (d.state start) ≡ true)
+    (i : ℕ)
+    (stays : (k : ℕ) → k < i → IsStay (d.walk (start + k)) ≡ true)
+    → d.rank (start + i) + i ≤ d.rank start
+quiet_rank d start run_now zero stays = rw add-zero (rw add-zero omega)
+quiet_rank d start run_now (suc i) stays =
+    let arith : start + suc i ≡ suc (start + i) = omega in
+    let prev : (k : ℕ) → k < i → IsStay (d.walk (start + k)) ≡ true =
+        λ k lt. stays k (omega lt) in
+    let here : IsStay (d.walk (start + i)) ≡ true = stays i (omega) in
+    let state_here : d.state (start + i) ≡ d.state start =
+        quiet_state d start run_now i prev in
+    let running_here : state_running (d.state (start + i)) ≡ true =
+        subst (λ s. state_running s ≡ true) (sym state_here) run_now in
+    let dropped : d.rank (suc (start + i)) < d.rank (start + i) =
+        d.stays_drop (start + i) here running_here in
+    let bound : d.rank (suc (start + i)) + suc i ≤ d.rank start =
+        omega only (dropped, quiet_rank d start run_now i prev) in
+    subst (λ n. n + suc i ≤ d.rank start) (sym (ap d.rank arith)) bound
+
+-- The finite no-idle statement: from a running state, some walk within the start rank is not a
+-- stay.
+pub no_idle_within_rank :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    (d : Simulation source m may_hang) (start : ℕ)
+    (run_now : state_running (d.state start) ≡ true)
+    → ((k : ℕ) → k ≤ d.rank start → IsStay (d.walk (start + k)) ≡ true) → ⊥
+no_idle_within_rank d start run_now stays_all =
+    let i : ℕ = suc (d.rank start) in
+    let stays : (k : ℕ) → k < i → IsStay (d.walk (start + k)) ≡ true =
+        λ k lt. stays_all k (omega lt) in
+    let bound : d.rank (start + i) + i ≤ d.rank start =
+        quiet_rank d start run_now i stays in
+    absurd (omega only (bound))
+
+-- ## Mid-statement states from a big-step run
+
+-- Every intermediate state of an `Executes` run, including its end, is related to the same MIR
+-- state when the run leaves the snapshot (outcome and trace) as it was at every step.
+pub related_at_time :
+    {mir : MirState} {m : Module} {instrs : List Instr} {s t : WasmState} {rest : Code}
+    (run : Executes m instrs s t)
+    (base : Related (with_code s (prepend instrs rest)) mir)
+    (quiet : (k : ℕ) → k ≤ run.steps
+      → snapshot_of_state (run_for k m (with_code s (prepend instrs rest)))
+          ≡ snapshot_of_state (with_code s (prepend instrs rest)))
+    → (k : ℕ) → k ≤ run.steps
+    → Related (run_for k m (with_code s (prepend instrs rest))) mir
+related_at_time {mir} {m} {instrs} {s} {t} {rest} run base quiet k le =
+    related_same_snapshot base (quiet k le)
+
+-- The end state of that run, with the rest of the code back in place, is related too.
+pub related_at_end :
+    {mir : MirState} {m : Module} {instrs : List Instr} {s t : WasmState} {rest : Code}
+    (run : Executes m instrs s t)
+    (base : Related (with_code s (prepend instrs rest)) mir)
+    (quiet : (k : ℕ) → k ≤ run.steps
+      → snapshot_of_state (run_for k m (with_code s (prepend instrs rest)))
+          ≡ snapshot_of_state (with_code s (prepend instrs rest)))
+    → Related (with_code t rest) mir
+related_at_end {mir} {m} {instrs} {s} {t} {rest} run base quiet =
+    related_same_snapshot
+      (related_at_time run base quiet run.steps omega)
+      (sym (ap snapshot_of_state (run.lands rest)))
