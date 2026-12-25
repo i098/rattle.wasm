@@ -318,9 +318,13 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   which gives the exit status of an `overflowed` abort, not a `panicked` one. The push of a
   128-bit shift's scalar count and of a cast's narrower operand is joined to a copied integer
   local's home and to a constant (`int_local_pushes`, `exec_const`), and
-  `proofs/Ties.antt` ties `scalar_load` to that load; no lemma yet unfolds `PushesOperand` into
-  that code, since it gives the load's instructions only through `AddsAll` and `AddsSome`. The
-  result locals' disjointness from the operand temporaries is a premise. `proofs/Ties.antt`
+  `proofs/Ties.antt` ties `scalar_load` to that load. The backend's `count_runs` and
+  `widen_runs` (`proofs/Statements.antt`) unfold `LoadsShiftAmount` and `Widens` into the
+  operand's push, which runs from every state `Matches` holds in. `shift_apart` and
+  `cast_apart` prove the operand, count and result locals apart from each other and from the
+  frame pointer's from `FixedLocals`, the layout `Codegen::new` gives. `shl_count_assign`,
+  `shr_count_assign` and `cast_up_assign` feed both into the shift and cast lemmas.
+  `proofs/Ties.antt`
   ties `WideArith`'s instruction lists, the overflowing add, subtract and multiply pieces, and
   their field stores to what the specs say `wide.rt` emits.
 - `Lowerings`, `FloatSimulation` and `WideSimulation` state their own instruction lists. The

@@ -8,7 +8,7 @@ pub mod TheConstants
 -- What it means for a lowering to emit wasm code: it adds bytes to the end of the function body
 -- that stand for those instructions in RattleWasm, and it changes nothing else.
 
-from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 from RattleWasm.Binary use
     Body, Export, FuncType, Import, export_func, export_memory, import_func, import_shared_memory,
     valtype_code
@@ -1205,15 +1205,23 @@ widen_code scalar low high =
     local_tee low ∷ (cond (signed_scalar scalar) [ const (vi64 63), i64_binop b_shr_s ] [ drop, const (vi64 0) ]
       ++ [ local_set high ])
 
+-- The fixed wasm locals `Codegen::new` numbers after the function's fewer than 2^28 parameters:
+-- the frame pointer's first, the four `i64` temporaries from the next one, and `tmp_f64` 7 past the first.
+abbrev pub FixedLocals : (frame tmp tmp_f64 : ℕ) → Type 0
+FixedLocals frame tmp tmp_f64 = (frame < 0x1000_0000) × (tmp ≡ frame + 1) × (tmp_f64 ≡ frame + 7)
+
 -- An `i64` temporary `index` places past `tmp_f64 + 1`, as `extra` numbers it.
 abbrev pub extra_at : (tmp_f64 index : ℕ) → ℕ
 extra_at tmp_f64 index = ((tmp_f64 + 1) % 2 ^ 32 + index) % 2 ^ 32
 
 -- An operand set into `(low, high)` as a 128-bit value: its halves, or a scalar widened by its sign.
-abbrev pub Widens : (frame : ℕ) → (locals : List LocalInfo) → Operand → (low high : ℕ) → (old new : List ℕ) → Type 0
-Widens frame locals value low high old new =
-    EmitsPieces frame locals [ value ] old new [ piece_halves low high ]
-    ⊎ ((scalar : Scalar) × EmitsPieces frame locals [ value ] old new [ piece_operand, piece_code (widen_code scalar low high) ])
+-- `ty` is the operand's type: the halves are loaded only for a type with no scalar, and a scalar
+-- is widened by the sign of the scalar `ty` gives.
+abbrev pub Widens : (frame : ℕ) → (locals : List LocalInfo) → MirTy → Operand → (low high : ℕ) → (old new : List ℕ) → Type 0
+Widens frame locals ty value low high old new =
+    ((scalar_of ty ≡ none) × EmitsPieces frame locals [ value ] old new [ piece_halves low high ])
+    ⊎ ((scalar : Scalar) × ScalarOfTy ty scalar
+      × EmitsPieces frame locals [ value ] old new [ piece_operand, piece_code (widen_code scalar low high) ])
 
 -- Whether `(al, ah) < (bl, bh)` as an `i32`.
 abbrev pub wide_less_code : (signed : Bool) (al ah bl bh : ℕ) → List Instr
@@ -1306,12 +1314,17 @@ abbrev pub is_overflowing_add : WideOp → Bool
 is_overflowing_add WideOp.OverflowingAdd = true
 is_overflowing_add _ = false
 
+-- A constant shift amount is loaded as halves only when its type has no scalar.
+abbrev pub CountHalves : Operand → Type 0
+CountHalves (Operand.Constant ty _) = scalar_of ty ≡ none
+CountHalves _ = ⊤
+
 -- A shift amount loaded into `amount`, possibly using `high` as a spare when the operand is 128-bit.
 abbrev pub LoadsShiftAmount : (frame : ℕ) → (locals : List LocalInfo) → Operand → (amount high : ℕ) (strict : Bool)
     → (old new : List ℕ) → Type 0
 LoadsShiftAmount frame locals operand amount high strict old new =
     EmitsPieces frame locals [ operand ] old new [ piece_operand, piece_code [ local_set amount ] ]
-    ⊎ EmitsPieces frame locals [ operand ] old new
+    ⊎ CountHalves operand × EmitsPieces frame locals [ operand ] old new
         (piece_halves amount high ∷ cond strict
           [ piece_code [ local_get amount, const (vi64 0xffff_ffff_ffff_ffff), local_get high, i64_eqz, select, local_set amount ] ]
           [])
