@@ -107,6 +107,14 @@ and the x86-64 and Linux layers.
   `+`, `-` and `*` at every width up to 64 bits. A 64-bit saturating `*` tests its product with
   an `if` with an i32 result, so it divides only where `b` is not 0 and the product is not
   `MIN * -1`.
+- `IntOps`, `Counts` and `Swaps`: the other scalar integer lowerings at every width up to 64
+  bits, on the operand's i64: `!x`, `-x` with its overflow trap, wrapping, strict and saturating `abs`, `min` and
+  `max`, bitwise `&`, `|` and `^`, wrapping and strict shifts, 64-bit and narrow rotates (a
+  narrow operand is first copied across the i64), `count_ones`, `leading_zeros` and
+  `trailing_zeros` (`i64.popcnt`, `i64.clz` and `i64.ctz` on the masked operand), and
+  `swap_bytes` and `reverse_bits` (a shift to the top of the i64, the masked shift steps and a
+  rotate by 32). Each pushes the i64 of MIR's value. The counting and bit-group lemmas follow
+  the compiler's own in `codegen/common/words/lemmas`, which this library cannot import.
 - `FloatSimulation`: strict float lowerings on `binary32` and `binary64` locals: a float local's
   load and store, add, subtract, multiply, divide, the six comparisons, square root and the four
   roundings to a whole number, and the whole statement `target = left op right`.
@@ -360,8 +368,9 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `wide_constant_supplies` a 128-bit constant's. The specs of `emit_binary` and `emit_unary` tie
   the lowering's scalar to the one `scalar_of` gives for the rvalue's type, and a 128-bit
   compare's sign to its type, and `emit_scalar_constant` pushes `constant_val` of the constant's
-  scalar and bits. Integer `-x`, `!x`, `abs`, counts, byte swaps, `min`, `max`, bitwise
-  operations, shifts and rotates on scalars have no statement run yet.
+  scalar and bits. The scalar integer `-x`, `!x`, `abs`, counts, byte swaps, bit reversal,
+  `min`, `max`, bitwise operations, shifts and rotates of `IntOps`, `Counts` and `Swaps` each have
+  a statement run too.
 - Floats: `min` and `max` have no lowering (the backend refuses them), and no lemma relates
   `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero,
   strict or `any_nan`, has no lemma. The backend refuses a

@@ -1,0 +1,358 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Simulation for the wasm64 backend's bit counts: on the i64 of MIR's operand, the masked value
+-- and `i64.popcnt`, `i64.clz` or `i64.ctz` push the i64 of MIR's count of ones, leading zeros or
+-- trailing zeros. The counting lemmas follow `codegen/common/words/lemmas/Counts.antt`, which
+-- RattleWasm cannot import: its counts are Wasm's, by halving, against MIR's `count_places`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use modulo, ℤ
+from RattleIntegers.Proofs.Modulo use modulo-lt
+from RattleLanguage.Bits use bit_at, count_places
+from RattleLanguage.Operators use unary_value, count_bits as mir_count
+from RattleLanguage.Proofs.Value use to_bits-lt
+from RattleLanguage.Syntax use IntTy, count_ones, leading_zeros, trailing_zeros
+from RattleLanguage.Value use Value, int, to_bits, width
+from RattleWasm.Execution use
+    Executes, exec_const, exec_i64_binop, exec_i64_clz, exec_i64_ctz, exec_i64_eqz, exec_i64_popcnt,
+    exec_local_get, exec_local_set, exec_select, executes_append, executes_cons, executes_nil, executes_to,
+    get_elem?-set_same
+from RattleWasm.Machine use State
+from RattleWasm.Matching use word_of
+from RattleWasm.Pointers use modulo_narrow
+from RattleWasm.Syntax use Instr, Module, b_and, b_sub, cnil, const, i64_binop, i64_clz, i64_ctz, i64_eqz, i64_popcnt, local_get, local_set, select
+from RattleWasm.Values use
+    Val, count_bits, i64_and, i64_sub, leading_zeroes, trailing_zeroes, two64, vi64,
+    i64_clz as clz, i64_ctz as ctz, i64_eqz as eqz, i64_popcnt as popcnt
+from native.Bits use bit_and-two-pow-sub-one, lt-two-pow_self, two-pow-le-two-pow, two-pow-pos
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, set
+from native.Nat use
+    add-mod_right, div-div-eq-div-mul, div-eq_of_lt, div-one, le-div_iff_mul-le, mod-add-div, mod-eq_of_lt,
+    mod-lt, mul_assoc, pow-succ', zero-mod
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Counting places
+
+from_lowest : (total : ℕ) (test later : ℕ → Bool)
+    → ((place : ℕ) → test (suc place) ≡ later place)
+    → count_places (suc total) test ≡ cond (test 0) 1 0 + count_places total later
+from_lowest zero _ _ _ = refl
+from_lowest (suc total) test later same =
+    omega only
+      (from_lowest total test later same, ap (λ it. let one : ℕ = cond it 1 0 in one) (same total))
+
+all_alike : (total : ℕ) (b : Bool) → count_places total (λ _. b) ≡ cond b total 0
+all_alike zero true = refl
+all_alike zero false = refl
+all_alike (suc total) true = omega only (all_alike total true)
+all_alike (suc total) false = omega only (all_alike total false)
+
+pub few_places : (total : ℕ) (test : ℕ → Bool) → count_places total test ≤ total
+few_places zero _ = omega
+few_places (suc total) test = grind_qf only (few_places total test)
+
+-- Places past `w` where the test fails add nothing to the count.
+widen_false : (w : ℕ) (test : ℕ → Bool) → ((place : ℕ) → w ≤ place → test place ≡ false) → (more : ℕ)
+    → count_places (w + more) test ≡ count_places w test
+widen_false w test high zero = let same : w + 0 ≡ w = omega in ap (λ n. count_places n test) same
+widen_false w test high (suc more) =
+    let longer : w + suc more ≡ suc (w + more) = omega in
+    ap (λ n. count_places n test) longer
+      ∙ omega only (widen_false w test high more, ap (λ it. let one : ℕ = cond it 1 0 in one) (high (w + more) omega))
+
+-- Places past `w` where the test holds add one each.
+widen_true : (w : ℕ) (test : ℕ → Bool) → ((place : ℕ) → w ≤ place → test place ≡ true) → (more : ℕ)
+    → count_places (w + more) test ≡ more + count_places w test
+widen_true w test high zero = let same : w + 0 ≡ w = omega in ap (λ n. count_places n test) same ∙ omega
+widen_true w test high (suc more) =
+    let longer : w + suc more ≡ suc (w + more) = omega in
+    ap (λ n. count_places n test) longer
+      ∙ omega only (widen_true w test high more, ap (λ it. let one : ℕ = cond it 1 0 in one) (high (w + more) omega))
+
+halves : (x place : ℕ) → x / 2 ^ suc place ≡ x / 2 / 2 ^ place
+halves x place = ap (λ d. x / d) (pow-succ' 2 place) ∙ sym (div-div-eq-div-mul x 2 (2 ^ place))
+
+by_parity : (P : Type 0) (x : ℕ) → (x % 2 ≡ 0 → P) → (x % 2 ≡ 1 → P) → P
+by_parity P x even odd = pick (eqb (x % 2) 1) refl
+  where
+    pick : (b : Bool) → eqb (x % 2) 1 ≡ b → P
+    pick true e = odd (grind_qf only (e))
+    pick false e = even (grind_qf only (e, mod-lt x {m = 2} (omega)))
+
+-- ## Wasm's counts as MIR's
+
+ones_low : (total x : ℕ) → count_bits total x ≡ count_places total (bit_at x)
+ones_low zero x = refl
+ones_low (suc total) x =
+    let lowest : bit_at x 0 ≡ eqb (x % 2) 1 = ap (λ it. eqb (it % 2) 1) (div-one x) in
+    let split = from_lowest total (bit_at x) (bit_at (x / 2)) λ place. ap (λ it. eqb (it % 2) 1) (halves x place) in
+    by_parity _ x
+      (λ even. grind_qf only (even, lowest, split, ones_low total (x / 2)))
+      (λ odd. grind_qf only (odd, lowest, split, ones_low total (x / 2)))
+
+abbrev pub is_above : (x place : ℕ) → Bool
+is_above x place = eqb (x / 2 ^ place) 0
+
+none_above : (total x : ℕ) → 2 ^ total ≤ 2 * x → count_places total (is_above x) ≡ 0
+none_above zero x _ = refl
+none_above (suc total) x big =
+    let fits : 2 ^ total ≤ x = omega only (big, pow-succ' 2 total) in
+    let some_left : 1 ≤ x / 2 ^ total = (le-div_iff_mul-le (two-pow-pos total)).1 (omega only (fits)) in
+    grind_qf only (some_left, none_above total x (omega only (fits)))
+
+lead_low : (total x : ℕ) → leading_zeroes total x ≡ count_places total (is_above x)
+lead_low zero x = refl
+lead_low (suc total) x = pick (lead_low total x) (ltb x (2 ^ total)) refl
+  where
+    pick : leading_zeroes total x ≡ count_places total (is_above x) → (b : Bool) → ltb x (2 ^ total) ≡ b → leading_zeroes (suc total) x ≡ count_places (suc total) (is_above x)
+    pick earlier true small =
+      let gone : x / 2 ^ total ≡ 0 = div-eq_of_lt (grind_qf only (small)) in
+      rw small (grind_qf only (gone, earlier))
+    pick earlier false big =
+      let fits : 2 ^ total ≤ x = grind_qf only (big) in
+      rw big (sym (none_above (suc total) x (omega only (fits, pow-succ' 2 total))))
+
+abbrev pub is_under : (x place : ℕ) → Bool
+is_under x place = eqb (x % 2 ^ (place + 1)) 0
+
+mod-double : (x k : ℕ) → x % (2 * k) ≡ x % 2 + 2 * (x / 2 % k)
+mod-double x k = omega only (mod-add-div x (2 * k), mod-add-div (x / 2) k,
+    ap (λ it. 2 * k * it) (div-div-eq-div-mul x 2 k), mul_assoc 2 k (x / 2 / k))
+
+trail_low : (total x : ℕ) → trailing_zeroes total x ≡ count_places total (is_under x)
+trail_low zero x = refl
+trail_low (suc total) x =
+    let split : (place : ℕ) → x % 2 ^ (suc place + 1) ≡ x % 2 + 2 * (x / 2 % 2 ^ (place + 1)) =
+      λ place. let up : suc place + 1 ≡ suc (place + 1) = omega in
+        ap (λ k. x % 2 ^ k) up ∙ ap (λ it. x % it) (pow-succ' 2 (place + 1)) ∙ mod-double x (2 ^ (place + 1)) in
+    by_parity _ x
+      (λ even. grind_qf only (even,
+        from_lowest total (is_under x) (is_under (x / 2)) (λ place. grind_qf only (split place, even)),
+        trail_low total (x / 2)))
+      (λ odd. grind_qf only (odd,
+        from_lowest total (is_under x) (λ _. false) (λ place. grind_qf only (split place, odd)),
+        all_alike total false))
+
+zero_under : (total : ℕ) → count_places total (is_under 0) ≡ total
+zero_under zero = refl
+zero_under (suc total) =
+    omega only (zero_under total, ap (λ it. let one : ℕ = cond (eqb it 0) 1 0 in one) (zero-mod (2 ^ (total + 1))))
+
+-- ## The count's word
+
+-- MIR's count of a value of at most 64 bits is its own i64.
+count_word : (ty : IntTy) (x : ℤ) (test : (bits place : ℕ) → Bool) (v : Value)
+    → leb (width ty) 64 ≡ true
+    → mir_count ty x test ≡ some v
+    → word_of v ≡ count_places (width ty) (test (to_bits ty x))
+count_word ty x test v w gives =
+    let short : width ty ≤ 64 = grind_qf only (w) in
+    sym (ap word_of (some-injective _ _ gives))
+      ∙ mod-eq_of_lt (omega only (few_places (width ty) (test (to_bits ty x)), short, lt-two-pow_self 64))
+
+below_place : (ty : IntTy) (x : ℤ) (place : ℕ) → width ty ≤ place → to_bits ty x < 2 ^ place
+below_place ty x place far = omega only (to_bits-lt ty x, two-pow-le-two-pow (width ty) place far)
+
+-- ## Lowerings
+
+-- The operand's low `width` bits, as `emit_count_int` keeps them.
+abbrev pub width_mask : IntTy → List Instr
+width_mask ty = cond (ltb (width ty) 64) [ const (vi64 (2 ^ width ty - 1)), i64_binop b_and ] []
+
+mask_runs : (m : Module) (s : State) (ty : IntTy) (x : ℤ) (below : List Val)
+    → leb (width ty) 64 ≡ true
+    → s.stack ≡ vi64 (modulo x two64) ∷ below
+    → Executes m (width_mask ty) s (record s { stack = vi64 (to_bits ty x) ∷ below })
+mask_runs m s ty x below w top = by (ltb (width ty) 64) refl
+  where
+    by : (narrow : Bool) → ltb (width ty) 64 ≡ narrow
+        → Executes m (width_mask ty) s (record s { stack = vi64 (to_bits ty x) ∷ below })
+    by true narrow =
+      let wx = modulo x two64 in
+      let ones = 2 ^ width ty - 1 in
+      let low : i64_and wx ones ≡ to_bits ty x =
+        ap (λ n. n % two64) (bit_and-two-pow-sub-one (width ty) wx ∙ sym (modulo_narrow ty x w))
+          ∙ mod-eq_of_lt (below_place ty x 64 (grind_qf only (w))) in
+      rw narrow
+        (subst (λ n. Executes m [ const (vi64 ones), i64_binop b_and ] s (record s { stack = vi64 n ∷ below })) low
+          (executes_cons (exec_const m s (vi64 ones))
+            (exec_i64_binop m _ b_and wx ones (vi64 (i64_and wx ones)) below
+              (ap (λ st. vi64 ones ∷ st) top) refl refl)))
+    by false wide =
+      let full : width ty ≡ 64 = grind_qf only (w, wide) in
+      let big : modulo x two64 < 2 ^ width ty = rw full (modulo-lt two64 (two-pow-pos 64) x) in
+      let same : to_bits ty x ≡ modulo x two64 = modulo_narrow ty x w ∙ mod-eq_of_lt big in
+      rw wide
+        (subst (λ n. Executes m [] s (record s { stack = vi64 n ∷ below })) (sym same)
+          (executes_to (ap (λ st. record s { stack = st; code = cnil; outcome = none }) top) (executes_nil m s)))
+
+-- The mask, then the masked value into `a`, then a counting tail that pushes `out`.
+count_prefix : (m : Module) (s : State) (ty : IntTy) (a : ℕ) (x : ℤ) (below : List Val) (tail : List Instr) (out : ℕ)
+    → leb (width ty) 64 ≡ true
+    → s.stack ≡ vi64 (modulo x two64) ∷ below
+    → ltb a (length s.locals) ≡ true
+    → ((t : State) → t.stack ≡ below → get_elem? t.locals a ≡ some (vi64 (to_bits ty x))
+        → Executes m tail t (record t { stack = vi64 out ∷ below }))
+    → Executes m (width_mask ty ++ (local_set a ∷ tail)) s
+        (record s { locals = set s.locals a (vi64 (to_bits ty x)); stack = vi64 out ∷ below })
+count_prefix m s ty a x below tail out w top inside rest =
+    let bits = to_bits ty x in
+    executes_append (mask_runs m s ty x below w top)
+      (executes_cons (exec_local_set m (record s { stack = vi64 bits ∷ below }) a (vi64 bits) below refl inside)
+        (rest (record s { locals = set s.locals a (vi64 bits); stack = below }) refl
+          (get_elem?-set_same s.locals a (vi64 bits) inside)))
+
+abbrev pub ones_body : IntTy → ℕ → List Instr
+ones_body ty a = width_mask ty ++ (local_set a ∷ [ local_get a, i64_popcnt ])
+
+-- MIR's `count_ones` on an integer of at most 64 bits, on the operand's i64 on the stack.
+pub ones_lowering : (m : Module) (s : State) (ty : IntTy) (a : ℕ) (x : ℤ) (v : Value) (below : List Val)
+    → leb (width ty) 64 ≡ true
+    → unary_value count_ones (int ty x) ≡ some v
+    → s.stack ≡ vi64 (modulo x two64) ∷ below
+    → ltb a (length s.locals) ≡ true
+    → Executes m (ones_body ty a) s
+        (record s { locals = set s.locals a (vi64 (to_bits ty x)); stack = vi64 (word_of v) ∷ below })
+ones_lowering m s ty a x v below w gives top inside =
+    let bits = to_bits ty x in
+    let short : width ty ≤ 64 = grind_qf only (w) in
+    let high : (place : ℕ) → width ty ≤ place → bit_at bits place ≡ false =
+      λ place far. rw (div-eq_of_lt (below_place ty x place far)) refl in
+    let split : 64 ≡ width ty + (64 - width ty) = omega only (short) in
+    let counted : popcnt bits ≡ word_of v =
+      ones_low 64 bits
+        ∙ ap (λ n. count_places n (bit_at bits)) split
+        ∙ widen_false (width ty) (bit_at bits) high (64 - width ty)
+        ∙ sym (count_word ty x bit_at v w gives) in
+    count_prefix m s ty a x below _ (word_of v) w top inside λ t sb at.
+      subst (λ n. Executes m [ local_get a, i64_popcnt ] t (record t { stack = vi64 n ∷ below })) counted
+        (executes_cons (exec_local_get m t a (vi64 bits) at)
+          (exec_i64_popcnt m _ bits below (ap (λ st. vi64 bits ∷ st) sb)))
+
+abbrev pub leading_tail : IntTy → ℕ → List Instr
+leading_tail ty a =
+    local_get a ∷ i64_clz ∷ cond (ltb (width ty) 64) [ const (vi64 (64 - width ty)), i64_binop b_sub ] []
+
+abbrev pub leading_body : IntTy → ℕ → List Instr
+leading_body ty a = width_mask ty ++ (local_set a ∷ leading_tail ty a)
+
+-- MIR's `leading_zeros` on an integer of at most 64 bits, on the operand's i64 on the stack.
+pub leading_lowering : (m : Module) (s : State) (ty : IntTy) (a : ℕ) (x : ℤ) (v : Value) (below : List Val)
+    → leb (width ty) 64 ≡ true
+    → unary_value leading_zeros (int ty x) ≡ some v
+    → s.stack ≡ vi64 (modulo x two64) ∷ below
+    → ltb a (length s.locals) ≡ true
+    → Executes m (leading_body ty a) s
+        (record s { locals = set s.locals a (vi64 (to_bits ty x)); stack = vi64 (word_of v) ∷ below })
+leading_lowering m s ty a x v below w gives top inside =
+    count_prefix m s ty a x below _ (word_of v) w top inside λ t sb at. by t sb at (ltb (width ty) 64) refl
+  where
+    bits : ℕ
+    bits = to_bits ty x
+    counted : clz bits ≡ count_places 64 (is_above bits)
+    counted = lead_low 64 bits
+    word : word_of v ≡ count_places (width ty) (is_above bits)
+    word = count_word ty x (λ b place. eqb (b / 2 ^ place) 0) v w gives
+    by : (t : State) → t.stack ≡ below → get_elem? t.locals a ≡ some (vi64 bits)
+        → (narrow : Bool) → ltb (width ty) 64 ≡ narrow
+        → Executes m (leading_tail ty a) t (record t { stack = vi64 (word_of v) ∷ below })
+    by t sb at true narrow =
+      let short : width ty ≤ 64 = grind_qf only (w) in
+      let c = count_places (width ty) (is_above bits) in
+      let high : (place : ℕ) → width ty ≤ place → is_above bits place ≡ true =
+        λ place far. rw (div-eq_of_lt (below_place ty x place far)) refl in
+      let split : 64 ≡ width ty + (64 - width ty) = omega only (short) in
+      let back : 64 - width ty + c + two64 - (64 - width ty) ≡ c + two64 = omega in
+      let all : clz bits ≡ (64 - width ty) + c =
+        counted
+          ∙ ap (λ n. count_places n (is_above bits)) split
+          ∙ widen_true (width ty) (is_above bits) high (64 - width ty) in
+      let less : i64_sub (clz bits) (64 - width ty) ≡ word_of v =
+        ap (λ l. (l + two64 - (64 - width ty)) % two64) all
+          ∙ ap (λ n. n % two64) back
+          ∙ add-mod_right c two64
+          ∙ mod-eq_of_lt (omega only (few_places (width ty) (is_above bits), short, lt-two-pow_self 64))
+          ∙ sym word in
+      rw narrow
+        (subst (λ n. Executes m [ local_get a, i64_clz, const (vi64 (64 - width ty)), i64_binop b_sub ] t
+            (record t { stack = vi64 n ∷ below })) less
+          (executes_cons (exec_local_get m t a (vi64 bits) at)
+            (executes_cons (exec_i64_clz m _ bits below (ap (λ st. vi64 bits ∷ st) sb))
+              (executes_cons (exec_const m _ (vi64 (64 - width ty)))
+                (exec_i64_binop m _ b_sub (clz bits) (64 - width ty) (vi64 (i64_sub (clz bits) (64 - width ty))) below
+                  refl refl refl)))))
+    by t sb at false wide =
+      let full : width ty ≡ 64 = grind_qf only (w, wide) in
+      let same : clz bits ≡ word_of v =
+        counted ∙ ap (λ n. count_places n (is_above bits)) (sym full) ∙ sym word in
+      rw wide
+        (subst (λ n. Executes m [ local_get a, i64_clz ] t (record t { stack = vi64 n ∷ below })) same
+          (executes_cons (exec_local_get m t a (vi64 bits) at)
+            (exec_i64_clz m _ bits below (ap (λ st. vi64 bits ∷ st) sb))))
+
+abbrev pub trailing_tail : IntTy → ℕ → List Instr
+trailing_tail ty a = cond (eqb (width ty) 64) [ local_get a, i64_ctz ]
+    [ const (vi64 (width ty)), local_get a, i64_ctz, local_get a, i64_eqz, select ]
+
+abbrev pub trailing_body : IntTy → ℕ → List Instr
+trailing_body ty a = width_mask ty ++ (local_set a ∷ trailing_tail ty a)
+
+-- MIR's `trailing_zeros` on an integer of at most 64 bits, on the operand's i64 on the stack. Below
+-- 64 bits, `i64.ctz` of zero counts 64, so a select gives the width instead.
+pub trailing_lowering : (m : Module) (s : State) (ty : IntTy) (a : ℕ) (x : ℤ) (v : Value) (below : List Val)
+    → leb (width ty) 64 ≡ true
+    → unary_value trailing_zeros (int ty x) ≡ some v
+    → s.stack ≡ vi64 (modulo x two64) ∷ below
+    → ltb a (length s.locals) ≡ true
+    → Executes m (trailing_body ty a) s
+        (record s { locals = set s.locals a (vi64 (to_bits ty x)); stack = vi64 (word_of v) ∷ below })
+trailing_lowering m s ty a x v below w gives top inside =
+    count_prefix m s ty a x below _ (word_of v) w top inside λ t sb at. by t sb at (eqb (width ty) 64) refl
+  where
+    bits : ℕ
+    bits = to_bits ty x
+    counted : ctz bits ≡ count_places 64 (is_under bits)
+    counted = trail_low 64 bits
+    word : word_of v ≡ count_places (width ty) (is_under bits)
+    word = count_word ty x (λ b place. eqb (b % 2 ^ (place + 1)) 0) v w gives
+    chosen : (zero : Bool) → eqb bits 0 ≡ zero
+        → cond (eqb (eqz bits) 0) (vi64 (ctz bits)) (vi64 (width ty)) ≡ vi64 (word_of v)
+    chosen true empty_bits =
+      let empty : bits ≡ 0 = grind_qf only (empty_bits) in
+      rw empty_bits (ap vi64 (sym (zero_under (width ty)) ∙ ap (λ b. count_places (width ty) (is_under b)) (sym empty) ∙ sym word))
+    chosen false some_bits =
+      let short : width ty ≤ 64 = grind_qf only (w) in
+      let high : (place : ℕ) → width ty ≤ place → is_under bits place ≡ false =
+        λ place far. rw (mod-eq_of_lt (below_place ty x (place + 1) (omega only (far)))) some_bits in
+      let split : 64 ≡ width ty + (64 - width ty) = omega only (short) in
+      rw some_bits (ap vi64 (counted
+        ∙ ap (λ n. count_places n (is_under bits)) split
+        ∙ widen_false (width ty) (is_under bits) high (64 - width ty)
+        ∙ sym word))
+    by : (t : State) → t.stack ≡ below → get_elem? t.locals a ≡ some (vi64 bits)
+        → (wide : Bool) → eqb (width ty) 64 ≡ wide
+        → Executes m (trailing_tail ty a) t (record t { stack = vi64 (word_of v) ∷ below })
+    by t sb at true wide =
+      let full : width ty ≡ 64 = grind_qf only (wide) in
+      let same : ctz bits ≡ word_of v =
+        counted ∙ ap (λ n. count_places n (is_under bits)) (sym full) ∙ sym word in
+      rw wide
+        (subst (λ n. Executes m [ local_get a, i64_ctz ] t (record t { stack = vi64 n ∷ below })) same
+          (executes_cons (exec_local_get m t a (vi64 bits) at)
+            (exec_i64_ctz m _ bits below (ap (λ st. vi64 bits ∷ st) sb))))
+    by t sb at false narrow =
+      let wv = vi64 (width ty) in
+      rw narrow
+        (subst (λ r. Executes m [ const wv, local_get a, i64_ctz, local_get a, i64_eqz, select ] t
+            (record t { stack = r ∷ below })) (chosen (eqb bits 0) refl)
+          (executes_cons (exec_const m t wv)
+            (executes_cons (exec_local_get m _ a (vi64 bits) at)
+              (executes_cons (exec_i64_ctz m _ bits (wv ∷ below) (ap (λ st. vi64 bits ∷ wv ∷ st) sb))
+                (executes_cons (exec_local_get m _ a (vi64 bits) at)
+                  (executes_cons (exec_i64_eqz m _ bits (vi64 (ctz bits) ∷ wv ∷ below) refl)
+                    (exec_select m _ wv (vi64 (ctz bits)) (eqz bits) below refl)))))))
