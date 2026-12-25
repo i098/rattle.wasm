@@ -31,7 +31,7 @@ from RattleDenotation.Context use Context, gives, has_type
 from RattleDenotation.Denotation use finish_with, normally, run_statement
 from RattleDenotation.Expressions use Locals, gives_in, read, scalar_value, update
 from RattleIeee.Float use Format, binary32, binary64
-from RattleLanguage.Syntax use Mode, Ty, any_nan, assign, saturating, shl, shr, strict, wrapping
+from RattleLanguage.Syntax use Mode, Ty, any_nan, assign, rotate_left, rotate_right, saturating, shl, shr, strict, wrapping
 from RattleLanguage.Value use Value, fits, from_bits, is_signed, width, aggregate, any_bytes, bool, float, int, maybe_nan, ptr, unit
 from RattleMemory.Memory use Memory as MirMemory
 from RattleTrees.Proofs.Tree use pure-bind
@@ -60,7 +60,7 @@ use RattleWasm.WideMore as wm
 from RattleWasm.Matching use Home, Homes, Matches, matches_keep, matches_store, suits, word_of
 from RattleWasm.Memory use store_le
 from RattleWasm.Simulation use load_local, push_address, store_local
-from RattleWasm.Syntax use BinOp, b_shl, const, FBinOp, FRel, FUnOp, Instr, f_compare, fr_ne, f_unop, fb_copysign, fu_abs, fu_neg, b_add, b_div_s, b_sub, i64_binop, local_set, i64_extend_i32_u, Module, f_binop, load_f, load_i64, store_f, store_i64
+from RattleWasm.Syntax use BinOp, b_shl, const, FBinOp, FRel, FUnOp, Instr, f_compare, fr_ne, f_unop, fb_copysign, fu_abs, fu_neg, b_add, b_div_s, b_sub, i64_binop, local_set, i64_extend_i32_u, Module, f_binop, load_f, load_i64, store_f, store_i64, b_rotl, b_rotr
 from RattleWasm.Values use Val, two64, vf32, vi64
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
 from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
@@ -1254,6 +1254,72 @@ strict_shr_assign_runs m s tmp x t right_ty target left right target_info a b re
       rw plain (io.strict_shr_lowering m q (int_ty_of t) (int_ty_of right_ty) tmp (tmp_at tmp 1) a b result w wr fa
         gives at_a at_b)))
     suited (plain ∙ sym (int_plain t)) assigns
+
+-- MIR's left rotate on a 64-bit integer, by an integer of at most 64 bits.
+pub rotl_64_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tmp x : ℕ) (t : IntTy) (right_ty : IntTy)
+    (target : ℕ) (left right : Operand) (target_info : LocalInfo) (a b : ℤ) (result : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → eqb (width (int_ty_of t)) 64 ≡ true → leb (width (int_ty_of right_ty)) 64 ≡ true
+    → binary_value rotate_left (int (int_ty_of t) a) (int (int_ty_of right_ty) b) ≡ some result
+    → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar (ties.int_scalar t)
+    → Supplies locals values left (int (int_ty_of t) a) → Supplies locals values right (int (int_ty_of right_ty) b)
+    → suits (home_of target_info (ties.int_scalar t)) result ≡ true
+    → value_format result ≡ none
+    → AssignsScalar frame locals tmp x target (ties.int_scalar t)
+        (Rvalue-variants.Binary BinaryOp.RotateLeft (MirTy.Int t) left right) old new
+    → (code : List Instr) × Emits old new code × (u : State) × Executes m code s u
+      × Matches homes frame (update values target result) memory u
+rotl_64_assign_runs m s tmp x t right_ty target left right target_info a b result
+    matched fit w wr gives tf tk ls rs suited plain assigns =
+  let narrow : leb (width (int_ty_of t)) 64 ≡ true = grind_qf (w) in
+  let tail = i64_binop b_rotl ∷ lw.canonical (int_ty_of t) in
+  let shape : (pieces : List Piece) → BinaryPick BinaryOp.RotateLeft (MirTy.Int t) tmp pieces → pieces ≡ on_both tail =
+    λ pieces pick. some-injective _ _ (sym (pick_scalar {op = BinaryOp.RotateLeft} {ty = MirTy.Int t} {tmp = tmp} {pieces = pieces}
+      (ties.int_scalar t) (int_scalar_of t narrow) pick) ∙ ties.rotl_64_tie t tmp (tmp_at tmp 1) (tmp_at tmp 2) w) in
+  let runs : (below : List Val)
+      → Executes m tail (record s { stack = value_val (int (int_ty_of right_ty) b) ∷ value_val (int (int_ty_of t) a) ∷ below })
+          (record s { stack = value_val result ∷ below }) =
+    λ below. rw plain
+      (io.rotl_64_lowering m (record s { stack = value_val (int (int_ty_of right_ty) b) ∷ value_val (int (int_ty_of t) a) ∷ below })
+        (int_ty_of t) (int_ty_of right_ty) a b result below w wr gives refl) in
+  binary_assign_runs m s tmp x BinaryOp.RotateLeft (MirTy.Int t) tail target left right target_info (ties.int_scalar t)
+    (int (int_ty_of t) a) (int (int_ty_of right_ty) b) result
+    matched fit tf tk ls rs shape runs suited (plain ∙ sym (int_plain t)) assigns
+
+-- MIR's right rotate on a 64-bit integer, by an integer of at most 64 bits.
+pub rotr_64_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tmp x : ℕ) (t : IntTy) (right_ty : IntTy)
+    (target : ℕ) (left right : Operand) (target_info : LocalInfo) (a b : ℤ) (result : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → eqb (width (int_ty_of t)) 64 ≡ true → leb (width (int_ty_of right_ty)) 64 ≡ true
+    → binary_value rotate_right (int (int_ty_of t) a) (int (int_ty_of right_ty) b) ≡ some result
+    → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar (ties.int_scalar t)
+    → Supplies locals values left (int (int_ty_of t) a) → Supplies locals values right (int (int_ty_of right_ty) b)
+    → suits (home_of target_info (ties.int_scalar t)) result ≡ true
+    → value_format result ≡ none
+    → AssignsScalar frame locals tmp x target (ties.int_scalar t)
+        (Rvalue-variants.Binary BinaryOp.RotateRight (MirTy.Int t) left right) old new
+    → (code : List Instr) × Emits old new code × (u : State) × Executes m code s u
+      × Matches homes frame (update values target result) memory u
+rotr_64_assign_runs m s tmp x t right_ty target left right target_info a b result
+    matched fit w wr gives tf tk ls rs suited plain assigns =
+  let narrow : leb (width (int_ty_of t)) 64 ≡ true = grind_qf (w) in
+  let tail = i64_binop b_rotr ∷ lw.canonical (int_ty_of t) in
+  let shape : (pieces : List Piece) → BinaryPick BinaryOp.RotateRight (MirTy.Int t) tmp pieces → pieces ≡ on_both tail =
+    λ pieces pick. some-injective _ _ (sym (pick_scalar {op = BinaryOp.RotateRight} {ty = MirTy.Int t} {tmp = tmp} {pieces = pieces}
+      (ties.int_scalar t) (int_scalar_of t narrow) pick) ∙ ties.rotr_64_tie t tmp (tmp_at tmp 1) (tmp_at tmp 2) w) in
+  let runs : (below : List Val)
+      → Executes m tail (record s { stack = value_val (int (int_ty_of right_ty) b) ∷ value_val (int (int_ty_of t) a) ∷ below })
+          (record s { stack = value_val result ∷ below }) =
+    λ below. rw plain
+      (io.rotr_64_lowering m (record s { stack = value_val (int (int_ty_of right_ty) b) ∷ value_val (int (int_ty_of t) a) ∷ below })
+        (int_ty_of t) (int_ty_of right_ty) a b result below w wr gives refl) in
+  binary_assign_runs m s tmp x BinaryOp.RotateRight (MirTy.Int t) tail target left right target_info (ties.int_scalar t)
+    (int (int_ty_of t) a) (int (int_ty_of right_ty) b) result
+    matched fit tf tk ls rs shape runs suited (plain ∙ sym (int_plain t)) assigns
 
 -- An i32 boolean flag widened to an i64 is the boolean's i64.
 word_bool : (c : Bool) → cond c 1 0 ≡ word_of (bool c)

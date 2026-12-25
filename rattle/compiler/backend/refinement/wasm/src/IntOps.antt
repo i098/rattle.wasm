@@ -7,12 +7,12 @@
 
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ, floor_div, magnitude, neg_ℤ, ◌-ℤ◌, positive_part, modulo, negsuc, pos, ℤ, ◌*ℤ◌
-from RattleIntegers.Proofs.Modulo use modulo-lt, modulo-mul
-from RattleLanguage.Operators use shift, int_result, clamp, binary_value, unary_value, wrap
+from RattleIntegers.Proofs.Modulo use modulo-lt, modulo-mul, modulo-neg
+from RattleLanguage.Operators use rotated, shift, int_result, clamp, binary_value, unary_value, wrap
 from RattleLanguage.Options use only_if
 from RattleLanguage.Proofs.Options use only_if_found
-from RattleLanguage.Proofs.Value use eqb_IntTy_refl, fits_iff
-from RattleLanguage.Syntax use BinaryOp, IntTy, Mode, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, bit_and as mir_and, bit_or as mir_or, bit_xor as mir_xor, not as mir_not, neg, abs, strict, saturating, min, max, shl, shr, wrapping
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl, fits-from_bits, fits_iff, to_bits-from_bits
+from RattleLanguage.Syntax use BinaryOp, IntTy, Mode, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, bit_and as mir_and, bit_or as mir_or, bit_xor as mir_xor, not as mir_not, neg, abs, strict, saturating, min, max, shl, shr, wrapping, rotate_left, rotate_right
 from RattleLanguage.Value use Value, min_value, fits, is_signed, max_value, from_bits, int, to_bits, width
 from RattleWasm.Execution use Executes, length_set_inside, exec_select, vi64_cond, exec_const, exec_if_skip, exec_local_get, exec_local_set, get_elem?-set_same, exec_i64_binop, executes_append, executes_cons, executes_nil, executes_to
 from RattleWasm.Lowerings use canonical, canonical_lowering, trap_code, stacked_operation
@@ -21,13 +21,14 @@ from RattleWasm.Matching use word_of
 from RattleWasm.WideArith use fill, fits_floor, sar, shr_s_sar
 from RattleWasm.Words use below_s_word, below_u_word, equal_word, sub_word, wrap_fits
 from RattleWasm.Pointers use modulo_mod_dvd, modulo_narrow
-from RattleWasm.Syntax use BinOp, Module, b_shl, b_shr_s, b_shr_u, b_eq, b_ne, b_sub, b_lt_s, b_lt_u, b_ge_u, b_gt_s, b_gt_u, select, local_get, local_set, cnil, b_and, b_or, b_xor, Instr, const, i64_binop
-from RattleWasm.Values use Val, i64_lt_u, i64_gt_u, i64_eq, below_s, i64_sub, vi32, i64_and, i64_or, i64_shl, i64_shr_u, i64_xor, shr_s_in, two64, vi64
-from native.Bits use bit_and-two-pow-sub-one, bit_not, test_bit, bit_not_of_lt, digit_laws, eq_of_test_bit-eq, two-pow-pos
+from RattleWasm.Syntax use BinOp, Module, b_rotl, b_rotr, b_shl, b_shr_s, b_shr_u, b_eq, b_ne, b_sub, b_lt_s, b_lt_u, b_ge_u, b_gt_s, b_gt_u, select, local_get, local_set, cnil, b_and, b_or, b_xor, Instr, const, i64_binop
+from RattleWasm.Values use Val, rotl_in, rotr_in, i64_lt_u, i64_gt_u, i64_eq, below_s, i64_sub, vi32, i64_and, i64_or, i64_shl, i64_shr_u, i64_xor, shr_s_in, two64, vi64
+from native.Bits use bit_and-two-pow-sub-one, test_bit-div-two-pow, test_bit-mul-two-pow-add_of_le, test_bit-mul-two-pow-add_of_lt, test_bit_def, bit_not, test_bit, bit_not_of_lt, digit_laws, eq_of_test_bit-eq, two-pow-pos
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length, set, set-set
-from native.Nat use div-le_self, mod-lt, mod-eq_of_lt, mod-mod, mul-mod-mod
+from native.Nat use add-mul, add_comm, div-add-mod', div-lt_iff_lt-mul, mod-add-mod, mul-le-mul_right, mul-lt-mul_of_pos_right, mul_comm, one-mul, add-mul-mod_self_right, div-add-mod, div-div-eq-div-mul, mul-add-div_right, mul_assoc, pow-add, pow-suc, div-le_self, mod-lt, mod-eq_of_lt, mod-mod, mul-mod-mod
 from std.Bool use Bool, cond, false, false≢true, true
+from RattleLanguage.Bits use bit_at, from_places, rotated_right
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -889,3 +890,240 @@ strict_shr_lowering m s ty rty a b x y v w wr fit gives at_a at_b =
               (executes_to
                 (ap (λ u. record s { stack = vi64 (word_of u) ∷ s.stack; code = cnil; outcome = none }) stays)
                 (canonical_lowering m _ ty z s.stack w refl))))))
+
+-- ## Rotates
+
+-- `next_bit`, `from_own_bits`, `doubled_bit` and `rotated_bits` are copies of the lemmas of
+-- codegen/common/words/lemmas/Rotations.antt, which RattleWasm cannot import.
+next_bit : (n unit : ℕ) → 0 < unit → cond (eqb (n / unit % 2) 1) unit 0 + n % unit ≡ n % (unit * 2)
+next_bit n unit is_positive = grind_qf (div-div-eq-div-mul n unit 2,
+    ap (λ it. unit * it) (div-add-mod (n / unit) 2), div-add-mod n unit, div-add-mod n (unit * 2))
+
+from_own_bits : (count n : ℕ) (is_set : ℕ → Bool)
+    → ((place : ℕ) → place < count → is_set place ≡ bit_at n place)
+    → from_places count is_set ≡ n % 2 ^ count
+from_own_bits zero n _ _ = omega
+from_own_bits (suc count) n is_set same =
+    ap (λ top. cond top (2 ^ count) 0 + from_places count is_set) (same count omega)
+    ∙ ap (λ rest. cond (bit_at n count) (2 ^ count) 0 + rest)
+        (from_own_bits count n is_set λ place is_below. same place omega)
+    ∙ next_bit n (2 ^ count) (two-pow-pos count)
+    ∙ ap (λ unit. n % unit) (sym (pow-suc 2 count))
+
+doubled_bit : (count x place : ℕ) (is_low : Bool)
+    → ltb place count ≡ is_low
+    → x < 2 ^ count
+    → test_bit (x * 2 ^ count + x) place ≡ test_bit x (cond is_low place (place - count))
+doubled_bit count x place true is_low _ =
+    test_bit-mul-two-pow-add_of_lt count x x place (grind_qf only is_low)
+doubled_bit count x place false is_high is_below =
+    test_bit-mul-two-pow-add_of_le count x x place is_below (grind_qf only is_high)
+
+rotated_bits : (count x left right amount : ℕ)
+    → x < 2 ^ count
+    → left + right ≡ count
+    → ((place : ℕ)
+        → place < count
+        → (place + amount) % count
+          ≡ cond (ltb (right + place) count) (right + place) (right + place - count))
+    → rotated_right count x amount ≡ (x * 2 ^ left + x / 2 ^ right) % 2 ^ count
+rotated_bits count x left right amount is_below is_whole places =
+    let doubled = x * 2 ^ count + x in
+    let is_split : x * 2 ^ count ≡ x * 2 ^ left * 2 ^ right =
+      ap (λ it. x * it) (ap (λ it. 2 ^ it) (sym is_whole) ∙ pow-add 2 left right)
+      ∙ sym (mul_assoc x (2 ^ left) (2 ^ right)) in
+    from_own_bits count (doubled / 2 ^ right) (λ place. bit_at x ((place + amount) % count))
+      (λ place is_inside.
+        sym (test_bit_def x ((place + amount) % count))
+        ∙ ap (test_bit x) (places place is_inside)
+        ∙ sym (
+            test_bit-div-two-pow right doubled place
+            ∙ doubled_bit count x (right + place) (ltb (right + place) count) refl is_below)
+        ∙ test_bit_def (doubled / 2 ^ right) place)
+    ∙ ap (λ it. it % 2 ^ count)
+        (ap (λ it. (it + x) / 2 ^ right) is_split
+          ∙ mul-add-div_right (two-pow-pos right) (x * 2 ^ left) x)
+
+-- A low part `lo` below `p`, scaled by `q`, and a high part below `q` sum below `p * q`.
+scaled_sum : (lo hi p q : ℕ) → lo < p → hi < q → lo * q + hi < p * q
+scaled_sum lo hi p q lo_small hi_small =
+    let next : lo + 1 ≤ p = omega only (lo_small) in
+    let step : (lo + 1) * q ≤ p * q = mul-le-mul_right q next in
+    let spread : (lo + 1) * q ≡ lo * q + q = add-mul lo 1 q ∙ ap (λ u. lo * q + u) (one-mul q) in
+    omega only (step, spread, hi_small)
+
+-- A rotate by `k` below 64 splits `x` at `2 ^ k`: the high part moves down, the low part up.
+rotr_split : (x k : ℕ) → x < two64 → k < 64
+    → x / 2 ^ k + x * 2 ^ (64 - k) % two64 ≡ (x * 2 ^ (64 - k) + x / 2 ^ k) % two64
+rotr_split x k small short =
+    let p = 2 ^ k in
+    let q = 2 ^ (64 - k) in
+    let sum_e : k + (64 - k) ≡ 64 = omega only (short) in
+    let whole : p * q ≡ two64 = sym (pow-add 2 k (64 - k)) ∙ ap (λ e. 2 ^ e) sum_e in
+    let p_pos : 0 < p = two-pow-pos k in
+    let hi_small : x / p < q = (div-lt_iff_lt-mul p_pos).1 (rw (mul_comm q p, whole) small) in
+    let lo_small : x % p < p = mod-lt x p_pos in
+    let expand : x * q ≡ x % p * q + x / p * two64 =
+      ap (λ u. u * q) (sym (div-add-mod' x p)) ∙ add-mul (x / p * p) (x % p) q
+      ∙ add_comm _ _ ∙ ap (λ u. x % p * q + u) (mul_assoc (x / p) p q ∙ ap (λ u. x / p * u) whole) in
+    let lo_fits : x % p * q < two64 = rw (sym whole) (mul-lt-mul_of_pos_right lo_small (two-pow-pos (64 - k))) in
+    let low_word : x * q % two64 ≡ x % p * q =
+      ap (λ u. u % two64) expand ∙ add-mul-mod_self_right (x % p * q) (x / p) two64 ∙ mod-eq_of_lt lo_fits in
+    let sum_fits : x % p * q + x / p < two64 = rw (sym whole) (scaled_sum (x % p) (x / p) p q lo_small hi_small) in
+    let whole_sum : (x * q + x / p) % two64 ≡ x % p * q + x / p =
+      sym (mod-add-mod (x * q) two64 (x / p)) ∙ ap (λ u. (u + x / p) % two64) low_word ∙ mod-eq_of_lt sum_fits in
+    ap (λ u. x / p + u) low_word ∙ add_comm _ _ ∙ sym whole_sum
+
+-- A 64-bit rotate right by `k` below 64 is MIR's bit-by-bit rotation.
+rotr_word : (x k : ℕ) → x < two64 → k < 64
+    → rotr_in 64 x k ≡ rotated_right 64 x k
+rotr_word x k small short =
+    let places : (place : ℕ) → place < 64
+        → (place + k) % 64 ≡ cond (ltb (k + place) 64) (k + place) (k + place - 64) =
+      λ place inside. grind_qf (inside, short) in
+    let whole : (64 - k) + k ≡ 64 = omega only (short) in
+    let same : k % 64 ≡ k = mod-eq_of_lt short in
+    rw same (rotr_split x k small short ∙ sym (rotated_bits 64 x (64 - k) k k small whole places))
+
+-- The amount of MIR's left rotate, as a right rotate: `width - b mod width`, mod the width.
+abbrev pub left_amount : IntTy → ℤ → ℕ
+left_amount ty b = modulo (neg_ℤ b) (width ty)
+
+-- A 64-bit rotate by `n` is a rotate by `n mod 64`.
+rotr_mod : (x n : ℕ) → rotr_in 64 x n ≡ rotr_in 64 x (n % 64)
+rotr_mod x n = ap (λ k. x / 2 ^ k + x * 2 ^ (64 - k) % two64) (sym (mod-mod n 64))
+
+-- `i64.rotl` by `n` is `i64.rotr` by `64 - n mod 64`.
+rotl_rotr : (x n : ℕ) → x < two64 → rotl_in 64 x n ≡ rotr_in 64 x (64 - n % 64)
+rotl_rotr x n small = by (eqb (n % 64) 0) refl
+  where
+    by : (zero_amount : Bool) → eqb (n % 64) 0 ≡ zero_amount → rotl_in 64 x n ≡ rotr_in 64 x (64 - n % 64)
+    by true z =
+      let e : n % 64 ≡ 0 = grind_qf (z) in
+      rw e (grind_qf only (small))
+    by false z =
+      let below = mod-lt n (two-pow-pos 6) in
+      let k = n % 64 in
+      let e : (64 - k) % 64 ≡ 64 - k = grind_qf (z, below) in
+      let back : 64 - (64 - k) ≡ k = grind_qf (below) in
+      add_comm (x * 2 ^ k % two64) (x / 2 ^ (64 - k))
+        ∙ ap (λ u. x / 2 ^ (64 - k) + x * 2 ^ u % two64) (sym back)
+        ∙ ap (λ u. x / 2 ^ u + x * 2 ^ (64 - u) % two64) (sym e)
+
+-- The bits of a 64-bit rotate right by `k` below 64 fit in 64 bits.
+rotr_small : (x k : ℕ) → x < two64 → k < 64 → rotated_right 64 x k < two64
+rotr_small x k small short =
+    let places : (place : ℕ) → place < 64
+        → (place + k) % 64 ≡ cond (ltb (k + place) 64) (k + place) (k + place - 64) =
+      λ place inside. grind_qf (inside, short) in
+    let whole : (64 - k) + k ≡ 64 = omega only (short) in
+    subst (λ u. u < two64) (sym (rotated_bits 64 x (64 - k) k k small whole places))
+      (mod-lt (x * 2 ^ (64 - k) + x / 2 ^ k) (two-pow-pos 64))
+
+-- On a 64-bit integer, `i64.rotr` by `k` below 64 gives the i64 of MIR's rotate right by `k`.
+rotr_value : (ty : IntTy) (x : ℤ) (k : ℕ) → eqb (width ty) 64 ≡ true → k < 64
+    → rotr_in 64 (word_of (int ty x)) k ≡ word_of (rotated ty x (pos k))
+rotr_value u64 x k w short =
+    let small = modulo-lt two64 (two-pow-pos 64) x in
+    let amount : modulo (pos k) 64 ≡ k = mod-eq_of_lt short in
+    rotr_word (modulo x two64) k small short
+      ∙ ap (rotated_right 64 (modulo x two64)) (sym amount)
+      ∙ sym (to_bits-from_bits u64 (rotated_right 64 (modulo x two64) (modulo (pos k) 64))
+          (subst (λ u. rotated_right 64 (modulo x two64) u < two64) (sym amount) (rotr_small (modulo x two64) k small short)))
+rotr_value i64 x k w short =
+    let small = modulo-lt two64 (two-pow-pos 64) x in
+    let amount : modulo (pos k) 64 ≡ k = mod-eq_of_lt short in
+    rotr_word (modulo x two64) k small short
+      ∙ ap (rotated_right 64 (modulo x two64)) (sym amount)
+      ∙ sym (to_bits-from_bits i64 (rotated_right 64 (modulo x two64) (modulo (pos k) 64))
+          (subst (λ u. rotated_right 64 (modulo x two64) u < two64) (sym amount) (rotr_small (modulo x two64) k small short)))
+rotr_value u8 x k w short = absurd (false≢true w)
+rotr_value u16 x k w short = absurd (false≢true w)
+rotr_value u32 x k w short = absurd (false≢true w)
+rotr_value u128 x k w short = absurd (false≢true w)
+rotr_value i8 x k w short = absurd (false≢true w)
+rotr_value i16 x k w short = absurd (false≢true w)
+rotr_value i32 x k w short = absurd (false≢true w)
+rotr_value i128 x k w short = absurd (false≢true w)
+
+-- The i64 of a 64-bit integer's rotate amount, mod 64, is MIR's amount mod 64.
+amount_64 : (ty rty : IntTy) (b : ℤ) → leb (width rty) 64 ≡ true
+    → word_of (int rty b) % 64 ≡ modulo b 64
+amount_64 ty rty b wr = modulo_mod_dvd b 64 (2 ^ 58) (omega) (omega)
+
+-- The integer inside a rotate's value fits its type.
+abbrev rotated_int : IntTy → ℤ → ℤ → ℤ
+rotated_int ty a amount = from_bits ty (rotated_right (width ty) (to_bits ty a) (modulo amount (width ty)))
+
+-- A number built from `count` places is below `2 ^ count`.
+places_small : (count : ℕ) (is_set : ℕ → Bool) → from_places count is_set < 2 ^ count
+places_small zero _ = omega
+places_small (suc count) is_set =
+    let rest = places_small count is_set in
+    let top : cond (is_set count) (2 ^ count) 0 ≤ 2 ^ count = elim_bool (is_set count) in
+    rw (pow-suc 2 count) (omega only (rest, top))
+  where
+    elim_bool : (b : Bool) → cond b (2 ^ count) 0 ≤ 2 ^ count
+    elim_bool true = omega
+    elim_bool false = omega
+
+to_bits-lt-rotated : (ty : IntTy) (x amount : ℤ)
+    → rotated_right (width ty) (to_bits ty x) (modulo amount (width ty)) < 2 ^ width ty
+to_bits-lt-rotated ty x amount = places_small (width ty) _
+
+-- An i64 rotate `op` that acts as `i64.rotr` by `n`, then the canonical code, push the i64 of MIR's
+-- rotate right by `amount`, where `n mod 64` is `amount mod 64` and the integer is 64 bits wide.
+rotr_run : (m : Module) (s : State) (op : BinOp) (ty : IntTy) (x amount : ℤ) (y n : ℕ) (below : List Val)
+    → eqb (width ty) 64 ≡ true → n % 64 ≡ modulo amount 64
+    → eval_i64 op (word_of (int ty x)) y ≡ some (vi64 (rotr_in 64 (word_of (int ty x)) n))
+    → overflows 64 op (word_of (int ty x)) y ≡ false
+    → s.stack ≡ vi64 y ∷ vi64 (word_of (int ty x)) ∷ below
+    → Executes m (i64_binop op ∷ canonical ty) s (record s { stack = vi64 (word_of (rotated ty x amount)) ∷ below })
+rotr_run m s op ty x amount y n below w same acts fine top =
+    let k = modulo amount 64 in
+    let k_small : k < 64 = modulo-lt 64 (omega) amount in
+    let ww : width ty ≡ 64 = grind_qf (w) in
+    let z = rotated_int ty x amount in
+    let z_k : z ≡ rotated_int ty x (pos k) = ap (λ e. from_bits ty (rotated_right (width ty) (to_bits ty x) e))
+        (rw ww (sym (mod-eq_of_lt k_small))) in
+    let word : rotr_in 64 (word_of (int ty x)) n ≡ modulo z two64 =
+      rotr_mod (word_of (int ty x)) n ∙ ap (rotr_in 64 (word_of (int ty x))) same
+        ∙ rotr_value ty x k w k_small ∙ ap (λ u. modulo u two64) (sym z_k) in
+    let fit : fits ty z ≡ true = fits-from_bits ty _ (to_bits-lt-rotated ty x amount) in
+    let rotated_state = record s { stack = vi64 (modulo z two64) ∷ below } in
+    executes_cons
+      (exec_i64_binop m s op (word_of (int ty x)) y (vi64 (modulo z two64)) below top
+        (acts ∙ ap (λ u. some (vi64 u)) word) fine)
+      (executes_to
+        (ap (λ u. record rotated_state { stack = vi64 (word_of (int ty u)) ∷ below; code = cnil; outcome = none }) (wrap_fits ty z fit))
+        (canonical_lowering m rotated_state ty z below (grind_qf (w)) refl))
+
+-- MIR's rotate right on a 64-bit integer by an integer of at most 64 bits, on the operands' i64s on
+-- the stack: `i64.rotr` and the canonical code push the i64 of MIR's value.
+pub rotr_64_lowering : (m : Module) (s : State) (ty rty : IntTy) (x y : ℤ) (v : Value) (below : List Val)
+    → eqb (width ty) 64 ≡ true → leb (width rty) 64 ≡ true
+    → binary_value rotate_right (int ty x) (int rty y) ≡ some v
+    → s.stack ≡ vi64 (word_of (int rty y)) ∷ vi64 (word_of (int ty x)) ∷ below
+    → Executes m (i64_binop b_rotr ∷ canonical ty) s (record s { stack = vi64 (word_of v) ∷ below })
+rotr_64_lowering m s ty rty x y v below w wr gives top =
+    subst (λ u. Executes m (i64_binop b_rotr ∷ canonical ty) s (record s { stack = vi64 (word_of u) ∷ below }))
+      (some-injective _ _ gives)
+      (rotr_run m s b_rotr ty x y (word_of (int rty y)) (word_of (int rty y)) below w (amount_64 ty rty y wr) refl refl top)
+
+-- MIR's rotate left on a 64-bit integer by an integer of at most 64 bits, on the operands' i64s on
+-- the stack: `i64.rotl` and the canonical code push the i64 of MIR's value.
+pub rotl_64_lowering : (m : Module) (s : State) (ty rty : IntTy) (x y : ℤ) (v : Value) (below : List Val)
+    → eqb (width ty) 64 ≡ true → leb (width rty) 64 ≡ true
+    → binary_value rotate_left (int ty x) (int rty y) ≡ some v
+    → s.stack ≡ vi64 (word_of (int rty y)) ∷ vi64 (word_of (int ty x)) ∷ below
+    → Executes m (i64_binop b_rotl ∷ canonical ty) s (record s { stack = vi64 (word_of v) ∷ below })
+rotl_64_lowering m s ty rty x y v below w wr gives top =
+    let n = word_of (int rty y) in
+    let wx = word_of (int ty x) in
+    let small = modulo-lt two64 (two-pow-pos 64) x in
+    let amount : (64 - n % 64) % 64 ≡ modulo (neg_ℤ y) 64 =
+      ap (λ u. (64 - u) % 64) (amount_64 ty rty y wr) ∙ sym (modulo-neg 64 (omega) y) in
+    subst (λ u. Executes m (i64_binop b_rotl ∷ canonical ty) s (record s { stack = vi64 (word_of u) ∷ below }))
+      (some-injective _ _ gives)
+      (rotr_run m s b_rotl ty x (neg_ℤ y) n (64 - n % 64) below w amount
+        (ap (λ u. some (vi64 u)) (rotl_rotr wx n small)) refl top)
