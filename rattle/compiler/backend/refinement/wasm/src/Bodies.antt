@@ -12,7 +12,6 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
 from RattleWasm.Calls use copy_result, return_nothing, return_word
 from RattleWasm.Control use
     cond_enters, enter_block, enter_loop, loop_again, exec_block_exit, exec_block_run, inner_frames, switch_key_test
-from RattleLanguage.Options use find, is_some
 from RattleWasm.Execution use Executes, executes_append, prepend, prepend_nil, prepend_append, run_for_add, with_code
 from RattleWasm.Machine use Frame, State, do_branch, frame_block, frame_function, frame_loop, run_for, step
 from RattleWasm.Memory use copy, in_bounds
@@ -21,12 +20,12 @@ from RattleWasm.Syntax use
     Code, Instr, Module, Outcome, b_eq, b_ne, block, br, ccons, cnil, code_of, const, global_set, i64_binop, if_else, local_get,
     loop, memory_copy, return
 from RattleWasm.Values use Val, two64, vi64
-from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff, ltb
+from native.Bool use eqb, ltb
 from native.List use get_elem?, length, length-append, set, take
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
-from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
 
 -- `code` takes `s` to `t` under any outer frames `fs`, and leaves `inner` open inside them: `[]`
 -- for code that runs to its end, and the frames between a `br` and its target for code that
@@ -597,87 +596,6 @@ cond_returns {m} holds {on_true} {on_false} {s} {t} {below} {count} top chosen =
 }
 
 -- ## Switch arms that hit
-
--- The keys of one arm, each a `key_test` around the arm's body, as the backend writes them: a key
--- above `mask`, the switched integer's widest bits, has no test, as it can never be the bits.
-abbrev pub key_tests : (scratch mask : ℕ) → List ℕ → List Instr → List Instr
-key_tests scratch mask [] body = []
-key_tests scratch mask (key ∷ keys) body =
-    cond (leb key mask) (key_test scratch key body) [] ++ key_tests scratch mask keys body
-
-maybe_misses : {m : Module} (scratch bits key : ℕ) (body : List Instr) {s : State} (kept : Bool)
-    → get_elem? s.locals scratch ≡ some (vi64 bits)
-    → eqb bits key ≡ false
-    → RunsUnder m (cond kept (key_test scratch key body) []) s s []
-maybe_misses scratch bits key body true found other = key_misses scratch bits key body found other
-maybe_misses {m} scratch bits key body {s} false found other = runs_nil m s
-
-missed_rest : (bits key : ℕ) (keys : List ℕ) (same : Bool)
-    → eqb bits key ≡ same → is_some (find (eqb bits) (key ∷ keys)) ≡ false
-    → is_some (cond same (some key) (find (eqb bits) keys)) ≡ false
-missed_rest bits key keys same is missed = subst (λ b. is_some (cond b (some key) (find (eqb bits) keys)) ≡ false) is missed
-
--- No key of the arm is MIR's bits: every test misses.
-pub keys_miss : {m : Module} (scratch mask bits : ℕ) (keys : List ℕ) (body : List Instr) {s : State}
-    → get_elem? s.locals scratch ≡ some (vi64 bits)
-    → is_some (find (eqb bits) keys) ≡ false
-    → RunsUnder m (key_tests scratch mask keys body) s s []
-keys_miss {m} scratch mask bits [] body {s} found _ = runs_nil m s
-keys_miss {m} scratch mask bits (key ∷ keys) body {s} found missed =
-    by_key (eqb bits key) refl (λ rest_missed. keys_miss scratch mask bits keys body found rest_missed)
-  where
-    by_key : (same : Bool) → eqb bits key ≡ same
-        → (is_some (find (eqb bits) keys) ≡ false → RunsUnder m (key_tests scratch mask keys body) s s [])
-        → RunsUnder m (key_tests scratch mask (key ∷ keys) body) s s []
-    by_key true is _ = absurd (false≢true (sym (missed_rest bits key keys true is missed)))
-    by_key false is later =
-        runs_then (maybe_misses scratch bits key body (leb key mask) found is)
-          (later (missed_rest bits key keys false is missed))
-
--- Where an arm's keys hit: the tests before the key that is MIR's bits all miss.
-pub record Hit (m : Module) (scratch mask bits : ℕ) (keys : List ℕ) (body : List Instr) (s : State) : Type 0 where
-  pub key : ℕ
-  pub before : List Instr
-  pub after : List Instr
-  pub misses : RunsUnder m before s s []
-  pub same : eqb bits key ≡ true
-  pub split : key_tests scratch mask keys body ≡ before ++ (key_test scratch key body ++ after)
-
-hit_here : {m : Module} (scratch mask bits key : ℕ) (keys : List ℕ) (body : List Instr) {s : State}
-    → eqb bits key ≡ true → bits ≤ mask → Hit m scratch mask bits (key ∷ keys) body s
-hit_here {m} scratch mask bits key keys body {s} same small =
-    let kept : leb key mask ≡ true =
-      (leb-eq-true_iff key mask).1 (subst (λ k. k ≤ mask) ((eqb-eq-true_iff bits key).0 same) small) in
-    record {
-      key = key; before = []; after = key_tests scratch mask keys body; misses = runs_nil m s; same = same;
-      split = ap (λ b. cond b (key_test scratch key body) [] ++ key_tests scratch mask keys body) kept;
-    }
-
-pub keys_hit : {m : Module} (scratch mask bits : ℕ) (keys : List ℕ) (body : List Instr) {s : State}
-    → get_elem? s.locals scratch ≡ some (vi64 bits)
-    → is_some (find (eqb bits) keys) ≡ true
-    → bits ≤ mask
-    → Hit m scratch mask bits keys body s
-keys_hit scratch mask bits [] body found none_hit small = absurd (false≢true none_hit)
-keys_hit {m} scratch mask bits (key ∷ keys) body {s} found hit small =
-    by_key (eqb bits key) refl (λ rest_hit. keys_hit scratch mask bits keys body found rest_hit small)
-  where
-    by_key : (same : Bool) → eqb bits key ≡ same
-        → (is_some (find (eqb bits) keys) ≡ true → Hit m scratch mask bits keys body s)
-        → Hit m scratch mask bits (key ∷ keys) body s
-    by_key true is _ = hit_here scratch mask bits key keys body is small
-    by_key false is later =
-        let found_later : is_some (find (eqb bits) keys) ≡ true =
-          subst (λ b. is_some (cond b (some key) (find (eqb bits) keys)) ≡ true) is hit in
-        let h = later found_later in
-        let first : List Instr = cond (leb key mask) (key_test scratch key body) [] in
-        record {
-          key = h.key; before = first ++ h.before; after = h.after;
-          misses = runs_then (maybe_misses scratch bits key body (leb key mask) found is) h.misses;
-          same = h.same;
-          split = ap (λ r. first ++ r) h.split
-            ∙ sym (append_assoc first h.before (key_test scratch h.key body ++ h.after));
-        }
 
 -- The misses before a hit and the key's test that hits, up to the start of the arm's body inside
 -- the `if`'s frame and the switch's block frame.

@@ -13,11 +13,12 @@ pub mod Statements
 pub mod Leaves
 pub mod Data
 pub mod Runtime
+pub mod Shapes
 
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.goal_lemmas.specs.Bridge use usual
-from Prim.Native.Nat use ℕ, ◌^◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌^◌, ◌<◌, ◌≤◌, ◌-◌
 from Rattle.mir.types use ty-Format as MirFormat, ty-IntTy as IntTy, rvalue-Operand as Operand
 from Rattle.wasm64_backend.types use codegen-LocalInfo as LocalInfo
 from Rattle.wasm64_backend.specs use Adds, AddsAll, AddsSome, Appends, Emits, Grows, is_prefix, PushesConstant, PushesOperand, constant_val, frame_address, home_offset, load_code, scalar_bytes, scalar_load, scalar_store, store_code, parts_more, parts_none, term_known, term_witness, term_part, term_bundle, PushesTermTable, BundleParts, extra_at
@@ -30,7 +31,6 @@ from Rattle.wasm64_backend.crate.needs use
     codegen-arith-impl-Codegen-a-emit_unpack_float-returns-clause-grows-goal,
     codegen-impl-Codegen-a-emit_statement-returns-clause-grows-goal,
     codegen-impl-Codegen-a-emit_statement-returns-clause-out-goal,
-    codegen-impl-Codegen-a-emit_body-loop-body-preserved-goal,
     codegen-impl-Codegen-a-emit_body-returns-clause-out-goal,
     codegen-vectors-impl-Codegen-a-emit_swizzled-returns-clause-grows-goal,
     codegen-vectors-impl-Codegen-a-emit_to_bitmask-loop-lane-preserved-goal,
@@ -148,7 +148,7 @@ from Rattle.mir.specs.Meaning use int_ty_of
 from Prim.Native.Nat use bit_and, bit_or, ◌/◌, ◌-◌, ◌%◌, ◌+◌, ◌*◌
 from RattleWasm.Syntax use Instr, b_and, const, i64_binop, i64_extend_s, b_lt_s, b_gt_s, b_add, global_get, global_set, local_get, local_set, unreachable, b_eq, memory_copy
 from Rattle.wasm64_backend.specs use appends_then, by_op, emits_cons, emits_nil, emits_if, emits_of_adds_all, signed_canonical, unsigned_canonical,
-    body_end, emits_body_step
+    body_end
 from RattleWasm.Values use vf32, vf64, vi64
 from std.Option use Option, none, some
 from native.Bool use eqb
@@ -162,7 +162,7 @@ from std.List use List, append-nil, append_assoc, [], ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 
-from native.List use length, length-map, length-append, take_of_length-le, take-append_of_le
+from native.List use length, length-map, length-append, take, take_left, take_of_length-le, take-append_of_le
 from RattleWasm.Binary use flatten-map-cons, flatten-map-nil
 
 -- One pass of the signed loop: the code's byte, shift and sign test are those of `sleb`.
@@ -429,8 +429,14 @@ grows-from-pushes-operand (Operand.WideConstant _ _) never = absurd (false≢tru
 pub grows-from-eq : {old new : List ℕ} → new ≡ old → Grows old new
 grows-from-eq {old} is = subst (λ it. Grows old it) (sym is) (grows-refl old)
 
+-- A `pop` right after a `push` gives the stack back, as `control` is around each nested body.
+pub pop-push : (xs : List Bool) (v : Bool) → take (length (xs ++ [ v ]) - 1) (xs ++ [ v ]) ≡ xs
+pop-push xs v =
+    let n : length (xs ++ [ v ]) - 1 ≡ length xs = rw (length-append xs [ v ]) omega in
+    ap (λ k. take k (xs ++ [ v ])) n ∙ take_left xs [ v ]
+
 pub ruleset default_tactic =
-    (usual, append_assoc, uleb-pass, uleb-last, sleb-step, grows-refl, grows-trans, grows-app,
+    (usual, append_assoc, pop-push, uleb-pass, uleb-last, sleb-step, grows-refl, grows-trans, grows-app,
       grows-then-appends, grows-then-adds, grows-then-eq, flatten-map-cons, flatten-map-nil)
 
 -- Thirteen helper calls in a row are past what `grind` chains alone.
@@ -832,7 +838,7 @@ pub codegen-calls-impl-Codegen-a-emit_call_indirect-loop-each-init {𝓁} : code
 codegen-calls-impl-Codegen-a-emit_call_indirect-loop-each-init known =
   ( grows-refl _
   , (λ more rest end p. let z : 0 + rest ≡ rest = grind_qf in (more, rw z (rw known.clone-each.ensures.value at p)))
-  , refl, refl, refl, refl )
+  , refl, refl, refl, refl, refl )
 
 pub codegen-calls-impl-Codegen-a-emit_call_indirect-loop-each-preserved {𝓁} : codegen-calls-impl-Codegen-a-emit_call_indirect-loop-each-preserved-goal {𝓁}
 codegen-calls-impl-Codegen-a-emit_call_indirect-loop-each-preserved known =
@@ -849,7 +855,7 @@ codegen-calls-impl-Codegen-a-emit_call_indirect-loop-each-preserved known =
         let total : known.loop-each.taken + (known.in_ok-size.field-0 + rest) ≡ known.in_ok-taken.field-0 + rest =
           grind (sum) in
         (whole.0, rw total at whole.1))
-    , kept.0 ∙ now.2, kept.1 ∙ now.3, kept.2 ∙ now.4, kept.3 ∙ now.5 )
+    , kept.0 ∙ now.2, kept.1 ∙ now.3, kept.2 ∙ now.4, kept.3 ∙ now.5, kept.4 ∙ now.6 )
 
 -- A test that found no next item means the iterator gave none.
 pub none-of-not-some : {A : Type 0} (o : POption A) (b : Bool) → b ≡ elim o [ Some _ ↦ true | None ↦ false ]
@@ -865,7 +871,7 @@ pub codegen-calls-impl-Codegen-a-emit_call-loop-passing-init {𝓁} : codegen-ca
 codegen-calls-impl-Codegen-a-emit_call-loop-passing-init known =
   ( grows-refl _
   , (λ more rest end p. let z : 0 + rest ≡ rest = grind_qf in (more, rw z (rw known.clone-arg_iter.ensures.value at p)))
-  , refl, refl, refl, refl )
+  , refl, refl, refl, refl, refl )
 
 pub codegen-calls-impl-Codegen-a-emit_call-loop-passing-preserved {𝓁} : codegen-calls-impl-Codegen-a-emit_call-loop-passing-preserved-goal {𝓁}
 codegen-calls-impl-Codegen-a-emit_call-loop-passing-preserved known =
@@ -882,7 +888,7 @@ codegen-calls-impl-Codegen-a-emit_call-loop-passing-preserved known =
         let total : known.loop-passing.taken + (known.in_ok-size.field-0 + rest) ≡ known.in_ok-taken.field-0 + rest =
           grind (sum) in
         (whole.0, rw total at whole.1))
-    , kept.0 ∙ now.2, kept.1 ∙ now.3, kept.2 ∙ now.4, kept.3 ∙ now.5 )
+    , kept.0 ∙ now.2, kept.1 ∙ now.3, kept.2 ∙ now.4, kept.3 ∙ now.5, kept.4 ∙ now.6 )
 
 pub codegen-generic_argument-returns-then-left-eq0 {𝓁} : codegen-generic_argument-returns-then-left-eq0-goal {𝓁}
 codegen-generic_argument-returns-then-left-eq0 known =
@@ -1492,7 +1498,8 @@ codegen-calls-impl-Codegen-a-emit_bundle_table-loop-at-init known =
       grind only (known.i64_const.ensures.out, known.extra-address.ensures.out),
       rw known.in_ok-call_routine.is at known.call_routine.ensures.out,
       known.local_set.ensures.out,
-      parts_none) )
+      parts_none),
+    grind_qf )
 
 pub codegen-calls-impl-Codegen-a-emit_bundle_table-returns-clause-out {𝓁} : codegen-calls-impl-Codegen-a-emit_bundle_table-returns-clause-out-goal {𝓁}
 codegen-calls-impl-Codegen-a-emit_bundle_table-returns-clause-out known =
@@ -1525,7 +1532,8 @@ codegen-calls-impl-Codegen-a-emit_bundle_table-loop-at-preserved known =
           (known.borrow-i64_const-2.new.out, known.i64_const-2.ensures.out,
             (known.borrow-op.new.out, ([ 0x7c ], refl, known.op.ensures.out), refl)))
         (rw (ap (λ it. it.field-0) (sym fresh)) at (rw (ap (λ it. it.tmp_f64) known.op.ensures.same, ap (λ it. it.tmp_f64) known.i64_const-2.ensures.same, ap (λ it. it.tmp_f64) known.local_get.ensures.same) at term))
-        (grind only (known.store_scalar_op.ensures.out)))))
+        (grind only (known.store_scalar_op.ensures.out)))),
+    grind_qf)
 
 pub codegen-memory-impl-Codegen-a-assign_construct-loop-index-preserved-2 {𝓁} : codegen-memory-impl-Codegen-a-assign_construct-loop-index-preserved-2-goal {𝓁}
 codegen-memory-impl-Codegen-a-assign_construct-loop-index-preserved-2 known =
@@ -1590,7 +1598,7 @@ codegen-memory-impl-Codegen-a-assign_construct-loop-index-preserved-2 known =
               grows-then-eq _ _ _ (known.loop-index.invariant.0) (ap (λ it. it.out) w0.self-is)
           ]
     in b4
-  , grind_qf, grind_qf, grind_qf, grind_qf)
+  , grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
 
 pub codegen-memory-impl-Codegen-a-emit_variant_at_address-loop-variant-init {𝓁} : codegen-memory-impl-Codegen-a-emit_variant_at_address-loop-variant-init-goal {𝓁}
 codegen-memory-impl-Codegen-a-emit_variant_at_address-loop-variant-init known =
@@ -1614,7 +1622,7 @@ codegen-memory-impl-Codegen-a-emit_variant_at_address-loop-variant-init known =
     ⨾ known.local_set.ensures.grows
     ⨾ known.i64_const-2.ensures.grows
     ⨾ known.local_set-2.ensures.grows
-  , grind_qf, grind_qf, grind_qf, grind_qf)
+  , grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
 
 pub codegen-memory-impl-Codegen-a-emit_variant_at_address-loop-variant-preserved-2 {𝓁} : codegen-memory-impl-Codegen-a-emit_variant_at_address-loop-variant-preserved-2-goal {𝓁}
 codegen-memory-impl-Codegen-a-emit_variant_at_address-loop-variant-preserved-2 known =
@@ -1627,7 +1635,7 @@ codegen-memory-impl-Codegen-a-emit_variant_at_address-loop-variant-preserved-2 k
     ⨾ known.op-3.ensures.grows
     ⨾ known.op-4.ensures.grows
     ⨾ known.local_set-3.ensures.grows
-  , grind_qf, grind_qf, grind_qf, grind_qf)
+  , grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
 
 -- A slice loop ends when `next` gives `None`, so no elements are left and the invariant's
 -- remaining bytes are empty.
@@ -3689,19 +3697,6 @@ codegen-impl-Codegen-a-emit_statement-returns-clause-out known =
           rw (w.in-Unreachable.is, w.value-is) ([ 0x00 ], refl, w.op-in-Unreachable.ensures.out)
       | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr w))))))))))))))) ↦ grind ]
 
--- Each pass of `emit_body`'s loop takes one statement off the body and emits its code, so the
--- body before the pass emits that code, then the code of the statements left.
-pub codegen-impl-Codegen-a-emit_body-loop-body-preserved {𝓁} : codegen-impl-Codegen-a-emit_body-loop-body-preserved-goal {𝓁}
-codegen-impl-Codegen-a-emit_body-loop-body-preserved known =
-    let now = known.loop-body.invariant in
-    let taken = rw known.in-Some.is at known.next.ensures.value.lower in
-    let emitted = rw known.in_ok-emit_statement.is at known.emit_statement.ensures.out in
-    let kept = rw known.in_ok-emit_statement.is at known.emit_statement.ensures.keeps in
-    let step = rw (now.2, now.3, now.4, now.5) at emitted in
-    ( now.0 ⨾ known.emit_statement.ensures.grows
-    , (λ end rest. now.1 end (emits_body_step known.in-Some.field-0 taken step rest))
-    , kept.0 ∙ now.2, kept.1 ∙ now.3, kept.2 ∙ now.4, kept.3 ∙ now.5)
-
 -- The loop ends when no statement is left, and an empty body emits nothing.
 pub codegen-impl-Codegen-a-emit_body-returns-clause-out {𝓁} : codegen-impl-Codegen-a-emit_body-returns-clause-out-goal {𝓁}
 codegen-impl-Codegen-a-emit_body-returns-clause-out known =
@@ -4049,4 +4044,4 @@ codegen-vectors-impl-Codegen-a-emit_to_bitmask-loop-lane-preserved known =
             (ap (λ it. it.out) w.self-is)
         | inr w ↦ grows-from-eq (ap (λ it. it.out) w.self-is) ]
     ⨾ known.op-2.ensures.grows
-  , grind_qf, grind_qf, grind_qf, grind_qf)
+  , grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)

@@ -9,7 +9,7 @@ pub mod TheConstants
 -- What it means for a lowering to emit wasm code: it adds bytes to the end of the function body
 -- that stand for those instructions in RattleWasm, and it changes nothing else.
 
-from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleWasm.Binary use
     Body, Export, FuncType, Import, export_func, export_memory, import_func, import_shared_memory,
     valtype_code
@@ -33,7 +33,10 @@ from Rattle.mir.types use body-Statement as Statement-variants, body-AbortKind a
 from Rattle.mir.specs.Bodies use Body as MirBody, TakesStatement, body_of as mir_body_of
 from RattleLanguage.Syntax use skip
 from RattleGenerated.Prelude use ⊤
-from native.List use get_elem?
+from RattleWasm.Shapes use ArmsBytes, ArmsSoFar, BodyBytes, BodySoFar, KeysBytes, KeysSoFar, StatementBytes
+use RattleLanguage.Syntax as Mir
+from native.List use get_elem?, length, take
+from RattleWasm.Induction use wasm_depth
 from Rattle.mir.specs.Meaning use int_ty_of
 from RattleLanguage.Value use is_signed, width
 from RattleIeee.Float use Format, binary32, binary64
@@ -51,7 +54,7 @@ from RattleWasm.Syntax use
 from RattleWasm.Values use Val, ValType, sign_extend_low, t_f32, t_f64, t_i32, t_i64, vf32, vf64, vi32, vi64
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
-from std.List use List, [], map, append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.List use List, [], map, append-nil, append_assoc, reverse, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -2284,3 +2287,80 @@ emits_body_step (Statement-variants.Return v0) taken leaf rest = body_leaf {firs
 emits_body_step (Statement-variants.Label v0) taken leaf rest = body_leaf {first = Statement-variants.Label v0} taken leaf rest
 emits_body_step (Statement-variants.Abort v0) taken leaf rest = body_leaf {first = Statement-variants.Abort v0} taken leaf rest
 emits_body_step Statement-variants.Unreachable taken leaf rest = body_leaf {first = Statement-variants.Unreachable} taken leaf rest
+
+-- ## Control shape
+
+-- A statement that `emit_statement` lowers without a body of its own under `control`: everything
+-- but `cond`, `switch`, `block`, `loop` and `exit`, whose bytes `StatementBytes` gives.
+abbrev pub is_leaf : Mir.Statement → Bool
+is_leaf (Mir.cond _ _ _) = false
+is_leaf (Mir.switch _ _) = false
+is_leaf (Mir.block _) = false
+is_leaf (Mir.loop _) = false
+is_leaf (Mir.exit _) = false
+is_leaf _ = true
+
+-- The open parts of the shape: a leaf's bytes, a condition's push and a subject's store, whose
+-- code is not stated yet. The subject goes in the `tmp` local.
+abbrev pub OpenLeaf : List Bool → Mir.Statement → List ℕ → Type 0
+OpenLeaf _ statement _ = is_leaf statement ≡ true
+
+abbrev pub OpenPush : Mir.Operand → List ℕ → Type 0
+OpenPush _ _ = ⊤
+
+abbrev pub OpenStore : (tmp : ℕ) → Mir.Operand → (scratch mask : ℕ) → List ℕ → Type 0
+OpenStore tmp _ scratch _ _ = scratch ≡ tmp
+
+-- The backend's `control` vector has its innermost frame last, and RattleWasm's stack first.
+abbrev pub StatementShape : (tmp : ℕ) → (control : List Bool) → Mir.Statement → (old new : List ℕ) → Type 0
+StatementShape tmp control statement old new =
+    (bytes : List ℕ) × StatementBytes OpenLeaf OpenPush (OpenStore tmp) (reverse control) statement bytes
+      × Appends old new bytes
+
+abbrev pub BodyShape : (tmp : ℕ) → (control : List Bool) → Mir.Body → (old new : List ℕ) → Type 0
+BodyShape tmp control body old new =
+    (bytes : List ℕ) × BodyBytes OpenLeaf OpenPush (OpenStore tmp) (reverse control) body bytes
+      × Appends old new bytes
+
+-- `emit_body` part way: the bytes it appended so far, and every way to end `rest` ends `whole`.
+abbrev pub BodyPrefix : (tmp : ℕ) → (control : List Bool) → (whole : Mir.Body) → (old new : List ℕ) → (rest : Mir.Body)
+    → Type 0
+BodyPrefix tmp control whole old new rest =
+    (done : List ℕ) × Appends old new done
+      × BodySoFar OpenLeaf OpenPush (OpenStore tmp) (reverse control) whole done rest
+
+-- `emit_arms` and `emit_keys` run inside a switch's block: its frame is the innermost one, at `done`
+-- of `control`, and no key test can match bits above `mask`, which fits in 64 bits.
+abbrev pub InSwitch : (control : List Bool) → (done mask : ℕ) → Type 0
+InSwitch control done mask = (control ≡ take done control ++ [ false ]) × (done + 1 ≡ length control) × (mask < 2 ^ 64)
+
+abbrev pub ArmsShape : (tmp mask : ℕ) → (outer : List Bool) → Mir.Arms → (old new : List ℕ) → Type 0
+ArmsShape tmp mask outer arms old new =
+    (bytes : List ℕ) × ArmsBytes OpenLeaf OpenPush (OpenStore tmp) (reverse outer) tmp mask arms bytes
+      × Appends old new bytes
+
+abbrev pub KeysShape : (tmp mask : ℕ) → (outer : List Bool) → List ℕ → Mir.Body → (old new : List ℕ) → Type 0
+KeysShape tmp mask outer keys body old new =
+    (bytes : List ℕ) × KeysBytes OpenLeaf OpenPush (OpenStore tmp) (reverse outer) tmp mask keys body bytes
+      × Appends old new bytes
+
+-- `emit_arms` part way: the arms so far appended `done`, and every way to end `rest` ends `whole`.
+abbrev pub ArmsPrefix : (tmp mask : ℕ) → (outer : List Bool) → (whole : Mir.Arms) → (old new : List ℕ)
+    → (rest : Mir.Arms) → Type 0
+ArmsPrefix tmp mask outer whole old new rest =
+    (done : List ℕ) × Appends old new done
+      × ArmsSoFar OpenLeaf OpenPush (OpenStore tmp) (reverse outer) tmp mask whole done rest
+
+-- `emit_keys` part way: the keys so far appended `done`, and every way to end `rest` ends `whole`.
+abbrev pub KeysPrefix : (tmp mask : ℕ) → (outer : List Bool) → (whole : List ℕ) → (body : Mir.Body)
+    → (old new : List ℕ) → (rest : List ℕ) → Type 0
+KeysPrefix tmp mask outer whole body old new rest =
+    (done : List ℕ) × Appends old new done
+      × KeysSoFar OpenLeaf OpenPush (OpenStore tmp) (reverse outer) tmp mask whole body done rest
+
+-- `Exit`'s search from the innermost frame: the `length control - position` frames it passed, then
+-- `remaining` more `block`s or `loop`s in the frames before `position`, reach the exit's target.
+abbrev pub ExitScan : (control : List Bool) → (depth position remaining : ℕ) → Type 0
+ExitScan control depth position remaining =
+    (position ≤ length control)
+      × (wasm_depth (reverse control) depth ≡ (length control - position) + wasm_depth (reverse (take position control)) remaining)

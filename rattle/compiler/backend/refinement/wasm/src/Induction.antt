@@ -32,9 +32,9 @@ from RattleTrees.Node use Arity, Choice, Node, choose, fault, fin, graft, op, re
 from RattleTrees.Proofs.Tree use again, bind_assoc, iterate_unfold, pure-bind, root-bind, root-node, root_injective
 from RattleTrees.Tree use Tree, iterate, node, pure, root, step, ◌>>=◌
 from RattleWasm.Bodies use
-    ExitsUnder, Lasts, key_test, ReturnsUnder, RunsUnder, TurnsLast, Turns, block_exits_here, block_exits_past, block_lasts,
+    ExitsUnder, Lasts, key_misses, key_test, ReturnsUnder, RunsUnder, TurnsLast, Turns, block_exits_here, block_exits_past, block_lasts,
     block_returns, block_runs, body_last, cond_exits, cond_lasts, cond_returns, cond_runs, exits_before, exits_now,
-    exits_then, key_tests, keys_hit, keys_miss, lasts_before, lasts_then, loop_code, loop_exits, loop_lasts,
+    exits_then, lasts_before, lasts_then, loop_code, loop_exits, loop_lasts,
     loop_returns, returns_before, returns_then, runs_nil, runs_then, switch_hit_exits, switch_hit_lasts,
     switch_hit_returns, switch_hits, turn_exits, turn_exits_moves, turn_runs, turn_runs_moves, turns_last_more,
     turns_none, turns_start, turns_then
@@ -42,10 +42,10 @@ from RattleWasm.Machine use State
 from RattleWasm.Syntax use Instr, Module, b_ne, block, br, code_of, const, i64_binop, if_else, loop
 from RattleWasm.Values use Val, vi64
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
-from native.Bool use eqb
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff
 from native.List use get_elem?
 from native.Nat use zero-lt-suc
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, false≢true, true
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
@@ -253,17 +253,31 @@ mod _ (m : Module) (context : Context) (types : List Ty) (Holds : Locals → Sta
       lowers_seq : {control : List Bool} {first : Statement} {rest : Body} {xs ys : List Instr}
           → LowersStatement control first xs → LowersBody control rest ys → LowersBody control (first ⨾ rest) (xs ++ ys)
 
-    -- A switch's arms inside its block: each key an `if` around the arm's body, then the otherwise
-    -- body.
+    -- A switch's arms inside its block: each arm's key tests, then the otherwise body.
     pub data LowersArms : List Bool → (scratch mask : ℕ) → Arms → List Instr → Type 0 where
       lowers_arm : {control : List Bool} {scratch mask : ℕ} {keys : List ℕ} {body : Body} {rest : Arms}
-          {yes more : List Instr}
-          → LowersBody (false ∷ false ∷ control) body yes
+          {tests more : List Instr}
+          → LowersKeys control scratch mask keys body tests
           → LowersArms control scratch mask rest more
-          → LowersArms control scratch mask (Mir.arm keys body rest) (key_tests scratch mask keys yes ++ more)
+          → LowersArms control scratch mask (Mir.arm keys body rest) (tests ++ more)
       lowers_otherwise : {control : List Bool} {scratch mask : ℕ} {body : Body} {code : List Instr}
           → LowersBody (false ∷ control) body code
           → LowersArms control scratch mask (Mir.otherwise body) code
+
+    -- One arm's keys, each a `key_test` around its own copy of the arm's body: the backend emits the
+    -- body again for each key, and each copy may differ, such as in the temporaries it takes. A key
+    -- above `mask`, the switched integer's widest bits, has no test, as it can never be the bits.
+    pub data LowersKeys : List Bool → (scratch mask : ℕ) → List ℕ → Body → List Instr → Type 0 where
+      keys_none : {control : List Bool} {scratch mask : ℕ} {body : Body} → LowersKeys control scratch mask [] body []
+      keys_skip : {control : List Bool} {scratch mask key : ℕ} {keys : List ℕ} {body : Body} {tests : List Instr}
+          → leb key mask ≡ false
+          → LowersKeys control scratch mask keys body tests
+          → LowersKeys control scratch mask (key ∷ keys) body tests
+      keys_test : {control : List Bool} {scratch mask key : ℕ} {keys : List ℕ} {body : Body} {yes tests : List Instr}
+          → leb key mask ≡ true
+          → LowersBody (false ∷ false ∷ control) body yes
+          → LowersKeys control scratch mask keys body tests
+          → LowersKeys control scratch mask (key ∷ keys) body (key_test scratch key yes ++ tests)
 
   settled : {control : List Bool} {code : List Instr} {tree : Tree (Op ⊕ Call) Flow} {s : State} {fuel : ℕ}
       → Settles code tree s → Ends control code tree s fuel
@@ -571,13 +585,6 @@ mod _ (m : Module) (context : Context) (types : List Ty) (Holds : Locals → Sta
               (subst (Spins (suc fuel)) (sym (unrolls body locals))
                 (spins_bind (λ flow. again (turn body) (after_iteration flow)) spins))
 
-    code_after : (pre before key_code after more : List Instr)
-        → pre ++ ((before ++ (key_code ++ after)) ++ more) ≡ (pre ++ before) ++ (key_code ++ (after ++ more))
-    code_after pre before key_code after more =
-        ap (λ c. pre ++ c)
-            (append_assoc before (key_code ++ after) more ∙ ap (λ c. before ++ c) (append_assoc key_code after more))
-          ∙ sym (append_assoc pre before (key_code ++ (after ++ more)))
-
     -- The induction: a lowered body ends as `run_body` does, from every state that holds the locals
     -- it starts with, for every `fuel`.
     mutual
@@ -664,27 +671,62 @@ mod _ (m : Module) (context : Context) (types : List Ty) (Holds : Locals → Sta
           → (fuel : ℕ) (before : List Instr)
           → RunsUnder m before s s []
           → Ends control [ block (code_of (before ++ more)) ] (run_arms context types arms bits locals) s fuel
-      arms_ends {control} {scratch} {mask} (lowers_arm {keys = keys} {body} {rest} {yes} {more} inside later) bits
-            locals s held found small fuel before misses =
-          by_find (is_some (find (eqb bits) keys)) refl (body_ends inside fuel locals s held)
+      arms_ends (lowers_arm keys later) bits locals s held found small fuel before misses =
+          keys_ends keys bits locals s held found small fuel before misses
             (λ more_before missed. arms_ends later bits locals s held found small fuel more_before missed)
-        where
-          by_find : (hit : Bool) → is_some (find (eqb bits) keys) ≡ hit
-              → Ends (false ∷ false ∷ control) yes (run_body context types body locals) s fuel
-              → ((more_before : List Instr) → RunsUnder m more_before s s []
-                  → Ends control [ block (code_of (more_before ++ more)) ] (run_arms context types rest bits locals) s fuel)
-              → Ends control [ block (code_of (before ++ (key_tests scratch mask keys yes ++ more))) ]
-                  (cond hit (run_body context types body locals) (run_arms context types rest bits locals)) s fuel
-          by_find true is_hit arm _ =
-              let h = keys_hit scratch mask bits keys yes found is_hit small in
-              subst (λ c. Ends control [ block (code_of c) ] (run_body context types body locals) s fuel)
-                (sym (code_after before h.before (key_test scratch h.key yes) h.after more)
-                  ∙ ap (λ c. before ++ (c ++ more)) (sym h.split))
-                (hit_ends scratch bits h.key (runs_then misses h.misses) found h.same arm)
-          by_find false is_miss _ next =
-              subst (λ c. Ends control [ block (code_of c) ] (run_arms context types rest bits locals) s fuel)
-                (append_assoc before (key_tests scratch mask keys yes) more)
-                (next (before ++ key_tests scratch mask keys yes)
-                  (runs_then misses (keys_miss scratch mask bits keys yes found is_miss)))
       arms_ends (lowers_otherwise inside) bits locals s held found small fuel before misses =
           otherwise_ends misses (body_ends inside fuel locals s held)
+
+      -- One arm's key tests after the tests `before` that missed, with `next` the arms after it.
+      keys_ends : {control : List Bool} {scratch mask : ℕ} {keys : List ℕ} {body : Body} {tests more : List Instr}
+          {next : Tree (Op ⊕ Call) Flow}
+          → LowersKeys control scratch mask keys body tests
+          → (bits : ℕ) (locals : Locals) (s : State) → Holds locals s
+          → get_elem? s.locals scratch ≡ some (vi64 bits)
+          → bits ≤ mask
+          → (fuel : ℕ) (before : List Instr)
+          → RunsUnder m before s s []
+          → ((more_before : List Instr) → RunsUnder m more_before s s []
+              → Ends control [ block (code_of (more_before ++ more)) ] next s fuel)
+          → Ends control [ block (code_of (before ++ (tests ++ more))) ]
+              (cond (is_some (find (eqb bits) keys)) (run_body context types body locals) next) s fuel
+      keys_ends keys_none bits locals s held found small fuel before misses later = later before misses
+      keys_ends {control = control} {mask = mask} {body = body} {tests = tests} {more = more} {next = next}
+            (keys_skip {key = key} {keys = keys} big inside) bits locals s held found small fuel before misses later =
+          by_key (eqb bits key) refl (keys_ends inside bits locals s held found small fuel before misses later)
+        where
+          by_key : (same : Bool) → eqb bits key ≡ same
+              → Ends control [ block (code_of (before ++ (tests ++ more))) ]
+                  (cond (is_some (find (eqb bits) keys)) (run_body context types body locals) next) s fuel
+              → Ends control [ block (code_of (before ++ (tests ++ more))) ]
+                  (cond (is_some (cond same (some key) (find (eqb bits) keys))) (run_body context types body locals) next)
+                  s fuel
+          by_key true is _ =
+              absurd (false≢true (sym big
+                ∙ (leb-eq-true_iff key mask).1 (subst (λ k. k ≤ mask) ((eqb-eq-true_iff bits key).0 is) small)))
+          by_key false _ rest = rest
+      keys_ends {control = control} {scratch = scratch} {more = more} {next = next}
+            (keys_test {key = key} {keys = keys} {body = body} {yes = arm_code} {tests = tests} _ arm inside) bits locals s
+            held found small fuel before misses later =
+          by_key (eqb bits key) refl
+            (λ is. keys_ends inside bits locals s held found small fuel (before ++ key_test scratch key arm_code)
+              (runs_then misses (key_misses scratch bits key arm_code found is)) later)
+            (body_ends arm fuel locals s held)
+        where
+          by_key : (same : Bool) → eqb bits key ≡ same
+              → (eqb bits key ≡ false → Ends control [ block (code_of ((before ++ key_test scratch key arm_code) ++ (tests ++ more))) ]
+                  (cond (is_some (find (eqb bits) keys)) (run_body context types body locals) next) s fuel)
+              → Ends (false ∷ false ∷ control) arm_code (run_body context types body locals) s fuel
+              → Ends control [ block (code_of (before ++ ((key_test scratch key arm_code ++ tests) ++ more))) ]
+                  (cond (is_some (cond same (some key) (find (eqb bits) keys))) (run_body context types body locals) next)
+                  s fuel
+          by_key true is _ ran =
+              subst (λ c. Ends control [ block (code_of (before ++ c)) ] (run_body context types body locals) s fuel)
+                (sym (append_assoc (key_test scratch key arm_code) tests more))
+                (hit_ends scratch bits key misses found is ran)
+          by_key false is rest _ =
+              subst (λ c. Ends control [ block (code_of c) ]
+                  (cond (is_some (find (eqb bits) keys)) (run_body context types body locals) next) s fuel)
+                (append_assoc before (key_test scratch key arm_code) (tests ++ more)
+                  ∙ ap (λ c. before ++ c) (sym (append_assoc (key_test scratch key arm_code) tests more)))
+                (rest is)

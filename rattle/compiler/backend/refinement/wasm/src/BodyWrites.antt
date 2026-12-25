@@ -22,8 +22,7 @@ from RattleTrees.Tree use Tree, iterate, pure, step, ◌>>=◌
 from RattleWasm.Bodies use
     ExitsUnder, Lasts, ReturnsUnder, RunsUnder, Turns, TurnsLast, block_exits, block_exits_here,
     block_exits_past, block_lasts, block_returns, block_runs, body_last, cond_exits, cond_lasts,
-    cond_returns, cond_runs, exits_before, exits_now, exits_then, key_misses, key_test, key_tests,
-    keys_hit, keys_miss, lasts_before, lasts_then, loop_code, loop_exits, loop_lasts, loop_returns,
+    cond_returns, cond_runs, exits_before, exits_now, exits_then, key_misses, key_test, lasts_before, lasts_then, loop_code, loop_exits, loop_lasts, loop_returns,
     returns_before, returns_then, runs_nil, runs_then, switch_hit_exits, switch_hit_lasts,
     switch_hit_returns, switch_hits, turn_exits, turn_exits_moves, turn_runs, turn_runs_moves,
     turns_last_more, turns_none, turns_start, turns_then
@@ -33,9 +32,9 @@ from RattleWasm.Frames use
     callee_frame_keeps, callee_frame_keeps_blocks, frame_or_block_same, frame_or_block_then,
     frame_writes_copy, frame_writes_same, frame_writes_store, frame_writes_then, frame_writes_widen
 from RattleWasm.Induction use
-    Ends, LowersArms, LowersBody, LowersStatement, PushesCondition, Reaches, Spins, exited, faulted,
+    Ends, LowersArms, LowersBody, LowersKeys, LowersStatement, PushesCondition, Reaches, Spins, exited, faulted,
     faults_bind, finished, lasted, lowers_arm, lowers_block, lowers_cond, lowers_exit, lowers_leaf,
-    lowers_loop, lowers_otherwise, lowers_return, lowers_seq, lowers_skip, lowers_switch,
+    lowers_loop, lowers_otherwise, lowers_return, lowers_seq, lowers_skip, lowers_switch, keys_none, keys_skip, keys_test,
     reaches_bind, reaches_fault, reaches_pure, reaches_step, returned, run_reserved, spins_after,
     spins_bind, spins_step_of, spun, turn, wasm_depth
 from RattleWasm.Machine use Frame, State
@@ -44,9 +43,9 @@ from RattleMemory.Memory use Block, Memory as MirMemory, has_address
 from RattleWasm.Memory use Memory, copy, load_byte, store_le
 from RattleWasm.Syntax use Instr, Module, b_ne, block, br, code_of, const, i64_binop, if_else, loop
 from RattleWasm.Values use Val, vi64
-from native.Bool use eqb
+from native.Bool use eqb, eqb-eq-true_iff, leb, leb-eq-true_iff
 from native.List use get_elem?, length
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, false≢true, true
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
@@ -333,16 +332,31 @@ mod _ (Writes : Memory → Memory → Type 0)
 
     pub data WithinArms : List Bool → (scratch mask : ℕ) → Arms → List Instr → Type 0 where
       within_arm : {control : List Bool} {scratch mask : ℕ} {keys : List ℕ} {body : Body}
-          {rest : Arms} {yes more : List Instr}
-          → WithinBody (false ∷ false ∷ control) body yes
+          {rest : Arms} {tests more : List Instr}
+          → WithinKeys control scratch mask keys body tests
           → WithinArms control scratch mask rest more
-          → WithinArms control scratch mask (Mir.arm keys body rest)
-              (key_tests scratch mask keys yes ++ more)
+          → WithinArms control scratch mask (Mir.arm keys body rest) (tests ++ more)
       within_otherwise : {control : List Bool} {scratch mask : ℕ} {body : Body} {code : List Instr}
           → WithinBody (false ∷ control) body code
           → WithinArms control scratch mask (Mir.otherwise body) code
 
-  -- Forgets the write bounds to recover `Induction.LowersStatement`, `LowersBody` and `LowersArms`.
+    pub data WithinKeys : List Bool → (scratch mask : ℕ) → List ℕ → Body → List Instr → Type 0 where
+      within_keys_none : {control : List Bool} {scratch mask : ℕ} {body : Body}
+          → WithinKeys control scratch mask [] body []
+      within_keys_skip : {control : List Bool} {scratch mask key : ℕ} {keys : List ℕ} {body : Body}
+          {tests : List Instr}
+          → leb key mask ≡ false
+          → WithinKeys control scratch mask keys body tests
+          → WithinKeys control scratch mask (key ∷ keys) body tests
+      within_keys_test : {control : List Bool} {scratch mask key : ℕ} {keys : List ℕ} {body : Body}
+          {yes tests : List Instr}
+          → leb key mask ≡ true
+          → WithinBody (false ∷ false ∷ control) body yes
+          → WithinKeys control scratch mask keys body tests
+          → WithinKeys control scratch mask (key ∷ keys) body (key_test scratch key yes ++ tests)
+
+  -- Forgets the write bounds to recover `Induction.LowersStatement`, `LowersBody`, `LowersArms` and
+  -- `LowersKeys`.
   mutual
     pub to_lowers_statement : {control : List Bool} {statement : Statement} {code : List Instr}
         → WithinStatement control statement code
@@ -379,8 +393,17 @@ mod _ (Writes : Memory → Memory → Type 0)
     pub to_lowers_arms : {control : List Bool} {scratch mask : ℕ} {arms : Arms} {more : List Instr}
         → WithinArms control scratch mask arms more
         → LowersArms m context types Holds count Gives control scratch mask arms more
-    to_lowers_arms (within_arm inside later) = lowers_arm (to_lowers_body inside) (to_lowers_arms later)
+    to_lowers_arms (within_arm keys later) = lowers_arm (to_lowers_keys keys) (to_lowers_arms later)
     to_lowers_arms (within_otherwise inside) = lowers_otherwise (to_lowers_body inside)
+
+    pub to_lowers_keys : {control : List Bool} {scratch mask : ℕ} {keys : List ℕ} {body : Body}
+        {tests : List Instr}
+        → WithinKeys control scratch mask keys body tests
+        → LowersKeys m context types Holds count Gives control scratch mask keys body tests
+    to_lowers_keys within_keys_none = keys_none
+    to_lowers_keys (within_keys_skip big later) = keys_skip big (to_lowers_keys later)
+    to_lowers_keys (within_keys_test small inside later) =
+        keys_test small (to_lowers_body inside) (to_lowers_keys later)
 
   settled_in : {control : List Bool} {code : List Instr} {tree : Tree (Op ⊕ Call) Flow}
       {s : State} {fuel : ℕ}
@@ -720,15 +743,6 @@ mod _ (Writes : Memory → Memory → Type 0)
               (subst (Spins (suc fuel)) (sym (unrolls_in body locals))
                 (spins_bind (λ flow. again (turn_of body) (after_iteration flow)) spins))
 
-    code_after_in : (pre before key_code after more : List Instr)
-        → pre ++ ((before ++ (key_code ++ after)) ++ more)
-          ≡ (pre ++ before) ++ (key_code ++ (after ++ more))
-    code_after_in pre before key_code after more =
-        ap (λ c. pre ++ c)
-            (append_assoc before (key_code ++ after) more
-              ∙ ap (λ c. before ++ c) (append_assoc key_code after more))
-          ∙ sym (append_assoc pre before (key_code ++ (after ++ more)))
-
     mutual
       pub statement_ends_in : {control : List Bool} {statement : Statement} {code : List Instr}
           → WithinStatement control statement code
@@ -817,33 +831,74 @@ mod _ (Writes : Memory → Memory → Type 0)
           → RunsUnder m before s s []
           → EndsIn control [ block (code_of (before ++ more)) ] (run_arms context types arms bits locals)
               s fuel
-      arms_ends_in {control} {scratch} {mask} (within_arm {keys = keys} {body} {rest} {yes} {more}
-            inside later) bits locals s held found small fuel before misses =
-          by_find (is_some (find (eqb bits) keys)) refl (body_ends_in inside fuel locals s held)
+      arms_ends_in (within_arm keys later) bits locals s held found small fuel before misses =
+          keys_ends_in keys bits locals s held found small fuel before misses
             (λ more_before missed. arms_ends_in later bits locals s held found small fuel more_before missed)
-        where
-          by_find : (hit : Bool) → is_some (find (eqb bits) keys) ≡ hit
-              → EndsIn (false ∷ false ∷ control) yes (run_body context types body locals) s fuel
-              → ((more_before : List Instr) → RunsUnder m more_before s s []
-                  → EndsIn control [ block (code_of (more_before ++ more)) ]
-                      (run_arms context types rest bits locals) s fuel)
-              → EndsIn control [ block (code_of (before ++ (key_tests scratch mask keys yes ++ more))) ]
-                  (cond hit (run_body context types body locals) (run_arms context types rest bits locals))
-                  s fuel
-          by_find true is_hit arm _ =
-              let h = keys_hit scratch mask bits keys yes found is_hit small in
-              subst (λ c. EndsIn control [ block (code_of c) ] (run_body context types body locals) s fuel)
-                (sym (code_after_in before h.before (key_test scratch h.key yes) h.after more)
-                  ∙ ap (λ c. before ++ (c ++ more)) (sym h.split))
-                (hit_ends_in scratch bits h.key (runs_then misses h.misses) found h.same arm)
-          by_find false is_miss _ next =
-              subst (λ c. EndsIn control [ block (code_of c) ]
-                  (run_arms context types rest bits locals) s fuel)
-                (append_assoc before (key_tests scratch mask keys yes) more)
-                (next (before ++ key_tests scratch mask keys yes)
-                  (runs_then misses (keys_miss scratch mask bits keys yes found is_miss)))
       arms_ends_in (within_otherwise inside) bits locals s held found small fuel before misses =
           otherwise_ends_in misses (body_ends_in inside fuel locals s held)
+
+      -- One arm's key tests after the tests `before` that missed, with `next` the arms after it.
+      pub keys_ends_in : {control : List Bool} {scratch mask : ℕ} {keys : List ℕ} {body : Body}
+          {tests more : List Instr} {next : Tree (Op ⊕ Call) Flow}
+          → WithinKeys control scratch mask keys body tests
+          → (bits : ℕ) (locals : Locals) (s : State) → Holds locals s
+          → get_elem? s.locals scratch ≡ some (vi64 bits)
+          → bits ≤ mask
+          → (fuel : ℕ) (before : List Instr)
+          → RunsUnder m before s s []
+          → ((more_before : List Instr) → RunsUnder m more_before s s []
+              → EndsIn control [ block (code_of (more_before ++ more)) ] next s fuel)
+          → EndsIn control [ block (code_of (before ++ (tests ++ more))) ]
+              (cond (is_some (find (eqb bits) keys)) (run_body context types body locals) next) s fuel
+      keys_ends_in within_keys_none bits locals s held found small fuel before misses later =
+          later before misses
+      keys_ends_in {control = control} {mask = mask} {body = body} {tests = tests} {more = more}
+            {next = next} (within_keys_skip {key = key} {keys = keys} big inside) bits locals s held found
+            small fuel before misses later =
+          by_key (eqb bits key) refl
+            (keys_ends_in inside bits locals s held found small fuel before misses later)
+        where
+          by_key : (same : Bool) → eqb bits key ≡ same
+              → EndsIn control [ block (code_of (before ++ (tests ++ more))) ]
+                  (cond (is_some (find (eqb bits) keys)) (run_body context types body locals) next) s fuel
+              → EndsIn control [ block (code_of (before ++ (tests ++ more))) ]
+                  (cond (is_some (cond same (some key) (find (eqb bits) keys)))
+                    (run_body context types body locals) next) s fuel
+          by_key true is _ =
+              absurd (false≢true (sym big
+                ∙ (leb-eq-true_iff key mask).1
+                    (subst (λ k. k ≤ mask) ((eqb-eq-true_iff bits key).0 is) small)))
+          by_key false _ rest = rest
+      keys_ends_in {control = control} {scratch = scratch} {more = more} {next = next}
+            (within_keys_test {key = key} {keys = keys} {body = body} {yes = arm_code} {tests = tests}
+              _ arm inside) bits locals s held found small fuel before misses later =
+          by_key (eqb bits key) refl
+            (λ is. keys_ends_in inside bits locals s held found small fuel
+              (before ++ key_test scratch key arm_code)
+              (runs_then misses (key_misses scratch bits key arm_code found is)) later)
+            (body_ends_in arm fuel locals s held)
+        where
+          by_key : (same : Bool) → eqb bits key ≡ same
+              → (eqb bits key ≡ false
+                  → EndsIn control
+                      [ block (code_of ((before ++ key_test scratch key arm_code) ++ (tests ++ more))) ]
+                      (cond (is_some (find (eqb bits) keys)) (run_body context types body locals) next)
+                      s fuel)
+              → EndsIn (false ∷ false ∷ control) arm_code (run_body context types body locals) s fuel
+              → EndsIn control [ block (code_of (before ++ ((key_test scratch key arm_code ++ tests) ++ more))) ]
+                  (cond (is_some (cond same (some key) (find (eqb bits) keys)))
+                    (run_body context types body locals) next) s fuel
+          by_key true is _ ran =
+              subst (λ c. EndsIn control [ block (code_of (before ++ c)) ]
+                  (run_body context types body locals) s fuel)
+                (sym (append_assoc (key_test scratch key arm_code) tests more))
+                (hit_ends_in scratch bits key misses found is ran)
+          by_key false is rest _ =
+              subst (λ c. EndsIn control [ block (code_of c) ]
+                  (cond (is_some (find (eqb bits) keys)) (run_body context types body locals) next) s fuel)
+                (append_assoc before (key_test scratch key arm_code) (tests ++ more)
+                  ∙ ap (λ c. before ++ c) (sym (append_assoc (key_test scratch key arm_code) tests more)))
+                (rest is)
 
 -- ## Concrete `FrameWrites` and `FrameOrBlockWrites` specializations
 

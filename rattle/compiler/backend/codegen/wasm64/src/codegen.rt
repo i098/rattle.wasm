@@ -15,10 +15,13 @@
 
 ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Results use IfOk, OnOk };
-ghost { from native.List use get_elem? };
+ghost { from native.List use get_elem?, length, take };
 ghost { from Rattle.layout.specs.Internal.Functions use IsCurrent };
 ghost { from RattleWasm.Values use sign_extend_low };
 ghost { from Rattle.wasm64_backend.types use abi-Scalar as AbiScalar };
+ghost { from Rattle.mir.specs.Bodies use arms_with, body_of, statement_of };
+ghost { from Rattle.mir.specs.Meaning use operand_of };
+ghost { use RattleLanguage.Syntax as Mir };
 
 use crate::abi::{self, MAX_LOCAL, Passing, Scalar, Signature, TyInfo, ValType, ValueKind};
 use crate::encode::Emit;
@@ -1088,7 +1091,11 @@ impl<'a> Codegen<'a> {
                   self.old.tmp_f64.field-0 (specs.switch_mask scalar) arms otherwise b c
               × specs.Appends c self.new.out [ 0x0b ])
         }
-        ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
+        ensures shape {
+            OnOk result (specs.StatementShape self.old.tmp_i64.field-0 self.old.control
+              (Mir.switch (operand_of subject) (arms_with body_of arms otherwise)) self.old.out self.new.out)
+        }
+        ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
         let scalar = self.operand_scalar_kind(subject)?;
@@ -1132,7 +1139,11 @@ impl<'a> Codegen<'a> {
             OnOk result (specs.EmitsArms self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0
               self.old.tmp_f64.field-0 mask arms otherwise self.old.out self.new.out)
         }
-        ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
+        ensures shape {
+            specs.InSwitch self.old.control done mask → OnOk result (specs.ArmsShape self.old.tmp_i64.field-0 mask (take done self.old.control)
+              (arms_with body_of arms otherwise) self.old.out self.new.out)
+        }
+        ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
         let mut arm_iter = arms.clone();
@@ -1149,7 +1160,11 @@ impl<'a> Codegen<'a> {
             OnOk result (specs.EmitsKeys self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0
               self.old.tmp_f64.field-0 mask keys body self.old.out self.new.out)
         }
-        ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
+        ensures shape {
+            specs.InSwitch self.old.control done mask → OnOk result (specs.KeysShape self.old.tmp_i64.field-0 mask (take done self.old.control) keys
+              (body_of body) self.old.out self.new.out)
+        }
+        ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
         let mut key_iter = keys;
@@ -1175,7 +1190,9 @@ impl<'a> Codegen<'a> {
     }
 
     /// The `br` depth from the innermost open block to the block at `index` of `control`.
-    fn branch_depth(&self, index: usize) -> Result<u32, Refusal> {
+    fn branch_depth(&self, index: usize) -> Result<u32, Refusal>
+        ensures { IfOk result λ depth. (index < length self.now.control) × (depth ≡ length self.now.control - 1 - index) }
+    {
         let below = self.control.len().checked_sub(1).ok_or(Refusal::IllTyped)?;
         to_index(below.checked_sub(index).ok_or(Refusal::IllTyped)?)
     }
@@ -1185,9 +1202,14 @@ impl<'a> Codegen<'a> {
             OnOk result (specs.EmitsStatement self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0
               self.old.tmp_f64.field-0 statement self.old.out self.new.out)
         }
+        ensures shape {
+            OnOk result (specs.StatementShape self.old.tmp_i64.field-0 self.old.control (statement_of statement)
+              self.old.out self.new.out)
+        }
         ensures keeps {
             OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals)
-              × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64))
+              × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)
+              × (self.new.control ≡ self.old.control))
         }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
@@ -1292,7 +1314,7 @@ impl<'a> Codegen<'a> {
                 let mut target: Option<usize> = None;
                 while position > 0 {
                     position -= 1;
-                    if self.control.get(position) == Some(&true) {
+                    if let Some(&true) = self.control.get(position) {
                         if remaining == 0 {
                             target = Some(position);
                             break;
@@ -1353,7 +1375,11 @@ impl<'a> Codegen<'a> {
             OnOk result (specs.EmitsBody self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0
               self.old.tmp_f64.field-0 body self.old.out self.new.out)
         }
-        ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
+        ensures shape {
+            OnOk result (specs.BodyShape self.old.tmp_i64.field-0 self.old.control (body_of body)
+              self.old.out self.new.out)
+        }
+        ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
         while let Some(statement) = body.next() {
