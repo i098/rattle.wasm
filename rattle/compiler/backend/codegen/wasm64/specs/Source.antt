@@ -1,0 +1,90 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the ghost `Source` that `compile_program` receives has to say about the program's
+-- functions, statics and entry point: the MIR functions it compiled are the ones `Source.program`
+-- looks up, declarations have no MIR, the data are the source program's statics and the callee of
+-- `Source.main` is the `main` function that the runtime's exported `_start` calls.
+
+from Prim.Native.Nat use ℕ
+from Rattle.base.specs.Item use input_bounds_id
+from RattleBehavior.Behavior use Source
+from RattleDenotation.Program use no_foreign_code
+from RattleLanguage.Syntax use Static
+from Rattle.mir.specs.Items use function_of
+from RattleWasm.Refinement use main_id
+from Rattle.wasm64_backend.types use abi-Signature, data-Datum as Datum, module-Entry as Entry
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- The MIR function that an entry compiles is the one the source program names by its id.
+abbrev pub EntryIsSource : (source : Source) → (entry : Entry) → Type 0
+EntryIsSource source entry =
+    source.program.functions entry.id ≡ some (function_of entry.function.now)
+
+-- Every compiled entry is a source function, and its MIR function is the one compiled.
+abbrev pub EntriesAreSource : (source : Source) → (entries : List Entry) → Type 0
+EntriesAreSource source entries =
+    (i : ℕ) → (entry : Entry) → get_elem? entries i ≡ some entry → EntryIsSource source entry
+
+-- A declaration is a function with no MIR, so the source program has no function under its id.
+abbrev pub DeclarationsAreForeign :
+    (source : Source) → (declarations : List (ℕ × abi-Signature)) → Type 0
+DeclarationsAreForeign source declarations =
+    (i : ℕ) → (declaration : ℕ × abi-Signature) → get_elem? declarations i ≡ some declaration
+      → source.program.functions declaration.0 ≡ none
+
+-- The source program's foreign code is the default: calling a function with no MIR faults.
+abbrev pub ForeignIsNone : (source : Source) → Type 0
+ForeignIsNone source =
+    source.program.foreign ≡ no_foreign_code
+
+-- Whether some static in `statics` has id `id`.
+abbrev pub StaticHas : (id : ℕ) → (statics : List Static) → Bool
+StaticHas id [] = false
+StaticHas id (static ∷ rest) = eqb static.id id || StaticHas id rest
+
+-- Whether some datum in `data` has id `id`.
+abbrev pub DataHas : (id : ℕ) → (datums : List Datum) → Bool
+DataHas id [] = false
+DataHas id (datum ∷ rest) = eqb datum.id id || DataHas id rest
+
+-- Each datum is a source static, except the input bounds that the runtime adds; and every
+-- source static has its datum.
+abbrev pub DataMatches : (source : Source) → (datums : List Datum) → Type 0
+DataMatches source datums =
+    ((i : ℕ) → (datum : Datum) → get_elem? datums i ≡ some datum
+        → (eqb datum.id input_bounds_id || StaticHas datum.id source.program.statics) ≡ true)
+    × ((i : ℕ) → (static : Static) → get_elem? source.program.statics i ≡ some static
+        → DataHas static.id datums ≡ true)
+
+-- The callee of `Source.main` is the compiled `main` entry, whose id is the `main` parameter
+-- that the runtime's exported `_start` calls.
+abbrev pub MainIsEntry : (source : Source) → (entries : List Entry) → (main : ℕ) → Type 0
+MainIsEntry source entries main =
+    (main_id source.main ≡ some main)
+    × ((entry : Entry) × (i : ℕ) × (get_elem? entries i ≡ some entry) × (entry.id ≡ main))
+
+-- What `Source` says about the inputs of `compile_program`.
+abbrev pub SourceRequires :
+    (source : Source) → (entries : List Entry) → (declarations : List (ℕ × abi-Signature))
+    → (datums : List Datum) → (main : ℕ) → Type 0
+SourceRequires source entries declarations datums main =
+    EntriesAreSource source entries
+    × DeclarationsAreForeign source declarations
+    × DataMatches source datums
+    × MainIsEntry source entries main
+    × ForeignIsNone source
+
+-- The facts of `SourceRequires` that `compile_program` gives back about its source.
+pub record SourceFacts (source : Source) (compiled : List Entry)
+    (imports : List (ℕ × abi-Signature)) (data_items : List Datum) (entry_main : ℕ) : Type 0 where
+  pub entries : EntriesAreSource source compiled
+  pub declarations : DeclarationsAreForeign source imports
+  pub datums : DataMatches source data_items
+  pub main : MainIsEntry source compiled entry_main
+  pub foreign : ForeignIsNone source
