@@ -6,26 +6,26 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Runs ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some, none-ne-some
 from std.Logic use inl, inr, ◌⊎◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
-from native.List use get_elem?
-from native.Bool use eqb
+from native.List use get_elem?, length, set
+from native.Bool use eqb, ltb
 from RattleDenotation.Expressions use Locals, update
 from RattleMemory.Memory use Block, has_address, Memory as MirMemory
 from RattleWasm.Aggregates use AggregateHome, AggregateMatches, Aggregates, Stored, aggregate_matches_write, in_slot, slot_apart
-from RattleWasm.Execution use Executes, exec_const, exec_drop, exec_i32_wrap_i64, exec_i64_binop, exec_local_get, exec_local_set, exec_memory_copy, exec_memory_fill, exec_store_f, exec_store_i64, executes_append, executes_cons, executes_nil, executes_to, with_code
+from RattleWasm.Execution use Executes, exec_const, exec_drop, exec_i32_wrap_i64, exec_if_skip, exec_i64_binop, exec_load_i64, exec_local_get, exec_local_set, exec_memory_copy, exec_memory_fill, exec_store_f, exec_store_i64, executes_append, executes_cons, executes_nil, executes_to, get_elem?-set_other, get_elem?-set_same, loaded_i64, with_code
 from RattleWasm.Encoding use float_bytes
-from RattleWasm.Machine use State, valid_width, vfloat
+from RattleWasm.Machine use State, eval_i64, valid_width, vfloat
 from RattleWasm.Matching use Encodes, Home, Homes, Matches, matches_keep, word_of
 from RattleWasm.Memory use Memory as WasmMemory, copy, in_bounds, load_byte, load_le, store_le
 from RattleWasm.Proofs.Memory use copy_outside, copy_pages, load_le_same, store_le_outside, store_le_pages
 from RattleWasm.Simulation use address_code, push_address
-from RattleWasm.Syntax use Instr, Module, b_add, cnil, const, i32_wrap_i64, i64_binop, memory_copy, memory_fill, store_f, store_i64
-from RattleWasm.Values use Val, two64, vi64
+from RattleWasm.Syntax use Instr, Module, b_add, b_eq, cnil, code_of, const, i32_wrap_i64, if_else, i64_binop, load_i64, local_get, local_set, memory_copy, memory_fill, store_f, store_i64, unreachable
+from RattleWasm.Values use Val, i64_eq, two64, vi32, vi64
 from Rattle.wasm64_backend.specs use Adds, AddsSome, Emits, PushesOperand, emits_append, emits_cons, emits_nil
 from Rattle.wasm64_backend.crate.proofs.Statements use HomesFit, Supplies, operand_runs, push_val, scalar_format, value_format, value_val
 from Rattle.mir.types use rvalue-Operand as Operand, ty-IntTy as IntTy, ty-Format as MirFormat
@@ -34,7 +34,7 @@ from Rattle.wasm64_backend.specs use format_of, int_bytes, scalar_bytes, scalar_
 from Rattle.wasm64_backend.specs use field_address, frame_address, home_offset
 from RattleLanguage.Syntax use Local
 from RattleLanguage.Value use Value
-from Rattle.wasm64_backend.types use abi-Scalar as Scalar, codegen-LocalInfo as LocalInfo
+from Rattle.wasm64_backend.types use abi-Scalar as Scalar, codegen-LocalInfo as LocalInfo, tables-CONSTANT_SLOTS_AT
 
 -- The optional addition of a field's offset to the home address already pushed by `frame_address`.
 -- The state `orig` is the one before `frame_address` pushed the home's base address.
@@ -726,4 +726,120 @@ bulk_copy_runs {homes = homes} {frame_local = frame_local} {values = values} {me
   let kept : Matches homes frame_local values memory (copy_state s dest src count) =
     matches_outside dest count matched refl refl (copy_pages s.mem dest src count)
       (λ a out. copy_outside s.mem dest src count a out) apart_write blocks_write in
+  (code, code_emits, run, kept)
+
+-- ReadConstant: the witness table load and zero test, then the copy from the constant's bytes.
+-- `witness_code`, `check_code` and `copy_code` are the bytes `ReadsConstant` states.
+pub read_constant_runs : {homes : Homes} {frame_local : ℕ} {values : Locals}
+    {memory : MirMemory} {locals : List LocalInfo} {old new a b : List ℕ}
+    (m : Module) (s : State) (table slot : ℕ) (index tmp : ℕ) (dest : ℕ)
+    (info : LocalInfo) (witness_code : List Instr)
+    → (matched : Matches homes frame_local values memory s)
+    → get_elem? locals dest ≡ some info
+    → slot ≡ tables-CONSTANT_SLOTS_AT + 8 * index
+    → (witness_em : Emits old a witness_code)
+    → (witness_run : Executes m witness_code s
+        (record s { stack = vi64 table ∷ s.stack }))
+    → (check_em : Emits a b
+        [ load_i64 8 false slot, local_set tmp, local_get tmp, const (vi64 0), i64_binop b_eq,
+          if_else (code_of [ unreachable ]) cnil ])
+    → (copy_em : Emits b new
+        (frame_address frame_local (home_offset locals dest)
+          ++ [ local_get tmp, const (vi64 info.size), memory_copy ]))
+    → (valid_width 8 && in_bounds s.mem (table + slot) 8) ≡ true
+    → eqb (loaded_i64 8 false (load_le 8 s.mem (table + slot))) 0 ≡ false
+    → ltb tmp (length s.locals) ≡ true
+    → eqb tmp frame_local ≡ false
+    → matched.frame + home_offset locals dest < two64
+    → in_bounds s.mem (matched.frame + home_offset locals dest) info.size ≡ true
+    → in_bounds s.mem (loaded_i64 8 false (load_le 8 s.mem (table + slot))) info.size ≡ true
+    → ((local : Local) (home : Home) → homes local ≡ some home
+        → (matched.frame + home.offset + home.width ≤ matched.frame + home_offset locals dest)
+          ⊎ (matched.frame + home_offset locals dest + info.size ≤ matched.frame + home.offset))
+    → ((id : ℕ) (block : Block) (address : ℕ) → get_elem? memory id ≡ some block
+        → has_address block address ≡ true
+        → in_slot (matched.frame + home_offset locals dest) info.size address ≡ false)
+    → (code : List Instr) × Emits old new code
+      × Executes m code s
+        (record s { locals = set s.locals tmp
+              (vi64 (loaded_i64 8 false (load_le 8 s.mem (table + slot))));
+            mem = copy s.mem (matched.frame + home_offset locals dest)
+              (loaded_i64 8 false (load_le 8 s.mem (table + slot))) info.size })
+      × Matches homes frame_local values memory
+        (record s { locals = set s.locals tmp
+              (vi64 (loaded_i64 8 false (load_le 8 s.mem (table + slot))));
+            mem = copy s.mem (matched.frame + home_offset locals dest)
+              (loaded_i64 8 false (load_le 8 s.mem (table + slot))) info.size })
+unfolding eval_i64 i64_eq matches_keep
+read_constant_runs {homes = homes} {frame_local = frame_local} {values = values}
+    {memory = memory} {locals = locals} {old = old} {new = new} {a = a} {b = b}
+    m s table slot index tmp dest info witness_code matched dest_info slot_is
+    witness_em witness_run check_em copy_em load_fits eq_zero tmp_inside tmp_other
+    small_dest dest_bound src_bound apart_write blocks_write =
+  let loaded : ℕ = loaded_i64 8 false (load_le 8 s.mem (table + slot)) in
+  let frame : ℕ = matched.frame in
+  let dest_addr : ℕ = frame + home_offset locals dest in
+  let w_state : State = record s { stack = vi64 table ∷ s.stack } in
+  let st_load : State = record w_state { stack = vi64 loaded ∷ s.stack } in
+  let load_run : Executes m [ load_i64 8 false slot ] w_state st_load =
+    exec_load_i64 m w_state 8 false slot table s.stack refl load_fits in
+  let st_set : State = record s { locals = set s.locals tmp (vi64 loaded) } in
+  let set_run : Executes m [ local_set tmp ] st_load st_set =
+    exec_local_set m st_load tmp (vi64 loaded) s.stack refl tmp_inside in
+  let st_get : State = record st_set { stack = vi64 loaded ∷ s.stack } in
+  let get_run : Executes m [ local_get tmp ] st_set st_get =
+    exec_local_get m st_set tmp (vi64 loaded)
+      (get_elem?-set_same s.locals tmp (vi64 loaded) tmp_inside) in
+  let st_c0 : State = record st_get { stack = vi64 0 ∷ vi64 loaded ∷ s.stack } in
+  let c0_run : Executes m [ const (vi64 0) ] st_get st_c0 =
+    exec_const m st_get (vi64 0) in
+  let eval_is : eval_i64 b_eq loaded 0 ≡ some (vi32 0) =
+    ap (λ q. some (vi32 (cond q 1 0))) eq_zero in
+  let st_eq : State = record st_c0 { stack = vi32 0 ∷ s.stack } in
+  let eq_run : Executes m [ i64_binop b_eq ] st_c0 st_eq =
+    exec_i64_binop m st_c0 b_eq loaded 0 (vi32 0) s.stack refl eval_is refl in
+  let if_run : Executes m [ if_else (code_of [ unreachable ]) cnil ] st_eq st_set =
+    exec_if_skip m st_eq (code_of [ unreachable ]) s.stack refl in
+  let check_code : List Instr =
+    [ load_i64 8 false slot, local_set tmp, local_get tmp, const (vi64 0), i64_binop b_eq,
+      if_else (code_of [ unreachable ]) cnil ] in
+  let check_run : Executes m check_code w_state st_set =
+    executes_cons load_run (executes_cons set_run (executes_cons get_run
+      (executes_cons c0_run (executes_cons eq_run if_run)))) in
+  let still_set : Matches homes frame_local values memory st_set =
+    matches_keep {s = s} {t = st_set} matched
+      (get_elem?-set_other s.locals tmp frame_local (vi64 loaded) tmp_other) refl refl in
+  let st_dest : State = record st_set { stack = vi64 dest_addr ∷ s.stack } in
+  let dest_run : Executes m (frame_address frame_local (home_offset locals dest)) st_set st_dest =
+    frame_address_runs m st_set (home_offset locals dest) still_set small_dest in
+  let st_get2 : State = record st_dest { stack = vi64 loaded ∷ vi64 dest_addr ∷ s.stack } in
+  let get2_run : Executes m [ local_get tmp ] st_dest st_get2 =
+    exec_local_get m st_dest tmp (vi64 loaded)
+      (get_elem?-set_same s.locals tmp (vi64 loaded) tmp_inside) in
+  let st_cnt : State =
+    record st_get2 { stack = vi64 info.size ∷ vi64 loaded ∷ vi64 dest_addr ∷ s.stack } in
+  let cnt_run : Executes m [ const (vi64 info.size) ] st_get2 st_cnt =
+    exec_const m st_get2 (vi64 info.size) in
+  let fits : (in_bounds s.mem dest_addr info.size && in_bounds s.mem loaded info.size) ≡ true =
+    grind_qf (dest_bound, src_bound) in
+  let final : State =
+    record s { locals = set s.locals tmp (vi64 loaded);
+      mem = copy s.mem dest_addr loaded info.size } in
+  let copy_run : Executes m [ memory_copy ] st_cnt final =
+    exec_memory_copy m st_cnt dest_addr loaded info.size s.stack refl fits in
+  let copy_code : List Instr =
+    frame_address frame_local (home_offset locals dest)
+      ++ [ local_get tmp, const (vi64 info.size), memory_copy ] in
+  let copy_run' : Executes m copy_code st_set final =
+    executes_append dest_run (executes_cons get2_run (executes_cons cnt_run copy_run)) in
+  let code : List Instr = witness_code ++ (check_code ++ copy_code) in
+  let code_emits : Emits old new code =
+    emits_append witness_code witness_em (emits_append check_code check_em copy_em) in
+  let run : Executes m code s final =
+    executes_append witness_run (executes_append check_run copy_run') in
+  let kept : Matches homes frame_local values memory final =
+    matches_outside dest_addr info.size still_set refl refl
+      (copy_pages s.mem dest_addr loaded info.size)
+      (λ a out. copy_outside s.mem dest_addr loaded info.size a out)
+      apart_write blocks_write in
   (code, code_emits, run, kept)
