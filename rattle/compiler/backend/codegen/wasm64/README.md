@@ -38,6 +38,10 @@ library to the front end's logic.
   `number` ghost member of `WasmLocal`, which `index` returns. `load_scalar_at` and
   `store_scalar_at` add the scalar's load or store: an extending `i64` one for a boolean or an
   integer up to 64 bits, and `f32` or `f64` for a float. A 128-bit integer has none.
+- `Codegen::new` starts with no bytes. `Codegen::finish` states that its final bytes are a prefix
+  (the frame prologue), its bytes so far, then `0x00` and `0x0b`. `compile_function_with_places`
+  states that a compiled function's `code` has that form, with its bytes before the ending
+  equal to what `EmitsBody` gives for its MIR body from no bytes.
 - The section writers in `src/module.rt` (`section`, `encode_types`, `encode_imports`,
   `encode_functions`, `encode_memory`, `encode_global`, `encode_table`, `encode_exports`,
   `encode_elements`, `encode_code` and `encode_data`) and `abi::encode_func_type` append the
