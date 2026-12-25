@@ -37,12 +37,12 @@ from RattleTrees.Proofs.Tree use pure-bind
 from RattleTrees.Tree use pure
 from RattleLanguage.Floats use is_pattern
 from RattleLanguage.Options use bind, only_if
-from RattleLanguage.Operators use binary_mode, binary_value, unary_value
+from RattleLanguage.Operators use binary_mode, binary_value, unary_mode, unary_value
 from RattleWasm.Execution use Executes, exec_const, exec_f_binop, exec_f_compare, exec_f_unop, exec_i64_extend_i32_u, exec_local_set, executes_append, executes_cons,
     get_elem?-set_other, get_elem?-set_same
 from RattleWasm.FloatSimulation use compare_float_value, strict_float_value, strict_unary_value
 use RattleWasm.FloatSimulation as fsim
-from RattleWasm.FloatOps use copy_sign_value, mir_sign_unary, sign_unary_value
+from RattleWasm.FloatOps use copy_sign_value, is_nan_value, mir_sign_unary, sign_unary_value
 from RattleWasm.Floats use f_binop_bits, f_compare_bits, f_unop_bits
 from RattleWasm.FloatSimulation use float_home, load_float_local, store_float_local
 from RattleWasm.Machine use State, valid_width, vfloat
@@ -52,7 +52,7 @@ use RattleWasm.WideMore as wm
 from RattleWasm.Matching use Home, Homes, Matches, matches_keep, matches_store, suits, word_of
 from RattleWasm.Memory use store_le
 from RattleWasm.Simulation use load_local, push_address, store_local
-from RattleWasm.Syntax use BinOp, const, FBinOp, FRel, FUnOp, Instr, f_compare, f_unop, fb_copysign, fu_abs, fu_neg, b_add, b_div_s, b_sub, i64_binop, local_set, i64_extend_i32_u, Module, f_binop, load_f, load_i64, store_f, store_i64
+from RattleWasm.Syntax use BinOp, const, FBinOp, FRel, FUnOp, Instr, f_compare, fr_ne, f_unop, fb_copysign, fu_abs, fu_neg, b_add, b_div_s, b_sub, i64_binop, local_set, i64_extend_i32_u, Module, f_binop, load_f, load_i64, store_f, store_i64
 from RattleWasm.Values use Val, vf32, vi64
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
 from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
@@ -1250,6 +1250,45 @@ sign_unary_assign_runs m s tmp x op format fop target source target_info a match
     (one_operand op source (sign_not_is_nan op fop names)) tf tk ss suited assigns in
   (done.0, done.1, done.2, done.3, done.4, sign_unary_value (format_of format) fop (unary_op_of op) a tie.0)
 
+-- `target = is_nan(source)` on a float operand into a boolean local, as `emit_is_nan` lowers it:
+-- two loads of the operand, a float `ne` of the pattern with itself and a zero extension.
+pub is_nan_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tmp x : ℕ) (format : MirFormat)
+    (target : ℕ) (source : Operand) (target_info : LocalInfo) (a : ℕ)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar Scalar.Bool
+    → Supplies locals values source (float (format_of format) a)
+    → suits (home_of target_info Scalar.Bool) (bool (f_compare_bits (format_of format) fr_ne a a)) ≡ true
+    → AssignsScalar frame locals tmp x target Scalar.Bool
+        (Rvalue-variants.Unary UnaryOp.IsNan (MirTy.Float format) source) old new
+    → (code : List Instr) × Emits old new code × (t : State) × Executes m code s t
+      × Matches homes frame (update values target (bool (f_compare_bits (format_of format) fr_ne a a))) memory t
+      × (unary_value (unary_op_of UnaryOp.IsNan) (float (format_of format) a)
+          ≡ some (bool (f_compare_bits (format_of format) fr_ne a a)))
+is_nan_assign_runs {homes = homes} {frame = frame} {values = values} {memory = memory} {locals = locals} {old = old}
+    m s tmp x format target source target_info a matched fit tf tk ss suited
+    (mid1, mid2, address, (scalar, of_ty, pieces, picked, emitted), store) =
+  let f = format_of format in
+  let flag = f_compare_bits f fr_ne a a in
+  let tail = [ f_compare f fr_ne, i64_extend_i32_u ] in
+  let same : scalar ≡ Scalar.Float format = of_ty (Scalar.Float format) refl in
+  let code_is : unary_code UnaryOp.IsNan scalar tmp x ≡ some (on_both tail) = rw same refl in
+  let shape : pieces ≡ on_both tail = some-injective _ _ (sym picked ∙ code_is) in
+  let below = vi64 (matched.frame + target_info.offset) ∷ s.stack in
+  let pushed = record s { stack = below } in
+  let still : Matches homes frame values memory pushed = matches_keep matched refl refl refl in
+  let loaded = on_both_runs m pushed tail source source (float f a) (float f a) still fit ss ss
+    (subst (λ p. EmitsPieces frame locals [ source, source ] mid1 mid2 p) shape emitted) in
+  let computes : Executes m tail (record s { stack = value_val (float f a) ∷ value_val (float f a) ∷ below })
+      (record s { stack = value_val (bool flag) ∷ below }) =
+    executes_cons (exec_f_compare m _ f fr_ne a a below refl)
+      (rw (word_bool flag) (exec_i64_extend_i32_u m _ (cond flag 1 0) below refl)) in
+  let done = join_assign m s target target_info Scalar.Bool (bool flag) (loaded.0 ++ tail) s.locals matched fit
+    tf tk suited refl refl (subst (λ o. AddsAll old mid1 (frame_address frame (offset_or_zero o))) tf address)
+    loaded.1 (executes_append loaded.2 computes) store in
+  (done.0, done.1, done.2, done.3, done.4, is_nan_value f a)
+
 -- ## Integer compares
 
 -- `target = left op right` for one of MIR's six compares on two copied integer locals of one type
@@ -1448,4 +1487,20 @@ pub binary_statement : (context : Context) (types : List Ty) (values : Locals) (
 binary_statement context types values target left right op ty a b result target_ty
     la typed rb gives kept target_typed fits =
   rw (la, typed, rb, gives, gives_kept (binary_mode (binary_op_of op)) result kept)
+    (pure-bind result (finish_with context types values target) ∙ rw (target_typed, fits) refl)
+
+-- MIR's `target = op source` writes the operation's value to `target` and goes on normally, when
+-- MIR reads the operand as `a`, it has the operation's type, the operation gives a value in a
+-- mode other than `any_nan`, and the value has the target's type.
+pub unary_statement : (context : Context) (types : List Ty) (values : Locals) (target : ℕ) (source : Operand)
+    (op : UnaryOp) (ty : MirTy) (a result : Value) (target_ty : Ty)
+    → read context values (operand_of source) ≡ some a → has_type context a (ty_of ty) ≡ true
+    → unary_value (unary_op_of op) a ≡ some result → keeps_value (unary_mode (unary_op_of op)) ≡ true
+    → get_elem? types target ≡ some target_ty → has_type context result target_ty ≡ true
+    → run_statement context types
+        (assign target (rvalue_of (Rvalue-variants.Unary op ty source))) values
+      ≡ pure (normally (update values target result))
+unary_statement context types values target source op ty a result target_ty
+    reads typed gives kept target_typed fits =
+  rw (reads, typed, gives, gives_kept (unary_mode (unary_op_of op)) result kept)
     (pure-bind result (finish_with context types values target) ∙ rw (target_typed, fits) refl)
