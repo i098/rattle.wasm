@@ -45,8 +45,10 @@ and the x86-64 and Linux layers.
   be allowed by one fair MIR run (`is_allowed`), using `RattleBehavior.Behavior`'s status,
   trace and fairness vocabulary. Traps map to `panicked`, `overflowed` or `crashed`; normal
   returns and `proc_exit` map to `exited`. Observed events must be a subset of the MIR system
-  calls the run shows. `RequestOf` reads each event as the request `wasi_calls` makes for the
-  same operands: an `fd_write` shows its four operands and sends no bytes.
+  calls the run shows; a `proc_exit` event is matched by the exit status, since MIR's
+  `Shows.has_exited` leaves the final exit request out of its shown trace. `RequestOf` reads
+  each event as the request `wasi_calls` makes for the same operands: an `fd_write` shows its
+  four operands and sends no bytes.
 - `SystemCalls`: `wasi_calls`, the WASI preview 1 system call table that a wasm64-wasi
   program's `system_calls` is, as `linux_calls` is for Linux. It lists the 47 `wasi::` names
   that `library/std/src/os/wasi.rt` declares and the backend's `wasi.rt` lowers, with the same
@@ -83,6 +85,17 @@ and the x86-64 and Linux layers.
   values stay in range, stores read back, unrelated bytes stay put, a state has one
   next state, halted and trapped states stay put, and the start state carries the start
   function's code, empty stack and zeroed locals).
+- `Proofs/RuntimeCalls`: `_start`'s tail and runtime call events against MIR. `start_calls_main`
+  runs a module's `_start` whose body is `call main; i32.wrap_i64; call proc_exit`, given
+  `main`'s `ReturnsUnder` run: it yields `some (exited (wrap32 word))` and a trace ending in
+  `proc_exit_event (wrap32 word)`. `i32_wrap_step` and `proc_exit_step` are the two single
+  instruction steps; `wrap32-mod-256` and `start_status_of_word` show the exit status is the
+  returned word modulo 256. `wrote_event_matches_row`, `proc_exit_event_matches_row` and
+  `fd_write_step` tie the `fd_write` and `proc_exit` events to their `wasi_calls` rows and
+  requests; `prep_host_records_no_event` and `map_refused_not_shown` show the runtime's
+  argument-prep WASI calls and MIR's allocator refusals add no shown event.
+  `matched_events_exited`, `mir_explains_at_exit` and `mir_explains_unchanged` build
+  `MirExplains` for an exit or non-exit snapshot from those facts.
 - `Execution`: `Executes m instrs s t`, which says that running `instrs` from `s` reaches `t`
   whatever code follows, with one lemma per instruction the backend's lowerings emit and the
   lemmas that chain them.
@@ -443,8 +456,11 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   host as `u32`. So the table loads no buffer: a `wasi::fd_write` request shows the descriptor,
   the iovec address, the count and the `nwritten` address but not the bytes, and no call says
   what it may write into memory. `RequestOf` shows the same request, so `MirExplains` matches an
-  `fd_write` event (`Proofs/SystemCalls`' `fd_write_matches_its_event`), but neither says which
-  bytes were written: that needs the raw calls to take pointers.
+  `fd_write` event (`Proofs/SystemCalls`' `fd_write_matches_its_event` and `Proofs/RuntimeCalls`'
+  `fd_write_step`), but neither says which bytes were written: that needs the raw calls to take
+  pointers. `start_calls_main` assumes `_start`'s body is the runtime's `call main; i32.wrap_i64;
+  call proc_exit` tail; `_start`'s optional data segment and argument preparation prefix are not
+  covered by that lemma.
 - `//compiler/backend/codegen/wasm64:wasm64_backend_test` proves the backend's own contracts:
   no overflow, no lossy cast and no out-of-bounds index, for every input. No Rattle proof crate
   mounts this library yet, so no `theorem_test` proves `RunsAs` or `IsCompiledFrom` for wasm.

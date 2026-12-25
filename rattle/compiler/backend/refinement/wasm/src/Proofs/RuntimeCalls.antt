@@ -1,0 +1,349 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the wasm64 runtime's calls show in a MIR trace: `_start`'s call of `main`, the narrowing
+-- of its status word and its `proc_exit`, and the requests `wasi_calls` makes for `fd_write` and
+-- `proc_exit`. The allocator's calls are ordinary `call` instructions and record no event, as
+-- MIR's `map_pages` and `unmap_pages` are memory operations, not system calls.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌, ◌∣◌
+from RattleBehavior.Behavior use Shows, Source, Status, exited
+from RattleDenotation.Platform use Event as PlatformEvent, calls_in, map_refused, requested
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use without
+from RattleLanguage.Syntax use u32
+from RattleLanguage.Value use int
+from RattleMachine.Fairness use Run
+from RattleWasm.Refinement use
+    MirExplains, RequestOf, is_exit_event, matched_events, outcome_status
+from RattleWasm.Bodies use ReturnsUnder
+from RattleWasm.Calls use enter_call
+from RattleWasm.Execution use prepend, prepend_nil, run_for_add, with_code
+from RattleWasm.Machine use
+    Frame, State, frame_function, iovecs_bytes?, run_for, starting, step_host, zeroes
+from RattleWasm.Memory use in_bounds, store_le
+from RattleWasm.Proofs.SystemCalls use
+    fd_write_matches_its_event, footprint_named
+from RattleWasm.Syntax use
+    Code, Event, Func, Instr, Module, Outcome, args_get, args_sizes_get, call, ccons, cnil,
+    code_of, environ_get, environ_sizes_get, exited as wasm_exited, fd_write, host, i32_wrap_i64,
+    proc_exit, proc_exit_event, wrote
+from RattleWasm.Values use Val, t_i64, two32, vi32, vi64, wrap32
+from native.List use get_elem?, length
+from native.Nat use mod-mod_of_dvd
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use
+    List, Mem, Mem-prop, Memᴰ, Subset, Subset-trans, [], map, map-subset,
+    mem-cons_of_mem, not-mem-nil, ◌++◌, ◌∷◌
+use std.List.Memᴰ
+from std.Logic use inl, inr, ∥∥₁_elim, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
+
+abbrev bool-cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool-cases true = inl refl
+bool-cases false = inr refl
+
+abbrev without-cons-true : {A : Type 0} (p : A → Bool) (x : A) (xs : List A)
+    → p x ≡ true → without p (x ∷ xs) ≡ without p xs
+without-cons-true p x xs same = rw same refl
+
+abbrev without-cons-false : {A : Type 0} (p : A → Bool) (x : A) (xs : List A)
+    → p x ≡ false → without p (x ∷ xs) ≡ x ∷ without p xs
+without-cons-false p x xs other = rw other refl
+
+-- ## Removing the exit event from the events a MIR trace must show
+
+-- `without` keeps a subsequence, so a membership in the filtered list is a membership in the
+-- original list.
+pub without-subset : {A : Type 0} (p : A → Bool) (l : List A) →
+    Subset (without p l) l
+without-subset p [] a mem = absurd (not-mem-nil mem)
+without-subset p (x ∷ xs) a mem =
+    let kept = without p xs in
+    elim (bool-cases (p x)) [
+      | inl same ↦
+          let in-kept : Mem a kept = rw same at mem in
+          mem-cons_of_mem x (without-subset p xs a in-kept)
+      | inr other ↦
+          let in-cons : Mem a (x ∷ kept) = rw other at mem in
+          ∥∥₁_elim in-cons (Mem-prop {a = a} {l = x ∷ xs}) λ d.
+            elim (Memᴰ.cases_cons d) [
+              | inl eq ↦ ∣ Memᴰ.head eq ∣₁
+              | inr rest_mem ↦ mem-cons_of_mem x (without-subset p xs a (∣ rest_mem ∣₁))
+            ]
+    ]
+
+-- Filtering the list with the final `proc_exit` event appended gives the same list as filtering
+-- the prefix, so the exit request itself never appears in a matched trace.
+pub without-append-exit : (trace : List Event) (code : ℕ) →
+    without is_exit_event (trace ++ [ proc_exit_event code ])
+      ≡ without is_exit_event trace
+without-append-exit [] code = refl
+without-append-exit (x ∷ xs) code =
+    let ih = without-append-exit xs code in
+    elim (bool-cases (is_exit_event x)) [
+      | inl same ↦
+          without-cons-true is_exit_event x (xs ++ [ proc_exit_event code ]) same
+          ∙ ih
+          ∙ sym (without-cons-true is_exit_event x xs same)
+      | inr other ↦
+          without-cons-false is_exit_event x (xs ++ [ proc_exit_event code ]) other
+          ∙ ap (λ rest. x ∷ rest) ih
+          ∙ sym (without-cons-false is_exit_event x xs other)
+    ]
+
+-- The exit snapshot's matched events are the events before the exit request.
+pub matched_events_exited : (code : ℕ) (trace : List Event) →
+    matched_events (some (wasm_exited code)) (trace ++ [ proc_exit_event code ])
+      ≡ without is_exit_event trace
+matched_events_exited code trace = without-append-exit trace code
+
+-- An exit snapshot is explained when its pre-exit events are a subset of the shown trace and
+-- the status is the exit code modulo 256.
+pub mir_explains_at_exit :
+    (source : Source) (run : Run source.program) (time : ℕ) (shown_status : Status)
+    (shown_trace : List PlatformEvent) (calls : List Event) (code : ℕ)
+    → Shows (run.state time) shown_status shown_trace
+    → shown_status ≡ exited (code % 256)
+    → Subset (map RequestOf calls) shown_trace
+    → MirExplains source run time
+        (record { outcome = some (wasm_exited code); trace = calls ++ [ proc_exit_event code ] })
+mir_explains_at_exit source run time shown_status shown_trace calls code shows status subset =
+    (shown_status, shown_trace, shows, status,
+      subst (λ l. Subset (map RequestOf l) shown_trace)
+        (sym (matched_events_exited code calls))
+        (Subset-trans (map-subset RequestOf (without-subset is_exit_event calls)) subset))
+
+-- ## Status narrowing and `proc_exit`
+
+-- `i32.wrap_i64` keeps the status modulo 2^32, and 256 divides 2^32, so `proc_exit` receives
+-- a value whose remainder modulo 256 is the status byte MIR's `has_returned` shows.
+pub two32-dvd-256 : 256 ∣ two32
+two32-dvd-256 = ∣ (2 ^ 24, refl) ∣₁
+
+pub wrap32-mod-256 : (word : ℕ) → wrap32 word % 256 ≡ word % 256
+wrap32-mod-256 word = mod-mod_of_dvd 256 {b = two32} word two32-dvd-256
+
+pub start_status_of_word : (word : ℕ) →
+    outcome_status (some (wasm_exited (wrap32 word))) ≡ exited (word % 256)
+start_status_of_word word = ap exited (wrap32-mod-256 word)
+
+-- ## The `_start` tail
+
+-- One `i32.wrap_i64` instruction narrows the status word on top of the stack.
+pub i32_wrap_step : (m : Module) (s : State) (word : ℕ) (next : Code)
+    → s.stack ≡ vi64 word ∷ []
+    → s.code ≡ ccons i32_wrap_i64 next
+    → s.outcome ≡ none
+    → run_for 1 m s
+        ≡ record s { stack = vi32 (wrap32 word) ∷ []; code = next; outcome = none }
+i32_wrap_step m s word next top code_none outcome_none =
+    rw (top, code_none, outcome_none) refl
+
+-- One `host proc_exit` request records the exit event and sets the module's outcome to `exited`.
+pub proc_exit_step : (m : Module) (s : State) (code : ℕ) (below : List Val) (rest : Code)
+    → s.stack ≡ vi32 code ∷ below
+    → s.code ≡ ccons (host proc_exit) rest
+    → s.outcome ≡ none
+    → run_for 1 m s
+        ≡ record s {
+            stack = below; code = rest; events = proc_exit_event code ∷ s.events;
+            outcome = some (wasm_exited code) }
+proc_exit_step m s code below rest top code_none outcome_none =
+    rw (top, code_none, outcome_none) refl
+
+-- From the entry stack with the `main` call followed by `i32.wrap_i64` and `proc_exit`, `_start`
+-- runs `main` (its body under `ReturnsUnder`), wraps the returned i64 status and requests
+-- `proc_exit` with it, leaving the module outcome `wasm_exited` of that status.
+pub start_tail_runs :
+    (m : Module) (s : State) (main_index : ℕ) (fmain : Func) (main_body : List Instr)
+    (main_end : State) (outer : List Frame) (rest : Code) (word : ℕ)
+    → get_elem? m.funcs main_index ≡ some fmain
+    → fmain.params ≡ []
+    → fmain.results ≡ [ t_i64 ]
+    → fmain.body ≡ code_of main_body
+    → s.stack ≡ []
+    → s.frames ≡ outer
+    → ReturnsUnder m main_body
+        (record s { locals = zeroes fmain.locals; stack = [] }) main_end 1
+    → main_end.stack ≡ [ vi64 word ]
+    → (steps : ℕ) ×
+      run_for steps m
+        (with_code s
+          (prepend [ call main_index, i32_wrap_i64, host proc_exit ] rest))
+        ≡ record main_end {
+            locals = s.locals;
+            stack = [];
+            code = rest;
+            frames = outer;
+            events = proc_exit_event (wrap32 word) ∷ main_end.events;
+            outcome = some (wasm_exited (wrap32 word));
+          }
+start_tail_runs m s main_index fmain main_body main_end outer rest word
+    found params_nil results_eq body_eq stack_nil frames_eq main_run end_stack =
+    let s_main : State = record s { locals = zeroes fmain.locals; stack = [] } in
+    let after_call : Code = prepend [ i32_wrap_i64, host proc_exit ] rest in
+    let entered : State = record s_main {
+        frames = frame_function 1 s.locals [] after_call ∷ outer } in
+    let call_eq :
+        run_for 1 m
+            (with_code s (prepend [ call main_index, i32_wrap_i64, host proc_exit ] rest))
+          ≡ with_code entered (prepend main_body cnil) =
+      enter_call m s main_index fmain [] [] after_call found
+          (sym (ap length params_nil)) stack_nil
+        ∙ rw (results_eq, body_eq, sym (prepend_nil main_body), frames_eq) refl in
+    let main_leaves =
+        main_run.leaves [] s.locals [] after_call outer cnil refl in
+    let m1 : State = record main_end {
+        locals = s.locals;
+        stack = [ vi64 word ];
+        code = after_call;
+        frames = outer;
+        outcome = none;
+      } in
+    let main_eq :
+        run_for main_leaves.0 m (with_code entered (prepend main_body cnil)) ≡ m1 =
+      rw end_stack at main_leaves.1 in
+    let m2 : State = record m1 {
+        stack = vi32 (wrap32 word) ∷ [];
+        code = ccons (host proc_exit) rest;
+      } in
+    let wrap_eq : run_for 1 m m1 ≡ m2 =
+      i32_wrap_step m m1 word (ccons (host proc_exit) rest) refl refl refl in
+    let proc_eq :
+        run_for 1 m m2
+          ≡ record main_end {
+              locals = s.locals;
+              stack = [];
+              code = rest;
+              frames = outer;
+              events = proc_exit_event (wrap32 word) ∷ main_end.events;
+              outcome = some (wasm_exited (wrap32 word));
+            } =
+      proc_exit_step m m2 (wrap32 word) [] rest refl refl refl in
+    (1 + (main_leaves.0 + (1 + 1)),
+      run_for_add 1 (main_leaves.0 + (1 + 1)) m _
+        ∙ ap (run_for (main_leaves.0 + (1 + 1)) m) call_eq
+        ∙ run_for_add main_leaves.0 (1 + 1) m _
+        ∙ ap (run_for (1 + 1) m) main_eq
+        ∙ run_for_add 1 1 m m1
+        ∙ ap (run_for 1 m) wrap_eq
+        ∙ proc_eq)
+
+-- ## Every wasm event is the request of a `wasi_calls` row
+
+pub wrote_event_matches_row : (fd iovs iovs_len nwritten : ℕ) (bytes : List ℕ) →
+    let arguments : List ℕ = [ fd, iovs, iovs_len, nwritten ] in
+    (footprint_named "wasi::fd_write"
+        [ int u32 (pos fd), int u32 (pos iovs), int u32 (pos iovs_len), int u32 (pos nwritten) ]
+      ≡ some (record { arguments = arguments; sent = []; filled = [] }))
+    × (RequestOf (wrote fd iovs iovs_len nwritten bytes)
+      ≡ requested 0 (record { name = "wasi::fd_write"; arguments = arguments; sent = [] }))
+wrote_event_matches_row fd iovs iovs_len nwritten bytes =
+    fd_write_matches_its_event fd iovs iovs_len nwritten bytes
+
+pub proc_exit_event_matches_row : (code : ℕ) →
+    footprint_named "wasi::proc_exit" [ int u32 (pos code) ]
+      ≡ some (record { arguments = [ code ]; sent = []; filled = [] })
+proc_exit_event_matches_row code = refl
+
+pub proc_exit_matches_request : (code : ℕ) →
+    RequestOf (proc_exit_event code)
+      ≡ requested 0 (record { name = "wasi::proc_exit"; arguments = [ code ]; sent = [] })
+proc_exit_matches_request code = refl
+
+-- `map_pages` only appends an event when it refuses; a refusal is not a shown call, so MIR's
+-- allocator operations leave the shown trace unchanged. The wasm allocator runs as ordinary
+-- function calls and records no event, so its calls match no shown request and cannot break the
+-- subset `MirExplains` asks for.
+pub map_refused_not_shown : (size : ℕ) (trace : List PlatformEvent) →
+    calls_in (map_refused size ∷ trace) ≡ calls_in trace
+map_refused_not_shown size trace = refl
+
+-- The MIR run explains a snapshot whose outcome is not an exit when its shown status and trace
+-- already cover the events; allocator refusals are filtered out of both sides.
+pub mir_explains_unchanged :
+    (source : Source) (run : Run source.program) (time : ℕ) (shown_status : Status)
+    (shown_trace : List PlatformEvent) (outcome : Option Outcome) (trace : List Event)
+    → Shows (run.state time) shown_status shown_trace
+    → shown_status ≡ outcome_status outcome
+    → matched_events outcome trace ≡ trace
+    → Subset (map RequestOf trace) shown_trace
+    → MirExplains source run time (record { outcome = outcome; trace = trace })
+mir_explains_unchanged source run time shown_status shown_trace outcome trace
+    shows status matched subset =
+    (shown_status, shown_trace, shows, status,
+      subst (λ l. Subset (map RequestOf l) shown_trace) (sym matched) subset)
+
+
+-- The four WASI calls the runtime's argument preparation makes have no host event model: they
+-- pop their operands and return an errno without recording an event.
+pub args_sizes_get_keeps_events : (s : State) → (step_host s args_sizes_get).events ≡ s.events
+args_sizes_get_keeps_events s = grind_qf
+
+pub args_get_keeps_events : (s : State) → (step_host s args_get).events ≡ s.events
+args_get_keeps_events s = grind_qf
+
+pub environ_sizes_get_keeps_events : (s : State) → (step_host s environ_sizes_get).events ≡ s.events
+environ_sizes_get_keeps_events s = grind_qf
+
+pub environ_get_keeps_events : (s : State) → (step_host s environ_get).events ≡ s.events
+environ_get_keeps_events s = grind_qf
+
+-- One `host fd_write` request with in-bounds iovecs records its `wrote` event, writes the byte
+-- count to `nwritten` and pushes errno 0. Joined with `wrote_event_matches_row`, its event is the
+-- request MIR's `wasi::fd_write` row makes.
+pub fd_write_step :
+    (m : Module) (s : State) (fd iovs iovs_len nwritten : ℕ) (below : List Val)
+    (bytes : List ℕ) (rest : Code)
+    → s.stack ≡ vi32 nwritten ∷ vi32 iovs_len ∷ vi32 iovs ∷ vi32 fd ∷ below
+    → s.code ≡ ccons (host fd_write) rest
+    → s.outcome ≡ none
+    → (in_bounds s.mem iovs (iovs_len * 8) && in_bounds s.mem nwritten 4) ≡ true
+    → iovecs_bytes? s.mem iovs iovs_len ≡ some bytes
+    → run_for 1 m s
+        ≡ record s {
+            stack = vi32 0 ∷ below;
+            code = rest;
+            mem = store_le 4 (length bytes) s.mem nwritten;
+            events = wrote fd iovs iovs_len nwritten bytes ∷ s.events;
+            outcome = none;
+          }
+fd_write_step m s fd iovs iovs_len nwritten below bytes rest
+    top code_none outcome_none bounds iovecs =
+    rw (top, code_none, outcome_none, bounds, iovecs) refl
+
+-- A module's `_start`, when its body is the runtime's tail, calls `main`, narrows its i64
+-- result to the i32 status and passes it to `proc_exit`.
+pub start_calls_main :
+    (m : Module) (fstart : Func) (main_index : ℕ) (fmain : Func) (main_body : List Instr)
+    (main_end : State) (word : ℕ)
+    → get_elem? m.funcs m.start ≡ some fstart
+    → fstart.body ≡ prepend [ call main_index, i32_wrap_i64, host proc_exit ] cnil
+    → get_elem? m.funcs main_index ≡ some fmain
+    → fmain.params ≡ []
+    → fmain.results ≡ [ t_i64 ]
+    → fmain.body ≡ code_of main_body
+    → ReturnsUnder m main_body
+        (record (starting m) { locals = zeroes fmain.locals; stack = [] }) main_end 1
+    → main_end.stack ≡ [ vi64 word ]
+    → (steps : ℕ) ×
+      run_for steps m (starting m)
+        ≡ record main_end {
+            locals = (starting m).locals;
+            stack = [];
+            code = cnil;
+            frames = [];
+            events = proc_exit_event (wrap32 word) ∷ main_end.events;
+            outcome = some (wasm_exited (wrap32 word));
+          }
+start_calls_main m fstart main_index fmain main_body main_end word
+    found_start body_eq found_main params results body main_run end_stack =
+    let tail =
+      start_tail_runs m (starting m) main_index fmain main_body main_end [] cnil word
+        found_main params results body (rw found_start refl) (rw found_start refl)
+        main_run end_stack in
+    let started_eq : with_code (starting m) (prepend [ call main_index, i32_wrap_i64, host proc_exit ] cnil)
+        ≡ starting m = rw (found_start, body_eq) refl in
+    (tail.0, ap (run_for tail.0 m) (sym started_eq) ∙ tail.1)

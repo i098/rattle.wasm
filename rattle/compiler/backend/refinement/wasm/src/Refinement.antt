@@ -9,6 +9,7 @@ from RattleBehavior.Behavior use
     HangingCalls, Shows, Source, StartsIn, Status, crashed, exited, overflowed, panicked, running
 from RattleDenotation.Operations use Invocation, call
 from RattleDenotation.Platform use Event as PlatformEvent, requested
+from RattleLanguage.Options use without
 from RattleLanguage.Syntax use Function, FunctionId, Ty, u8
 from RattleLanguage.Target use wasm64
 from RattleMachine.Fairness use IsFair, Run, in_calls
@@ -19,6 +20,7 @@ from RattleWasm.Syntax use
     trap_bad_conversion, trap_call_stack, trap_div_zero, trap_indirect_call, trap_int_overflow, trap_unaligned_atomic, trap_out_of_bounds, trap_stack_underflow, trap_type,
     trap_unreachable, trapped as wasm_trapped, wrote
 from native.List use get_elem?
+from std.Bool use Bool, false, true
 from std.List use List, [], Subset, map, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
@@ -78,20 +80,32 @@ WasmSnapshot = record {
 abbrev pub snapshot_of_state : State → WasmSnapshot
 snapshot_of_state s = record { outcome = s.outcome; trace = trace_of s }
 
+abbrev pub is_exit_event : Event → Bool
+is_exit_event (proc_exit_event _) = true
+is_exit_event _ = false
+
+-- A `proc_exit` event is recorded with the run's exit outcome: its argument is the status that
+-- `outcome_status` shows, and MIR's `has_exited` shows the calls before the final exit request.
+-- So the exit event matches the status, and only running events match shown calls.
+abbrev pub matched_events : Option Outcome → List Event → List Event
+matched_events (some (wasm_exited _)) trace = without is_exit_event trace
+matched_events _ trace = trace
+
 -- ## Abstract behavior of a wasm run
 
 abbrev pub WasmBehavior : Type 0
 WasmBehavior = (time : ℕ) → WasmSnapshot
 
 -- A MIR state explains a wasm snapshot when it shows the same status and every observed wasm
--- event is one of its system calls.
+-- event is one of its system calls. An exited snapshot's `proc_exit` event is matched by the
+-- status, as `Shows.has_exited` leaves the final exit request out of its trace.
 abbrev pub MirExplains :
     (source : Source) → Run source.program → (time : ℕ) → WasmSnapshot → Type 0
 MirExplains source run time seen =
     (shown_status : Status) × (shown_trace : List PlatformEvent) ×
     Shows (run.state time) shown_status shown_trace ×
     (shown_status ≡ outcome_status seen.outcome) ×
-    Subset (map RequestOf seen.trace) shown_trace
+    Subset (map RequestOf (matched_events seen.outcome seen.trace)) shown_trace
 
 -- Some run of MIR looks like this at some time.
 abbrev pub MayShow : Source → WasmSnapshot → Type 0
