@@ -19,13 +19,14 @@ from Rattle.mir.types use
     ty-Ty as MirTy
 from Rattle.wasm64_backend.types use
     F32, F64, I32, I64, abi-Scalar as Scalar, abi-ValType, abi-ValueKind as ValueKind,
-    codegen-LocalInfo as LocalInfo
+    codegen-LocalInfo as LocalInfo, codegen-Atomic as Atomic
 from Rattle.mir.types use rvalue-Operand as Operand, rvalue-Projection as Projection
 from Rattle.mir.types use rvalue-GenericArg as GenericArg, rvalue-FunctionRef as FunctionRef-variants
 from Rattle.mir.specs.Types.Rvalues.RvalueFunctionRef use FunctionRef
 from Rattle.wasm64_backend.types use abi-Passing as Passing, codegen-Slot as Slot, tables-PARTS_AT, tables-CONSTANT_SLOTS_AT
 from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place
 from Rattle.mir.types use rvalue-Rvalue as Rvalue-variants, operator-Intrinsic as Intrinsic-variants
+from Rattle.mir.specs.Types.OperatorIntrinsic use Intrinsic
 from Rattle.mir.types use operator-BulkOp as BulkOp
 from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue
 from Rattle.mir.specs.Types.BodyStatement use Statement
@@ -50,7 +51,7 @@ from std.Option use none-ne-some, some-injective
 from Rattle.mir.specs.Meaning use int_ty_of
 from RattleLanguage.Value use is_signed, width
 from RattleIeee.Float use Format, binary32, binary64
-from RattleWasm.Encoding use Encodes, EncodesCode, uleb
+from RattleWasm.Encoding use Encodes, EncodesCode, uleb, lane_index, lane_align, memarg
 from RattleWasm.Syntax use
     Code, Instr, b_add, b_and, b_eq, b_ge_s, b_ge_u, b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u,
     b_ne, b_or, b_shl, b_shr_u, cnil, code_of, BinOp, FRel, f_compare, fr_eq, fr_ge, fr_gt, fr_le,
@@ -60,7 +61,9 @@ from RattleWasm.Syntax use
     fu_nearest, fu_sqrt, fb_sub, fb_add, fb_copysign, i64_clz, i64_ctz, i64_popcnt, i64_extend_i32_u,
     f64_promote_f32, f32_demote_f64, b_rotl, b_rotr, FBinOp, fb_mul, fb_div, i64_trunc_f, i64_trunc_sat_f,
     f_convert_i64, i32_reinterpret_f32, i64_reinterpret_f64, f32_reinterpret_i32, f64_reinterpret_i64, i32_wrap_i64,
-    br, unreachable, memory_copy, memory_fill, block, global_set, return, global_get, call, call_indirect
+    br, unreachable, memory_copy, memory_fill, block, global_set, return, global_get, call, call_indirect,
+    i64_extend_i32_s, host, HostCall, fd_write, poll_oneoff, atomic, atomic_fence, atomic_notify, atomic_wait32, Lane, a_store, at_i64, at_i64_8,
+    at_i64_16, at_i64_32
 from RattleWasm.Values use Val, ValType, sign_extend_low, t_f32, t_f64, t_i32, t_i64, vf32, vf64, vi32, vi64
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -2120,6 +2123,156 @@ Bulks frame locals tmp target BulkOp.CompareBytes operands old new =
           local_set (tmp_at tmp 3) ] ++ compare_loop tmp (tmp_at tmp 1) (tmp_at tmp 2) (tmp_at tmp 3))
       × AddsAll b c (frame_address frame (home_offset locals target) ++ [ local_get (tmp_at tmp 3) ])
       × AddsSome c new (scalar_store scalar 0)
+
+-- ## Unit intrinsics
+
+-- The opcode after the 0xfe prefix of an atomic access's full-width i32 form, where its group of
+-- seven opcodes starts. A read-modify-write is named by that opcode.
+abbrev pub atomic_base : Atomic → ℕ
+atomic_base Atomic.Load = 0x10
+atomic_base Atomic.Store = 0x17
+atomic_base (Atomic.Rmw group) = group
+
+-- The i64 lane of an atomic access of `bytes` bytes. No lane is 16 bytes wide.
+abbrev pub atomic_lane : (bytes : ℕ) → Option Lane
+atomic_lane bytes =
+    cond (eqb bytes 1) (some at_i64_8) (cond (eqb bytes 2) (some at_i64_16)
+      (cond (eqb bytes 4) (some at_i64_32) (cond (eqb bytes 8) (some at_i64) none)))
+
+-- The bytes `atomic_op` writes for an access of `bytes` bytes: the 0xfe prefix, the opcode of its
+-- lane in its group, and its natural alignment at offset 0. For a width with no lane, only that
+-- the code grows.
+abbrev pub AtomicCode : Atomic → Option Lane → (old new : List ℕ) → Type 0
+AtomicCode kind (some lane) old new =
+    Appends old new (0xfe ∷ uleb (atomic_base kind + lane_index lane) ++ memarg (lane_align lane) 0)
+AtomicCode _ none old new = Grows old new
+
+-- The atomic store of a lane, at offset 0.
+abbrev pub atomic_store : Option Lane → Option Instr
+atomic_store (some lane) = some (atomic a_store lane 0)
+atomic_store none = none
+
+-- What `emit_wasi_call` pushes for a WASI call's arguments: each operand's scalar, narrowed to an
+-- i32 unless its parameter type code is `l`, for i64. The operands match the parameters one to one.
+abbrev pub PushesWasiArguments : (frame : ℕ) → (locals : List LocalInfo) → (params : List ℕ) → List Operand
+    → (old new : List ℕ) → Type 0
+PushesWasiArguments _ _ [] [] old new = new ≡ old
+PushesWasiArguments frame locals (code ∷ rest) (operand ∷ more) old new =
+    (a b : List ℕ) × PushesOperand frame locals operand old a
+      × AddsAll a b (cond (eqb code 0x6c) [] [ i32_wrap_i64 ])
+      × PushesWasiArguments frame locals rest more b new
+PushesWasiArguments _ _ _ _ _ _ = false ≡ true
+
+-- The canonical form of an optional result scalar: none for no result.
+abbrev pub option_canonical : Option Scalar → List Instr
+option_canonical none = []
+option_canonical (some scalar) = canonical_code scalar
+
+-- What a WASI call leaves: its i32 result extended to an i64, signed for `thread-spawn` and
+-- unsigned for an errno, then made canonical for `dest`; or, for `proc_exit`, which returns
+-- nothing, a 0 that keeps the stack typed.
+abbrev pub WasiResult : Option Scalar → (old new : List ℕ) → Type 0
+WasiResult dest old new =
+    ((signed : Bool) × (mid : List ℕ) × Adds old mid (cond signed i64_extend_i32_s i64_extend_i32_u)
+      × Emits mid new (option_canonical dest))
+      ⊎ Adds old new (const (vi64 0))
+
+-- The name of the system call that `emit_report` lowers: `report`.
+abbrev pub report_name : List ℕ
+report_name = [ 0x72, 0x65, 0x70, 0x6f, 0x72, 0x74 ]
+
+-- What `emit_report` emits for `report(text, size)`: an iovec of the text 16 bytes under the frame,
+-- the host call `fd_write`, and the count written or the negated errno. `x` is the base of the extra
+-- locals, 10 the iovec's address and 11 the errno.
+abbrev pub ReportsCode : (frame : ℕ) → (locals : List LocalInfo) → (x : ℕ) → List Operand
+    → (old new : List ℕ) → Type 0
+ReportsCode frame locals x operands old new =
+    (text size : Operand) × (operands ≡ [ text, size ]) × (a b c d e f : List ℕ)
+      × Emits old a [ local_get frame, const (vi64 16), i64_binop b_sub, local_tee (extra_at x 10) ]
+      × PushesOperand frame locals text a b
+      × Emits b c [ store_i64 4 0, local_get (extra_at x 10) ]
+      × PushesOperand frame locals size c d
+      × Emits d e [ store_i64 4 4, const (vi32 2), local_get (extra_at x 10), i32_wrap_i64, const (vi32 1),
+          local_get (extra_at x 10), const (vi64 8), i64_binop b_add, i32_wrap_i64 ]
+      × Adds e f (host fd_write)
+      × Emits f new [ i64_extend_i32_u, local_set (extra_at x 11), local_get (extra_at x 10), load_i64 4 false 8,
+          const (vi64 0), local_get (extra_at x 11), i64_binop b_sub, local_get (extra_at x 11), i64_eqz, select ]
+
+-- What `emit_wasi_call` emits for the system call `name`: `report`'s own lowering, or the
+-- arguments, the call and its result. Which calls WASI has, and each one's parameter types and
+-- result, come from the backend's table of WASI calls, which the specs do not model.
+abbrev pub CallsWasi : (frame : ℕ) → (locals : List LocalInfo) → (x : ℕ) → (name : List ℕ) → List Operand
+    → Option Scalar → (old new : List ℕ) → Type 0
+CallsWasi frame locals x name operands dest old new =
+    ((name ≡ report_name) × ReportsCode frame locals x operands old new)
+      ⊎ ((params : List ℕ) × (a b : List ℕ) × PushesWasiArguments frame locals params operands old a
+          × (import : HostCall) × Adds a b (host import) × WasiResult dest b new)
+
+-- A wait's timeout in nanoseconds, or -1, which waits until a wake.
+abbrev pub PushesTimeout : (frame : ℕ) → (locals : List LocalInfo) → Option Operand → (old new : List ℕ) → Type 0
+PushesTimeout frame locals (some nanoseconds) old new = PushesOperand frame locals nanoseconds old new
+PushesTimeout _ _ none old new = Adds old new (const (vi64 0xffff_ffff_ffff_ffff))
+
+-- A wake's count as an i32, or -1, which wakes every waiter.
+abbrev pub PushesCount : (frame : ℕ) → (locals : List LocalInfo) → Option Operand → (old new : List ℕ) → Type 0
+PushesCount frame locals (some count) old new =
+    (mid : List ℕ) × PushesOperand frame locals count old mid × Adds mid new i32_wrap_i64
+PushesCount _ _ none old new = Adds old new (const (vi32 0xffff_ffff))
+
+-- What `emit_shared_wait` emits for `wait(word, expected[, nanoseconds])`: the word's address, the
+-- expected value as an i32, the timeout or -1 for none, `memory.atomic.wait32`, and a drop of its
+-- result.
+abbrev pub SharedWait : (frame : ℕ) → (locals : List LocalInfo) → List Operand → (old new : List ℕ) → Type 0
+SharedWait frame locals operands old new =
+    (word expected : Operand) × (timeout : Option Operand)
+      × (operands ≡ word ∷ expected ∷ option_operands timeout) × (a b c d : List ℕ)
+      × PushesOperand frame locals word old a × PushesOperand frame locals expected a b × Adds b c i32_wrap_i64
+      × PushesTimeout frame locals timeout c d × Emits d new [ atomic_wait32 0, drop ]
+
+-- What `emit_lone_timed_wait` emits for `wait(word, expected, nanoseconds)` with no other thread: if
+-- the word holds `expected`, a clock subscription 96 bytes under the frame and a `poll_oneoff` call
+-- that sleeps the whole time, its errno dropped. `x` is the base of the extra locals, 10 the
+-- subscription's address.
+abbrev pub LoneTimedWait : (frame : ℕ) → (locals : List LocalInfo) → (x : ℕ) → List Operand
+    → (old new : List ℕ) → Type 0
+LoneTimedWait frame locals x operands old new =
+    (word expected nanoseconds : Operand) × (operands ≡ [ word, expected, nanoseconds ])
+      × (a b c d e f g h i : List ℕ)
+      × PushesOperand frame locals word old a × Adds a b (load_i64 4 false 0)
+      × PushesOperand frame locals expected b c × Adds c d (i64_binop b_eq) × Appends d e [ 0x04, 0x40 ]
+      × Emits e f [ local_get frame, const (vi64 96), i64_binop b_sub, local_tee (extra_at x 10), const (vi64 0),
+          store_i64 1 8, local_get (extra_at x 10), const (vi64 1), store_i64 4 16, local_get (extra_at x 10) ]
+      × PushesOperand frame locals nanoseconds f g
+      × Emits g h [ store_i64 8 24, local_get (extra_at x 10), const (vi64 0), store_i64 8 32,
+          local_get (extra_at x 10), const (vi64 0), store_i64 2 40, local_get (extra_at x 10), i32_wrap_i64,
+          local_get (extra_at x 10), const (vi64 48), i64_binop b_add, i32_wrap_i64, const (vi32 1),
+          local_get (extra_at x 10), const (vi64 80), i64_binop b_add, i32_wrap_i64 ]
+      × Adds h i (host poll_oneoff) × (j : List ℕ) × Adds i j drop × Appends j new [ 0x0b ]
+
+-- What `emit_unit_intrinsic` emits for an intrinsic whose result is a unit. Whether the program
+-- starts threads comes from the program, which the specs do not model, so a wait gives each
+-- lowering that `emit_unit_intrinsic` picks between by it.
+abbrev pub UnitIntrinsic : (frame : ℕ) → (locals : List LocalInfo) → (x : ℕ) → Intrinsic → List Operand
+    → (old new : List ℕ) → Type 0
+UnitIntrinsic _ _ _ Intrinsic-variants.Prefetch _ old new = new ≡ old
+UnitIntrinsic _ _ _ Intrinsic-variants.SpinLoop _ old new = new ≡ old
+UnitIntrinsic _ _ _ (Intrinsic-variants.BlackBox _) _ old new = new ≡ old
+UnitIntrinsic frame locals _ Intrinsic-variants.UnmapPages operands old new =
+    (mid : List ℕ) × (callee : ℕ) × PushesOperands frame locals operands old mid × Adds mid new (call callee)
+UnitIntrinsic frame locals _ (Intrinsic-variants.AtomicStore _ ty) operands old new =
+    (scalar : Scalar) × (scalar_of ty ≡ some scalar) × (mid : List ℕ)
+      × PushesOperands frame locals operands old mid × AddsSome mid new (atomic_store (atomic_lane (scalar_bytes scalar)))
+UnitIntrinsic _ _ _ Intrinsic-variants.Fence _ old new = Adds old new atomic_fence
+UnitIntrinsic frame locals x (Intrinsic-variants.SystemCall name) operands old new =
+    (mid : List ℕ) × CallsWasi frame locals x name operands none old mid × Adds mid new drop
+UnitIntrinsic frame locals x Intrinsic-variants.Wait operands old new =
+    ((length operands ≡ 2) × (new ≡ old))
+      ⊎ LoneTimedWait frame locals x operands old new ⊎ SharedWait frame locals operands old new
+UnitIntrinsic frame locals _ Intrinsic-variants.Wake operands old new =
+    (word : Operand) × (count : Option Operand) × (operands ≡ word ∷ option_operands count) × (a b : List ℕ)
+      × PushesOperand frame locals word old a × PushesCount frame locals count a b
+      × Emits b new [ atomic_notify 0, drop ]
+UnitIntrinsic _ _ _ _ _ _ _ = false ≡ true
 
 -- ## Returns
 

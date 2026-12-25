@@ -9,21 +9,24 @@ mod Fixed ⦃this_target : ThisTarget⦄ where
 
 use Rattle.wasm64_backend.crate.needs as goal
 from Rattle.wasm64_backend.specs use
+    atomic_base, atomic_lane,
     by_op, by_bytes, appends_then, emits_cons, emits_nil, emits_append, emits_block, emits_if, emits_loop, Bulks, PushesOperand, load_byte, compare_loop, scalar_store,
     Adds, AddsAll, AddsSome, Appends, Emits, Grows, ConstructsField, ConstructsFields, PushesOperands, StoresWideConstant, PassesThrough, emits_of_adds_all,
     frame_address, home_offset, tmp_at
 from Rattle.wasm64_backend.types use codegen-Codegen as Codegen
-from Rattle.wasm64_backend.crate.proofs use nil-of-length, grows-from-emits, grows-from-adds-all, grows-from-eq, adds-all-then, adds-all-join, on-ok-lift, ◌⨾◌
+from Rattle.wasm64_backend.crate.proofs use nil-of-length, grows-from-emits, grows-from-appends, grows-from-adds-all, grows-from-eq, adds-all-then, adds-all-join, on-ok-lift, ◌⨾◌
 from Rattle.wasm64_backend.crate.proofs.Wide use none_of_not_some
-from RattleWasm.Syntax use Instr, i64_eqz, br_if, br, select, b_ne, b_lt_u, load_i64, local_set, block, loop, if_else, code_of, cnil, const, i64_binop, b_add, memory_copy, memory_fill, store_i64, i32_wrap_i64, local_get
+from RattleWasm.Syntax use Instr, atomic_wait32, drop, i64_eqz, br_if, br, select, b_ne, b_lt_u, load_i64, local_set, block, loop, if_else, code_of, cnil, const, i64_binop, b_add, memory_copy, memory_fill, store_i64, i32_wrap_i64, local_get
 from Rattle.mir.types use rvalue-Operand as Operand
 from RattleWasm.Values use vi64
+from RattleWasm.Encoding use uleb
+from Prim.Native.Nat use ◌+◌
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
 from std.Bool use cond, false, true
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from native.Bool use eqb
-from Rattle.goal_lemmas.specs.Bridge use usual
+from Rattle.goal_lemmas.specs.Bridge use usual, none, some
 from RattleLemmas.Results use OnOk
 
 -- The parts of the generator's state that a run of helper calls leaves alone. A record, not a
@@ -618,3 +621,217 @@ codegen-memory-impl-Codegen-a-emit_bulk-returns-clause-grows known =
             ⨾ w.compare_bytes.ensures.grows ⨾ w.local_address.ensures.grows ⨾ w.local_get.ensures.grows
             ⨾ w.store_scalar_op.ensures.grows
     ]
+
+-- The prefix, the lane's opcode in its group, and its natural alignment.
+pub codegen-memory-impl-Codegen-a-atomic_op-returns-clause-out {𝓁}
+    : goal.codegen-memory-impl-Codegen-a-atomic_op-returns-clause-out-goal {𝓁}
+codegen-memory-impl-Codegen-a-atomic_op-returns-clause-out known =
+    let base : known.match-atomic.base ≡ atomic_base known.args.atomic =
+      elim known.match-atomic.branch [
+        | inl w ↦ rw w.in-Load.is w.base-is
+        | inr (inl w) ↦ rw w.in-Store.is w.base-is
+        | inr (inr w) ↦ rw w.in-Rmw.is (w.base-is ∙ w.base.is)
+      ] in
+    let code = appends_then known.args.self.old.out [ 0xfe ] _ known.op.ensures.out
+        (appends_then known.borrow-op.new.out (uleb (known.match-atomic.base + known.match-bytes.value-field-0)) _
+          known.uleb32.ensures.out
+          (appends_then known.borrow-uleb32.new.out (uleb known.match-bytes.value-field-1) (uleb 0)
+            known.uleb32-2.ensures.out known.uleb64.ensures.out)) in
+    rw (sym known.bytes-bytes.ensures.value)
+      (elim known.match-bytes.branch [
+        | inl w ↦ rw w.in_1.is (rw (base, w.value-field-0-is, w.value-field-1-is) at code)
+        | inr (inl w) ↦ rw w.in_2.is (rw (base, w.value-field-0-is, w.value-field-1-is) at code)
+        | inr (inr (inl w)) ↦ rw w.in_4.is (rw (base, w.value-field-0-is, w.value-field-1-is) at code)
+        | inr (inr (inr (inl w))) ↦ rw w.in_8.is (rw (base, w.value-field-0-is, w.value-field-1-is) at code)
+        | inr (inr (inr (inr w))) ↦
+            let lane : atomic_lane known.bytes-bytes.result ≡ none = grind (w.in_default.is) in
+            rw lane (grows-from-appends code)
+      ])
+
+-- The word, the expected value wrapped to i32, the timeout or -1, then the wait and a drop.
+pub codegen-calls-impl-Codegen-a-emit_shared_wait-returns-clause-out {𝓁}
+    : goal.codegen-calls-impl-Codegen-a-emit_shared_wait-returns-clause-out-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_shared_wait-returns-clause-out known =
+    let ok1 = known.in_ok-emit_operand_scalar.is in
+    let ok2 = known.in_ok-emit_operand_scalar-2.is in
+    let k1 : Kept known.borrow-emit_operand_scalar.new known.args.self.old =
+      kept-rec (rw ok1 at known.emit_operand_scalar.ensures.same) in
+    let k2 : Kept known.borrow-emit_operand_scalar-2.new known.args.self.old =
+      kept-then (kept-rec (rw ok2 at known.emit_operand_scalar-2.ensures.same)) k1 in
+    let k3 : Kept known.borrow-op.new known.args.self.old = kept-then (kept-rec known.op.ensures.same) k2 in
+    let word = rw ok1 at known.emit_operand_scalar.ensures.out in
+    let expected = rw (k1.frame, k1.locals) at (rw ok2 at known.emit_operand_scalar-2.ensures.out) in
+    let wrap : Adds known.borrow-emit_operand_scalar-2.new.out known.borrow-op.new.out i32_wrap_i64 =
+      ([ 167 ], refl, known.op.ensures.out) in
+    let none4 = none_of_not_some known.next-4.result (sym known.is_some.ensures.value ∙ known.if-is_some.is) in
+    let rest3 = (rw none4 at known.next-4.ensures.value.lower).0 in
+    let front : known.args.operands ≡ known.in-Some.field-0 ∷ known.in-Some-2.field-0 ∷ known.borrow-next-2.new =
+      sym known.clone-iter.ensures.value
+        ∙ rw known.in-Some.is at known.next.ensures.value.lower
+        ∙ ap (λ l. known.in-Some.field-0 ∷ l) (rw known.in-Some-2.is at known.next-2.ensures.value.lower) in
+    let wait = by_bytes (atomic_wait32 0)
+        (appends_then known.match-next.self.out [ 0xfe ] _ known.op-2.ensures.out
+          (appends_then known.borrow-op-2.new.out (uleb 1) _ known.uleb32.ensures.out
+            (appends_then known.borrow-uleb32.new.out (uleb 2) (uleb 0) known.uleb32-2.ensures.out known.uleb64.ensures.out)))
+        refl (by_op drop known.op-3.ensures.out refl (emits_nil _)) in
+    elim known.match-next.branch [
+      | inl w ↦
+          let timeout = rw (sym w.self-is) at (rw (k3.frame, k3.locals) at
+            (rw w.in_ok-emit_operand_scalar-3.is at w.emit_operand_scalar-in-Some.ensures.out)) in
+          let tail = rw w.in-Some-next.is at known.next-3.ensures.value.lower in
+          (known.in-Some.field-0, known.in-Some-2.field-0, some w.in-Some-next.field-0,
+            front ∙ ap (λ l. known.in-Some.field-0 ∷ known.in-Some-2.field-0 ∷ l)
+              (tail ∙ ap (λ l. w.in-Some-next.field-0 ∷ l) rest3),
+            _, _, _, _, word, expected, wrap, timeout, wait)
+      | inr w ↦
+          let tail = (rw w.in-None-next.is at known.next-3.ensures.value.lower).0 in
+          (known.in-Some.field-0, known.in-Some-2.field-0, none,
+            front ∙ ap (λ l. known.in-Some.field-0 ∷ known.in-Some-2.field-0 ∷ l) tail,
+            _, _, _, _, word, expected, wrap, rw (sym w.self-is) at w.i64_const.ensures.out, wait)
+    ]
+
+-- The word and expected value compared, then, inside the `if`, the clock subscription under the
+-- frame, the `poll_oneoff` call, the drop of its errno and the `end`.
+pub codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-clause-out {𝓁}
+    : goal.codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-clause-out-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-clause-out known =
+    let s = known.extra-block.ensures.same in
+    let t = known.extra-block.ensures.value in
+    let ok1 = known.in_ok-emit_operand_scalar.is in
+    let ok2 = known.in_ok-emit_operand_scalar-2.is in
+    let ok3 = known.in_ok-emit_operand_scalar-3.is in
+    let k0 : Kept known.borrow-extra.new known.args.self.old =
+      kept-of (ap (λ it. it.frame_local) s) (ap (λ it. it.locals) s) (ap (λ it. it.tmp_i64) s) (ap (λ it. it.tmp_f64) s) in
+    let k1 : Kept known.borrow-emit_operand_scalar.new known.args.self.old =
+      kept-then (kept-rec (rw ok1 at known.emit_operand_scalar.ensures.same)) k0 in
+    let k2 : Kept known.borrow-load_scalar_at.new known.args.self.old =
+      kept-then (kept-rec known.load_scalar_at.ensures.same) k1 in
+    let k3 : Kept known.borrow-emit_operand_scalar-2.new known.args.self.old =
+      kept-then (kept-rec (rw ok2 at known.emit_operand_scalar-2.ensures.same)) k2 in
+    let k4 : Kept known.borrow-op-3.new known.args.self.old =
+      kept-then (kept-rec known.op-3.ensures.same) (kept-then (kept-rec known.op-2.ensures.same)
+        (kept-then (kept-rec known.op.ensures.same) k3)) in
+    let k5 : Kept known.borrow-local_get-3.new known.args.self.old =
+      kept-then (kept-rec known.local_get-3.ensures.same)
+        (kept-then (kept-rec known.store_scalar_at-2.ensures.same)
+          (kept-then (kept-rec known.i64_const-3.ensures.same)
+            (kept-then (kept-rec known.local_get-2.ensures.same)
+              (kept-then (kept-rec known.store_scalar_at.ensures.same)
+                (kept-then (kept-rec known.i64_const-2.ensures.same)
+                  (kept-then (kept-rec known.local_tee.ensures.same)
+                    (kept-then (kept-rec known.op-4.ensures.same)
+                      (kept-then (kept-rec known.i64_const.ensures.same)
+                        (kept-then (kept-rec known.local_get.ensures.same) k4))))))))) in
+    let ops : known.args.operands ≡ [ known.in-Some-2.field-0, known.in-Some-3.field-0, known.in-Some-4.field-0 ] =
+      sym known.clone-iter.ensures.value
+        ∙ rw known.in-Some-2.is at known.next.ensures.value.lower
+        ∙ ap (λ l. known.in-Some-2.field-0 ∷ l) (rw known.in-Some-3.is at known.next-2.ensures.value.lower)
+        ∙ ap (λ l. known.in-Some-2.field-0 ∷ known.in-Some-3.field-0 ∷ l)
+            (rw known.in-Some-4.is at known.next-3.ensures.value.lower)
+        ∙ ap (λ l. known.in-Some-2.field-0 ∷ known.in-Some-3.field-0 ∷ known.in-Some-4.field-0 ∷ l)
+            (rw known.in-None-5.is at known.next-4.ensures.value.lower).0 in
+    let word = rw (k0.frame, k0.locals, known.extra-block.ensures.out) at
+      (rw ok1 at known.emit_operand_scalar.ensures.out) in
+    let expected = rw (k2.frame, k2.locals) at (rw ok2 at known.emit_operand_scalar-2.ensures.out) in
+    let nanoseconds = rw (k5.frame, k5.locals) at (rw ok3 at known.emit_operand_scalar-3.ensures.out) in
+    let subscription = emits_cons (rw k4.frame at known.local_get.ensures.out)
+        (emits_cons known.i64_const.ensures.out
+          (emits_cons ([ 0x7d ], refl, known.op-4.ensures.out)
+            (emits_cons (rw t at known.local_tee.ensures.out)
+              (emits_cons known.i64_const-2.ensures.out
+                (emits_cons known.store_scalar_at.ensures.out
+                  (emits_cons (rw t at known.local_get-2.ensures.out)
+                    (emits_cons known.i64_const-3.ensures.out
+                      (emits_cons known.store_scalar_at-2.ensures.out
+                        (emits_cons (rw t at known.local_get-3.ensures.out) (emits_nil _)))))))))) in
+    let fields = emits_cons known.store_scalar_at-3.ensures.out
+        (emits_cons (rw t at known.local_get-4.ensures.out)
+          (emits_cons known.i64_const-4.ensures.out
+            (emits_cons known.store_scalar_at-4.ensures.out
+              (emits_cons (rw t at known.local_get-5.ensures.out)
+                (emits_cons known.i64_const-5.ensures.out
+                  (emits_cons known.store_scalar_at-5.ensures.out
+                    (emits_cons (rw t at known.local_get-6.ensures.out)
+                      (emits_cons ([ 0xa7 ], refl, known.op-5.ensures.out)
+                        (emits_cons (rw t at known.local_get-7.ensures.out)
+                          (emits_cons known.i64_const-6.ensures.out
+                            (emits_cons ([ 0x7c ], refl, known.op-6.ensures.out)
+                              (emits_cons ([ 0xa7 ], refl, known.op-7.ensures.out)
+                                (emits_cons known.i32_const.ensures.out
+                                  (emits_cons (rw t at known.local_get-8.ensures.out)
+                                    (emits_cons known.i64_const-7.ensures.out
+                                      (emits_cons ([ 0x7c ], refl, known.op-8.ensures.out)
+                                        (emits_cons ([ 0xa7 ], refl, known.op-9.ensures.out)
+                                          (emits_nil _)))))))))))))))))) in
+    (known.in-Some-2.field-0, known.in-Some-3.field-0, known.in-Some-4.field-0, ops,
+      _, _, _, _, _, _, _, _, _,
+      word, known.load_scalar_at.ensures.out, expected, ([ 0x51 ], refl, known.op.ensures.out),
+      appends_then known.borrow-op.new.out [ 0x04 ] [ 0x40 ] known.op-2.ensures.out known.op-3.ensures.out,
+      subscription, nanoseconds, fields,
+      (0x10 ∷ uleb 0, (0, refl),
+        appends_then known.borrow-op-9.new.out [ 0x10 ] (uleb 0) known.op-10.ensures.out known.site_index-offset.ensures.out),
+      _, ([ 0x1a ], refl, known.op-11.ensures.out), known.op-12.ensures.out)
+
+-- The iovec under the frame, the `fd_write` call, then the count written or the negated errno.
+pub codegen-calls-impl-Codegen-a-emit_report-returns-clause-out {𝓁}
+    : goal.codegen-calls-impl-Codegen-a-emit_report-returns-clause-out-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_report-returns-clause-out known =
+    let s1 = known.extra-iovec.ensures.same in
+    let s2 = known.extra-errno.ensures.same in
+    let ka : Kept known.borrow-extra.new known.args.self.old =
+      kept-of (ap (λ it. it.frame_local) s1) (ap (λ it. it.locals) s1) (ap (λ it. it.tmp_i64) s1) (ap (λ it. it.tmp_f64) s1) in
+    let k0 : Kept known.borrow-extra-2.new known.args.self.old =
+      kept-then (kept-of (ap (λ it. it.frame_local) s2) (ap (λ it. it.locals) s2) (ap (λ it. it.tmp_i64) s2)
+        (ap (λ it. it.tmp_f64) s2)) ka in
+    let ti = known.extra-iovec.ensures.value in
+    let te = rw ka.extra at known.extra-errno.ensures.value in
+    let o0 = known.extra-errno.ensures.out ∙ known.extra-iovec.ensures.out in
+    let ok1 = known.in_ok-emit_operand_scalar.is in
+    let ok2 = known.in_ok-emit_operand_scalar-2.is in
+    let k1 : Kept known.borrow-local_tee.new known.args.self.old =
+      kept-then (kept-rec known.local_tee.ensures.same)
+        (kept-then (kept-rec known.op.ensures.same)
+          (kept-then (kept-rec known.i64_const.ensures.same)
+            (kept-then (kept-rec known.local_get.ensures.same) k0))) in
+    let k2 : Kept known.borrow-local_get-2.new known.args.self.old =
+      kept-then (kept-rec known.local_get-2.ensures.same)
+        (kept-then (kept-rec known.store_scalar_at.ensures.same)
+          (kept-then (kept-rec (rw ok1 at known.emit_operand_scalar.ensures.same)) k1)) in
+    let ops : known.args.operands ≡ [ known.in-Some-2.field-0, known.in-Some-3.field-0 ] =
+      sym known.clone-iter.ensures.value
+        ∙ rw known.in-Some-2.is at known.next.ensures.value.lower
+        ∙ ap (λ l. known.in-Some-2.field-0 ∷ l) (rw known.in-Some-3.is at known.next-2.ensures.value.lower)
+        ∙ ap (λ l. known.in-Some-2.field-0 ∷ known.in-Some-3.field-0 ∷ l)
+            (rw known.in-None-4.is at known.next-3.ensures.value.lower).0 in
+    let head = emits_cons (rw (k0.frame, o0) at known.local_get.ensures.out)
+        (emits_cons known.i64_const.ensures.out
+          (emits_cons ([ 0x7d ], refl, known.op.ensures.out)
+            (emits_cons (rw ti at known.local_tee.ensures.out) (emits_nil _)))) in
+    let text = rw (k1.frame, k1.locals) at (rw ok1 at known.emit_operand_scalar.ensures.out) in
+    let mid = emits_cons known.store_scalar_at.ensures.out
+        (emits_cons (rw ti at known.local_get-2.ensures.out) (emits_nil _)) in
+    let size = rw (k2.frame, k2.locals) at (rw ok2 at known.emit_operand_scalar-2.ensures.out) in
+    let args = emits_cons known.store_scalar_at-2.ensures.out
+        (emits_cons known.i32_const.ensures.out
+          (emits_cons (rw ti at known.local_get-3.ensures.out)
+            (emits_cons ([ 0xa7 ], refl, known.op-2.ensures.out)
+              (emits_cons known.i32_const-2.ensures.out
+                (emits_cons (rw ti at known.local_get-4.ensures.out)
+                  (emits_cons known.i64_const-2.ensures.out
+                    (emits_cons ([ 0x7c ], refl, known.op-3.ensures.out)
+                      (emits_cons ([ 0xa7 ], refl, known.op-4.ensures.out) (emits_nil _))))))))) in
+    let result = emits_cons ([ 0xad ], refl, known.op-6.ensures.out)
+        (emits_cons (rw te at known.local_set.ensures.out)
+          (emits_cons (rw ti at known.local_get-5.ensures.out)
+            (emits_cons known.load_scalar_at.ensures.out
+              (emits_cons known.i64_const-3.ensures.out
+                (emits_cons (rw te at known.local_get-6.ensures.out)
+                  (emits_cons ([ 0x7d ], refl, known.op-7.ensures.out)
+                    (emits_cons (rw te at known.local_get-7.ensures.out)
+                      (emits_cons ([ 0x50 ], refl, known.op-8.ensures.out)
+                        (emits_cons ([ 0x1b ], refl, known.op-9.ensures.out) (emits_nil _)))))))))) in
+    (known.in-Some-2.field-0, known.in-Some-3.field-0, ops, _, _, _, _, _, _,
+      head, text, mid, size, args,
+      (0x10 ∷ uleb 0, (0, refl),
+        appends_then known.borrow-op-4.new.out [ 0x10 ] (uleb 0) known.op-5.ensures.out known.site_index-offset.ensures.out),
+      result)
