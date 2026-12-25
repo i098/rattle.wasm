@@ -18,13 +18,13 @@ from RattleLanguage.Value use Value, bool, float
 from RattleMemory.Memory use Memory as MirMemory
 from RattleWasm.Encoding use float_bytes
 from RattleWasm.Execution use
-    Executes, exec_f_binop, exec_f_compare, exec_f_unop, exec_i64_extend_i32_u, exec_load_f, exec_store_f,
+    Executes, exec_f_binop, exec_f_compare, exec_f_unop, exec_i64_extend_i32_u, exec_load_f, exec_load_f-steps, exec_store_f,
     executes_append, executes_cons, executes_to
 from RattleWasm.Floats use f_binop_bits, f_compare_bits, f_unop_bits
 from RattleWasm.Machine use State, vfloat
 from RattleWasm.Matching use Home, Homes, Matches, matches_keep, matches_store, stored, suits, word_of
 from RattleWasm.Memory use in_bounds, load_le, store_le
-from RattleWasm.Simulation use address_code, push_address
+from RattleWasm.Simulation use address_code, push_address, push_address_steps
 from RattleWasm.Syntax use
     FBinOp, FRel, FUnOp, Instr, f_unop, fu_ceil, fu_floor, fu_nearest, fu_sqrt, fu_trunc, Module, cnil, f_binop, f_compare, fb_add, fb_div, fb_mul, fb_sub, fr_eq,
     fr_ge, fr_gt, fr_le, fr_lt, fr_ne, i64_extend_i32_u, load_f, store_f
@@ -68,6 +68,27 @@ load_float_local {frame_local = frame_local} m s local home f bits matched at ha
   executes_append pushed
     (executes_to (ap (λ n. record s { stack = vfloat f n ∷ s.stack; code = cnil; outcome = none }) value_is)
       loaded)
+
+-- The step count of loading a float local: push its home address, then load, whatever the state.
+pub load_float_local_steps : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (local : Local) (home : Home) (f : Format) (bits : ℕ)
+    (matched : Matches homes frame_local locals memory s)
+    (at : homes local ≡ some home) (has : locals local ≡ some (float f bits))
+    → (load_float_local m s local home f bits matched at has).steps
+        ≡ cond (eqb home.offset 0) 1 3 + 1
+unfolding load_float_local executes_append executes_to
+load_float_local_steps {frame_local = frame_local} m s local home f bits matched at has =
+  let lives = matched.lives local home at in
+  let held = matched.holds local home (float f bits) at has in
+  let shape = float_home home f bits held.0 in
+  let address : ℕ = matched.frame + home.offset in
+  let no_offset : address + 0 ≡ address = omega in
+  let fits : in_bounds s.mem (address + 0) (float_bytes f) ≡ true =
+    rw (no_offset, ← shape.0) lives.1 in
+  rw (exec_load_f-steps m (record s { stack = vi64 address ∷ s.stack }) f 0 address s.stack refl fits)
+    (ap (λ n. n + 1)
+      (push_address_steps m s frame_local matched.frame home.offset matched.frame_is
+        (grind_qf (lives.0, lives.2))))
 
 -- Storing a float's pattern at its local's home address writes the home and pops both.
 pub store_float_local : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
