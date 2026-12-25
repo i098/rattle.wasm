@@ -2707,15 +2707,17 @@ AssignsScalar frame locals tmp x target scalar rvalue old new =
       × EmitsRvalue frame locals tmp x rvalue mid1 mid2
       × AddsSome mid2 new (scalar_store scalar 0)
 
--- How `emit_statement` lowers an assignment into a local of this kind and `size` bytes. For a unit
--- local, only that the code grows at the end.
+-- How `emit_statement` lowers an assignment into a local of this kind and `size` bytes. A unit
+-- local keeps nothing, so only an intrinsic emits code for it.
 abbrev pub AssignsKind : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → (target size : ℕ)
     → ValueKind → Rvalue → (old new : List ℕ) → Type 0
 AssignsKind frame locals tmp x target _ (ValueKind.Scalar scalar) rvalue old new =
     AssignsScalar frame locals tmp x target scalar rvalue old new
 AssignsKind frame locals tmp x target size ValueKind.Fixed rvalue old new =
     AssignsFixed frame locals tmp x target size rvalue old new
-AssignsKind _ _ _ _ _ _ ValueKind.Unit _ old new = Grows old new
+AssignsKind frame locals _ x _ _ ValueKind.Unit (Rvalue-variants.Intrinsic intrinsic operands) old new =
+    UnitIntrinsic frame locals x intrinsic operands old new
+AssignsKind _ _ _ _ _ _ ValueKind.Unit _ old new = new ≡ old
 
 -- The code `trap_overflow` emits: a load from the last address, which traps.
 abbrev pub trap_load : List Instr
@@ -2723,8 +2725,8 @@ trap_load = [ const (vi64 0xffff_ffff_ffff_ffff), load_i64 8 false 0, drop ]
 
 -- What `emit_statement` emits for a statement that holds no body. A label has no lowering, so
 -- `emit_statement` refuses it and no code stands for it. A block, loop or `Cond` holds bodies,
--- which `EmitsBody` below states. A call and a constant read name their code. For the other
--- statements, only that the code grows at the end.
+-- which `EmitsBody` below states. A storage, witness or switch statement also holds bodies, and
+-- `EmitsStatement` states its code; as a leaf, only that the code grows at the end.
 abbrev pub EmitsLeaf : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → Statement
     → (old new : List ℕ) → Type 0
 EmitsLeaf frame locals tmp x (Statement-variants.Assign target rvalue) old new =
@@ -2742,6 +2744,11 @@ EmitsLeaf frame locals tmp x (Statement-variants.Call dest function_ref argument
     EmitsCall frame locals tmp x dest function_ref arguments old new
 EmitsLeaf frame locals tmp x (Statement-variants.ReadConstant dest witness _ index) old new =
     ReadsConstant frame locals tmp x dest witness index old new
+EmitsLeaf frame locals tmp _ (Statement-variants.Bulk target op operands) old new =
+    Bulks frame locals tmp target op operands old new
+-- `buffer` is where the frame's scratch buffer starts, which the function's layout fixes.
+EmitsLeaf frame locals tmp x (Statement-variants.Vector target op) old new =
+    (buffer : ℕ) × Vectors frame locals tmp x buffer target op old new
 EmitsLeaf _ _ _ _ (Statement-variants.Label _) _ _ = false ≡ true
 EmitsLeaf _ _ _ _ (Statement-variants.Block _) _ _ = false ≡ true
 EmitsLeaf _ _ _ _ (Statement-variants.Loop _) _ _ = false ≡ true
