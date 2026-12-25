@@ -62,6 +62,13 @@ library to the front end's logic.
   list whose first export is `_start` gives it a function with empty parameter and result lists
   (`FirstStartTyped`), and `assemble_module_with_data` keeps each function's parameter and result
   lists equal to its function-type entry (`TypedRows`).
+- `compile_program` also relates its ghost `source` to its `entries`, `declarations`, `data` and
+  `main`, through `SourceRequires` in `specs/Source.antt` and the `SourceFacts` it gives back:
+  each entry's id names in `source.program.functions` the MIR function that `function_of` gives
+  for the entry's function, each declaration has no MIR function, each datum is a source static
+  except the runtime's input bounds, every source static has its datum, the source's foreign code
+  is the default `no_foreign_code`, and the callee of `source.main` is the compiled `main` entry,
+  whose id is the `main` parameter that `compile_program` gives the runtime's exported `_start`.
 - An operand lowering states its code as `EmitsPieces`: pieces of fixed code, and each operand
   read from its home, the frame slot at the offset its `LocalInfo` gives, through
   `PushesOperand` and `LoadsHalves`. `emit_unary`, `emit_binary`, `emit_scalar_rvalue` and the

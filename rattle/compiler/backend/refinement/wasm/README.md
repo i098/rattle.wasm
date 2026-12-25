@@ -489,10 +489,14 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   the `Binary` also has `Decodes`. `compile_program` states `Decodes` for its `Binary`, so
   `decode-some` gives the `Module` of every program it compiles. It also states, for a source
   that targets wasm64 with `wasi_calls` and whose `main` takes no arguments and returns `u8`,
-  that this module's start function takes and returns nothing.
-  Its contract gives the facts `IsCompiledFrom` needs about the target, system calls, `main`'s
-  signature and the start function's signature. `IsCompiledFrom` still needs the body-run
-  hypotheses above, so it is not yet proved.
+  that this module's start function takes and returns nothing. It also states, through
+  `specs/Source.antt`'s `SourceFacts`, that its compiled entries' ids name the MIR functions that
+  `source.program.functions` looks up, that its declarations have no MIR, that its data are the
+  source statics apart from the runtime's input bounds, and that the callee of `source.main` is
+  the compiled `main` entry that `compile_program` gives the runtime's exported `_start`. Its contract gives the facts
+  `IsCompiledFrom` needs about the target, system calls, `main`'s signature, the start function's
+  signature and the source's functions, statics and `main`. `IsCompiledFrom` still needs the
+  body-run hypotheses above, so it is not yet proved.
 - Of the twelve modules that the backend's tests write, `read_binary` reads all
   twelve and every function body decodes. `decode` gives a `Module` for the one module with a
   `_start` export; the other eleven are library modules, which export their functions by name
