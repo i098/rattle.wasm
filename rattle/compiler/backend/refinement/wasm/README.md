@@ -149,6 +149,13 @@ and the x86-64 and Linux layers.
   traps on a NaN's pattern and passes any other. The whole strict rounding cast from a
   `maybe_nan` to a `float`, of either format, stores MIR's value when MIR gives one, and runs to
   the out-of-bounds trap when MIR gives none.
+- `TiesAway`: rounding to a whole number with ties away from zero, which wasm lacks. The backend
+  computes `trunc(x) + copysign(|x - trunc(x)| >= 0.5 ? 1 : 0, x)` in f64, and an f32 by way of
+  f64. `ties_away_runs` and `ties_away_runs32` run that code to the pattern of `to_whole
+  ties_away` for every input pattern, NaNs and infinities included. The value lemmas under it:
+  add, subtract and compare see only the value of a finite float (`add_same`, `sub_value`,
+  `le_value`), `round` sees only the value of its fraction (`round_same`), and a value that the
+  format holds exactly reads back from its pattern (`reread`).
 - `WideMore`: more 128-bit lowerings on `WideMatches` homes. A 128-bit constant's four
   instructions store its 16 bytes; the whole bitwise statement; the six comparisons, signed and
   unsigned; strict add and subtract, which do not trap where MIR defines the result, and
@@ -419,8 +426,9 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `min`, `max`, bitwise operations, shifts and rotates of `IntOps`, `Counts` and `Swaps` each have
   a statement run too.
 - Floats: `min` and `max` have no lowering (the backend refuses them), and no lemma relates
-  `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero,
-  strict or `any_nan`, has no lemma. The backend refuses a
+  `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero
+  has its code's run (`TiesAway`), but no lemma yet relates it to MIR's strict or `any_nan`
+  statement. The backend refuses a
   cast to or from a 128-bit integer and a saturating cast between integers or to a float or
   `bool`, so these have no code to prove.
 - 128-bit integers: the backend refuses casts between 128-bit integers and floats, saturating

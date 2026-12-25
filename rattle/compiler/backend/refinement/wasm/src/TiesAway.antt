@@ -1,0 +1,719 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Rounding to a whole number with ties away from zero. Wasm has no instruction for it, so the
+-- backend computes `trunc(x) + copysign(|x - trunc(x)| >= 0.5 ? 1 : 0, x)` in f64, and an f32 by
+-- way of f64. This module proves that the code gives the pattern of `to_whole ties_away` for
+-- every input pattern, NaNs and infinities included.
+--
+-- The proof works on values: add, subtract and compare see only the value of a finite float, and
+-- `round` only the value of its fraction. Each result on the way is exact in the format, so it
+-- reads back from its pattern with its value.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIeee.Arithmetic use
+    add, closest, ratio_floor, ratio_round_half_up, round_with, sub, sum, ties_away, to_whole, toward_zero
+from RattleIeee.Bits use hid, of_bits, of_fields, ones, to_bits, top
+from RattleIeee.Compare use le
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use
+    Float, Format, binary32, binary64, down, emax, fin, inf, low, nan, prec, up, with_sign
+from RattleIeee.Round use round, size
+from RattleIntegers.Integer use negsuc, pos
+from RattleWasm.Execution use
+    Executes, exec_const, exec_f32_demote_f64, exec_f64_promote_f32, exec_f_binop, exec_f_compare,
+    exec_f_unop, exec_local_get, exec_local_tee, exec_select, executes_append, executes_cons,
+    executes_to, get_elem?-set_same, with_code
+from RattleWasm.FloatOps use
+    HasValue, InFields, by_range, down_pos, drop_of, odd_sign, of_fields-normal, pattern-InFields,
+    pattern_of, pow-prec, pow_mono, pow_pos, round_exact, rounded_keeps, shl_lt, shr_lt, size-le, size-lt,
+    size_reaches, special, to_bits-with_sign, to_bits-scaled, two-le-prec, value_moves
+from RattleWasm.Floats use f32_demote_bits, f64_promote_bits, f_binop_bits, f_compare_bits, f_unop_bits, sign_bit
+from RattleWasm.Machine use State
+from RattleWasm.Syntax use
+    Instr, Module, cnil, const, f32_demote_f64, f64_promote_f32, f_binop, f_compare, f_unop, fb_add,
+    fb_copysign, fb_sub, fr_ge, fu_abs, fu_trunc, local_get, local_tee, select
+from RattleWasm.Values use Val, vf32, vf64, vi32
+from native.Bool use eqb, leb, ltb
+from native.List use length, set
+from native.Nat use
+    add-mul-div_right, div-add-mod', div-eq_of_eq-mul_left, div-eq_of_lt, div-le_self,
+    div-lt_iff_lt-mul, div-mul-le_self, eq-zero-or-pos, le-div_iff_mul-le, le_dest,
+    le_of_mul-le-mul_right, lt_of_mul-lt-mul_right, mod-le, mod-lt, mul-div-mul_right,
+    mul-le-mul_right, mul-lt-mul_of_pos_right, mul-pos, pow-add, suc-mul
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `emit_round_ties_away` with scratch local `x`, as the backend's specs write it.
+abbrev pub ties_away_code : (x : ℕ) → List Instr
+ties_away_code x =
+    [ local_tee x, f_unop binary64 fu_trunc, const (vf64 0x3ff0_0000_0000_0000), const (vf64 0),
+      local_get x, local_get x, f_unop binary64 fu_trunc, f_binop binary64 fb_sub, f_unop binary64 fu_abs,
+      const (vf64 0x3fe0_0000_0000_0000), f_compare binary64 fr_ge, select, local_get x,
+      f_binop binary64 fb_copysign, f_binop binary64 fb_add ]
+
+-- The f64 patterns of 1 and 0.5.
+abbrev pub one_bits : ℕ
+one_bits = 0x3ff0_0000_0000_0000
+
+abbrev pub half_bits : ℕ
+half_bits = 0x3fe0_0000_0000_0000
+
+pub by_order : {Goal : Type 0} (a b : ℕ) → (a ≤ b → Goal) → (b < a → Goal) → Goal
+by_order {Goal} a b at_most greater = by_leb (leb a b) refl
+  where
+    by_leb : (v : Bool) → leb a b ≡ v → Goal
+    by_leb true holds = at_most (grind_qf only holds)
+    by_leb false fails = greater (grind_qf only fails)
+
+-- ## Fractions with one value, from RattleSep's `Proofs.Ieee.Nearest`
+
+div_mono : (a b c d : ℕ) → 0 < b → 0 < d → a * d ≤ c * b → a / b ≤ c / d
+div_mono a b _ d b_pos d_pos below =
+    (le-div_iff_mul-le d_pos).1
+      (le_of_mul-le-mul_right (omega only (below, mul-le-mul_right d (div-mul-le_self a b))) b_pos)
+
+pub div_same : (a b c d : ℕ) → 0 < b → 0 < d → a * d ≡ c * b → a / b ≡ c / d
+div_same a b c d b_pos d_pos same =
+    omega only (div_mono a b c d b_pos d_pos omega, div_mono c d a b d_pos b_pos omega)
+
+-- Where the whole parts agree, what is left over is in the fractions' order.
+mod_mono : (a b c d : ℕ) → a * d ≤ c * b → a / b ≡ c / d → a % b * d ≤ c % d * b
+mod_mono a b c d below same = omega only (below, ap (λ x. x * d) (div-add-mod' a b),
+    ap (λ x. x * b) (div-add-mod' c d), ap (λ x. x * b * d) same)
+
+-- If r / b ≤ t / d, then t / d reaches or passes one half whenever r / b does.
+mod _ {r b t d : ℕ} (below : r * d ≤ t * b) where
+  reaches_half : 0 < b → b ≤ r * 2 → d ≤ t * 2
+  reaches_half b_pos reaches =
+      le_of_mul-le-mul_right (omega only (below, mul-le-mul_right d reaches)) b_pos
+
+  passes_half : 0 < d → b < r * 2 → d < t * 2
+  passes_half d_pos passes =
+      lt_of_mul-lt-mul_right b (omega only (below, mul-lt-mul_of_pos_right passes d_pos))
+
+closest_mono : (a b c d : ℕ) → 0 < b → 0 < d → a * d ≤ c * b → closest a b ≤ closest c d
+closest_mono a b c d b_pos d_pos below = grind_qf only (div_mono a b c d b_pos d_pos below,
+    λ (same : a / b ≡ c / d). reaches_half (mod_mono a b c d below same) b_pos,
+    λ (same : a / b ≡ c / d). passes_half (mod_mono a b c d below same) d_pos)
+
+closest_same : (a b c d : ℕ) → 0 < b → 0 < d → a * d ≡ c * b → closest a b ≡ closest c d
+closest_same a b c d b_pos d_pos same =
+    omega only (closest_mono a b c d b_pos d_pos omega, closest_mono c d a b d_pos b_pos omega)
+
+-- `round` sees only the value of its fraction, as in RattleFloats' `Support.Scale`.
+pub round_same : (f : Format) (s : Bool) (a b c d : ℕ)
+    → 0 < b
+    → 0 < d
+    → a * d ≡ c * b
+    → round f s a b ≡ round f s c d
+round_same f s a b c d b_pos d_pos same =
+    let m = a * 2 ^ low f in
+    let n = c * 2 ^ low f in
+    let k = drop_of (prec f) n d in
+    let scaled : m * d ≡ n * b = omega only (ap (◌* 2 ^ low f) same) in
+    let digits : closest m (b * 2 ^ k) ≡ closest n (d * 2 ^ k) =
+      closest_same m (b * 2 ^ k) n (d * 2 ^ k) (mul-pos b_pos (pow_pos k))
+        (mul-pos d_pos (pow_pos k)) (omega only (ap (◌* 2 ^ k) scaled)) in
+    rw (div_same m b n d b_pos d_pos scaled, digits) refl
+
+-- ## Operations on values
+
+moved : {x y : Float} {s : Bool} {a b c : ℕ} → x ≡ y → a ≡ b → HasValue y s a c → HasValue x s b c
+moved {x} {y} {s} {a} {b} {c} same equal has =
+    subst (λ z. HasValue z s b c) (sym same) (subst (λ n. HasValue y s n c) equal has)
+
+with_sign_value : (t : Bool) (x : Float) (s : Bool) (a c : ℕ)
+    → HasValue x s a c → HasValue (with_sign t x) t a c
+with_sign_value t (fin _ _ _) s a c has = (refl, has.1)
+with_sign_value t (nan _ _ _) s a c never = absurd never
+with_sign_value t (inf _) s a c never = absurd never
+
+-- `to_whole` rounds the value of a finite float.
+pub whole_value : (f : Format) (p : ℕ → ℕ → ℕ) (x : Float) (s : Bool) (a c : ℕ)
+    → HasValue x s a c
+    → ((u d : ℕ) → 0 < d → u * c ≡ a * d → p u d ≡ p a c)
+    → round_with p p f x ≡ round f s (p a c) 1
+whole_value f p (fin t m e) s a c (sign, value) keeps =
+    (elim t as (λ b. round_with p p f (fin b m e) ≡ round f b (p (m * up e) (down e)) 1) [
+      | true ↦ refl
+      | false ↦ refl
+    ])
+    ∙ ap (λ k. round f t k 1) (keeps (m * up e) (down e) (down_pos e) value)
+    ∙ ap (λ b. round f b (p a c) 1) sign
+whole_value f p (nan _ _ _) s a c never keeps = absurd never
+whole_value f p (inf _) s a c never keeps = absurd never
+
+same_signs : (f : Format) (s : Bool) (a b d : ℕ) → sum f s a s b d ≡ round f s (a + b) d
+same_signs f true _ _ _ = refl
+same_signs f false _ _ _ = refl
+
+pub add_same : (f : Format) (x y : Float) (s : Bool) (a b c : ℕ)
+    → 0 < c
+    → HasValue x s a c
+    → HasValue y s b c
+    → add f x y ≡ round f s (a + b) c
+add_same f (fin t m e) (fin u n d) s a b c c_pos (x_sign, x_is) (y_sign, y_is) =
+    ap (λ it. sum f it (m * up e * down d) u (n * up d * down e) (down e * down d)) x_sign
+    ∙ ap (λ it. sum f s (m * up e * down d) it (n * up d * down e) (down e * down d)) y_sign
+    ∙ same_signs f s _ _ _
+    ∙ round_same f s _ _ (a + b) c (mul-pos (down_pos e) (down_pos d)) c_pos
+        (omega only (ap (λ k. k * down d) x_is, ap (λ k. k * down e) y_is))
+add_same f (fin _ _ _) _ _ _ _ _ _ _ has = absurd has
+add_same f _ _ _ _ _ _ _ has _ = absurd has
+
+apart : (f : Format) (s : Bool) (a b d : ℕ) → b ≤ a
+    → (u : Bool) × (sum f s a (not s) b d ≡ round f u (a - b) d)
+apart f true a b d at_most =
+    let not_less : ltb a b ≡ false = grind_qf only at_most in
+    (ltb b a, ap (λ test. cond test (round f false (b - a) d) (round f (ltb b a) (a - b) d)) not_less)
+apart f false a b d at_most =
+    let not_less : ltb a b ≡ false = grind_qf only at_most in
+    (false, ap (λ test. cond test (round f true (b - a) d) (round f false (a - b) d)) not_less)
+
+-- Of two values with one sign, the smaller taken from the larger. The sign of an exact zero is
+-- not fixed here.
+pub sub_value : (f : Format) (x y : Float) (s : Bool) (a b c : ℕ)
+    → 0 < c
+    → HasValue x s a c
+    → HasValue y s b c
+    → b ≤ a
+    → (u : Bool) × (sub f x y ≡ round f u (a - b) c)
+sub_value f (fin t m e) (fin t' n d) s a b c c_pos (x_sign, x_is) (y_sign, y_is) at_most =
+    let left = m * up e * down d in
+    let right = n * up d * down e in
+    let common = down e * down d in
+    let left_is : left * c ≡ a * common = omega only (ap (◌* down d) x_is) in
+    let right_is : right * c ≡ b * common = omega only (ap (◌* down e) y_is) in
+    let order : right ≤ left =
+      le_of_mul-le-mul_right (omega only (left_is, right_is, mul-le-mul_right common at_most)) c_pos in
+    let picked = apart f s left right common order in
+    let left_split : left ≡ right + (left - right) = omega only order in
+    let a_split : a ≡ b + (a - b) = omega only at_most in
+    let scaled : (left - right) * c ≡ (a - b) * common =
+      omega only (left_is, right_is, ap (◌* c) left_split, ap (◌* common) a_split) in
+    (picked.0,
+      ap (λ it. sum f it left (not t') right common) x_sign
+      ∙ ap (λ it. sum f s left (not it) right common) y_sign
+      ∙ picked.1
+      ∙ round_same f picked.0 (left - right) common (a - b) c (mul-pos (down_pos e) (down_pos d)) c_pos
+          (omega only scaled))
+sub_value f (fin _ _ _) _ _ _ _ _ _ _ has _ = absurd has
+sub_value f _ _ _ _ _ _ _ has _ _ = absurd has
+
+-- Two values without a sign compare as their fractions.
+pub le_value : (z y : Float) (a b c : ℕ)
+    → 0 < c
+    → HasValue z false a c
+    → HasValue y false b c
+    → le z y ≡ leb a b
+le_value (fin t m e) (fin u n d) a b c c_pos (z_sign, z_is) (y_sign, y_is) =
+    let left = m * up e * down d in
+    let right = n * up d * down e in
+    let common = down e * down d in
+    let left_is : left * c ≡ a * common = omega only (ap (◌* down d) z_is) in
+    let right_is : right * c ≡ b * common = omega only (ap (◌* down e) y_is) in
+    subst (λ v. le (fin v m e) (fin u n d) ≡ leb a b) (sym z_sign)
+      (subst (λ v. le (fin false m e) (fin v n d) ≡ leb a b) (sym y_sign) (by_leb (leb a b) refl))
+  where
+    by_leb : (v : Bool) → leb a b ≡ v → le (fin false m e) (fin false n d) ≡ leb a b
+    by_leb true holds =
+        let a_le : a ≤ b = grind_qf only holds in
+        let at_most : m * up e * down d ≤ n * up d * down e =
+          le_of_mul-le-mul_right (omega only (ap (◌* down d) z_is, ap (◌* down e) y_is,
+            mul-le-mul_right (down e * down d) a_le)) c_pos in
+        grind_qf only (holds, at_most)
+    by_leb false fails =
+        let b_lt : b < a = grind_qf only fails in
+        let more : n * up d * down e < m * up e * down d =
+          lt_of_mul-lt-mul_right c (omega only (ap (◌* down d) z_is, ap (◌* down e) y_is,
+            mul-lt-mul_of_pos_right b_lt (mul-pos (down_pos e) (down_pos d)))) in
+        grind_qf only (fails, more)
+le_value (fin _ _ _) _ _ _ _ _ _ has = absurd has
+le_value _ _ _ _ _ _ has _ = absurd has
+
+-- ## Reading a value back from its pattern
+
+room : (f : Format) (a : ℕ) → size a ≤ low f + suc (emax f) → suc (size a - prec f) < ones f
+room binary32 a within = omega only within
+room binary64 a within = omega only within
+
+reads_back : (f : Format) (s : Bool) (x t : ℕ) → InFields f x t
+    → (leb (top f) (pattern_of f s x t) ≡ s) × (pattern_of f s x t % top f / hid f ≡ x)
+      × (pattern_of f s x t % hid f ≡ t)
+reads_back binary32 _ _ _ within = grind_qf
+reads_back binary64 _ _ _ within = grind_qf
+
+of_bits-pattern : (f : Format) (s : Bool) (x t : ℕ) → InFields f x t
+    → of_bits f (pattern_of f s x t) ≡ of_fields f s x t
+of_bits-pattern f s x t within =
+    let b = pattern_of f s x t in
+    let back = reads_back f s x t within in
+    ap (λ v. of_fields f v (b % top f / hid f) (b % hid f)) back.0
+    ∙ ap (λ y. of_fields f s y (b % hid f)) back.1
+    ∙ ap (λ u. of_fields f s x u) back.2
+
+-- A float whose value a is q * 2 ^ j of the smallest values, with q of at most `prec` digits and
+-- a below the largest value, reads back from its pattern with that value.
+pub reread : (f : Format) (v : Float) (s : Bool) (a q j : ℕ)
+    → a ≡ q * 2 ^ j
+    → q < 2 ^ prec f
+    → a < 2 ^ (low f + suc (emax f))
+    → HasValue v s a (2 ^ low f)
+    → HasValue (of_bits f (to_bits f v)) s a (2 ^ low f)
+reread f v s a q j a_is short finite has =
+    let k = size a - prec f in
+    let p = a / 2 ^ k in
+    let fewer : k ≤ j = omega only (size-le a (prec f + j) (omega only (a_is, shl_lt (prec f) j short))) in
+    let (spare, sum) = le_dest fewer in
+    let split : a ≡ q * 2 ^ spare * 2 ^ k =
+      omega only (a_is, ap (q *◌) (pow-add 2 k spare), ap (λ (i : ℕ). q * 2 ^ i) sum) in
+    let whole : p * 2 ^ k ≡ a = ap (◌* 2 ^ k) (div-eq_of_eq-mul_left (pow_pos k) split) ∙ sym split in
+    let lead : p < 2 ^ prec f =
+      shr_lt (prec f) k (omega only (size-lt a, pow_mono {i = size a} {j = prec f + k} omega)) in
+    let at_k : to_bits f v ≡ pattern_of f s k p =
+      to_bits-scaled f v s p k (subst (λ n. HasValue v s n (2 ^ low f)) (sym whole) has)
+        (ap (λ n. size n - prec f) whole) in
+    let range : suc k < ones f = room f a (size-le a _ finite) in
+    by_order (hid f) p
+      (λ above.
+        let lead_back : hid f + (p - hid f) ≡ p = omega only above in
+        let shifted : pattern_of f s k p ≡ pattern_of f s (suc k) (p - hid f) =
+          ap (λ n. cond s (top f) 0 + n) (omega only (suc-mul k (hid f), above)) in
+        let fields : InFields f (suc k) (p - hid f) =
+          (omega only range, omega only (lead, pow-prec f, above)) in
+        moved
+          (ap (of_bits f) (at_k ∙ shifted) ∙ of_bits-pattern f s (suc k) (p - hid f) fields
+            ∙ of_fields-normal f s k (p - hid f) range)
+          (ap (λ n. n * 2 ^ k) lead_back ∙ whole)
+          (odd_sign (prec f) s (hid f + (p - hid f)) k (low f)))
+      (λ under.
+        let flat : k ≡ 0 = elim (eq-zero-or-pos k) [
+          | inl none ↦ none
+          | inr some ↦
+            let reaches = size_reaches a (size a - 1) (omega only some) in
+            let index : size a - 1 ≡ prec f - 1 + k = omega only (some, two-le-prec f) in
+            let same_pow : 2 ^ (size a - 1) ≡ 2 ^ (prec f - 1) * 2 ^ k =
+              ap (λ (i : ℕ). 2 ^ i) index
+              ∙ pow-add 2 (prec f - 1) k in
+            absurd (omega only (reaches, same_pow, whole, mul-lt-mul_of_pos_right under (pow_pos k)))
+        ] in
+        moved
+          (ap (of_bits f) (at_k ∙ ap (λ i. pattern_of f s i p) flat)
+            ∙ of_bits-pattern f s 0 p (omega only, under))
+          (ap (λ (i : ℕ). p * 2 ^ i) (sym flat) ∙ whole)
+          (odd_sign (prec f) s p 0 (low f)))
+
+-- ## Whole part and fraction
+
+-- q * 2 ^ k cut at the units digit 2 ^ l: the whole part and the fraction each have at most p
+-- digits, and the whole part is below 2 ^ p when the fraction is not 0.
+pub record Parts (p l q k : ℕ) : Type 0 where
+  pub whole_digits : ℕ
+  pub whole_shift : ℕ
+  pub whole_is : q * 2 ^ k / 2 ^ l * 2 ^ l ≡ whole_digits * 2 ^ whole_shift
+  pub whole_short : whole_digits < 2 ^ p
+  pub rest_digits : ℕ
+  pub rest_is : q * 2 ^ k - q * 2 ^ k / 2 ^ l * 2 ^ l ≡ rest_digits * 2 ^ k
+  pub rest_short : rest_digits < 2 ^ p
+  pub small : 0 < rest_digits → q * 2 ^ k / 2 ^ l < 2 ^ p
+
+pub parts : (p l q k : ℕ) → q < 2 ^ p → Parts p l q k
+parts p l q k short = by_order l k
+  (λ at_most.
+    let (j, sum) = le_dest at_most in
+    let shifted : q * 2 ^ k ≡ q * 2 ^ j * 2 ^ l =
+      omega only (ap (q *◌) (pow-add 2 l j), ap (λ (i : ℕ). q * 2 ^ i) sum) in
+    let whole : q * 2 ^ k / 2 ^ l * 2 ^ l ≡ q * 2 ^ k =
+      ap (◌* 2 ^ l) (div-eq_of_eq-mul_left (pow_pos l) shifted) ∙ sym shifted in
+    record {
+      whole_digits = q; whole_shift = k; whole_is = whole; whole_short = short;
+      rest_digits = 0; rest_is = omega only whole; rest_short = pow_pos p;
+      small = λ none. absurd (omega only none);
+    })
+  (λ greater.
+    let (j, sum) = le_dest {n = k} {m = l} (omega only greater) in
+    let unit : 2 ^ l ≡ 2 ^ j * 2 ^ k = omega only (pow-add 2 k j, ap (λ (i : ℕ). 2 ^ i) sum) in
+    let whole : q * 2 ^ k / 2 ^ l ≡ q / 2 ^ j =
+      ap (λ u. q * 2 ^ k / u) unit ∙ mul-div-mul_right {m = 2 ^ k} q (2 ^ j) (pow_pos k) in
+    record {
+      whole_digits = q / 2 ^ j; whole_shift = l; whole_is = ap (◌* 2 ^ l) whole;
+      whole_short = omega only (div-le_self q (2 ^ j), short);
+      rest_digits = q % 2 ^ j;
+      rest_is = omega only (ap (◌* 2 ^ l) whole, ap (λ u. q / 2 ^ j * u) unit,
+        ap (◌* 2 ^ k) (div-add-mod' q (2 ^ j)));
+      rest_short = omega only (mod-le q (2 ^ j), short);
+      small = λ _. omega only (whole, div-le_self q (2 ^ j), short);
+    })
+
+-- Halves round away from zero: (2n + u) / 2u is n / u, plus 1 when the fraction reaches 1 / 2.
+pub half_up_split : (n u : ℕ) → 0 < u
+    → (2 * n + u) / (2 * u) ≡ n / u + cond (leb u (2 * (n - n / u * u))) 1 0
+half_up_split n u u_pos =
+    let r = n - n / u * u in
+    let r_lt : r < u = omega only (div-add-mod' n u, mod-lt n u_pos) in
+    let twice_pos : 0 < 2 * u = omega only u_pos in
+    let spread : 2 * n + u ≡ (2 * r + u) + n / u * (2 * u) = omega only (div-mul-le_self n u) in
+    let frac : (2 * r + u) / (2 * u) ≡ cond (leb u (2 * r)) 1 0 = by_order u (2 * r)
+      (λ reach.
+        let up_to : 1 ≤ (2 * r + u) / (2 * u) = (le-div_iff_mul-le twice_pos).1 (omega only reach) in
+        let below : (2 * r + u) / (2 * u) < 2 = (div-lt_iff_lt-mul twice_pos).1 (omega only r_lt) in
+        let test : leb u (2 * r) ≡ true = grind_qf only reach in
+        omega only (up_to, below) ∙ sym (ap (λ v. cond v 1 0) test))
+      (λ short.
+        let test : leb u (2 * r) ≡ false = grind_qf only short in
+        div-eq_of_lt (omega only short) ∙ sym (ap (λ v. cond v 1 0) test)) in
+    omega only (ap (λ m. m / (2 * u)) spread ∙ add-mul-div_right (2 * r + u) (n / u) twice_pos, frac)
+
+pub half_up_keeps : (n u : ℕ) → 0 < u → (a d : ℕ) → 0 < d → a * u ≡ n * d
+    → ratio_round_half_up a d ≡ ratio_round_half_up n u
+half_up_keeps n u u_pos a d d_pos same =
+    div_same (2 * a + d) (2 * d) (2 * n + u) (2 * u) (omega only d_pos) (omega only u_pos)
+      (omega only same)
+
+pub rounded_value : (f : Format) (y : Float) (s : Bool) (a c : ℕ) → 0 < c → HasValue y s a c
+    → rounded f y ≡ round f s a c
+rounded_value f (fin t m e) s a c c_pos (sign, value) =
+    ap (λ b. round f b (m * up e) (down e)) sign
+    ∙ round_same f s (m * up e) (down e) a c (down_pos e) c_pos value
+rounded_value f (nan _ _ _) s a c c_pos never = absurd never
+rounded_value f (inf _) s a c c_pos never = absurd never
+
+-- ## The f64 code on values
+
+abbrev pub trunc_part : Float → ℕ
+trunc_part x = to_bits binary64 (to_whole toward_zero binary64 x)
+
+-- |x - trunc(x)|
+abbrev pub frac_part : Float → ℕ
+frac_part x =
+    sign_bit binary64 false (to_bits binary64 (sub binary64 x (of_bits binary64 (trunc_part x))))
+
+-- copysign(|x - trunc(x)| >= 0.5 ? 1 : 0, x), for x of sign s.
+abbrev pub away_part : Float → Bool → ℕ
+away_part x s =
+    sign_bit binary64 s
+      (cond (le (of_bits binary64 half_bits) (of_bits binary64 (frac_part x))) one_bits 0)
+
+abbrev pub ties_away_on : Float → Bool → ℕ
+ties_away_on x s =
+    to_bits binary64 (add binary64 (of_bits binary64 (trunc_part x)) (of_bits binary64 (away_part x s)))
+
+half_is : of_bits binary64 half_bits ≡ fin false 1 (negsuc 0)
+half_is = refl
+
+sign_one : (s g : Bool) → of_bits binary64 (sign_bit binary64 s (cond g one_bits 0)) ≡ fin s (cond g 1 0) (pos 0)
+sign_one true true = refl
+sign_one true false = refl
+sign_one false true = refl
+sign_one false false = refl
+
+half_one : (s : Bool) (g u : ℕ) → HasValue (fin s g (pos 0)) s (g * u) u
+half_one s g u = (refl, omega only)
+
+fin_case : (x : Float) (s : Bool) (q k : ℕ)
+    → q < 2 ^ prec binary64
+    → q * 2 ^ k < 2 ^ (low binary64 + suc (emax binary64))
+    → HasValue x s (q * 2 ^ k) (2 ^ low binary64)
+    → ties_away_on x s ≡ to_bits binary64 (to_whole ties_away binary64 x)
+fin_case x s q k short finite has =
+    let f = binary64 in
+    let u = 2 ^ low f in
+    let n = q * 2 ^ k in
+    let w = n / u in
+    let r = n - w * u in
+    let u_pos : 0 < u = pow_pos (low f) in
+    let cut = parts (prec f) (low f) q k short in
+    let below : w * u ≤ n = div-mul-le_self n u in
+    let truncated : to_whole toward_zero f x ≡ round f s w 1 =
+      whole_value f ratio_floor x s n u has (λ a d d_pos same. div_same a d n u d_pos u_pos same) in
+    let whole_val : HasValue (round f s w 1) s (w * u) u =
+      value_moves _ s w 1 (w * u) u (omega only) (omega only)
+        (round_exact f s w 1 cut.whole_digits cut.whole_shift (omega only) cut.whole_short
+          (omega only (cut.whole_is, below, finite)) (omega only cut.whole_is)) in
+    let whole_read : HasValue (of_bits f (trunc_part x)) s (w * u) u =
+      moved (ap (λ y. of_bits f (to_bits f y)) truncated) refl
+        (reread f _ s (w * u) cut.whole_digits cut.whole_shift cut.whole_is cut.whole_short
+          (omega only (below, finite)) whole_val) in
+    let diff = sub_value f x (of_bits f (trunc_part x)) s n (w * u) u u_pos has whole_read below in
+    let frac_val : HasValue (round f diff.0 r u) diff.0 r u =
+      round_exact f diff.0 r u cut.rest_digits k u_pos cut.rest_short
+        (omega only (cut.rest_is, finite)) (ap (◌* u) cut.rest_is) in
+    let back = of_bits f (to_bits f (round f diff.0 r u)) in
+    let frac_read : HasValue back diff.0 r u =
+      reread f _ diff.0 r cut.rest_digits k cut.rest_is cut.rest_short (omega only finite) frac_val in
+    let frac_is : frac_part x ≡ to_bits f (with_sign false back) =
+      ap (λ y. sign_bit f false (to_bits f y)) diff.1
+      ∙ sym (to_bits-with_sign f false (to_bits f (round f diff.0 r u))) in
+    let magnitude : HasValue (of_bits f (frac_part x)) false (2 * r) (2 * u) =
+      value_moves _ false r u (2 * r) (2 * u) u_pos (omega only)
+        (moved (ap (of_bits f) frac_is) refl
+          (reread f _ false r cut.rest_digits k cut.rest_is cut.rest_short (omega only finite)
+            (with_sign_value false back diff.0 r u frac_read))) in
+    let half_val : HasValue (of_bits f half_bits) false u (2 * u) =
+      moved {a = u} {c = 2 * u} half_is refl (refl, omega only) in
+    let flag : le (of_bits f half_bits) (of_bits f (frac_part x)) ≡ leb u (2 * r) =
+      le_value (of_bits f half_bits) (of_bits f (frac_part x)) u (2 * r) (2 * u) (omega only u_pos) half_val magnitude in
+    let g = cond (leb u (2 * r)) 1 0 in
+    let away_val : HasValue (of_bits f (away_part x s)) s (g * u) u =
+      moved (ap (λ v. of_bits f (sign_bit f s (cond v one_bits 0))) flag ∙ sign_one s (leb u (2 * r)))
+        refl (half_one s g u) in
+    let summed : add f (of_bits f (trunc_part x)) (of_bits f (away_part x s)) ≡ round f s (w + g) 1 =
+      add_same f _ _ s (w * u) (g * u) u u_pos whole_read away_val
+      ∙ round_same f s (w * u + g * u) u (w + g) 1 u_pos (omega only) (omega only) in
+    let target : to_whole ties_away f x ≡ round f s (w + g) 1 =
+      whole_value f ratio_round_half_up x s n u has (half_up_keeps n u u_pos)
+      ∙ ap (λ m. round f s m 1) (half_up_split n u u_pos) in
+    ap (to_bits f) (summed ∙ sym target)
+
+inf_case : (s : Bool) → ties_away_on (inf s) s ≡ to_bits binary64 (to_whole ties_away binary64 (inf s))
+inf_case true = refl
+inf_case false = refl
+
+nan_case : (s q : Bool) (p : ℕ)
+    → ties_away_on (nan s q p) s ≡ to_bits binary64 (to_whole ties_away binary64 (nan s q p))
+nan_case true _ _ = refl
+nan_case false _ _ = refl
+
+special_case : (s : Bool) (t : ℕ)
+    → ties_away_on (special binary64 s t) s ≡ to_bits binary64 (to_whole ties_away binary64 (special binary64 s t))
+special_case s t = by_test (eqb t 0)
+  where
+    by_test : (b : Bool)
+        → ties_away_on (cond b (inf s) (nan s (leb (2 ^ 51) t) (t % 2 ^ 51))) s
+          ≡ to_bits binary64 (to_whole ties_away binary64 (cond b (inf s) (nan s (leb (2 ^ 51) t) (t % 2 ^ 51))))
+    by_test true = inf_case s
+    by_test false = nan_case s (leb (2 ^ 51) t) (t % 2 ^ 51)
+
+-- The f64 code's value: a pattern's fields are a finite value, an infinity or a NaN.
+pub ties_away_value : (c : ℕ)
+    → ties_away_on (of_bits binary64 c) (leb (top binary64) c)
+      ≡ to_bits binary64 (to_whole ties_away binary64 (of_bits binary64 c))
+ties_away_value c =
+    let f = binary64 in
+    let s = leb (top f) c in
+    let t = c % hid f in
+    let fields = pattern-InFields f c in
+    by_range f s t (λ _ v. ties_away_on v s ≡ to_bits f (to_whole ties_away f v))
+      (fin_case _ s t 0 (omega only (fields.1, pow-prec f)) (omega only fields.1)
+        (odd_sign (prec f) s t 0 (low f)))
+      (λ x inside.
+        let lead : hid f + t < 2 ^ prec f = omega only (fields.1, pow-prec f) in
+        fin_case _ s (hid f + t) x lead
+          (omega only (shl_lt (prec f) x lead,
+            pow_mono {i = prec f + x} {j = low f + suc (emax f)} (omega only (inside, two-le-prec f))))
+          (odd_sign (prec f) s (hid f + t) x (low f)))
+      (special_case s t) (c % top f / hid f) fields.0
+
+-- ## The code
+
+select_flag : (g : Bool) → cond (eqb (cond g 1 0) 0) (vf64 0) (vf64 one_bits) ≡ vf64 (cond g one_bits 0)
+select_flag true = refl
+select_flag false = refl
+
+-- With the f64 pattern c on top of the stack, the code leaves the pattern of c rounded to a whole
+-- number with ties away from zero, and c in the scratch local.
+pub ties_away_runs : (m : Module) (s : State) (x c : ℕ) (below : List Val)
+    → s.stack ≡ vf64 c ∷ below
+    → ltb x (length s.locals) ≡ true
+    → Executes m (ties_away_code x) s
+        (record s { locals = set s.locals x (vf64 c);
+          stack = vf64 (to_bits binary64 (to_whole ties_away binary64 (of_bits binary64 c))) ∷ below })
+ties_away_runs m s x c below on_top inside =
+    let f = binary64 in
+    let teed = record s { locals = set s.locals x (vf64 c) } in
+    let got = get_elem?-set_same s.locals x (vf64 c) inside in
+    let t = f_unop_bits f fu_trunc c in
+    let d = f_binop_bits f fb_sub c t in
+    let a = f_unop_bits f fu_abs d in
+    let g = f_compare_bits f fr_ge a half_bits in
+    let w = cond g one_bits 0 in
+    let signed = f_binop_bits f fb_copysign w c in
+    let rest = vf64 0 ∷ vf64 one_bits ∷ vf64 t ∷ below in
+    let s1 = record teed { stack = vf64 t ∷ below } in
+    let s2 = record s1 { stack = vf64 one_bits ∷ vf64 t ∷ below } in
+    let s3 = record s2 { stack = rest } in
+    let s4 = record s3 { stack = vf64 c ∷ rest } in
+    let s5 = record s4 { stack = vf64 c ∷ vf64 c ∷ rest } in
+    let s6 = record s5 { stack = vf64 t ∷ vf64 c ∷ rest } in
+    let s7 = record s6 { stack = vf64 d ∷ rest } in
+    let s8 = record s7 { stack = vf64 a ∷ rest } in
+    let s9 = record s8 { stack = vf64 half_bits ∷ vf64 a ∷ rest } in
+    let s10 = record s9 { stack = vi32 (cond g 1 0) ∷ rest } in
+    let s11 = record s10 { stack = cond (eqb (cond g 1 0) 0) (vf64 0) (vf64 one_bits) ∷ vf64 t ∷ below } in
+    let s12 = record s11 { stack = vf64 c ∷ s11.stack } in
+    let s13 = record s12 { stack = vf64 signed ∷ vf64 t ∷ below } in
+    executes_to (ap (λ v. with_code (record s { locals = set s.locals x (vf64 c); stack = vf64 v ∷ below }) cnil)
+        (ties_away_value c))
+      (executes_cons (exec_local_tee m s x (vf64 c) below on_top inside)
+      (executes_cons (exec_f_unop m teed f fu_trunc c below on_top)
+      (executes_cons (exec_const m s1 (vf64 one_bits))
+      (executes_cons (exec_const m s2 (vf64 0))
+      (executes_cons (exec_local_get m s3 x (vf64 c) got)
+      (executes_cons (exec_local_get m s4 x (vf64 c) got)
+      (executes_cons (exec_f_unop m s5 f fu_trunc c (vf64 c ∷ rest) refl)
+      (executes_cons (exec_f_binop m s6 f fb_sub c t rest refl)
+      (executes_cons (exec_f_unop m s7 f fu_abs d rest refl)
+      (executes_cons (exec_const m s8 (vf64 half_bits))
+      (executes_cons (exec_f_compare m s9 f fr_ge a half_bits rest refl)
+      (executes_cons (exec_select m s10 (vf64 one_bits) (vf64 0) (cond g 1 0) (vf64 t ∷ below) refl)
+      (executes_cons (exec_local_get m s11 x (vf64 c) got)
+      (executes_cons (exec_f_binop m s12 f fb_copysign w c (vf64 t ∷ below)
+          (ap (λ v. vf64 c ∷ v ∷ vf64 t ∷ below) (select_flag g)))
+        (exec_f_binop m s13 f fb_add t signed below refl)))))))))))))))
+
+-- ## The f32 code by way of f64
+
+-- f32's smallest value is 2 ^ 925 of f64's.
+abbrev pub promoted : Float → Float
+promoted v = of_bits binary64 (to_bits binary64 (rounded binary64 v))
+
+abbrev pub demoted : Float → ℕ
+demoted v = f32_demote_bits (to_bits binary64 (to_whole ties_away binary64 (promoted v)))
+
+cond_le : (b : Bool) → cond b 1 0 ≤ 1
+cond_le true = omega
+cond_le false = omega
+
+no_half : (u : ℕ) → 0 < u → (g : ℕ) → g ≡ cond (leb u (2 * 0)) 1 0 → g ≡ 0
+no_half u u_pos g is = grind_qf only (u_pos, is)
+
+range64 : (j : ℕ) → j ≤ 2098 → 2 ^ j ≤ 2 ^ (low binary64 + suc (emax binary64))
+range64 j within = pow_mono within
+
+-- A value n / 2 ^ low of at most 24 digits, rounded half up to a whole number W, reads back from
+-- f64 with the value W: W has at most 24 digits too, or n is already whole.
+whole_reads : (s : Bool) (q k : ℕ) → q < 2 ^ 24 → q * 2 ^ k < 2 ^ 1202
+    → HasValue
+        (of_bits binary64 (to_bits binary64
+          (round binary64 s (ratio_round_half_up (q * 2 ^ k) (2 ^ low binary64)) 1)))
+        s (ratio_round_half_up (q * 2 ^ k) (2 ^ low binary64) * 2 ^ low binary64) (2 ^ low binary64)
+whole_reads s q k short finite =
+    let f = binary64 in
+    let u = 2 ^ low f in
+    let n = q * 2 ^ k in
+    let u_pos = pow_pos (low f) in
+    let cut = parts 24 (low f) q k short in
+    let split = half_up_split n u u_pos in
+    let w_le : n / u * u ≤ n = div-mul-le_self n u in
+    elim (eq-zero-or-pos cut.rest_digits) [
+      | inl none ↦
+        let rest_zero : cut.rest_digits * 2 ^ k ≡ 0 * 2 ^ k = ap (◌* 2 ^ k) none in
+        let r0 : n - n / u * u ≡ 0 = omega only (cut.rest_is, rest_zero) in
+        let no_up : cond (leb u (2 * (n - n / u * u))) 1 0 ≡ 0 =
+          no_half u u_pos _ (ap (λ v. cond (leb u (2 * v)) 1 0) r0) in
+        let is_w : ratio_round_half_up n u ≡ n / u = split ∙ omega only no_up in
+        let digits_is : ratio_round_half_up n u * u ≡ cut.whole_digits * 2 ^ cut.whole_shift =
+          ap (◌* u) is_w ∙ cut.whole_is in
+        let lead : cut.whole_digits < 2 ^ prec f = omega only cut.whole_short in
+        let in_range : ratio_round_half_up n u * u < 2 ^ (low f + suc (emax f)) =
+          omega only (digits_is, cut.whole_is, w_le, finite, range64 1202 omega) in
+        reread f _ s _ cut.whole_digits cut.whole_shift digits_is lead in_range
+          (value_moves _ s _ 1 _ u (omega only) (omega only)
+            (round_exact f s (ratio_round_half_up n u) 1 cut.whole_digits cut.whole_shift (omega only)
+              lead (omega only (digits_is, in_range)) (omega only digits_is)))
+      | inr some ↦
+        let up_to : ratio_round_half_up n u ≤ 2 ^ 24 =
+          omega only (split, cut.small some, cond_le (leb u (2 * (n - n / u * u)))) in
+        let lead : ratio_round_half_up n u < 2 ^ prec f = omega only up_to in
+        let in_range : ratio_round_half_up n u * u < 2 ^ (low f + suc (emax f)) =
+          omega only (shl_lt (prec f) (low f) lead, range64 (prec f + low f) omega) in
+        reread f _ s _ (ratio_round_half_up n u) (low f) refl lead in_range
+          (value_moves _ s _ 1 _ u (omega only) (omega only)
+            (round_exact f s (ratio_round_half_up n u) 1 (ratio_round_half_up n u) (low f) (omega only)
+              lead in_range (omega only)))
+    ]
+
+fin32 : (v : Float) (s : Bool) (q k : ℕ)
+    → q < 2 ^ prec binary32
+    → q * 2 ^ k < 2 ^ (low binary32 + suc (emax binary32))
+    → HasValue v s (q * 2 ^ k) (2 ^ low binary32)
+    → demoted v ≡ to_bits binary32 (to_whole ties_away binary32 v)
+fin32 v s q k short finite has =
+    let u = 2 ^ low binary64 in
+    let u32 = 2 ^ low binary32 in
+    let n = q * 2 ^ (k + 925) in
+    let u_pos : 0 < u = pow_pos (low binary64) in
+    let u32_pos : 0 < u32 = pow_pos (low binary32) in
+    let n_is : n ≡ q * 2 ^ k * 2 ^ 925 = omega only (ap (q *◌) (pow-add 2 k 925)) in
+    let unit_is : u ≡ 2 ^ 925 * u32 = pow-add 2 925 (low binary32) in
+    let scale : n * u32 ≡ q * 2 ^ k * u = omega only (n_is, ap (q * 2 ^ k *◌) unit_is) in
+    let short64 : q < 2 ^ prec binary64 = omega only short in
+    let n_bound : n < 2 ^ 1202 =
+      omega only (n_is, mul-lt-mul_of_pos_right finite (pow_pos 925), pow-add 2 277 925) in
+    let fin64 : n < 2 ^ (low binary64 + suc (emax binary64)) = omega only (n_bound, range64 1202 omega) in
+    let has64 : HasValue v s n u = value_moves v s (q * 2 ^ k) u32 n u u32_pos scale has in
+    let read64 : HasValue (promoted v) s n u =
+      reread binary64 (rounded binary64 v) s n q (k + 925) refl short64 fin64
+        (rounded_keeps binary64 v s q (k + 925) short64 fin64 has64) in
+    let whole = whole_reads s q (k + 925) (omega only short) n_bound in
+    let big = ratio_round_half_up n u in
+    let step64 : to_whole ties_away binary64 (promoted v) ≡ round binary64 s big 1 =
+      whole_value binary64 ratio_round_half_up _ s n u read64 (half_up_keeps n u u_pos) in
+    let demote : rounded binary32 (of_bits binary64 (to_bits binary64 (round binary64 s big 1)))
+        ≡ round binary32 s big 1 =
+      rounded_value binary32 _ s (big * u) u u_pos whole
+      ∙ round_same binary32 s (big * u) u big 1 u_pos (omega only) (omega only) in
+    let target : to_whole ties_away binary32 v ≡ round binary32 s big 1 =
+      whole_value binary32 ratio_round_half_up v s (q * 2 ^ k) u32 has
+        (half_up_keeps (q * 2 ^ k) u32 u32_pos)
+      ∙ ap (λ m. round binary32 s m 1) (half_up_keeps n u u_pos (q * 2 ^ k) u32 u32_pos (sym scale)) in
+    ap (λ y. to_bits binary32 (rounded binary32 (of_bits binary64 (to_bits binary64 y)))) step64
+    ∙ ap (to_bits binary32) (demote ∙ sym target)
+
+inf32 : (s : Bool) → demoted (inf s) ≡ to_bits binary32 (to_whole ties_away binary32 (inf s))
+inf32 true = refl
+inf32 false = refl
+
+nan32 : (s q : Bool) (p : ℕ)
+    → demoted (nan s q p) ≡ to_bits binary32 (to_whole ties_away binary32 (nan s q p))
+nan32 true _ _ = refl
+nan32 false _ _ = refl
+
+special32 : (s : Bool) (t : ℕ)
+    → demoted (special binary32 s t) ≡ to_bits binary32 (to_whole ties_away binary32 (special binary32 s t))
+special32 s t = by_test (eqb t 0)
+  where
+    by_test : (b : Bool)
+        → demoted (cond b (inf s) (nan s (leb (2 ^ 22) t) (t % 2 ^ 22)))
+          ≡ to_bits binary32 (to_whole ties_away binary32 (cond b (inf s) (nan s (leb (2 ^ 22) t) (t % 2 ^ 22))))
+    by_test true = inf32 s
+    by_test false = nan32 s (leb (2 ^ 22) t) (t % 2 ^ 22)
+
+-- Promoting, rounding in f64 and demoting gives the f32 pattern rounded with ties away.
+pub ties_away_value32 : (c : ℕ)
+    → demoted (of_bits binary32 c) ≡ to_bits binary32 (to_whole ties_away binary32 (of_bits binary32 c))
+ties_away_value32 c =
+    let f = binary32 in
+    let s = leb (top f) c in
+    let t = c % hid f in
+    let fields = pattern-InFields f c in
+    by_range f s t (λ _ v. demoted v ≡ to_bits f (to_whole ties_away f v))
+      (fin32 _ s t 0 (omega only (fields.1, pow-prec f)) (omega only fields.1)
+        (odd_sign (prec f) s t 0 (low f)))
+      (λ x inside.
+        let lead : hid f + t < 2 ^ prec f = omega only (fields.1, pow-prec f) in
+        fin32 _ s (hid f + t) x lead
+          (omega only (shl_lt (prec f) x lead,
+            pow_mono {i = prec f + x} {j = low f + suc (emax f)} (omega only (inside, two-le-prec f))))
+          (odd_sign (prec f) s (hid f + t) x (low f)))
+      (special32 s t) (c % top f / hid f) fields.0
+
+-- `to_whole_code TiesAway` for binary32: with the f32 pattern c on top of the stack, the code
+-- leaves the pattern of c rounded with ties away, and c's f64 pattern in the scratch local.
+pub ties_away_runs32 : (m : Module) (s : State) (x c : ℕ) (below : List Val)
+    → s.stack ≡ vf32 c ∷ below
+    → ltb x (length s.locals) ≡ true
+    → Executes m (f64_promote_f32 ∷ (ties_away_code x ++ [ f32_demote_f64 ])) s
+        (record s { locals = set s.locals x (vf64 (f64_promote_bits c));
+          stack = vf32 (to_bits binary32 (to_whole ties_away binary32 (of_bits binary32 c))) ∷ below })
+ties_away_runs32 m s x c below on_top inside =
+    let wide = f64_promote_bits c in
+    let promoted_state = record s { stack = vf64 wide ∷ below } in
+    let done = record s { locals = set s.locals x (vf64 wide) } in
+    executes_cons (exec_f64_promote_f32 m s c below on_top)
+      (executes_append (ties_away_runs m promoted_state x wide below refl inside)
+        (executes_to (ap (λ v. with_code (record done { stack = vf32 v ∷ below }) cnil) (ties_away_value32 c))
+          (exec_f32_demote_f64 m _ _ below refl)))
