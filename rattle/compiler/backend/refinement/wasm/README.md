@@ -224,6 +224,14 @@ and the x86-64 and Linux layers.
   relation over `Induction`'s body induction (with `to_lowers_body` and `to_ends` forgetting it);
   `body_ends_within` instantiates it at `FrameWrites` (`finishes_runs_within` gives `RunsWithin`),
   and `body_ends_or_blocks` at `FrameOrBlockWrites`.
+- `Aggregates`: aggregate locals in their homes. `AggregateMatches` adds to `WideMatches` the
+  homes of locals that are neither scalars nor 128-bit integers: each home holds bytes that the
+  local's MIR layout encodes its value to (`Stored`). A run that keeps linear memory keeps the
+  match (`aggregate_matches_keep`), and a write only inside a home of bytes that encode a new
+  value gives the MIR state with that value (`aggregate_matches_write`). The prologue's copy of
+  an argument passed by address gives the callee's local its value (`aggregate_argument`), and
+  the stores of a 128-bit overflowing result's two fields give the local MIR's pair
+  (`overflowing_fields_matches`).
 - `Bodies`: whole bodies. `RunsUnder` is a code run that holds under every list of outer
   control frames, with one count of steps, and that leaves a list of inner frames open (none for
   code that runs to its end, the frames inside the target for code that stops at an exit). Runs
@@ -275,8 +283,9 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `2 ^ k`, and the type's alignment as a power of two no larger than `2 ^ k` as premises: no
   contract yet says that `Codegen::new` makes the frame's alignment at least each local's
   (`max_align`) or that the prologue aligns the frame pointer to it. An aggregate argument
-  other than a 128-bit integer is copied by `copy_argument`; no state relation holds aggregate locals yet, so
-  no lemma says the callee's MIR local holds it. `Bodies` joins the runs of a body's code for
+  other than a 128-bit integer is copied by `copy_argument`, and `aggregate_argument` gives the
+  callee's MIR local its value from that copy; no lemma yet ties a call's homes to the callee's
+  `AggregateMatches`. `Bodies` joins the runs of a body's code for
   blocks, `Cond`, a switch's arms, loop passes, exits and returns past each of them, and
   `Induction` builds a body's run from them for every statement kind, related to MIR's
   `run_body`. Its leaves are premises: each leaf statement's run, a condition's push, a switch
@@ -315,8 +324,9 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   casts to 128 bits, `any_nan`-mode add and subtract, saturating shifts and saturating division
   and remainder, so these have no lemma. `WideOverflowing` gives `OverflowingAdd` and
   `OverflowingSub` their wrapped result and overflow flag, and stores them, and the two fields
-  of `OverflowingMul`, into the aggregate's 16-byte and 1-byte fields; no state relation holds
-  aggregate locals yet, so no lemma says the MIR aggregate local holds them. A strict add,
+  of `OverflowingMul`, into the aggregate's 16-byte and 1-byte fields; `overflowing_fields_matches`
+  gives the MIR aggregate local the pair from what those stores leave, for a struct whose two
+  fields are the number and then the flag. A strict add,
   subtract, shift or multiply whose MIR result is undefined runs to the out-of-bounds trap,
   which gives the exit status of an `overflowed` abort, not a `panicked` one. The push of a
   128-bit shift's scalar count and of a cast's narrower operand is joined to a copied integer
