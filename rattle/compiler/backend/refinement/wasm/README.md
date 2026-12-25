@@ -348,9 +348,15 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `run_body`. Its leaves are premises: each leaf statement's run, a condition's push, a switch
   subject's store and a return's run, which the emit lemmas do not give yet. `emit_body` states
   its output as an `EmitsBody`, and also that its bytes have the control shape `lowers_body` reads
-  (`BodyShape`, from `Shapes`). The shape's open parts are not proved: no lemma says what
-  instructions a leaf's bytes encode, that a condition's bytes push it, or that a switch subject's
-  bytes store it in the scratch local under the mask. `EmitsStatement` gives exact code for a
+  (`BodyShape`, from `Shapes`). The shape's open parts have byte-decoding lemmas in
+  `proofs/Open`: a leaf's added bytes encode its exact instruction list (`coded_of_emits`,
+  `coded_of_adds`, `coded_of_adds_all`); an operand push's bytes decode to its push instructions
+  (`decode_pushes_operand`, `decode_pushes_operand_bytes`), and a boolean push runs to
+  `vi64 (cond holds 1 0)` (`operand_runs_bool_under`); a switch subject's store bytes decode to
+  its masked push and `local.set tmp` (`decode_stores_switched`), and its mask and `local.set`
+  tail run to `tmp` for bits that fit the mask (`mask_runs_switched`,
+  `stores_switched_tail_runs`). No lemma yet joins these to `Induction`'s leaf, condition and
+  switch-subject premises for a whole `emit_statement`. `EmitsStatement` gives exact code for a
   scalar assignment, a store, a return, an exit, an abort, an unreachable statement, a block, a
   loop, a `Cond`, a switch and a statement with storage or a witness, and only that the code grows
   for a call, a constant read, a bulk or vector statement and the assignment of another rvalue or
