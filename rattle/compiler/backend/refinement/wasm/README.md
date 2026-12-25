@@ -424,7 +424,15 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `argument_function_call_run` joins `call_argument_runs`, the prologue and the returning body
   into one whole call run, returning the updated `AggregateMatches` beside it. The body's run is
   still a premise that
-  no emit lemma supplies yet. `Bodies` joins the runs of a body's code for
+  no emit lemma supplies yet. `CallStatements` adds `ReturnsExact`, a `ReturnsUnder` with one
+  step count for every outer frame and continuation. `call_leaf_runs` and
+  `call_indirect_leaf_runs` join the caller's argument code, a direct or indirect call, the
+  callee body's exact run, `frees_stack` and the result store into one `RunsUnder` call
+  statement run, with the argument and result-store leaf runs still as premises.
+  `call_depth_rec` gives well-founded recursion on call depth, `call_leaf_runs_at_depth` takes
+  its callee body run from the recursion hypothesis at a smaller depth, and
+  `stack_trap_is_overflow` maps wasm's call-stack trap to MIR's `stack_overflow` abort status.
+  `Bodies` joins the runs of a body's code for
   blocks, `Cond`, a switch's arms, loop passes, exits and returns past each of them, and
   `Induction` builds a body's run from them for every statement kind, related to MIR's
   `run_body`. Its leaves are premises: each leaf statement's run, a condition's push, a switch
