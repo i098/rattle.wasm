@@ -121,6 +121,9 @@ library to the front end's logic.
   `WideSimulation` and `Allocator` equal to the code the specs say the arith, float, wide and
   runtime allocator lowerings emit.
   `proofs/Runtime.antt` proves the runtime's contracts.
+  `proofs/CallStatements.antt` proves direct and indirect call statement runs from a callee
+  body's fixed-step return, gives well-founded recursion on call depth, and maps the call-stack
+  trap to MIR's `stack_overflow` abort status.
 
 ## Module
 

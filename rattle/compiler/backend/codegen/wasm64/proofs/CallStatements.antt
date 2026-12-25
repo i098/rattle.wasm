@@ -1,0 +1,510 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Call statements: a call instruction with its callee's prologue, argument copy and returning body
+-- runs as one whole call under any outer frames, so a call statement's emitted code is a
+-- `RunsUnder` run. `ReturnsExact` is `ReturnsUnder` with one step count for every outer frame and
+-- continuation; a returning body with a fixed step count composes with the caller's code.
+
+from RattleGenerated.Prelude use ThisTarget
+mod CallStatements ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from std.Nat use ℕ as CallDepth
+from std.WellFounded.Nat use strong_rec_on
+from RattleBehavior.Behavior use overflowed, status_for
+from RattleLanguage.Syntax use AbortKind, stack_overflow
+from RattleWasm.Refinement use outcome_status_of
+from RattleWasm.Syntax use
+    Code, Func, Instr, Module, Trap, call, call_indirect, ccons, i32_wrap_i64,
+    trap_call_stack, trapped
+from RattleWasm.Execution use Executes, prepend, prepend_append, run_for_add, with_code
+from RattleWasm.Machine use Frame, State, frame_function, run_for, slot_function, step, zeroes
+from RattleWasm.Control use inner_frames
+from RattleWasm.Values use Val, ValType, two64, vi32, vi64, wrap32
+from RattleWasm.Calls use enter_call, reverse_onto
+from RattleWasm.Bodies use ReturnsUnder, RunsUnder, runs_then
+from Rattle.wasm64_backend.crate.proofs.WholeFunction use prologue_code_runs
+from Rattle.wasm64_backend.specs use
+    prologue_code, Emits, Adds, AddsAll, frees_stack, emits_append, emits_cons, emits_nil, emits_of_adds_all
+from native.List use get_elem?, length, set, take
+from native.Bool use ltb
+from std.Bool use Bool, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A returning body's run with one step count, independent of the frames outside it and of the
+-- caller's continuation. `ReturnsUnder` allows the count to vary; a whole call statement needs one
+-- count so that it composes with the code after the call for every continuation.
+pub record ReturnsExact (m : Module) (code : List Instr) (s t : State) (count : ℕ) : Type 0 where
+  pub steps : ℕ
+  pub leaves : (between : List Frame) (caller_locals caller_stack : List Val) (caller_code : Code)
+      (outer : List Frame) (rest : Code)
+      → inner_frames between ≡ true
+      → run_for steps m
+          (with_code
+            (record s { frames = between ++ frame_function count caller_locals caller_stack caller_code ∷ outer })
+            (prepend code rest))
+          ≡ record t {
+              locals = caller_locals; stack = take count t.stack ++ caller_stack; code = caller_code;
+              frames = outer; outcome = none }
+
+pub returns_exact_under : {m : Module} {code : List Instr} {s t : State} {count : ℕ}
+    → ReturnsExact m code s t count
+    → ReturnsUnder m code s t count
+returns_exact_under exact = record {
+  leaves = λ between caller_locals caller_stack caller_code outer rest outside.
+    (exact.steps, exact.leaves between caller_locals caller_stack caller_code outer rest outside)
+}
+
+-- A fixed-step run followed by a returning body with a fixed step count also has a fixed count.
+pub returns_then_exact : {m : Module} {xs ys : List Instr} {s t u : State} {count : ℕ}
+    → RunsUnder m xs s t []
+    → ReturnsExact m ys t u count
+    → ReturnsExact m (xs ++ ys) s u count
+returns_then_exact {m} {xs} {ys} {s} {t} {u} {count} first second = record {
+  steps = (first.run []).steps + second.steps;
+  leaves = λ between caller_locals caller_stack caller_code outer rest outside.
+    let fs : List Frame = between ++ frame_function count caller_locals caller_stack caller_code ∷ outer in
+    let n : ℕ = (first.run []).steps in
+    ap (λ c. run_for (n + second.steps) m (with_code (record s { frames = fs }) c))
+        (prepend_append xs ys rest)
+      ∙ run_for_add n second.steps m (with_code (record s { frames = fs }) (prepend xs (prepend ys rest)))
+      ∙ ap (run_for second.steps m)
+          (rw (sym (first.counts fs [])) ((first.run fs).lands (prepend ys rest)))
+      ∙ second.leaves between caller_locals caller_stack caller_code outer rest outside;
+}
+
+-- `call index` with a callee run whose step count is fixed reaches the caller state in one step
+-- count under every list of outer frames and every continuation `rest`.
+pub call_instruction_executes : (m : Module) (s : State) (index : ℕ) (f : Func) (top below : List Val)
+    (tail : Code) (callee : List Instr) (t : State)
+    → get_elem? m.funcs index ≡ some f
+    → length top ≡ length f.params
+    → s.stack ≡ top ++ below
+    → f.body ≡ prepend callee tail
+    → (returns : ReturnsExact m callee
+        (record s {
+          locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+          frames = []; outcome = none })
+        t (length f.results))
+    → (fs : List Frame) (rest : Code)
+        → run_for (1 + returns.steps) m (with_code (record s { frames = fs }) (ccons (call index) rest))
+          ≡ record t {
+            locals = s.locals; stack = take (length f.results) t.stack ++ below;
+            code = rest; frames = fs; outcome = none }
+call_instruction_executes m s index f top below tail callee t found count_args on_top same_code returns =
+  λ fs rest.
+    let called = enter_call m (record s { frames = fs }) index f top below rest found count_args on_top in
+    let r = returns.leaves [] s.locals below rest fs tail refl in
+    let starting : State = with_code
+        (record s {
+          locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+          frames = frame_function (length f.results) s.locals below rest ∷ fs; outcome = none })
+        (prepend callee tail) in
+    let entry_same : starting ≡ record s {
+          locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+          frames = frame_function (length f.results) s.locals below rest ∷ fs; outcome = none } =
+      rw same_code refl in
+    let joined : run_for 1 m (with_code (record s { frames = fs }) (ccons (call index) rest))
+        ≡ starting = called ∙ sym entry_same in
+    run_for_add 1 returns.steps m (with_code (record s { frames = fs }) (ccons (call index) rest))
+      ∙ ap (run_for returns.steps m) joined
+      ∙ r
+
+-- The exact run of a callee whose code is its prologue, an aggregate argument copy, and the body
+-- up to its returning statement. `tail` is the epilogue after that statement, which `return` never
+-- runs.
+pub function_call_callee_exact : (m : Module) (s : State) (index : ℕ) (f : Func) (top below : List Val)
+    (tail : Code) (sp_local frame_local pointer size k : ℕ) (copy body : List Instr)
+    (after_copy t : State)
+    → get_elem? m.funcs index ≡ some f
+    → length top ≡ length f.params
+    → s.stack ≡ top ++ below
+    → get_elem? s.globals 0 ≡ some (vi64 pointer)
+    → size ≤ pointer
+    → pointer < two64
+    → ltb sp_local (length (reverse_onto top [] ++ zeroes f.locals)) ≡ true
+    → ltb frame_local (length (reverse_onto top [] ++ zeroes f.locals)) ≡ true
+    → f.body ≡ prepend (prologue_code sp_local frame_local size (2 ^ k) ++ copy ++ body) tail
+    → let entry : State = record s {
+          locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+          frames = []; outcome = none } in
+      let rounded : ℕ = (pointer - size) / 2 ^ k * 2 ^ k in
+      let after_prologue : State = record entry {
+          locals = set (set entry.locals sp_local (vi64 pointer)) frame_local (vi64 rounded);
+          globals = set entry.globals 0 (vi64 rounded) } in
+      RunsUnder m copy after_prologue after_copy []
+      × ReturnsExact m body after_copy t (length f.results)
+    → ReturnsExact m (prologue_code sp_local frame_local size (2 ^ k) ++ copy ++ body)
+        (record s {
+          locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+          frames = []; outcome = none })
+        t (length f.results)
+function_call_callee_exact m s index f top below tail sp frame pointer size k copy body after_copy t
+    found count_args on_top found0 fits small sp_in frame_in same_code copy_and_returns =
+  let entry : State = record s {
+      locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+      frames = []; outcome = none } in
+  let rounded : ℕ = (pointer - size) / 2 ^ k * 2 ^ k in
+  let after_prologue : State = record entry {
+      locals = set (set entry.locals sp (vi64 pointer)) frame (vi64 rounded);
+      globals = set entry.globals 0 (vi64 rounded) } in
+  let (copy_run, body_returns) = copy_and_returns in
+  let pre_run : RunsUnder m (prologue_code sp frame size (2 ^ k)) entry after_prologue [] =
+    prologue_code_runs m entry sp frame pointer size k found0 fits small sp_in frame_in refl in
+  let prefix_run : RunsUnder m (prologue_code sp frame size (2 ^ k) ++ copy) entry after_copy [] =
+    runs_then pre_run copy_run in
+  returns_then_exact prefix_run body_returns
+
+-- `call index` with its arguments on the caller's stack and an exact callee body run is a
+-- `RunsUnder` instruction run: one fixed step count under every list of outer frames.
+pub function_call_runs : (m : Module) (s : State) (index : ℕ) (f : Func) (top below : List Val)
+    (tail : Code) (sp_local frame_local pointer size k : ℕ) (copy body : List Instr)
+    (after_copy t : State)
+    → get_elem? m.funcs index ≡ some f
+    → length top ≡ length f.params
+    → s.stack ≡ top ++ below
+    → get_elem? s.globals 0 ≡ some (vi64 pointer)
+    → size ≤ pointer
+    → pointer < two64
+    → ltb sp_local (length (reverse_onto top [] ++ zeroes f.locals)) ≡ true
+    → ltb frame_local (length (reverse_onto top [] ++ zeroes f.locals)) ≡ true
+    → f.body ≡ prepend (prologue_code sp_local frame_local size (2 ^ k) ++ copy ++ body) tail
+    → let entry : State = record s {
+          locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+          frames = []; outcome = none } in
+      let rounded : ℕ = (pointer - size) / 2 ^ k * 2 ^ k in
+      let after_prologue : State = record entry {
+          locals = set (set entry.locals sp_local (vi64 pointer)) frame_local (vi64 rounded);
+          globals = set entry.globals 0 (vi64 rounded) } in
+      RunsUnder m copy after_prologue after_copy []
+      × ReturnsExact m body after_copy t (length f.results)
+    → RunsUnder m [ call index ] s
+        (record t {
+          locals = s.locals; stack = take (length f.results) t.stack ++ below;
+          frames = s.frames; outcome = none })
+        []
+function_call_runs m s index f top below tail sp frame pointer size k copy body after_copy t
+    found count_args on_top found0 fits small sp_in frame_in same_code copy_and_returns =
+  let callee_exact : ReturnsExact m (prologue_code sp frame size (2 ^ k) ++ copy ++ body)
+      (record s {
+        locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+        frames = []; outcome = none })
+      t (length f.results) =
+    function_call_callee_exact m s index f top below tail sp frame pointer size k copy body after_copy t
+      found count_args on_top found0 fits small sp_in frame_in same_code copy_and_returns in
+  let lands = call_instruction_executes m s index f top below tail
+    (prologue_code sp frame size (2 ^ k) ++ copy ++ body) t found count_args on_top same_code callee_exact in
+  record {
+    run = λ fs. record {
+      steps = 1 + callee_exact.steps;
+      lands = λ rest. lands fs rest
+    };
+    counts = λ _ _. refl;
+  }
+
+-- `call index` with its arguments on the caller's stack and an exact callee body run is a
+-- `RunsUnder` instruction run, named for the call-statement leaves that join it.
+pub call_instruction_runs : (m : Module) (s : State) (index : ℕ) (f : Func) (top below : List Val)
+    (tail : Code) (sp_local frame_local pointer size k : ℕ) (copy body : List Instr)
+    (after_copy t : State)
+    → get_elem? m.funcs index ≡ some f
+    → length top ≡ length f.params
+    → s.stack ≡ top ++ below
+    → get_elem? s.globals 0 ≡ some (vi64 pointer)
+    → size ≤ pointer
+    → pointer < two64
+    → ltb sp_local (length (reverse_onto top [] ++ zeroes f.locals)) ≡ true
+    → ltb frame_local (length (reverse_onto top [] ++ zeroes f.locals)) ≡ true
+    → f.body ≡ prepend (prologue_code sp_local frame_local size (2 ^ k) ++ copy ++ body) tail
+    → let entry : State = record s {
+          locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+          frames = []; outcome = none } in
+      let rounded : ℕ = (pointer - size) / 2 ^ k * 2 ^ k in
+      let after_prologue : State = record entry {
+          locals = set (set entry.locals sp_local (vi64 pointer)) frame_local (vi64 rounded);
+          globals = set entry.globals 0 (vi64 rounded) } in
+      RunsUnder m copy after_prologue after_copy []
+      × ReturnsExact m body after_copy t (length f.results)
+    → RunsUnder m [ call index ] s
+        (record t {
+          locals = s.locals; stack = take (length f.results) t.stack ++ below;
+          frames = s.frames; outcome = none })
+        []
+call_instruction_runs m s index f top below tail sp frame pointer size k copy body after_copy t
+    found count_args on_top found0 fits small sp_in frame_in same_code copy_and_returns =
+  function_call_runs m s index f top below tail sp frame pointer size k copy body after_copy t
+    found count_args on_top found0 fits small sp_in frame_in same_code copy_and_returns
+
+-- After `i32_wrap_i64` and `call_indirect type`, a slot holding `index` has entered the callee
+-- exactly as `call index` does. The two steps from a `vi64` slot on top of the arguments reach the
+-- state after `call index`'s own step.
+pub call_indirect_enters_call : (m : Module) (s : State) (type : ℕ)
+    (expected : List ValType × List ValType) (index : ℕ) (slot_value : ℕ)
+    (below : List Val) (rest : Code)
+    → s.stack ≡ vi64 slot_value ∷ below
+    → get_elem? m.types type ≡ some expected
+    → slot_function m expected (wrap32 slot_value) ≡ some index
+    → run_for 2 m (with_code s (prepend [ i32_wrap_i64, call_indirect type ] rest))
+        ≡ step m (with_code (record s { stack = below }) (ccons (call index) rest))
+call_indirect_enters_call m s type expected index slot_value below rest top has_type has_slot =
+  rw (top, has_type, has_slot) refl
+
+-- `i32_wrap_i64` and `call_indirect type` for a table function whose type matches reach the
+-- caller state in a fixed number of steps under every list of outer frames. The wrapped slot is
+-- on top of the callee's arguments; the arguments are `top` over `below` after the slot is popped.
+pub call_indirect_runs : (m : Module) (s : State) (call_type callee_index : ℕ)
+    (expected : List ValType × List ValType) (f : Func)
+    (slot_value : ℕ) (top below : List Val)
+    (tail : Code) (sp_local frame_local pointer size k : ℕ) (copy body : List Instr)
+    (after_copy t : State)
+    → s.stack ≡ vi64 slot_value ∷ (top ++ below)
+    → get_elem? m.types call_type ≡ some expected
+    → slot_function m expected (wrap32 slot_value) ≡ some callee_index
+    → get_elem? m.funcs callee_index ≡ some f
+    → length top ≡ length f.params
+    → get_elem? s.globals 0 ≡ some (vi64 pointer)
+    → size ≤ pointer
+    → pointer < two64
+    → ltb sp_local (length (reverse_onto top [] ++ zeroes f.locals)) ≡ true
+    → ltb frame_local (length (reverse_onto top [] ++ zeroes f.locals)) ≡ true
+    → f.body ≡ prepend (prologue_code sp_local frame_local size (2 ^ k) ++ copy ++ body) tail
+    → let entry : State = record (record s { stack = top ++ below }) {
+          locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+          frames = []; outcome = none } in
+      let rounded : ℕ = (pointer - size) / 2 ^ k * 2 ^ k in
+      let after_prologue : State = record entry {
+          locals = set (set entry.locals sp_local (vi64 pointer)) frame_local (vi64 rounded);
+          globals = set entry.globals 0 (vi64 rounded) } in
+      RunsUnder m copy after_prologue after_copy []
+      × ReturnsExact m body after_copy t (length f.results)
+    → RunsUnder m [ i32_wrap_i64, call_indirect call_type ] s
+        (record t {
+          locals = s.locals; stack = take (length f.results) t.stack ++ below;
+          frames = s.frames; outcome = none })
+        []
+call_indirect_runs m s call_type callee_index expected f slot_value top below tail sp frame pointer size k copy body after_copy t
+    top_stack has_type has_slot found count_top found0 fits small sp_in frame_in same_code copy_and_returns =
+  let s_args : State = record s { stack = top ++ below } in
+  let entry : State = record s_args {
+      locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+      frames = []; outcome = none } in
+  let callee_exact : ReturnsExact m (prologue_code sp frame size (2 ^ k) ++ copy ++ body)
+      entry t (length f.results) =
+    function_call_callee_exact m s_args callee_index f top below tail sp frame pointer size k copy body after_copy t
+      found count_top refl found0 fits small sp_in frame_in same_code copy_and_returns in
+  let direct_lands : (fs : List Frame) (rest : Code)
+      → run_for (1 + callee_exact.steps) m (with_code (record s_args { frames = fs }) (ccons (call callee_index) rest))
+        ≡ record t {
+          locals = s_args.locals; stack = take (length f.results) t.stack ++ below;
+          code = rest; frames = fs; outcome = none } =
+    call_instruction_executes m s_args callee_index f top below tail
+      (prologue_code sp frame size (2 ^ k) ++ copy ++ body) t found count_top refl same_code callee_exact in
+  record {
+    run = λ fs. record {
+      steps = 2 + callee_exact.steps;
+      lands = λ rest.
+        run_for_add 2 callee_exact.steps m
+            (with_code (record s { frames = fs }) (prepend [ i32_wrap_i64, call_indirect call_type ] rest))
+        ∙ ap (run_for callee_exact.steps m)
+            (call_indirect_enters_call m (record s { frames = fs }) call_type expected callee_index slot_value
+              (top ++ below) rest top_stack has_type has_slot)
+        ∙ sym (run_for_add 1 callee_exact.steps m
+            (with_code (record s_args { frames = fs }) (ccons (call callee_index) rest)))
+        ∙ direct_lands fs rest
+    };
+    counts = λ _ _. refl;
+  }
+
+-- A whole call statement: the caller's argument and result-address code `pre_code` runs to the
+-- callee's arguments on the stack, `call index` and the callee body run as one whole call, then
+-- `frees_stack` and the result store `store_code` run to `u`. The bytes of `pre_code` and
+-- `store_code` come from the leaves of the scalar and aggregate statement runs; this theorem
+-- joins them with the call instruction and the callee body's own exact run.
+pub call_leaf_runs : (m : Module) (s s1 u : State) (index : ℕ) (f : Func)
+    (top below : List Val) (old b c d new : List ℕ) (pre_code store_code : List Instr)
+    (taken : ℕ) (tail : Code) (sp_local frame_local pointer size k : ℕ)
+    (copy body : List Instr) (after_copy t : State)
+    → Emits old b pre_code
+    → RunsUnder m pre_code s s1 []
+    → s1.stack ≡ top ++ below
+    → get_elem? m.funcs index ≡ some f
+    → length top ≡ length f.params
+    → Adds b c (call index)
+    → AddsAll c d (frees_stack taken)
+    → Emits d new store_code
+    → get_elem? s1.globals 0 ≡ some (vi64 pointer)
+    → size ≤ pointer
+    → pointer < two64
+    → ltb sp_local (length (reverse_onto top [] ++ zeroes f.locals)) ≡ true
+    → ltb frame_local (length (reverse_onto top [] ++ zeroes f.locals)) ≡ true
+    → f.body ≡ prepend (prologue_code sp_local frame_local size (2 ^ k) ++ copy ++ body) tail
+    → let entry : State = record s1 {
+          locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+          frames = []; outcome = none } in
+      let rounded : ℕ = (pointer - size) / 2 ^ k * 2 ^ k in
+      let after_prologue : State = record entry {
+          locals = set (set entry.locals sp_local (vi64 pointer)) frame_local (vi64 rounded);
+          globals = set entry.globals 0 (vi64 rounded) } in
+      RunsUnder m copy after_prologue after_copy []
+      × ReturnsExact m body after_copy t (length f.results)
+    → RunsUnder m (frees_stack taken ++ store_code)
+        (record t {
+          locals = s1.locals; stack = take (length f.results) t.stack ++ below;
+          frames = s1.frames; outcome = none })
+        u []
+    → (code : List Instr) × Emits old new code × RunsUnder m code s u []
+call_leaf_runs m s s1 u index f top below old b c d new pre_code store_code taken tail sp frame pointer
+    size k copy body after_copy t pre_emits pre_run stack_at found count_top call_adds free_adds store_emits
+    found0 fits small sp_in frame_in same_code copy_and_returns post_run =
+  let call_emits : Emits b c [ call index ] = emits_cons call_adds (emits_nil c) in
+  let pre_call_emits : Emits old c (pre_code ++ [ call index ]) =
+    emits_append pre_code pre_emits call_emits in
+  let free_emits : Emits c d (frees_stack taken) =
+    emits_of_adds_all (frees_stack taken) free_adds in
+  let post_emits : Emits c new (frees_stack taken ++ store_code) =
+    emits_append (frees_stack taken) free_emits store_emits in
+  let all_emits : Emits old new ((pre_code ++ [ call index ]) ++ (frees_stack taken ++ store_code)) =
+    emits_append (pre_code ++ [ call index ]) pre_call_emits post_emits in
+  let call_run : RunsUnder m [ call index ] s1
+      (record t {
+        locals = s1.locals; stack = take (length f.results) t.stack ++ below;
+        frames = s1.frames; outcome = none })
+      [] = call_instruction_runs m s1 index f top below tail sp frame pointer size k copy body after_copy t
+        found count_top stack_at found0 fits small sp_in frame_in same_code copy_and_returns in
+  let joined : RunsUnder m (pre_code ++ [ call index ]) s
+      (record t {
+        locals = s1.locals; stack = take (length f.results) t.stack ++ below;
+        frames = s1.frames; outcome = none })
+      [] = runs_then pre_run call_run in
+  ((pre_code ++ [ call index ]) ++ (frees_stack taken ++ store_code), all_emits, runs_then joined post_run)
+
+-- The call leaf at call depth `depth`: the callee body run is the recursion hypothesis at the
+-- smaller call depth `callee_depth < depth`. A `call_depth_rec` step supplies that hypothesis to
+-- `call_leaf_runs` and builds the whole call statement run.
+pub call_leaf_runs_at_depth : (m : Module) (s s1 u : State) (index : ℕ) (f : Func)
+    (top below : List Val) (old b c d new : List ℕ) (pre_code store_code : List Instr)
+    (taken : ℕ) (tail : Code) (sp_local frame_local pointer size k : ℕ)
+    (copy body : List Instr) (after_copy t : State)
+    (depth callee_depth : CallDepth) (smaller : std.Nat.◌<◌ callee_depth depth)
+    → Emits old b pre_code
+    → RunsUnder m pre_code s s1 []
+    → s1.stack ≡ top ++ below
+    → get_elem? m.funcs index ≡ some f
+    → length top ≡ length f.params
+    → Adds b c (call index)
+    → AddsAll c d (frees_stack taken)
+    → Emits d new store_code
+    → get_elem? s1.globals 0 ≡ some (vi64 pointer)
+    → size ≤ pointer
+    → pointer < two64
+    → ltb sp_local (length (reverse_onto top [] ++ zeroes f.locals)) ≡ true
+    → ltb frame_local (length (reverse_onto top [] ++ zeroes f.locals)) ≡ true
+    → f.body ≡ prepend (prologue_code sp_local frame_local size (2 ^ k) ++ copy ++ body) tail
+    → (rec : (d : CallDepth) → std.Nat.◌<◌ d depth
+        → let entry : State = record s1 {
+              locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+              frames = []; outcome = none } in
+          let rounded : ℕ = (pointer - size) / 2 ^ k * 2 ^ k in
+          let after_prologue : State = record entry {
+              locals = set (set entry.locals sp_local (vi64 pointer)) frame_local (vi64 rounded);
+              globals = set entry.globals 0 (vi64 rounded) } in
+          RunsUnder m copy after_prologue after_copy []
+          × ReturnsExact m body after_copy t (length f.results))
+    → RunsUnder m (frees_stack taken ++ store_code)
+        (record t {
+          locals = s1.locals; stack = take (length f.results) t.stack ++ below;
+          frames = s1.frames; outcome = none })
+        u []
+    → (code : List Instr) × Emits old new code × RunsUnder m code s u []
+call_leaf_runs_at_depth m s s1 u index f top below old b c d new pre_code store_code taken tail
+    sp frame pointer size k copy body after_copy t depth callee_depth smaller pre_emits pre_run stack_at
+    found count_top call_adds free_adds store_emits found0 fits small sp_in frame_in same_code
+    rec post_run =
+  call_leaf_runs m s s1 u index f top below old b c d new pre_code store_code taken tail sp frame pointer
+    size k copy body after_copy t pre_emits pre_run stack_at found count_top call_adds free_adds
+    store_emits found0 fits small sp_in frame_in same_code (rec callee_depth smaller) post_run
+
+-- A whole indirect call statement: `pre_code` (the caller's arguments, result address and slot)
+-- runs to the slot on top of the arguments, `i32_wrap_i64` and `call_indirect call_type` run the
+-- callee body, then `frees_stack` and the result store `store_code` run to `u`. This is the
+-- indirect-call companion of `call_leaf_runs`.
+pub call_indirect_leaf_runs : (m : Module) (s s1 u : State)
+    (call_type callee_index : ℕ) (expected : List ValType × List ValType) (f : Func)
+    (slot_value : ℕ) (top below : List Val) (old b c d new : List ℕ)
+    (pre_code store_code : List Instr) (taken : ℕ) (tail : Code)
+    (sp_local frame_local pointer size k : ℕ) (copy body : List Instr) (after_copy t : State)
+    → Emits old b pre_code
+    → RunsUnder m pre_code s s1 []
+    → s1.stack ≡ vi64 slot_value ∷ (top ++ below)
+    → get_elem? m.types call_type ≡ some expected
+    → slot_function m expected (wrap32 slot_value) ≡ some callee_index
+    → get_elem? m.funcs callee_index ≡ some f
+    → length top ≡ length f.params
+    → AddsAll b c [ i32_wrap_i64, call_indirect call_type ]
+    → AddsAll c d (frees_stack taken)
+    → Emits d new store_code
+    → get_elem? s1.globals 0 ≡ some (vi64 pointer)
+    → size ≤ pointer
+    → pointer < two64
+    → ltb sp_local (length (reverse_onto top [] ++ zeroes f.locals)) ≡ true
+    → ltb frame_local (length (reverse_onto top [] ++ zeroes f.locals)) ≡ true
+    → f.body ≡ prepend (prologue_code sp_local frame_local size (2 ^ k) ++ copy ++ body) tail
+    → let entry : State = record (record s1 { stack = top ++ below }) {
+          locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+          frames = []; outcome = none } in
+      let rounded : ℕ = (pointer - size) / 2 ^ k * 2 ^ k in
+      let after_prologue : State = record entry {
+          locals = set (set entry.locals sp_local (vi64 pointer)) frame_local (vi64 rounded);
+          globals = set entry.globals 0 (vi64 rounded) } in
+      RunsUnder m copy after_prologue after_copy []
+      × ReturnsExact m body after_copy t (length f.results)
+    → RunsUnder m (frees_stack taken ++ store_code)
+        (record t {
+          locals = s1.locals; stack = take (length f.results) t.stack ++ below;
+          frames = s1.frames; outcome = none })
+        u []
+    → (code : List Instr) × Emits old new code × RunsUnder m code s u []
+call_indirect_leaf_runs m s s1 u call_type callee_index expected f slot_value top below old b c d new
+    pre_code store_code taken tail sp frame pointer size k copy body after_copy t
+    pre_emits pre_run stack_at has_type has_slot found count_top call_adds free_adds store_emits
+    found0 fits small sp_in frame_in same_code copy_and_returns post_run =
+  let call_emits : Emits b c [ i32_wrap_i64, call_indirect call_type ] =
+    emits_of_adds_all [ i32_wrap_i64, call_indirect call_type ] call_adds in
+  let pre_call_emits : Emits old c (pre_code ++ [ i32_wrap_i64, call_indirect call_type ]) =
+    emits_append pre_code pre_emits call_emits in
+  let free_emits : Emits c d (frees_stack taken) =
+    emits_of_adds_all (frees_stack taken) free_adds in
+  let post_emits : Emits c new (frees_stack taken ++ store_code) =
+    emits_append (frees_stack taken) free_emits store_emits in
+  let all_emits : Emits old new
+      ((pre_code ++ [ i32_wrap_i64, call_indirect call_type ]) ++ (frees_stack taken ++ store_code)) =
+    emits_append (pre_code ++ [ i32_wrap_i64, call_indirect call_type ]) pre_call_emits post_emits in
+  let call_run : RunsUnder m [ i32_wrap_i64, call_indirect call_type ] s1
+      (record t {
+        locals = s1.locals; stack = take (length f.results) t.stack ++ below;
+        frames = s1.frames; outcome = none })
+      [] = call_indirect_runs m s1 call_type callee_index expected f slot_value top below tail
+        sp frame pointer size k copy body after_copy t stack_at has_type has_slot found count_top found0
+        fits small sp_in frame_in same_code copy_and_returns in
+  let joined : RunsUnder m (pre_code ++ [ i32_wrap_i64, call_indirect call_type ]) s
+      (record t {
+        locals = s1.locals; stack = take (length f.results) t.stack ++ below;
+        frames = s1.frames; outcome = none })
+      [] = runs_then pre_run call_run in
+  ((pre_code ++ [ i32_wrap_i64, call_indirect call_type ]) ++ (frees_stack taken ++ store_code),
+    all_emits, runs_then joined post_run)
+
+-- Call-depth recursion: a step that may use the run of every callee body at a smaller call depth
+-- proves the statement at depth `d`, by well-founded recursion on `ℕ`. A call leaf combines its
+-- callee body's exact run from this induction at a smaller depth with `call_leaf_runs`.
+pub call_depth_rec : {P : CallDepth → Type 0}
+    → ((d : CallDepth) → ((k : CallDepth) → std.Nat.◌<◌ k d → P k) → P d)
+    → (d : CallDepth) → P d
+call_depth_rec step d = strong_rec_on d step
+
+-- Wasm's call-stack trap has the status MIR gives a stack overflow abort.
+pub stack_trap_is_overflow : outcome_status_of (trapped trap_call_stack) ≡ status_for stack_overflow
+stack_trap_is_overflow = refl
