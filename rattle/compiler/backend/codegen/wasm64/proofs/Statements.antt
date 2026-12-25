@@ -325,14 +325,14 @@ constant_supplies context ty bits scalar value of_ty plain read = absurd (false�
 -- ## Whole assignments
 
 -- The rvalue's code may set wasm locals other than the frame local, as a lowering through
--- temporaries does; `locals` is what it leaves in them.
-int_assign : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory} {locals : List LocalInfo}
+-- temporaries does; `locals` is what it leaves in them. This is the run of the store alone;
+-- `int_assign` and `wide_int_assign` add the state relation the stored state keeps.
+scalar_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory} {locals : List LocalInfo}
     {old mid1 mid2 new : List ℕ}
     (m : Module) (s : State) (target : ℕ) (info : LocalInfo) (scalar : Scalar) (value : Value)
     (rvalue : List Instr) (after : List Val)
     → (matched : Matches homes frame values memory s) → HomesFit locals homes values
     → get_elem? locals target ≡ some info → info.kind ≡ ValueKind.Scalar scalar
-    → suits (home_of info scalar) value ≡ true
     → value_format value ≡ scalar_format scalar → scalar_format scalar ≡ none
     → get_elem? after frame ≡ get_elem? s.locals frame
     → AddsAll old mid1 (frame_address frame info.offset)
@@ -340,10 +340,12 @@ int_assign : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory
     → Executes m rvalue (record s { stack = vi64 (matched.frame + info.offset) ∷ s.stack })
         (record s { locals = after; stack = value_val value ∷ vi64 (matched.frame + info.offset) ∷ s.stack })
     → AddsSome mid2 new (scalar_store scalar 0)
-    → (code : List Instr) × Emits old new code × (t : State) × Executes m code s t
-      × Matches homes frame (update values target value) memory t
-int_assign {homes = homes} {frame = frame} {values = values} {memory = memory} {mid2 = mid2} {new = new} m s target
-    info scalar value rvalue after matched fit found kind suited is_format plain same address emitted computes store =
+    → Emits old new (frame_address frame info.offset ++ (rvalue ++ [ store_i64 (scalar_bytes scalar) 0 ]))
+      × Executes m (frame_address frame info.offset ++ (rvalue ++ [ store_i64 (scalar_bytes scalar) 0 ])) s
+          (record s { locals = after
+                    ; mem = store_le (scalar_bytes scalar) (word_of value) s.mem (matched.frame + info.offset) })
+scalar_assign_runs {homes = homes} {frame = frame} {values = values} {memory = memory} {mid2 = mid2} {new = new} m s
+    target info scalar value rvalue after matched fit found kind is_format plain same address emitted computes store =
   let home = home_of info scalar in
   let at = fit.home_is target info scalar found kind in
   let lives = matched.lives target home at in
@@ -360,16 +362,39 @@ int_assign {homes = homes} {frame = frame} {values = values} {memory = memory} {
         (record set_state { stack = vi64 (word_of value) ∷ vi64 (fr + info.offset) ∷ s.stack })
         (record set_state { mem = store_le home.width (word_of value) s.mem (fr + info.offset) }))
       same_frame (store_local m set_state target home value kept at) in
-  let landed = subst (λ fr. Matches homes frame (update values target value) memory
-        (record set_state { mem = store_le home.width (word_of value) s.mem (fr + info.offset) }))
-      same_frame (matches_store target home value kept at suited) in
-  ( frame_address frame info.offset ++ (rvalue ++ [ store_i64 (scalar_bytes scalar) 0 ])
-  , emits_append (frame_address frame info.offset) (emits_of_adds_all _ address)
+  ( emits_append (frame_address frame info.offset) (emits_of_adds_all _ address)
       (emits_append rvalue emitted (emits_cons {first = store_i64 (scalar_bytes scalar) 0} stores (emits_nil _)))
-  , record set_state { mem = store_le home.width (word_of value) s.mem (matched.frame + info.offset) }
   , executes_append (push_address m s frame matched.frame info.offset matched.frame_is (grind_qf (lives.0, lives.2)))
-      (executes_append pushes stored)
-  , landed )
+      (executes_append pushes stored) )
+
+int_assign : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory} {locals : List LocalInfo}
+    {old mid1 mid2 new : List ℕ}
+    (m : Module) (s : State) (target : ℕ) (info : LocalInfo) (scalar : Scalar) (value : Value)
+    (rvalue : List Instr) (after : List Val)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals target ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+    → suits (home_of info scalar) value ≡ true
+    → value_format value ≡ scalar_format scalar → scalar_format scalar ≡ none
+    → get_elem? after frame ≡ get_elem? s.locals frame
+    → AddsAll old mid1 (frame_address frame info.offset)
+    → Emits mid1 mid2 rvalue
+    → Executes m rvalue (record s { stack = vi64 (matched.frame + info.offset) ∷ s.stack })
+        (record s { locals = after; stack = value_val value ∷ vi64 (matched.frame + info.offset) ∷ s.stack })
+    → AddsSome mid2 new (scalar_store scalar 0)
+    → (code : List Instr) × Emits old new code × (t : State) × Executes m code s t
+      × Matches homes frame (update values target value) memory t
+int_assign {homes = homes} {frame = frame} {values = values} {memory = memory} m s target
+    info scalar value rvalue after matched fit found kind suited is_format plain same address emitted computes store =
+  let home = home_of info scalar in
+  let at = fit.home_is target info scalar found kind in
+  let kept : Matches homes frame values memory (record s { locals = after }) = matches_keep matched same refl refl in
+  let same_frame : kept.frame ≡ matched.frame = grind_qf (kept.frame_is, matched.frame_is, same) in
+  let run = scalar_assign_runs m s target info scalar value rvalue after matched fit found kind is_format plain same
+    address emitted computes store in
+  ( _ , run.0 , _ , run.1
+  , subst (λ fr. Matches homes frame (update values target value) memory
+        (record s { locals = after; mem = store_le home.width (word_of value) s.mem (fr + info.offset) }))
+      same_frame (matches_store target home value kept at suited) )
 
 join_assign : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory} {locals : List LocalInfo}
     {old mid1 mid2 new : List ℕ}
@@ -1279,34 +1304,18 @@ wide_int_assign : {homes wide : Homes} {frame : ℕ} {values : Locals} {memory :
     → AddsSome mid2 new (scalar_store scalar 0)
     → (code : List Instr) × Emits old new code × (t : State) × Executes m code s t
       × WideMatches homes wide frame (update values target value) memory t
-wide_int_assign {homes = homes} {wide = wide} {frame = frame} {values = values} {memory = memory} {mid2 = mid2} {new = new} m s target
+wide_int_assign {homes = homes} {wide = wide} {frame = frame} {values = values} {memory = memory} m s target
     info scalar value rvalue after w fit found kind suited is_format plain same address emitted computes store =
-  let matched = w.matched in
   let home = home_of info scalar in
   let at = fit.home_is target info scalar found kind in
-  let lives = matched.lives target home at in
-  let stores = subst (λ o. AddsSome mid2 new o) (int_store scalar plain lives.0) store in
-  let pushes = subst
-    (λ o. Executes m rvalue (record s { stack = vi64 (w.matched.frame + info.offset) ∷ s.stack })
-      (record s { locals = after; stack = push_val o (word_of value) ∷ vi64 (w.matched.frame + info.offset) ∷ s.stack }))
-    (is_format ∙ plain) computes in
-  let set_state = record s { locals = after } in
-  let kept : WideMatches homes wide frame values memory set_state = wide_matches_keep w same refl refl in
-  let same_frame : kept.matched.frame ≡ matched.frame = grind_qf (kept.matched.frame_is, matched.frame_is, same) in
-  let stored = subst (λ fr. Executes m [ store_i64 home.width 0 ]
-        (record set_state { stack = vi64 (word_of value) ∷ vi64 (fr + info.offset) ∷ s.stack })
-        (record set_state { mem = store_le home.width (word_of value) s.mem (fr + info.offset) }))
-      same_frame (store_local m set_state target home value kept.matched at) in
-  let landed = subst (λ fr. WideMatches homes wide frame (update values target value) memory
-        (record set_state { mem = store_le home.width (word_of value) s.mem (fr + info.offset) }))
-      same_frame (wide_matches_scalar_store target home value kept at suited) in
-  ( frame_address frame info.offset ++ (rvalue ++ [ store_i64 (scalar_bytes scalar) 0 ])
-  , emits_append (frame_address frame info.offset) (emits_of_adds_all _ address)
-      (emits_append rvalue emitted (emits_cons {first = store_i64 (scalar_bytes scalar) 0} stores (emits_nil _)))
-  , record set_state { mem = store_le home.width (word_of value) s.mem (matched.frame + info.offset) }
-  , executes_append (push_address m s frame matched.frame info.offset matched.frame_is (grind_qf (lives.0, lives.2)))
-      (executes_append pushes stored)
-  , landed )
+  let kept : WideMatches homes wide frame values memory (record s { locals = after }) = wide_matches_keep w same refl refl in
+  let same_frame : kept.matched.frame ≡ w.matched.frame = grind_qf (kept.matched.frame_is, w.matched.frame_is, same) in
+  let run = scalar_assign_runs m s target info scalar value rvalue after w.matched fit found kind is_format plain same
+    address emitted computes store in
+  ( _ , run.0 , _ , run.1
+  , subst (λ fr. WideMatches homes wide frame (update values target value) memory
+        (record s { locals = after; mem = store_le home.width (word_of value) s.mem (fr + info.offset) }))
+      same_frame (wide_matches_scalar_store target home value kept at suited) )
 
 -- What `wide_signed` gives a 128-bit integer type is its sign.
 wide_sign_is : (t : IntTy) (signed : Bool) → some signed ≡ wide_sign_of t → signed ≡ is_signed (int_ty_of t)
