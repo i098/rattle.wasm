@@ -268,13 +268,20 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   and the assignment of another rvalue or into a unit or fixed local. The run `Induction` builds is a `RunsUnder`, not a `RunsWithin`, so it does not
   carry `FrameWrites` yet.
   The wasm64 backend's `proofs/Statements` runs some leaves from the bytes `emit_statement`
-  states: a scalar assignment of a copy, of a strict float `+`, `-`, `*` or `/` and of an integer
-  compare on copied locals, with MIR's run of a copy and of a binary statement on locals. Each
-  run takes as premises the `Home` each `LocalInfo` stands for and that a value has its local's
-  kind. The specs of `emit_binary` and `emit_unary` tie the lowering's scalar to the one
-  `scalar_of` gives for the rvalue's type, and `emit_scalar_constant` pushes `constant_val` of the
-  constant's scalar and bits. Other binary and unary lowerings, constant operands and 128-bit
-  compares into a scalar have no statement run yet.
+  states, on operands that are copied scalar locals or constants: a scalar assignment of a copy;
+  of an integer compare; of plain wrapping `+`, `-`, `*`, `/` and `%`; of strict, saturating and
+  carrying integer arithmetic through the `i64` temporaries; of a strict float `+`, `-`, `*` or
+  `/`, float compare and `copy_sign`; and of a float `-x`, strict `abs`, `sqrt` and rounding to a
+  whole number. It also runs a 128-bit compare of two copied 128-bit locals into a boolean local,
+  where `wide_matches_scalar_store` keeps `WideMatches` across the scalar store. MIR's run of a
+  copy and of a binary statement goes with them. Each run takes as premises the `Home` each
+  `LocalInfo` stands for and that a value has its local's kind; `constant_supplies` gives a
+  constant operand's premise from MIR's read of a boolean, integer or float constant. The specs
+  of `emit_binary` and `emit_unary` tie the lowering's scalar to the one `scalar_of` gives for the
+  rvalue's type, and a 128-bit compare's sign to its type, and `emit_scalar_constant` pushes
+  `constant_val` of the constant's scalar and bits. Integer `-x`, `!x`, `abs`, counts, byte swaps,
+  `min`, `max`, bitwise operations, shifts and rotates on scalars, float `is_nan`, MIR's run of a
+  unary statement, and a 128-bit compare with a constant operand have no statement run yet.
 - Floats: `min` and `max` have no lowering (the backend refuses them), and no lemma relates
   `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero,
   strict or `any_nan`, has no lemma. A strict rounding cast from a `maybe_nan` value to a float

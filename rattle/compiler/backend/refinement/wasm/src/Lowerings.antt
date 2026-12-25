@@ -1718,6 +1718,19 @@ abbrev pub wrapping_div_rem : (signed : Bool) (op : BinaryOp) (code : BinOp) (ty
 wrapping_div_rem true (div RattleLanguage.Syntax.Mode.wrapping) code ty a b = wrapping_quotient a b ++ canonical ty
 wrapping_div_rem signed op code ty a b = local_get a ∷ local_get b ∷ i64_binop code ∷ canonical ty
 
+stacked_operation : (m : Module) (s : State) (code : BinOp) (ty : IntTy) (x y z : ℤ) (v : Value) (below : List Val)
+    → leb (width ty) 64 ≡ true
+    → s.stack ≡ vi64 (word_of (int ty y)) ∷ vi64 (word_of (int ty x)) ∷ below
+    → eval_i64 code (word_of (int ty x)) (word_of (int ty y)) ≡ some (vi64 (modulo z two64))
+    → overflows 64 code (word_of (int ty x)) (word_of (int ty y)) ≡ false
+    → int ty (wrap ty z) ≡ v
+    → Executes m (i64_binop code ∷ canonical ty) s (record s { stack = vi64 (word_of v) ∷ below })
+stacked_operation m s code ty x y z v below w top gives fine is =
+    executes_cons (exec_i64_binop m s code _ _ _ below top gives fine)
+      (executes_to
+        (ap (λ u. record s { stack = vi64 (word_of u) ∷ below; code = cnil; outcome = none }) is)
+        (canonical_lowering m _ ty z below w refl))
+
 one_operation : (m : Module) (s : State) (code : BinOp) (ty : IntTy) (a b : ℕ) (x y z : ℤ) (v : Value)
     → leb (width ty) 64 ≡ true
     → get_elem? s.locals a ≡ some (vi64 (word_of (int ty x)))
@@ -1730,10 +1743,91 @@ one_operation : (m : Module) (s : State) (code : BinOp) (ty : IntTy) (a b : ℕ)
 one_operation m s code ty a b x y z v w at_a at_b gives fine is =
     executes_cons (exec_local_get m s a _ at_a)
       (executes_cons (exec_local_get m _ b _ at_b)
-        (executes_cons (exec_i64_binop m _ code _ _ _ s.stack refl gives fine)
-          (executes_to
-            (ap (λ u. record s { stack = vi64 (word_of u) ∷ s.stack; code = cnil; outcome = none }) is)
-            (canonical_lowering m _ ty z s.stack w refl))))
+        (stacked_operation m (record s { stack = vi64 (word_of (int ty y)) ∷ vi64 (word_of (int ty x)) ∷ s.stack })
+          code ty x y z v s.stack w refl gives fine is))
+
+-- The i64 operation `emit_binary` emits for MIR's wrapping `+`, `-` or `*` on integers.
+abbrev pub wrapping_arith_op : BinaryOp → Option BinOp
+wrapping_arith_op (add RattleLanguage.Syntax.Mode.wrapping) = some b_add
+wrapping_arith_op (sub RattleLanguage.Syntax.Mode.wrapping) = some b_sub
+wrapping_arith_op (mul RattleLanguage.Syntax.Mode.wrapping) = some b_mul
+wrapping_arith_op _ = none
+
+wrapping_arith_parts : (op : BinaryOp) (code : BinOp) (ty : IntTy) (x y : ℤ) (v : Value)
+    → wrapping_arith_op op ≡ some code
+    → binary_value op (int ty x) (int ty y) ≡ some v
+    → (z : ℤ) × (eval_i64 code (modulo x two64) (modulo y two64) ≡ some (vi64 (modulo z two64)))
+      × (int ty (wrap ty z) ≡ v)
+wrapping_arith_parts (add RattleLanguage.Syntax.Mode.wrapping) code ty x y v picks gives =
+    (x +ℤ y, rw (sym (some-injective _ _ picks), add_word x y) refl,
+     some-injective _ _ (rw (eqb_IntTy_refl ty) refl ∙ gives))
+wrapping_arith_parts (sub RattleLanguage.Syntax.Mode.wrapping) code ty x y v picks gives =
+    (x -ℤ y, rw (sym (some-injective _ _ picks), sub_word x y) refl,
+     some-injective _ _ (rw (eqb_IntTy_refl ty) refl ∙ gives))
+wrapping_arith_parts (mul RattleLanguage.Syntax.Mode.wrapping) code ty x y v picks gives =
+    (x *ℤ y, rw (sym (some-injective _ _ picks), mul_word x y) refl,
+     some-injective _ _ (rw (eqb_IntTy_refl ty) refl ∙ gives))
+wrapping_arith_parts op code ty x y v picks gives = absurd (none-ne-some code picks)
+
+wrapping_arith_safe : (op : BinaryOp) (code : BinOp) (a b : ℕ) → wrapping_arith_op op ≡ some code
+    → overflows 64 code a b ≡ false
+wrapping_arith_safe (add RattleLanguage.Syntax.Mode.wrapping) code a b picks = rw (sym (some-injective _ _ picks)) refl
+wrapping_arith_safe (sub RattleLanguage.Syntax.Mode.wrapping) code a b picks = rw (sym (some-injective _ _ picks)) refl
+wrapping_arith_safe (mul RattleLanguage.Syntax.Mode.wrapping) code a b picks = rw (sym (some-injective _ _ picks)) refl
+wrapping_arith_safe op code a b picks = absurd (none-ne-some code picks)
+
+-- MIR's wrapping `+`, `-` and `*` on integers of at most 64 bits, run on the two operands' i64s
+-- on the stack as `emit_plain` pushes them: the i64 operation and the canonical code push the i64
+-- of MIR's value.
+pub wrapping_arith_lowering : (m : Module) (s : State) (op : BinaryOp) (code : BinOp) (ty : IntTy)
+    (x y : ℤ) (v : Value) (below : List Val)
+    → leb (width ty) 64 ≡ true
+    → wrapping_arith_op op ≡ some code
+    → binary_value op (int ty x) (int ty y) ≡ some v
+    → s.stack ≡ vi64 (word_of (int ty y)) ∷ vi64 (word_of (int ty x)) ∷ below
+    → Executes m (i64_binop code ∷ canonical ty) s (record s { stack = vi64 (word_of v) ∷ below })
+wrapping_arith_lowering m s op code ty x y v below w picks gives top =
+    let parts = wrapping_arith_parts op code ty x y v picks gives in
+    stacked_operation m s code ty x y parts.0 v below w top parts.1 (wrapping_arith_safe op code _ _ picks) parts.2
+
+abbrev pub is_div : BinaryOp → Bool
+is_div (div _) = true
+is_div _ = false
+
+-- MIR's unsigned wrapping `/` and wrapping `%` on integers of at most 64 bits, run on the two
+-- operands' i64s on the stack as `emit_plain` pushes them: where MIR defines the result, the i64
+-- operation and the canonical code push the i64 of MIR's value and do not trap.
+pub plain_div_rem_lowering : (m : Module) (s : State) (signed : Bool) (op : BinaryOp) (code : BinOp)
+    (ty : IntTy) (x y : ℤ) (v : Value) (below : List Val)
+    → is_signed ty ≡ signed → leb (width ty) 64 ≡ true
+    → wrapping_div_rem_op signed op ≡ some code
+    → cond signed (not (is_div op)) true ≡ true
+    → binary_value op (int ty x) (int ty y) ≡ some v
+    → fits ty x ≡ true → fits ty y ≡ true
+    → s.stack ≡ vi64 (word_of (int ty y)) ∷ vi64 (word_of (int ty x)) ∷ below
+    → Executes m (i64_binop code ∷ canonical ty) s (record s { stack = vi64 (word_of v) ∷ below })
+plain_div_rem_lowering m s true (div RattleLanguage.Syntax.Mode.wrapping) code ty x y v below sign w picks plain
+    gives fx fy top = absurd (false≢true plain)
+plain_div_rem_lowering m s false (div RattleLanguage.Syntax.Mode.wrapping) code ty x y v below sign w picks plain
+    gives fx fy top =
+    let value = wrapping_value (div RattleLanguage.Syntax.Mode.wrapping) false code ty x y v w fx picks gives in
+    rw (sym (some-injective _ _ picks))
+      (stacked_operation m s b_div_u ty x y (x /ℤ y) v below w top
+        (rw (nonzero_word ty y w fy value.0, div_u_word ty x y sign w fx fy) refl) refl value.1)
+plain_div_rem_lowering m s true (rem RattleLanguage.Syntax.Mode.wrapping) code ty x y v below sign w picks plain
+    gives fx fy top =
+    let value = wrapping_value (rem RattleLanguage.Syntax.Mode.wrapping) true code ty x y v w fx picks gives in
+    rw (sym (some-injective _ _ picks))
+      (stacked_operation m s b_rem_s ty x y (x %ℤ y) v below w top
+        (rw (nonzero_word ty y w fy value.0, rem_s_word ty x y sign w fx fy) refl) refl value.1)
+plain_div_rem_lowering m s false (rem RattleLanguage.Syntax.Mode.wrapping) code ty x y v below sign w picks plain
+    gives fx fy top =
+    let value = wrapping_value (rem RattleLanguage.Syntax.Mode.wrapping) false code ty x y v w fx picks gives in
+    rw (sym (some-injective _ _ picks))
+      (stacked_operation m s b_rem_u ty x y (x %ℤ y) v below w top
+        (rw (nonzero_word ty y w fy value.0, rem_u_word ty x y sign w fx fy) refl) refl value.1)
+plain_div_rem_lowering m s signed op code ty x y v below sign w picks plain gives fx fy top =
+    absurd (none-ne-some code picks)
 
 -- MIR's wrapping `/` or `%` on integers of at most 64 bits, as `emit_binary` lowers it: where MIR
 -- defines the result, the code pushes the i64 of MIR's value and does not trap.
