@@ -20,6 +20,9 @@ from Rattle.wasm64_backend.types use
     F32, F64, I32, I64, abi-Scalar as Scalar, abi-ValType, abi-ValueKind as ValueKind,
     codegen-LocalInfo as LocalInfo
 from Rattle.mir.types use rvalue-Operand as Operand, rvalue-Projection as Projection
+from Rattle.mir.types use rvalue-GenericArg as GenericArg, rvalue-FunctionRef as FunctionRef-variants
+from Rattle.mir.specs.Types.Rvalues.RvalueFunctionRef use FunctionRef
+from Rattle.wasm64_backend.types use abi-Passing as Passing, codegen-Slot as Slot, tables-PARTS_AT, tables-CONSTANT_SLOTS_AT
 from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place
 from Rattle.mir.types use rvalue-Rvalue as Rvalue-variants
 from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue
@@ -33,7 +36,7 @@ from native.List use get_elem?
 from Rattle.mir.specs.Meaning use int_ty_of
 from RattleLanguage.Value use is_signed, width
 from RattleIeee.Float use Format, binary32, binary64
-from RattleWasm.Encoding use Encodes, EncodesCode
+from RattleWasm.Encoding use Encodes, EncodesCode, uleb
 from RattleWasm.Syntax use
     Code, Instr, b_add, b_and, b_eq, b_ge_s, b_ge_u, b_gt_s, b_gt_u, b_le_s, b_le_u, b_lt_s, b_lt_u,
     b_ne, b_or, b_shl, b_shr_u, cnil, code_of, BinOp, FRel, f_compare, fr_eq, fr_ge, fr_gt, fr_le,
@@ -43,7 +46,7 @@ from RattleWasm.Syntax use
     fu_nearest, fu_sqrt, fb_sub, fb_add, fb_copysign, i64_clz, i64_ctz, i64_popcnt, i64_extend_i32_u,
     f64_promote_f32, f32_demote_f64, b_rotl, b_rotr, FBinOp, fb_mul, fb_div, i64_trunc_f, i64_trunc_sat_f,
     f_convert_i64, i32_reinterpret_f32, i64_reinterpret_f64, f32_reinterpret_i32, f64_reinterpret_i64, i32_wrap_i64,
-    br, unreachable, memory_copy, global_set, return
+    br, unreachable, memory_copy, global_set, return, global_get, call, call_indirect
 from RattleWasm.Values use Val, ValType, sign_extend_low, t_f32, t_f64, t_i32, t_i64, vf32, vf64, vi32, vi64
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -1841,6 +1844,194 @@ ReturnsCode frame locals tmp operand old new =
     (sp : ℕ) × (a b : List ℕ) × Emits old a [ local_get sp, global_set 0 ]
       × PassesResult frame locals tmp operand a b × Adds b new return
 
+-- ## Calls
+
+-- How `emit_term_table` pushes a term's table address: a known table's address, the local of an
+-- enclosing witness, a part of another term's table, or a new bundle table in pages from the
+-- runtime whose parts are other terms' tables. Which one a term index takes, and so each address,
+-- local, part, size and scratch slot, comes from the program's tables and the witness scopes,
+-- which the specs do not model.
+mutual
+  pub data PushesTermTable (x : ℕ) : (old new : List ℕ) → Type 0 where
+    term_known : {old new : List ℕ} (address : ℕ) → Adds old new (const (vi64 address)) → PushesTermTable x old new
+    term_witness : {old new : List ℕ} (local : ℕ) → Adds old new (local_get local) → PushesTermTable x old new
+    term_part : {old mid new : List ℕ} (part : ℕ) → PushesTermTable x old mid
+        → Adds mid new (load_i64 8 false (tables-PARTS_AT + 8 * part)) → PushesTermTable x old new
+    -- The call's routine index is 0 until the linker writes it.
+    term_bundle : {old a b c d new : List ℕ} (size slot count : ℕ)
+        → Adds old a (const (vi64 size)) → Appends a b (0x10 ∷ uleb 0) → Adds b c (local_set (extra_at x slot))
+        → BundleParts x (extra_at x slot) count c d → Adds d new (local_get (extra_at x slot))
+        → PushesTermTable x old new
+
+  -- A bundle table's first `count` parts, in the order they are written: each part's address, its
+  -- term's table and a store.
+  pub data BundleParts (x : ℕ) : (address count : ℕ) → (old new : List ℕ) → Type 0 where
+    parts_none : {address : ℕ} {old : List ℕ} → BundleParts x address 0 old old
+    parts_more : {address count : ℕ} {old a b c new : List ℕ}
+        → BundleParts x address count old a
+        → AddsAll a b [ local_get address, const (vi64 (tables-PARTS_AT + 8 * count)), i64_binop b_add ]
+        → PushesTermTable x b c → Adds c new (store_i64 8 0) → BundleParts x address (count + 1) old new
+
+-- What `emit_table_arg` pushes for a generic argument: a term's table, a table operand, or a part
+-- of a table operand.
+abbrev pub PushesTableArg : (frame : ℕ) → (locals : List LocalInfo) → (x : ℕ) → GenericArg
+    → (old new : List ℕ) → Type 0
+PushesTableArg _ _ x (GenericArg.Known _) old new = PushesTermTable x old new
+PushesTableArg frame locals _ (GenericArg.FromTable table) old new = PushesOperand frame locals table old new
+PushesTableArg frame locals _ (GenericArg.TablePart table part) old new =
+    (mid : List ℕ) × PushesOperand frame locals table old mid
+      × Adds mid new (load_i64 8 false (tables-PARTS_AT + 8 * part))
+
+-- What `emit_read_constant` emits: nothing for an empty `dest`; otherwise the constant's address
+-- from the witness's table, kept in `tmp`, a trap if it is 0, and a copy of `dest`'s size from it.
+abbrev pub ReadsConstant : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → (dest : ℕ)
+    → GenericArg → (index : ℕ) → (old new : List ℕ) → Type 0
+ReadsConstant frame locals tmp x dest witness index old new =
+    (info : LocalInfo) × (get_elem? locals dest ≡ some info)
+      × ((new ≡ old)
+        ⊎ ((a b : List ℕ) × PushesTableArg frame locals x witness old a
+            × Emits a b [ load_i64 8 false (tables-CONSTANT_SLOTS_AT + 8 * index), local_set tmp, local_get tmp,
+                const (vi64 0), i64_binop b_eq, if_else (code_of [ unreachable ]) cnil ]
+            × AddsAll b new (frame_address frame (home_offset locals dest)
+                ++ [ local_get tmp, const (vi64 info.size), memory_copy ])))
+
+-- What `emit_argument` pushes for one argument passed as `passing`, and the bytes of stack it
+-- takes: nothing; the operand's scalar; a fixed local's home address; or a 128-bit constant
+-- stored in 16 bytes taken below the stack pointer, and their address.
+abbrev pub PassesArgument : (frame : ℕ) → (locals : List LocalInfo) → (tmp : ℕ) → Operand → Passing
+    → (taken : ℕ) → (old new : List ℕ) → Type 0
+PassesArgument _ _ _ _ Passing.Nothing taken old new = (taken ≡ 0) × (new ≡ old)
+PassesArgument frame locals _ operand Passing.Word taken old new =
+    (taken ≡ 0) × PushesOperand frame locals operand old new
+PassesArgument frame locals _ operand (Passing.Float _) taken old new =
+    (taken ≡ 0) × PushesOperand frame locals operand old new
+PassesArgument frame locals tmp operand Passing.Address taken old new =
+    ((taken ≡ 0) × (source : ℕ) × (operand ≡ Operand.Copy source)
+        × AddsAll old new (frame_address frame (home_offset locals source)))
+      ⊎ ((taken ≡ 16) × (a b : List ℕ)
+          × AddsAll old a [ global_get 0, const (vi64 16), i64_binop b_sub, global_set 0, global_get 0 ]
+          × StoresWideConstant frame locals tmp operand a b × Adds b new (global_get 0))
+
+-- A call's arguments, each passed as its passing says, and the bytes of stack they take in all.
+abbrev pub PassesArguments : (frame : ℕ) → (locals : List LocalInfo) → (tmp : ℕ) → List Operand
+    → List Passing → (taken : ℕ) → (old new : List ℕ) → Type 0
+PassesArguments _ _ _ [] [] taken old new = (taken ≡ 0) × (new ≡ old)
+PassesArguments frame locals tmp (operand ∷ operands) (passing ∷ passings) taken old new =
+    (first rest : ℕ) × (taken ≡ first + rest) × (mid : List ℕ)
+      × PassesArgument frame locals tmp operand passing first old mid
+      × PassesArguments frame locals tmp operands passings rest mid new
+PassesArguments _ _ _ _ _ _ _ _ = false ≡ true
+
+-- A value on the stack set into `temporary`, then stored into `dest`'s home as its scalar.
+abbrev pub SetsResult : (frame : ℕ) → (locals : List LocalInfo) → (dest temporary : ℕ) → (old new : List ℕ) → Type 0
+SetsResult frame locals dest temporary old new =
+    (info : LocalInfo) × (get_elem? locals dest ≡ some info) × (scalar : Scalar)
+      × (info.kind ≡ ValueKind.Scalar scalar) × (a b c : List ℕ) × Adds old a (local_set temporary)
+      × AddsAll a b (frame_address frame (home_offset locals dest)) × Adds b c (local_get temporary)
+      × AddsSome c new (scalar_store scalar 0)
+
+-- What `store_result` emits for a call's result: nothing for an empty result or one the callee
+-- wrote by address; otherwise the result set into a temporary of its type, `dest`'s home address,
+-- the temporary and a store. The temporary is `tmp` for a word and `x` for a `binary64` float.
+abbrev pub StoresResult : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → (dest : ℕ) → Passing
+    → (old new : List ℕ) → Type 0
+StoresResult _ _ _ _ _ Passing.Nothing old new = new ≡ old
+StoresResult _ _ _ _ _ Passing.Address old new = new ≡ old
+StoresResult frame locals tmp _ dest Passing.Word old new = SetsResult frame locals dest tmp old new
+StoresResult frame locals _ x dest (Passing.Float MirFormat.Binary64) old new = SetsResult frame locals dest x old new
+-- The `binary32` temporary is a local the specs do not name.
+StoresResult frame locals _ _ dest (Passing.Float MirFormat.Binary32) old new =
+    (temporary : ℕ) × SetsResult frame locals dest temporary old new
+
+-- How a value of a local of this kind crosses a call, as `passing_of_local` says.
+abbrev pub passing_of_kind : ValueKind → Passing
+passing_of_kind ValueKind.Unit = Passing.Nothing
+passing_of_kind (ValueKind.Scalar (Scalar.Float format)) = Passing.Float format
+passing_of_kind (ValueKind.Scalar Scalar.Bool) = Passing.Word
+passing_of_kind (ValueKind.Scalar (Scalar.Signed _)) = Passing.Word
+passing_of_kind (ValueKind.Scalar (Scalar.Unsigned _)) = Passing.Word
+passing_of_kind ValueKind.Fixed = Passing.Address
+
+-- Whether `result_type` gives a wasm result type: none for an empty result or one written by
+-- address, one for a word or a float.
+abbrev pub HasResultType : Passing → Option abi-ValType → Type 0
+HasResultType Passing.Nothing r = r ≡ none
+HasResultType Passing.Address r = r ≡ none
+HasResultType Passing.Word r = (t : abi-ValType) × (r ≡ some t)
+HasResultType (Passing.Float _) r = (t : abi-ValType) × (r ≡ some t)
+
+-- What `emit_result_address` pushes: the home address of `dest`, which is a fixed local.
+abbrev pub PushesResultAddress : (frame : ℕ) → (locals : List LocalInfo) → (dest : ℕ) → (old new : List ℕ) → Type 0
+PushesResultAddress frame locals dest old new =
+    (info : LocalInfo) × (get_elem? locals dest ≡ some info) × (info.kind ≡ ValueKind.Fixed)
+      × AddsAll old new (frame_address frame (home_offset locals dest))
+
+-- What `emit_method_slot` pushes: the slot of a witness's method `index`, `8 * (index + 1)`
+-- bytes below the witness's table.
+abbrev pub PushesMethodSlot : (frame : ℕ) → (locals : List LocalInfo) → (x : ℕ) → GenericArg → (index : ℕ)
+    → (old new : List ℕ) → Type 0
+PushesMethodSlot frame locals x witness index old new =
+    (mid : List ℕ) × PushesTableArg frame locals x witness old mid
+      × AddsAll mid new [ const (vi64 (8 * (index + 1))), i64_binop b_sub, load_i64 8 false 0 ]
+
+-- The code that gives back `bytes` of stack after a call, as `free_stack` emits it.
+abbrev pub frees_stack : (bytes : ℕ) → List Instr
+frees_stack bytes = cond (eqb bytes 0) [] [ global_get 0, const (vi64 bytes), i64_binop b_add, global_set 0 ]
+
+-- The result address an indirect call pushes for a fixed `dest`, and nothing for another kind.
+abbrev pub PushesResultFor : (frame : ℕ) → (locals : List LocalInfo) → (dest : ℕ) → ValueKind
+    → (old new : List ℕ) → Type 0
+PushesResultFor frame locals dest ValueKind.Fixed old new = PushesResultAddress frame locals dest old new
+PushesResultFor _ _ _ _ old new = new ≡ old
+
+-- What an indirect call pushes for its slot: the function pointer, or the method's slot.
+abbrev pub PushesSlot : (frame : ℕ) → (locals : List LocalInfo) → (x : ℕ) → Slot → (old new : List ℕ) → Type 0
+PushesSlot frame locals _ (Slot.Pointer pointer) old new = PushesOperand frame locals pointer old new
+PushesSlot frame locals x (Slot.Method witness index) old new = PushesMethodSlot frame locals x witness index old new
+
+-- A direct call: the arguments as the callee's signature passes them, the result address when
+-- the callee writes its result there, the call, the stack the arguments took given back, and the
+-- result stored. The signature comes from the program's functions, which the specs do not model,
+-- and the callee's index is the linker's.
+abbrev pub CallsDirect : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → (dest : ℕ)
+    → List Operand → (old new : List ℕ) → Type 0
+CallsDirect frame locals tmp x dest arguments old new =
+    (passings : List Passing) × (taken : ℕ) × (result : Passing) × (callee : ℕ) × (a b c d : List ℕ)
+      × PassesArguments frame locals tmp arguments passings taken old a
+      × ((b ≡ a) ⊎ PushesResultAddress frame locals dest a b)
+      × Adds b c (call callee) × AddsAll c d (frees_stack taken)
+      × StoresResult frame locals tmp x dest result d new
+
+-- A call through a slot of the function table: the arguments, each passed as its own type says,
+-- the result address for a fixed `dest`, the slot, `i32.wrap_i64`, `call_indirect`, the stack the
+-- arguments took given back, and the result stored as `dest`'s kind passes it. A constant
+-- argument's passing comes from its type's layout. The type index is the linker's, 0 until then.
+abbrev pub CallsIndirect : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → (dest : ℕ)
+    → List Operand → Slot → (old new : List ℕ) → Type 0
+CallsIndirect frame locals tmp x dest arguments slot old new =
+    (passings : List Passing) × (taken : ℕ) × (info : LocalInfo) × (get_elem? locals dest ≡ some info)
+      × (a b c d e : List ℕ)
+      × PassesArguments frame locals tmp arguments passings taken old a
+      × PushesResultFor frame locals dest info.kind a b
+      × PushesSlot frame locals x slot b c × AddsAll c d [ i32_wrap_i64, call_indirect 0 ] × AddsAll d e (frees_stack taken)
+      × StoresResult frame locals tmp x dest (passing_of_kind info.kind) e new
+
+-- What `emit_call` emits for a call: a constant reader's read of its witness's constant, a direct
+-- call, or a call through a function pointer or a method's slot. Which functions read constants,
+-- and at which generic argument and constant index, comes from the program, which the specs do
+-- not model.
+abbrev pub EmitsCall : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → (dest : ℕ) → FunctionRef
+    → List Operand → (old new : List ℕ) → Type 0
+EmitsCall frame locals tmp x dest (FunctionRef-variants.Function _ generic_args) arguments old new =
+    ((generic_args ≡ []) × CallsDirect frame locals tmp x dest arguments old new)
+      ⊎ ((arguments ≡ []) × (at index : ℕ) × (witness : GenericArg) × (get_elem? generic_args at ≡ some witness)
+          × ReadsConstant frame locals tmp x dest witness index old new)
+EmitsCall frame locals tmp x dest (FunctionRef-variants.Indirect pointer) arguments old new =
+    CallsIndirect frame locals tmp x dest arguments (Slot.Pointer pointer) old new
+EmitsCall frame locals tmp x dest (FunctionRef-variants.Method witness _ index _) arguments old new =
+    CallsIndirect frame locals tmp x dest arguments (Slot.Method witness index) old new
+EmitsCall _ _ _ _ _ (FunctionRef-variants.IndirectC _) _ _ _ = false ≡ true
+
 -- ## Statements
 
 -- What `wide_signed` gives an integer type: the sign of a 128-bit integer, and none for a narrower
@@ -1903,7 +2094,8 @@ trap_load = [ const (vi64 0xffff_ffff_ffff_ffff), load_i64 8 false 0, drop ]
 
 -- What `emit_statement` emits for a statement that holds no body. A label has no lowering, so
 -- `emit_statement` refuses it and no code stands for it. A block, loop or `Cond` holds bodies,
--- which `EmitsBody` below states. For the other statements, only that the code grows at the end.
+-- which `EmitsBody` below states. A call and a constant read name their code. For the other
+-- statements, only that the code grows at the end.
 abbrev pub EmitsLeaf : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → Statement
     → (old new : List ℕ) → Type 0
 EmitsLeaf frame locals tmp x (Statement-variants.Assign target rvalue) old new =
@@ -1917,6 +2109,10 @@ EmitsLeaf _ _ _ _ Statement-variants.Unreachable old new = Adds old new unreacha
 EmitsLeaf frame locals tmp _ (Statement-variants.Return value) old new = ReturnsCode frame locals tmp value old new
 EmitsLeaf frame locals tmp _ (Statement-variants.Store place value) old new =
     (mid : List ℕ) × PushesPlace frame locals place old mid × StoresValue frame locals tmp value mid new
+EmitsLeaf frame locals tmp x (Statement-variants.Call dest function_ref arguments) old new =
+    EmitsCall frame locals tmp x dest function_ref arguments old new
+EmitsLeaf frame locals tmp x (Statement-variants.ReadConstant dest witness _ index) old new =
+    ReadsConstant frame locals tmp x dest witness index old new
 EmitsLeaf _ _ _ _ (Statement-variants.Label _) _ _ = false ≡ true
 EmitsLeaf _ _ _ _ (Statement-variants.Block _) _ _ = false ≡ true
 EmitsLeaf _ _ _ _ (Statement-variants.Loop _) _ _ = false ≡ true
