@@ -24,9 +24,9 @@ from RattleWasm.Matching use Encodes, Home, Homes, Matches, matches_keep, word_o
 from RattleWasm.Memory use Memory as WasmMemory, copy, in_bounds, load_byte, load_le, store_le
 from RattleWasm.Proofs.Memory use copy_outside, copy_pages, load_le_same, store_le_outside, store_le_pages
 from RattleWasm.Simulation use address_code, push_address
-from RattleWasm.Syntax use Instr, Module, b_add, b_eq, cnil, code_of, const, i32_wrap_i64, if_else, i64_binop, load_i64, local_get, local_set, memory_copy, memory_fill, store_f, store_i64, unreachable
+from RattleWasm.Syntax use Instr, Module, b_add, b_eq, cnil, code_of, const, drop, i32_wrap_i64, if_else, i64_binop, load_i64, local_get, local_set, memory_copy, memory_fill, store_f, store_i64, unreachable
 from RattleWasm.Values use Val, i64_eq, two64, vi32, vi64
-from Rattle.wasm64_backend.specs use Adds, AddsSome, Emits, PushesOperand, emits_append, emits_cons, emits_nil
+from Rattle.wasm64_backend.specs use Adds, AddsSome, ConstructsField, ConstructsFields, Emits, PushesOperand, emits_append, emits_cons, emits_nil
 from Rattle.wasm64_backend.crate.proofs.Statements use HomesFit, Supplies, operand_runs, push_val, scalar_format, value_format, value_val
 from Rattle.mir.types use rvalue-Operand as Operand, ty-IntTy as IntTy, ty-Format as MirFormat
 from RattleIeee.Float use Format
@@ -843,3 +843,52 @@ read_constant_runs {homes = homes} {frame_local = frame_local} {values = values}
       (λ a out. copy_outside s.mem dest_addr loaded info.size a out)
       apart_write blocks_write in
   (code, code_emits, run, kept)
+
+-- Compose per-field runs over a `ConstructsFields` list: each ready field runs from its state to
+-- the next, and their codes concatenate.
+pub construct_fields_runs : {homes : Homes} {frame_local : ℕ} {values : Locals}
+    {memory : MirMemory}
+    (m : Module) (s : State)
+    → (frame : ℕ) (locals : List LocalInfo) (tmp target : ℕ) (fields : List Operand)
+      (old new : List ℕ)
+    → (matched : Matches homes frame_local values memory s)
+    → (ready : (field : Operand) (a b : List ℕ) (st : State)
+        → Matches homes frame_local values memory st
+        → ConstructsField frame locals tmp target field a b
+        → (t : State) × (code : List Instr) × Emits a b code
+          × Executes m code st t × Matches homes frame_local values memory t)
+    → (cs : ConstructsFields frame locals tmp target fields old new)
+    → (t : State) × (code : List Instr) × Emits old new code
+      × Executes m code s t × Matches homes frame_local values memory t
+construct_fields_runs m s frame locals tmp target [] old new matched ready same =
+  (s, [], subst (λ b. Emits old b []) (sym same) (emits_nil old), executes_nil m s, matched)
+construct_fields_runs m s frame locals tmp target (field ∷ rest) old new matched ready cs =
+  let first = ready field old cs.0 s matched cs.1 in
+  let second = construct_fields_runs m first.0 frame locals tmp target rest cs.0 new
+    first.4 ready cs.2 in
+  ( second.0
+  , first.1 ++ second.1
+  , emits_append first.1 first.2 second.2
+  , executes_append first.3 second.3
+  , second.4 )
+
+-- The untagged variant read (`emit_variant_at_address` with no tag bytes): drop the address and
+-- push the untagged variant index as an `i64`.
+pub variant_untagged_runs : {homes : Homes} {frame_local : ℕ} {values : Locals}
+    {memory : MirMemory}
+    (m : Module) (s : State) (address otherwise : ℕ) (below : List Val)
+    → s.stack ≡ vi64 address ∷ below
+    → (matched : Matches homes frame_local values memory s)
+    → Executes m [ drop, const (vi64 otherwise) ] s
+        (record s { stack = vi64 otherwise ∷ below })
+      × Matches homes frame_local values memory
+        (record s { stack = vi64 otherwise ∷ below })
+variant_untagged_runs m s address otherwise below top matched =
+  let dropped : State = record s { stack = below } in
+  let drop_run : Executes m [ drop ] s dropped =
+    exec_drop m s (vi64 address) below top in
+  let const_run : Executes m [ const (vi64 otherwise) ] dropped
+      (record s { stack = vi64 otherwise ∷ below }) =
+    exec_const m dropped (vi64 otherwise) in
+  ( executes_cons drop_run const_run
+  , matches_keep matched refl refl refl )
