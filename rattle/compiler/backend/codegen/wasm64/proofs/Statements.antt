@@ -15,7 +15,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod Statements ⦃this_target : ThisTarget⦄ where
 
 from Rattle.wasm64_backend.specs use
-    Adds, AddsAll, AddsSome, AssignsScalar, BinaryPick, Emits, EmitsPieces, Piece, PushesOperand, binary_code, emits_append,
+    Adds, AddsAll, AddsSome, AssignsScalar, BinaryPick, LoadsHalves, piece_halves, wide_sign_of, Emits, EmitsPieces, Piece, PushesOperand, binary_code, emits_append,
     constant_val, emits_cons, emits_nil, on_both, piece_code, piece_operand, tmp_at, unary_code, unary_operands,
     emits_of_adds_all, format_of, frame_address, offset_or_zero, scalar_bytes, scalar_load,
     scalar_of, scalar_store, signed_scalar
@@ -46,12 +46,15 @@ from RattleWasm.FloatOps use copy_sign_value, mir_sign_unary, sign_unary_value
 from RattleWasm.Floats use f_binop_bits, f_compare_bits, f_unop_bits
 from RattleWasm.FloatSimulation use float_home, load_float_local, store_float_local
 from RattleWasm.Machine use State, valid_width, vfloat
+from RattleWasm.WideSimulation use WideMatches, wide_matches_keep, wide_matches_scalar_store
+use RattleWasm.WideSimulation as wsim
+use RattleWasm.WideMore as wm
 from RattleWasm.Matching use Home, Homes, Matches, matches_keep, matches_store, suits, word_of
 from RattleWasm.Memory use store_le
 from RattleWasm.Simulation use load_local, push_address, store_local
 from RattleWasm.Syntax use BinOp, const, FBinOp, FRel, FUnOp, Instr, f_compare, f_unop, fb_copysign, fu_abs, fu_neg, b_add, b_div_s, b_sub, i64_binop, local_set, i64_extend_i32_u, Module, f_binop, load_f, load_i64, store_f, store_i64
 from RattleWasm.Values use Val, vf32, vi64
-from Prim.Native.Nat use ℕ, ◌+◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
 from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
 from native.List use get_elem?, length, length-set, set
 from RattleIntegers.Integer use ℤ
@@ -466,8 +469,8 @@ copy_statement context types values target source value ty has typed fits =
 pub pick_scalar : {op : BinaryOp} {ty : MirTy} {tmp : ℕ} {pieces : List Piece} (scalar : Scalar)
     → scalar_of ty ≡ some scalar → BinaryPick op ty tmp pieces
     → binary_code op scalar tmp (tmp_at tmp 1) (tmp_at tmp 2) ≡ some pieces
-pick_scalar scalar is (inl (_, never, _)) = absurd (none-ne-some scalar (sym never ∙ is))
-pick_scalar {op = op} {tmp = tmp} {pieces = pieces} scalar is (inr (picked, tie, code)) =
+pick_scalar scalar is (inl (_, never, _, _)) = absurd (none-ne-some scalar (sym never ∙ is))
+pick_scalar {op = op} {tmp = tmp} {pieces = pieces} scalar is (inr (picked, tie, _, code)) =
     subst (λ s. binary_code op s tmp (tmp_at tmp 1) (tmp_at tmp 2) ≡ some pieces) (tie scalar is) code
 
 -- An integer type of at most 64 bits has the scalar of its sign.
@@ -1256,6 +1259,157 @@ compare_assign_runs m s tmp x op t code target left right target_info a b result
   binary_assign_runs m s tmp x op (MirTy.Int t) [ i64_binop code, i64_extend_i32_u ] target left right target_info
     Scalar.Bool (int (int_ty_of t) a) (int (int_ty_of t) b) result
     matched fit tf tk ls rs shape computes suited plain assigns
+
+-- ## 128-bit compares into a scalar
+
+-- `int_assign` under `WideMatches`: the store into the scalar home keeps every 128-bit home.
+wide_int_assign : {homes wide : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory} {locals : List LocalInfo}
+    {old mid1 mid2 new : List ℕ}
+    (m : Module) (s : State) (target : ℕ) (info : LocalInfo) (scalar : Scalar) (value : Value)
+    (rvalue : List Instr) (after : List Val)
+    → (w : WideMatches homes wide frame values memory s) → HomesFit locals homes values
+    → get_elem? locals target ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+    → suits (home_of info scalar) value ≡ true
+    → value_format value ≡ scalar_format scalar → scalar_format scalar ≡ none
+    → get_elem? after frame ≡ get_elem? s.locals frame
+    → AddsAll old mid1 (frame_address frame info.offset)
+    → Emits mid1 mid2 rvalue
+    → Executes m rvalue (record s { stack = vi64 (w.matched.frame + info.offset) ∷ s.stack })
+        (record s { locals = after; stack = value_val value ∷ vi64 (w.matched.frame + info.offset) ∷ s.stack })
+    → AddsSome mid2 new (scalar_store scalar 0)
+    → (code : List Instr) × Emits old new code × (t : State) × Executes m code s t
+      × WideMatches homes wide frame (update values target value) memory t
+wide_int_assign {homes = homes} {wide = wide} {frame = frame} {values = values} {memory = memory} {mid2 = mid2} {new = new} m s target
+    info scalar value rvalue after w fit found kind suited is_format plain same address emitted computes store =
+  let matched = w.matched in
+  let home = home_of info scalar in
+  let at = fit.home_is target info scalar found kind in
+  let lives = matched.lives target home at in
+  let stores = subst (λ o. AddsSome mid2 new o) (int_store scalar plain lives.0) store in
+  let pushes = subst
+    (λ o. Executes m rvalue (record s { stack = vi64 (w.matched.frame + info.offset) ∷ s.stack })
+      (record s { locals = after; stack = push_val o (word_of value) ∷ vi64 (w.matched.frame + info.offset) ∷ s.stack }))
+    (is_format ∙ plain) computes in
+  let set_state = record s { locals = after } in
+  let kept : WideMatches homes wide frame values memory set_state = wide_matches_keep w same refl refl in
+  let same_frame : kept.matched.frame ≡ matched.frame = grind_qf (kept.matched.frame_is, matched.frame_is, same) in
+  let stored = subst (λ fr. Executes m [ store_i64 home.width 0 ]
+        (record set_state { stack = vi64 (word_of value) ∷ vi64 (fr + info.offset) ∷ s.stack })
+        (record set_state { mem = store_le home.width (word_of value) s.mem (fr + info.offset) }))
+      same_frame (store_local m set_state target home value kept.matched at) in
+  let landed = subst (λ fr. WideMatches homes wide frame (update values target value) memory
+        (record set_state { mem = store_le home.width (word_of value) s.mem (fr + info.offset) }))
+      same_frame (wide_matches_scalar_store target home value kept at suited) in
+  ( frame_address frame info.offset ++ (rvalue ++ [ store_i64 (scalar_bytes scalar) 0 ])
+  , emits_append (frame_address frame info.offset) (emits_of_adds_all _ address)
+      (emits_append rvalue emitted (emits_cons {first = store_i64 (scalar_bytes scalar) 0} stores (emits_nil _)))
+  , record set_state { mem = store_le home.width (word_of value) s.mem (matched.frame + info.offset) }
+  , executes_append (push_address m s frame matched.frame info.offset matched.frame_is (grind_qf (lives.0, lives.2)))
+      (executes_append pushes stored)
+  , landed )
+
+-- What `wide_signed` gives a 128-bit integer type is its sign.
+wide_sign_is : (t : IntTy) (signed : Bool) → some signed ≡ wide_sign_of t → signed ≡ is_signed (int_ty_of t)
+wide_sign_is IntTy.U128 signed is = some-injective _ _ is
+wide_sign_is IntTy.I128 signed is = some-injective _ _ is
+wide_sign_is IntTy.U8 signed is = absurd (none-ne-some signed (sym is))
+wide_sign_is IntTy.U16 signed is = absurd (none-ne-some signed (sym is))
+wide_sign_is IntTy.U32 signed is = absurd (none-ne-some signed (sym is))
+wide_sign_is IntTy.U64 signed is = absurd (none-ne-some signed (sym is))
+wide_sign_is IntTy.I8 signed is = absurd (none-ne-some signed (sym is))
+wide_sign_is IntTy.I16 signed is = absurd (none-ne-some signed (sym is))
+wide_sign_is IntTy.I32 signed is = absurd (none-ne-some signed (sym is))
+wide_sign_is IntTy.I64 signed is = absurd (none-ne-some signed (sym is))
+
+-- `wide_signed` gives a 128-bit integer type a sign, so `emit_binary` never picks a scalar lowering.
+wide_has_sign : (t : IntTy) → width (int_ty_of t) ≡ 128 → none ≡ wide_sign_of t → false ≡ true
+wide_has_sign IntTy.U128 wide none_is = absurd (none-ne-some false none_is)
+wide_has_sign IntTy.I128 wide none_is = absurd (none-ne-some true none_is)
+wide_has_sign IntTy.U8 wide none_is = grind_qf (wide)
+wide_has_sign IntTy.U16 wide none_is = grind_qf (wide)
+wide_has_sign IntTy.U32 wide none_is = grind_qf (wide)
+wide_has_sign IntTy.U64 wide none_is = grind_qf (wide)
+wide_has_sign IntTy.I8 wide none_is = grind_qf (wide)
+wide_has_sign IntTy.I16 wide none_is = grind_qf (wide)
+wide_has_sign IntTy.I32 wide none_is = grind_qf (wide)
+wide_has_sign IntTy.I64 wide none_is = grind_qf (wide)
+
+-- On a 128-bit integer type, `emit_binary` picks the 128-bit compare with the type's sign.
+wide_pick : (op : BinaryOp) (t : IntTy) (tmp : ℕ) (pieces : List Piece) → width (int_ty_of t) ≡ 128
+    → wm.is_compare (binary_op_of op) ≡ true → BinaryPick op (MirTy.Int t) tmp pieces
+    → pieces ≡ [ piece_halves tmp (tmp_at tmp 1), piece_halves (tmp_at tmp 2) (tmp_at tmp 3),
+                 piece_code (wm.compare_body (binary_op_of op) (is_signed (int_ty_of t)) tmp (tmp_at tmp 1) (tmp_at tmp 2)
+                   (tmp_at tmp 3) ++ [ i64_extend_i32_u ]) ]
+wide_pick op t tmp pieces wide c (inr (_, _, unsigned, _)) = absurd (false≢true (wide_has_sign t wide unsigned))
+wide_pick op t tmp pieces wide c (inl (signed, _, sign, code)) =
+  subst (λ b. pieces ≡ [ piece_halves tmp (tmp_at tmp 1), piece_halves (tmp_at tmp 2) (tmp_at tmp 3),
+      piece_code (wm.compare_body (binary_op_of op) b tmp (tmp_at tmp 1) (tmp_at tmp 2) (tmp_at tmp 3)
+        ++ [ i64_extend_i32_u ]) ])
+    (wide_sign_is t signed sign)
+    (some-injective _ _ (sym code ∙ ties.wide_compare_tie op signed tmp (tmp_at tmp 1) (tmp_at tmp 2) (tmp_at tmp 3) c))
+
+-- The bytes `LoadsHalves` names for a copied 128-bit local stand for `load_halves_code` at its home.
+halves_emit : {frame : ℕ} {locals : List LocalInfo} {old new : List ℕ} (local : ℕ) (info : LocalInfo) (home : Home)
+    (low high : ℕ)
+    → get_elem? locals local ≡ some info → info.offset ≡ home.offset
+    → LoadsHalves frame locals (Operand.Copy local) low high old new
+    → Emits old new (wsim.load_halves_code frame home.offset low high)
+halves_emit {frame = frame} {old = old} {new = new} local info home low high found offset (named, named_is, fixed, emits) =
+  let same : named ≡ info = some-injective named info (sym named_is ∙ found) in
+  subst (λ o. Emits old new (wsim.load_halves_code frame o low high)) (ap (λ i. i.offset) same ∙ offset)
+    (subst (λ c. Emits old new c) (ties.load_halves_tie frame named.offset low high) emits)
+
+-- `target = left op right` for the six comparisons on two copied 128-bit locals, into a boolean
+-- local, as `emit_wide_compare` lowers it through the temporaries `tmp` to `tmp_at tmp 3`: the
+-- statement's code runs to a state that keeps the wide match of the MIR state where `target` holds
+-- MIR's boolean.
+pub wide_compare_assign_runs : {homes wide : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tmp x : ℕ) (op : BinaryOp) (t : IntTy)
+    (target left right : ℕ) (target_info left_info right_info : LocalInfo) (left_home right_home : Home)
+    (a b : ℤ) (result : Value)
+    → (w : WideMatches homes wide frame values memory s) → HomesFit locals homes values
+    → wm.is_compare (binary_op_of op) ≡ true
+    → binary_value (binary_op_of op) (int (int_ty_of t) a) (int (int_ty_of t) b) ≡ some result
+    → width (int_ty_of t) ≡ 128
+    → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar Scalar.Bool
+    → get_elem? locals left ≡ some left_info → left_info.offset ≡ left_home.offset → wide left ≡ some left_home
+    → values left ≡ some (int (int_ty_of t) a)
+    → get_elem? locals right ≡ some right_info → right_info.offset ≡ right_home.offset → wide right ≡ some right_home
+    → values right ≡ some (int (int_ty_of t) b)
+    → wm.apart5 frame tmp (tmp_at tmp 1) (tmp_at tmp 2) (tmp_at tmp 3) ≡ true
+    → tmp < length s.locals → tmp_at tmp 1 < length s.locals → tmp_at tmp 2 < length s.locals
+    → tmp_at tmp 3 < length s.locals
+    → suits (home_of target_info Scalar.Bool) result ≡ true
+    → value_format result ≡ none
+    → AssignsScalar frame locals tmp x target Scalar.Bool
+        (Rvalue-variants.Binary op (MirTy.Int t) (Operand.Copy left) (Operand.Copy right)) old new
+    → (code : List Instr) × Emits old new code × (u : State) × Executes m code s u
+      × WideMatches homes wide frame (update values target result) memory u
+wide_compare_assign_runs {homes = homes} {wide = wide} {frame = frame} {values = values} {memory = memory}
+    {locals = locals} {old = old} m s tmp x op t target left right target_info left_info right_info left_home right_home
+    a b result w fit c gives wide_ty tf tk lf lo lh la rf ro rh rb apart a_in b_in c_in d_in suited plain
+    (mid1, mid2, address, (pieces, pick, emitted), store) =
+  let ty = int_ty_of t in
+  let body = wm.compare_body (binary_op_of op) (is_signed ty) tmp (tmp_at tmp 1) (tmp_at tmp 2) (tmp_at tmp 3)
+    ++ [ i64_extend_i32_u ] in
+  let (m1, left_halves, (m2, right_halves, (m3, body_emits, ends))) =
+    subst (λ p. EmitsPieces frame locals [ Operand.Copy left, Operand.Copy right ] mid1 mid2 p)
+      (wide_pick op t tmp pieces wide_ty c pick) emitted in
+  let loads_left = halves_emit left left_info left_home tmp (tmp_at tmp 1) lf lo left_halves in
+  let loads_right = halves_emit right right_info right_home (tmp_at tmp 2) (tmp_at tmp 3) rf ro right_halves in
+  let emits_rvalue = emits_append _ loads_left
+    (emits_append _ loads_right (subst (λ n. Emits m2 n body) (sym ends) body_emits)) in
+  let pushed = record s { stack = vi64 (w.matched.frame + target_info.offset) ∷ s.stack } in
+  let still : WideMatches homes wide frame values memory pushed = wide_matches_keep w refl refl refl in
+  let run = wm.wide_compare m pushed (binary_op_of op) ty a b result left right left_home right_home tmp (tmp_at tmp 1)
+    (tmp_at tmp 2) (tmp_at tmp 3) still c gives wide_ty lh la rh rb apart a_in b_in c_in d_in in
+  let rvalue = wsim.load_halves_code frame left_home.offset tmp (tmp_at tmp 1)
+    ++ (wsim.load_halves_code frame right_home.offset (tmp_at tmp 2) (tmp_at tmp 3) ++ body) in
+  let computes = subst (λ o. Executes m rvalue pushed
+      (record pushed { locals = run.0; stack = push_val o (word_of result) ∷ pushed.stack })) (sym plain) run.1 in
+  wide_int_assign m s target target_info Scalar.Bool result rvalue run.0 w fit tf tk suited plain refl run.2
+    (subst (λ o. AddsAll old mid1 (frame_address frame (offset_or_zero o))) tf address) emits_rvalue computes store
 
 -- ## MIR's binary statement
 
