@@ -8,7 +8,7 @@
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleIntegers.Integer use eqb_ℤ, ltb_ℤ, floor_div, magnitude, neg_ℤ, ◌-ℤ◌, positive_part, modulo, negsuc, pos, ℤ, ◌*ℤ◌
 from RattleIntegers.Proofs.Modulo use modulo-lt, modulo-mul
-from RattleLanguage.Operators use int_result, clamp, binary_value, unary_value, wrap
+from RattleLanguage.Operators use shift, int_result, clamp, binary_value, unary_value, wrap
 from RattleLanguage.Options use only_if
 from RattleLanguage.Proofs.Options use only_if_found
 from RattleLanguage.Proofs.Value use eqb_IntTy_refl, fits_iff
@@ -21,7 +21,7 @@ from RattleWasm.Matching use word_of
 from RattleWasm.WideArith use fill, fits_floor, sar, shr_s_sar
 from RattleWasm.Words use below_s_word, below_u_word, equal_word, sub_word, wrap_fits
 from RattleWasm.Pointers use modulo_mod_dvd, modulo_narrow
-from RattleWasm.Syntax use BinOp, Module, b_shl, b_shr_s, b_shr_u, b_eq, b_ne, b_sub, b_lt_s, b_lt_u, b_gt_s, b_gt_u, select, local_get, local_set, cnil, b_and, b_or, b_xor, Instr, const, i64_binop
+from RattleWasm.Syntax use BinOp, Module, b_shl, b_shr_s, b_shr_u, b_eq, b_ne, b_sub, b_lt_s, b_lt_u, b_ge_u, b_gt_s, b_gt_u, select, local_get, local_set, cnil, b_and, b_or, b_xor, Instr, const, i64_binop
 from RattleWasm.Values use Val, i64_lt_u, i64_gt_u, i64_eq, below_s, i64_sub, vi32, i64_and, i64_or, i64_shl, i64_shr_u, i64_xor, shr_s_in, two64, vi64
 from native.Bits use bit_and-two-pow-sub-one, bit_not, test_bit, bit_not_of_lt, digit_laws, eq_of_test_bit-eq, two-pow-pos
 from native.Bool use eqb, leb, ltb
@@ -307,6 +307,13 @@ shr_word ty x n k same w fit = by (is_signed ty) refl
     by true s = rw s (ap (λ u. some (vi64 u)) (shr_s_word x n k same (widen ty x s w fit)))
     by false s = rw s (ap (λ u. some (vi64 u)) (shr_u_word ty x n k same s w fit))
 
+overflow_free : (ty : IntTy) (a n : ℕ) → overflows 64 (shr_of ty) a n ≡ false
+overflow_free ty a n = by (is_signed ty) refl
+  where
+    by : (signed : Bool) → is_signed ty ≡ signed → overflows 64 (shr_of ty) a n ≡ false
+    by true s = rw s refl
+    by false s = rw s refl
+
 -- MIR's wrapping `>>` on integers of at most 64 bits, on the operands' i64s on the stack: the
 -- amount mask, the i64 shift right and the canonical code push the i64 of MIR's value.
 pub shr_lowering : (m : Module) (s : State) (ty rty : IntTy) (x y : ℤ) (v : Value) (below : List Val)
@@ -328,13 +335,6 @@ shr_lowering m s ty rty x y v below w fit gives top =
         (executes_to
           (ap (λ u. record s { stack = vi64 (word_of u) ∷ below; code = cnil; outcome = none }) stays)
           (canonical_lowering m _ ty z below w refl)))
-  where
-    overflow_free : (ty : IntTy) (a n : ℕ) → overflows 64 (shr_of ty) a n ≡ false
-    overflow_free ty a n = by (is_signed ty) refl
-      where
-        by : (signed : Bool) → is_signed ty ≡ signed → overflows 64 (shr_of ty) a n ≡ false
-        by true s = rw s refl
-        by false s = rw s refl
 
 -- ## Negation
 
@@ -807,3 +807,85 @@ min_max_lowering m s ty greatest a b x y v w fx fy gives at_a at_b =
                     (ap (int ty) (wrap_fits ty z fz) ∙ value))
                   (canonical_lowering m _ ty z s.stack w (ap (λ u. u ∷ s.stack) picked))))))))
 
+
+-- ## Strict shifts
+
+-- The check `emit_strict_shift` runs on the amount in `b`: it pushes 1 where the amount is at
+-- least the width.
+abbrev pub amount_check : IntTy → (b : ℕ) → List Instr
+amount_check ty b = [ local_get b, const (vi64 (width ty)), i64_binop b_ge_u ]
+
+-- The code of `emit_strict_shift` after it sets `a` and `b`.
+abbrev pub strict_shift_body : IntTy → BinOp → (a b : ℕ) → List Instr
+strict_shift_body ty op a b = amount_check ty b ++ (trap_code ++ (local_get a ∷ local_get b ∷ i64_binop op ∷ canonical ty))
+
+-- Where MIR's strict shift has a value, its amount is a natural number below the width.
+strict_amount : {ty : IntTy} {y : ℤ} {f : ℕ → ℤ} {v : Value}
+    → shift strict ty y f ≡ some v
+    → (k : ℕ) × (y ≡ pos k) × (ltb k (width ty) ≡ true) × (int ty (f k) ≡ v)
+strict_amount {ty = ty} {y = pos k} {f = f} {v = v} gives =
+    let found = only_if_found (ltb k (width ty)) (int ty (f k)) gives in
+    (k, refl, found.0, found.1)
+strict_amount {ty = ty} {y = negsuc k} {f = f} {v = v} gives = absurd (none-ne-some v gives)
+
+-- The check passes on an amount below the width.
+amount_check_passes : (m : Module) (s : State) (ty : IntTy) (b k : ℕ)
+    → leb (width ty) 64 ≡ true → ltb k (width ty) ≡ true
+    → get_elem? s.locals b ≡ some (vi64 k)
+    → Executes m (amount_check ty b) s (record s { stack = vi32 0 ∷ s.stack })
+amount_check_passes m s ty b k w below at =
+    executes_cons (exec_local_get m s b (vi64 k) at)
+      (executes_cons (exec_const m _ (vi64 (width ty)))
+        (exec_i64_binop m _ b_ge_u k (width ty) (vi32 0) s.stack refl
+          (let no : leb (width ty) k ≡ false = grind_qf (below) in rw no refl) refl))
+
+-- MIR's strict `<<` on integers of at most 64 bits, from the operands in `a` and `b`.
+pub strict_shl_lowering : (m : Module) (s : State) (ty rty : IntTy) (a b : ℕ) (x y : ℤ) (v : Value)
+    → leb (width ty) 64 ≡ true → leb (width rty) 64 ≡ true
+    → binary_value (shl strict) (int ty x) (int rty y) ≡ some v
+    → get_elem? s.locals a ≡ some (vi64 (word_of (int ty x)))
+    → get_elem? s.locals b ≡ some (vi64 (word_of (int rty y)))
+    → Executes m (strict_shift_body ty b_shl a b) s (record s { stack = vi64 (word_of v) ∷ s.stack })
+strict_shl_lowering m s ty rty a b x y v w wr gives at_a at_b =
+    let (k, is_k, below, value) = strict_amount {ty = ty} {y = y} gives in
+    let short : k < 64 = grind_qf (below, w) in
+    let word : word_of (int rty y) ≡ k = ap (λ u. word_of (int rty u)) is_k ∙ grind_qf (short) in
+    let at_k = subst (λ u. get_elem? s.locals b ≡ some (vi64 u)) word at_b in
+    let z = x *ℤ pos (2 ^ k) in
+    let stays : int ty (wrap ty z) ≡ v = value in
+    executes_append (amount_check_passes m s ty b k w below at_k)
+      (executes_cons (exec_if_skip m _ _ s.stack refl)
+        (executes_cons (exec_local_get m _ a (vi64 (word_of (int ty x))) at_a)
+          (executes_cons (exec_local_get m _ b (vi64 k) at_k)
+            (executes_cons
+              (exec_i64_binop m _ b_shl (word_of (int ty x)) k (vi64 (modulo z two64)) s.stack refl
+                (ap (λ u. some (vi64 u)) (shl_word x k k (mod-eq_of_lt short))) refl)
+              (executes_to
+                (ap (λ u. record s { stack = vi64 (word_of u) ∷ s.stack; code = cnil; outcome = none }) stays)
+                (canonical_lowering m _ ty z s.stack w refl))))))
+
+-- MIR's strict `>>` on integers of at most 64 bits, from the operands in `a` and `b`.
+pub strict_shr_lowering : (m : Module) (s : State) (ty rty : IntTy) (a b : ℕ) (x y : ℤ) (v : Value)
+    → leb (width ty) 64 ≡ true → leb (width rty) 64 ≡ true → fits ty x ≡ true
+    → binary_value (shr strict) (int ty x) (int rty y) ≡ some v
+    → get_elem? s.locals a ≡ some (vi64 (word_of (int ty x)))
+    → get_elem? s.locals b ≡ some (vi64 (word_of (int rty y)))
+    → Executes m (strict_shift_body ty (shr_of ty) a b) s (record s { stack = vi64 (word_of v) ∷ s.stack })
+strict_shr_lowering m s ty rty a b x y v w wr fit gives at_a at_b =
+    let (k, is_k, below, value) = strict_amount {ty = ty} {y = y} gives in
+    let short : k < 64 = grind_qf (below, w) in
+    let word : word_of (int rty y) ≡ k = ap (λ u. word_of (int rty u)) is_k ∙ grind_qf (short) in
+    let at_k = subst (λ u. get_elem? s.locals b ≡ some (vi64 u)) word at_b in
+    let z = floor_div x (2 ^ k) in
+    let stays : int ty (wrap ty z) ≡ v =
+      ap (int ty) (wrap_fits ty z (fits_floor ty x (2 ^ k) (two-pow-pos k) fit)) ∙ value in
+    executes_append (amount_check_passes m s ty b k w below at_k)
+      (executes_cons (exec_if_skip m _ _ s.stack refl)
+        (executes_cons (exec_local_get m _ a (vi64 (word_of (int ty x))) at_a)
+          (executes_cons (exec_local_get m _ b (vi64 k) at_k)
+            (executes_cons
+              (exec_i64_binop m _ (shr_of ty) (word_of (int ty x)) k (vi64 (modulo z two64)) s.stack refl
+                (shr_word ty x k k (mod-eq_of_lt short) w fit) (overflow_free ty (word_of (int ty x)) k))
+              (executes_to
+                (ap (λ u. record s { stack = vi64 (word_of u) ∷ s.stack; code = cnil; outcome = none }) stays)
+                (canonical_lowering m _ ty z s.stack w refl))))))
