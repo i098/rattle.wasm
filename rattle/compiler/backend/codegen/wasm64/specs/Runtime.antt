@@ -1,0 +1,132 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of the runtime's `_map_pages`, as `runtime.rt`'s `map_pages_code` writes it: locals 0
+-- `size`, 1 `need`, 2 `prev`, 3 `range`, 4 its end, 5 the memory's end, 6 the bytes to grow by,
+-- 7 the mapping's alignment and 8 its start. A proof about what `_map_pages` returns reads it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌
+from RattleWasm.Syntax use
+    Instr, a_cmpxchg, a_store, at_i32, atomic, b_add, b_and, b_eq, b_ge_u, b_gt_u, b_le_u, b_ne,
+    b_shl, b_shr_u, b_sub, block, br, br_if, call, cnil, code_of, const, i32_binop, i32_eqz,
+    i64_binop, i64_eqz, i64_extend_i32_u, if_else, load_i64, local_get, local_set, local_tee, loop,
+    memory_fill, memory_grow, memory_size, return, store_i64, unreachable
+from RattleWasm.Encoding use EncodesCode
+from RattleWasm.Values use vi32, vi64
+from std.Bool use Bool, cond, false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- `!(PAGE - 1)`: the mask that rounds an address down to a 4096-byte page.
+abbrev pub page_mask : ℕ
+page_mask = 0xffff_ffff_ffff_f000
+
+-- The word after the head holds the free-list lock. `wrapping_add` keeps it a u64.
+abbrev pub lock_word : ℕ → ℕ
+lock_word head = (head + 8) % 2 ^ 64
+
+-- Spins until a compare-exchange changes the lock from 0 to 1.
+abbrev pub lock_code : ℕ → List Instr
+lock_code head =
+    [ loop (code_of [ const (vi64 (lock_word head)), const (vi32 0), const (vi32 1),
+        atomic a_cmpxchg at_i32 0, i32_eqz, i32_eqz, br_if 0 ]) ]
+
+abbrev pub unlock_code : ℕ → List Instr
+unlock_code head = [ const (vi64 (lock_word head)), const (vi32 0), atomic a_store at_i32 0 ]
+
+-- A program with threads takes and gives back the lock; one without has no lock code.
+abbrev pub when_locked : Bool → List Instr → List Instr
+when_locked locked code = cond locked code []
+
+-- Rounds the i64 on the stack up to a multiple of 4096.
+abbrev pub round_up_code : List Instr
+round_up_code = [ const (vi64 4095), i64_binop b_add, const (vi64 page_mask), i64_binop b_and ]
+
+-- Pushes `local + need`.
+abbrev pub past : ℕ → List Instr
+past local = [ local_get local, local_get 1, i64_binop b_add ]
+
+-- The fitting range is taken whole: `prev` skips it.
+abbrev pub take_whole : List Instr
+take_whole = [ local_get 2, local_get 3, load_i64 8 false 0, store_i64 8 0 ]
+
+-- The mapping is the range's start: the rest becomes a range at `range + need`.
+abbrev pub take_front : List Instr
+take_front =
+    past 3 ++ [ local_get 3, load_i64 8 false 0, store_i64 8 0 ]
+      ++ past 3 ++ [ local_get 4, store_i64 8 8 ]
+      ++ local_get 2 ∷ past 3 ++ [ store_i64 8 0 ]
+
+-- The mapping is inside the range: the range keeps the bytes before it, and those after it, if
+-- any, become a range after it.
+abbrev pub take_middle : List Instr
+take_middle =
+    past 8 ++ [ local_get 4, i64_binop b_ne,
+      if_else (code_of (past 8 ++ [ local_get 3, load_i64 8 false 0, store_i64 8 0 ]
+        ++ past 8 ++ [ local_get 4, store_i64 8 8 ]
+        ++ local_get 3 ∷ past 8 ++ [ store_i64 8 0 ])) cnil,
+      local_get 3, local_get 8, store_i64 8 8 ]
+
+-- The range at `range` fits from `start`: take it, zero the mapping and return `start`.
+abbrev pub take_code : ℕ → Bool → List Instr
+take_code head locked =
+    [ local_get 8, local_get 3, i64_binop b_eq,
+      if_else (code_of [ local_get 4, local_get 3, i64_binop b_sub, local_get 1, i64_binop b_eq,
+          if_else (code_of take_whole) (code_of take_front) ])
+        (code_of take_middle),
+      local_get 8, const (vi32 0), local_get 1, memory_fill ]
+      ++ when_locked locked (unlock_code head) ++ [ local_get 8, return ]
+
+-- Pushes the first multiple of the alignment at or past `local`.
+abbrev pub aligned : ℕ → List Instr
+aligned local =
+    [ local_get local, local_get 7, i64_binop b_add, const (vi64 1), i64_binop b_sub, const (vi64 0),
+      local_get 7, i64_binop b_sub, i64_binop b_and ]
+
+-- One step of the walk down the list, from `prev`.
+abbrev pub search_code : ℕ → Bool → List Instr
+search_code head locked =
+    [ local_get 2, load_i64 8 false 0, local_tee 3, i64_eqz, br_if 1,
+      local_get 3, load_i64 8 false 8, local_set 4 ]
+      ++ aligned 3 ++ [ local_tee 8, local_get 1, i64_binop b_add, local_get 4, i64_binop b_le_u,
+      if_else (code_of (take_code head locked)) cnil,
+      local_get 3, local_set 2, br 0 ]
+
+-- The memory's end, in bytes.
+abbrev pub memory_end : List Instr
+memory_end = [ memory_size, const (vi64 16), i64_binop b_shl ]
+
+-- No range fits: grow the memory, give the new pages back through the call, and walk again.
+abbrev pub grow_code : ℕ → Bool → List Instr
+grow_code head locked =
+    memory_end ++ local_set 5 ∷ aligned 5
+      ++ [ local_get 1, i64_binop b_add, local_get 5, i64_binop b_sub, local_set 6,
+      local_get 2, const (vi64 head), i64_binop b_ne, local_get 7, const (vi64 4096), i64_binop b_eq,
+      i32_binop b_and,
+      if_else (code_of [ local_get 2, load_i64 8 false 8, local_get 5, i64_binop b_eq,
+          if_else (code_of [ local_get 1, local_get 5, local_get 2, i64_binop b_sub, i64_binop b_sub,
+            local_set 6 ]) cnil ]) cnil,
+      local_get 6, const (vi64 16), i64_binop b_shr_u, local_get 6, const (vi64 0xffff), i64_binop b_and,
+      const (vi64 0), i64_binop b_ne, i64_extend_i32_u, i64_binop b_add, memory_grow,
+      const (vi64 0xffff_ffff_ffff_ffff), i64_binop b_eq,
+      if_else (code_of (when_locked locked (unlock_code head) ++ [ const (vi64 0), return ])) cnil,
+      local_get 5 ] ++ memory_end ++ [ local_get 5, i64_binop b_sub, call 0, br 0 ]
+
+-- The whole body of `_map_pages` before its `end`: a size of 0 or one past the last page maps
+-- nothing; `need` is the size in whole pages, and a mapping of 2 MiB or more is aligned to 2 MiB.
+abbrev pub map_pages_instrs : ℕ → Bool → List Instr
+map_pages_instrs head locked =
+    [ local_get 0, i64_eqz, if_else (code_of [ const (vi64 0), return ]) cnil,
+      local_get 0, const (vi64 page_mask), i64_binop b_gt_u, if_else (code_of [ const (vi64 0), return ]) cnil,
+      local_get 0 ] ++ round_up_code
+      ++ [ local_set 1, const (vi64 4096), local_set 7, local_get 1, const (vi64 0x20_0000), i64_binop b_ge_u,
+      if_else (code_of [ const (vi64 0x20_0000), local_set 7 ]) cnil ]
+      ++ when_locked locked (lock_code head)
+      ++ [ loop (code_of (const (vi64 head) ∷ local_set 2 ∷ block (code_of [ loop (code_of (search_code head locked)) ])
+          ∷ grow_code head locked)),
+        unreachable ]
+
+-- `map_pages_code`'s bytes: the body's instructions, then the `end` that closes the function.
+abbrev pub IsMapPages : ℕ → Bool → List ℕ → Type 0
+IsMapPages head locked bytes =
+    (inner : List ℕ) × EncodesCode inner (code_of (map_pages_instrs head locked)) × (bytes ≡ inner ++ [ 0x0b ])

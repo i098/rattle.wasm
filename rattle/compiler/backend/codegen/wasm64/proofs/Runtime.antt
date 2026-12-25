@@ -1,0 +1,326 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `map_pages_code` writes `specs.Runtime`'s instructions: each helper of `runtime.rt` adds the
+-- bytes of one instruction or one part of the routine, so each proof chains them in the order the
+-- code calls them.
+
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod Runtime ⦃this_target : ThisTarget⦄ where
+
+use Rattle.wasm64_backend.crate.needs as goal
+from Rattle.wasm64_backend.specs use Appends, Emits, by_bytes, by_op, emits_append, emits_cons, emits_if, emits_if_else, emits_loop, emits_nil
+from Rattle.wasm64_backend.specs.Runtime use
+    IsMapPages, lock_code, lock_word, map_pages_instrs, round_up_code, unlock_code, when_locked
+from Prim.Native.Nat use ℕ
+from RattleWasm.Encoding use sleb
+from RattleWasm.Syntax use
+    Instr, a_cmpxchg, a_store, at_i32, atomic, b_add, b_and, b_eq, b_ge_u, b_gt_u, b_le_u, b_ne,
+    b_shl, b_shr_u, b_sub, block, br, br_if, call, code_of, const, i32_binop, i32_eqz, i64_binop,
+    i64_eqz, i64_extend_i32_u, load_i64, local_get, local_set, local_tee,
+    memory_fill, memory_grow, memory_size, return, store_i64, unreachable
+from RattleWasm.Values use vi32, vi64
+from std.Bool use Bool, false
+from std.List use List, append_assoc, [], ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- `const64` adds an `i64.const` of its bits.
+pub by_const : {a b c : List ℕ} (bits : ℕ) {rest : List Instr}
+    → Appends a b (0x42 ∷ sleb bits) → Emits b c rest → Emits a c (const (vi64 bits) ∷ rest)
+by_const bits appended rest = emits_cons (_, refl, appended) rest
+
+-- The same, for bits that a fact names another way, such as a wrapped sum.
+pub by_const_eq : {a b c : List ℕ} (bits : ℕ) {other : ℕ} {rest : List Instr}
+    → other ≡ bits → Appends a b (0x42 ∷ sleb other) → Emits b c rest → Emits a c (const (vi64 bits) ∷ rest)
+by_const_eq bits same appended rest = by_const bits (subst (λ n. Appends _ _ (0x42 ∷ sleb n)) same appended) rest
+
+-- A run of one instruction, such as a block, then the rest.
+pub then_one : {a b c : List ℕ} {first : Instr} {rest : List Instr}
+    → Emits a b [ first ] → Emits b c rest → Emits a c (first ∷ rest)
+then_one first rest = emits_append [ _ ] first rest
+
+-- A `block` around code the lowering emits between its two ends.
+pub emits_block : {a b c d : List ℕ} {body : List Instr}
+    → Appends a b [ 0x02, 0x40 ] → Emits b c body → Appends c d [ 0x0b ]
+    → Emits a d [ block (code_of body) ]
+unfolding Emits
+emits_block {a} {b} {c} {d} {body} opened inner closed =
+    emits_cons {a = a} {b = d} {c = d} {first = block (code_of body)} {rest = []}
+      (_, (inner.0, inner.1, refl),
+        closed ∙ ap (λ m. m ++ [ 0x0b ]) (inner.2 ∙ ap (λ m. m ++ inner.0) opened ∙ append_assoc a _ inner.0)
+          ∙ append_assoc a ([ 0x02, 0x40 ] ++ inner.0) [ 0x0b ])
+      (emits_nil d)
+
+-- A function's bytes: its instructions from an empty start, then its `end`.
+pub is_map_pages : {head : ℕ} {locked : Bool} {start m n result : List ℕ}
+    → start ≡ [] → Appends m n [ 0x0b ] → result ≡ n → Emits start m (map_pages_instrs head locked)
+    → IsMapPages head locked result
+unfolding Emits
+is_map_pages empty closed done code =
+    (code.0, code.1, done ∙ closed ∙ ap (λ s. s ++ [ 0x0b ]) (code.2 ∙ ap (λ s. s ++ code.0) empty))
+
+pub runtime-lock_if-returns {𝓁} : goal.runtime-lock_if-returns-goal {𝓁}
+runtime-lock_if-returns known =
+    elim known.if-locked.branch [
+      inl way ↦ rw (way.if-locked.is) way.lock.ensures.value
+    | inr way ↦ rw (way.if-locked.is, way.end-out) (emits_nil _) ]
+
+pub runtime-unlock_if-returns {𝓁} : goal.runtime-unlock_if-returns-goal {𝓁}
+runtime-unlock_if-returns known =
+    elim known.if-locked.branch [
+      inl way ↦ rw (way.if-locked.is) way.unlock.ensures.value
+    | inr way ↦ rw (way.if-locked.is, way.end-out) (emits_nil _) ]
+
+pub runtime-round_up-returns {𝓁} : goal.runtime-round_up-returns-goal {𝓁}
+runtime-round_up-returns known =
+    by_const _ known.const64.ensures.value
+      (by_op (i64_binop b_add) known.byte.ensures.value refl
+        (by_const _ known.const64-2.ensures.value
+          (by_op (i64_binop b_and) known.byte-2.ensures.value refl (emits_nil _))))
+
+pub runtime-map_pages_code-returns {𝓁} : goal.runtime-map_pages_code-returns-goal {𝓁}
+runtime-map_pages_code-returns known =
+    is_map_pages known.new-out.ensures.value known.byte-13.ensures.value known.into_bytes.ensures.value
+    (by_bytes (local_get 0) known.local.ensures.value refl
+        (by_op (i64_eqz) known.byte.ensures.value refl
+            (then_one (emits_if known.empty_block.ensures.value
+                    (by_const _ known.const64.ensures.value
+                        (by_op (return) known.byte-2.ensures.value refl
+                            (emits_nil _)))
+                    known.byte-3.ensures.value)
+                (by_bytes (local_get 0) known.local-2.ensures.value refl
+                    (by_const _ known.const64-2.ensures.value
+                        (by_op (i64_binop b_gt_u) known.byte-4.ensures.value refl
+                            (then_one (emits_if known.empty_block-2.ensures.value
+                                    (by_const _ known.const64-3.ensures.value
+                                        (by_op (return) known.byte-5.ensures.value refl
+                                            (emits_nil _)))
+                                    known.byte-6.ensures.value)
+                                (by_bytes (local_get 0) known.local-3.ensures.value refl
+                                    (emits_append (round_up_code) known.round_up.ensures.value
+                                        (by_bytes (local_set 1) known.local-4.ensures.value refl
+                                            (by_const _ known.const64-4.ensures.value
+                                                (by_bytes (local_set 7) known.local-5.ensures.value refl
+                                                    (by_bytes (local_get 1) known.local-6.ensures.value refl
+                                                        (by_const _ known.const64-5.ensures.value
+                                                            (by_op (i64_binop b_ge_u) known.byte-7.ensures.value refl
+                                                                (then_one (emits_if known.empty_block-3.ensures.value
+                                                                        (by_const _ known.const64-6.ensures.value
+                                                                            (by_bytes (local_set 7) known.local-7.ensures.value refl
+                                                                                (emits_nil _)))
+                                                                        known.byte-8.ensures.value)
+                                                                    (emits_append (when_locked known.args.locked (lock_code known.args.head)) known.lock_if.ensures.value
+                                                                        (then_one (emits_loop known.empty_block-4.ensures.value
+                                                                                (by_const _ known.const64-7.ensures.value
+                                                                                    (by_bytes (local_set 2) known.local-8.ensures.value refl
+                                                                                        (then_one (emits_block known.empty_block-5.ensures.value
+                                                                                                (then_one (emits_loop known.empty_block-6.ensures.value
+                                                                                                        (known.search_step.ensures.value)
+                                                                                                        known.byte-9.ensures.value)
+                                                                                                    (emits_nil _))
+                                                                                                known.byte-10.ensures.value)
+                                                                                            (known.grow_memory.ensures.value))))
+                                                                                known.byte-11.ensures.value)
+                                                                            (by_op (unreachable) known.byte-12.ensures.value refl
+                                                                                (emits_nil _))))))))))))))))))))
+
+pub runtime-lock-returns {𝓁} : goal.runtime-lock-returns-goal {𝓁}
+runtime-lock-returns known =
+    then_one (emits_loop known.empty_block.ensures.value
+        (by_const_eq (lock_word known.args.head) known.wrapping_add.ensures.value known.const64.ensures.value
+            (by_bytes (const (vi32 0)) known.const32.ensures.value refl
+                (by_bytes (const (vi32 1)) known.const32-2.ensures.value refl
+                    (by_bytes (atomic a_cmpxchg at_i32 0) known.atomic32.ensures.value refl
+                        (by_op (i32_eqz) known.byte.ensures.value refl
+                            (by_op (i32_eqz) known.byte-2.ensures.value refl
+                                (by_bytes (br_if 0) known.branch.ensures.value refl
+                                    (emits_nil _))))))))
+        known.byte-3.ensures.value)
+    (emits_nil _)
+
+pub runtime-unlock-returns {𝓁} : goal.runtime-unlock-returns-goal {𝓁}
+runtime-unlock-returns known =
+    by_const_eq (lock_word known.args.head) known.wrapping_add.ensures.value known.const64.ensures.value
+    (by_bytes (const (vi32 0)) known.const32.ensures.value refl
+        (by_bytes (atomic a_store at_i32 0) known.atomic32.ensures.value refl
+            (emits_nil _)))
+
+pub runtime-take_range-returns {𝓁} : goal.runtime-take_range-returns-goal {𝓁}
+runtime-take_range-returns known =
+    by_bytes (local_get 8) known.local.ensures.value refl
+    (by_bytes (local_get 3) known.local-2.ensures.value refl
+        (by_op (i64_binop b_eq) known.byte.ensures.value refl
+            (then_one (emits_if_else known.empty_block.ensures.value
+                    (by_bytes (local_get 4) known.local-3.ensures.value refl
+                        (by_bytes (local_get 3) known.local-4.ensures.value refl
+                            (by_op (i64_binop b_sub) known.byte-2.ensures.value refl
+                                (by_bytes (local_get 1) known.local-5.ensures.value refl
+                                    (by_op (i64_binop b_eq) known.byte-3.ensures.value refl
+                                        (then_one (emits_if_else known.empty_block-2.ensures.value
+                                                (by_bytes (local_get 2) known.local-6.ensures.value refl
+                                                    (by_bytes (local_get 3) known.local-7.ensures.value refl
+                                                        (by_bytes (load_i64 8 false 0) known.access.ensures.value (3, omega, refl)
+                                                            (by_bytes (store_i64 8 0) known.access-2.ensures.value (3, omega, refl)
+                                                                (emits_nil _)))))
+                                                known.byte-4.ensures.value
+                                                (by_bytes (local_get 3) known.local-8.ensures.value refl
+                                                    (by_bytes (local_get 1) known.local-9.ensures.value refl
+                                                        (by_op (i64_binop b_add) known.byte-5.ensures.value refl
+                                                            (by_bytes (local_get 3) known.local-10.ensures.value refl
+                                                                (by_bytes (load_i64 8 false 0) known.access-3.ensures.value (3, omega, refl)
+                                                                    (by_bytes (store_i64 8 0) known.access-4.ensures.value (3, omega, refl)
+                                                                        (by_bytes (local_get 3) known.local-11.ensures.value refl
+                                                                            (by_bytes (local_get 1) known.local-12.ensures.value refl
+                                                                                (by_op (i64_binop b_add) known.byte-6.ensures.value refl
+                                                                                    (by_bytes (local_get 4) known.local-13.ensures.value refl
+                                                                                        (by_bytes (store_i64 8 8) known.access-5.ensures.value (3, omega, refl)
+                                                                                            (by_bytes (local_get 2) known.local-14.ensures.value refl
+                                                                                                (by_bytes (local_get 3) known.local-15.ensures.value refl
+                                                                                                    (by_bytes (local_get 1) known.local-16.ensures.value refl
+                                                                                                        (by_op (i64_binop b_add) known.byte-7.ensures.value refl
+                                                                                                            (by_bytes (store_i64 8 0) known.access-6.ensures.value (3, omega, refl)
+                                                                                                                (emits_nil _)))))))))))))))))
+                                                known.byte-8.ensures.value)
+                                            (emits_nil _)))))))
+                    known.byte-9.ensures.value
+                    (by_bytes (local_get 8) known.local-17.ensures.value refl
+                        (by_bytes (local_get 1) known.local-18.ensures.value refl
+                            (by_op (i64_binop b_add) known.byte-10.ensures.value refl
+                                (by_bytes (local_get 4) known.local-19.ensures.value refl
+                                    (by_op (i64_binop b_ne) known.byte-11.ensures.value refl
+                                        (then_one (emits_if known.empty_block-3.ensures.value
+                                                (by_bytes (local_get 8) known.local-20.ensures.value refl
+                                                    (by_bytes (local_get 1) known.local-21.ensures.value refl
+                                                        (by_op (i64_binop b_add) known.byte-12.ensures.value refl
+                                                            (by_bytes (local_get 3) known.local-22.ensures.value refl
+                                                                (by_bytes (load_i64 8 false 0) known.access-7.ensures.value (3, omega, refl)
+                                                                    (by_bytes (store_i64 8 0) known.access-8.ensures.value (3, omega, refl)
+                                                                        (by_bytes (local_get 8) known.local-23.ensures.value refl
+                                                                            (by_bytes (local_get 1) known.local-24.ensures.value refl
+                                                                                (by_op (i64_binop b_add) known.byte-13.ensures.value refl
+                                                                                    (by_bytes (local_get 4) known.local-25.ensures.value refl
+                                                                                        (by_bytes (store_i64 8 8) known.access-9.ensures.value (3, omega, refl)
+                                                                                            (by_bytes (local_get 3) known.local-26.ensures.value refl
+                                                                                                (by_bytes (local_get 8) known.local-27.ensures.value refl
+                                                                                                    (by_bytes (local_get 1) known.local-28.ensures.value refl
+                                                                                                        (by_op (i64_binop b_add) known.byte-14.ensures.value refl
+                                                                                                            (by_bytes (store_i64 8 0) known.access-10.ensures.value (3, omega, refl)
+                                                                                                                (emits_nil _)))))))))))))))))
+                                                known.byte-15.ensures.value)
+                                            (by_bytes (local_get 3) known.local-29.ensures.value refl
+                                                (by_bytes (local_get 8) known.local-30.ensures.value refl
+                                                    (by_bytes (store_i64 8 8) known.access-11.ensures.value (3, omega, refl)
+                                                        (emits_nil _))))))))))
+                    known.byte-16.ensures.value)
+                (by_bytes (local_get 8) known.local-31.ensures.value refl
+                    (by_bytes (const (vi32 0)) known.const32.ensures.value refl
+                        (by_bytes (local_get 1) known.local-32.ensures.value refl
+                            (by_bytes memory_fill known.fill.ensures.value refl
+                                (emits_append (when_locked known.args.locked (unlock_code known.args.head)) known.unlock_if.ensures.value
+                                    (by_bytes (local_get 8) known.local-33.ensures.value refl
+                                        (by_op (return) known.byte-17.ensures.value refl
+                                            (emits_nil _)))))))))))
+
+pub runtime-search_step-returns {𝓁} : goal.runtime-search_step-returns-goal {𝓁}
+runtime-search_step-returns known =
+    by_bytes (local_get 2) known.local.ensures.value refl
+    (by_bytes (load_i64 8 false 0) known.access.ensures.value (3, omega, refl)
+        (by_bytes (local_tee 3) known.local-2.ensures.value refl
+            (by_op (i64_eqz) known.byte.ensures.value refl
+                (by_bytes (br_if 1) known.branch.ensures.value refl
+                    (by_bytes (local_get 3) known.local-3.ensures.value refl
+                        (by_bytes (load_i64 8 false 8) known.access-2.ensures.value (3, omega, refl)
+                            (by_bytes (local_set 4) known.local-4.ensures.value refl
+                                (by_bytes (local_get 3) known.local-5.ensures.value refl
+                                    (by_bytes (local_get 7) known.local-6.ensures.value refl
+                                        (by_op (i64_binop b_add) known.byte-2.ensures.value refl
+                                            (by_const _ known.const64.ensures.value
+                                                (by_op (i64_binop b_sub) known.byte-3.ensures.value refl
+                                                    (by_const _ known.const64-2.ensures.value
+                                                        (by_bytes (local_get 7) known.local-7.ensures.value refl
+                                                            (by_op (i64_binop b_sub) known.byte-4.ensures.value refl
+                                                                (by_op (i64_binop b_and) known.byte-5.ensures.value refl
+                                                                    (by_bytes (local_tee 8) known.local-8.ensures.value refl
+                                                                        (by_bytes (local_get 1) known.local-9.ensures.value refl
+                                                                            (by_op (i64_binop b_add) known.byte-6.ensures.value refl
+                                                                                (by_bytes (local_get 4) known.local-10.ensures.value refl
+                                                                                    (by_op (i64_binop b_le_u) known.byte-7.ensures.value refl
+                                                                                        (then_one (emits_if known.empty_block.ensures.value
+                                                                                                (known.take_range.ensures.value)
+                                                                                                known.byte-8.ensures.value)
+                                                                                            (by_bytes (local_get 3) known.local-11.ensures.value refl
+                                                                                                (by_bytes (local_set 2) known.local-12.ensures.value refl
+                                                                                                    (by_bytes (br 0) known.branch-2.ensures.value refl
+                                                                                                        (emits_nil _))))))))))))))))))))))))))
+
+pub runtime-grow_memory-returns {𝓁} : goal.runtime-grow_memory-returns-goal {𝓁}
+runtime-grow_memory-returns known =
+    by_bytes memory_size known.memory_op.ensures.value refl
+    (by_const _ known.const64.ensures.value
+        (by_op (i64_binop b_shl) known.byte.ensures.value refl
+            (by_bytes (local_set 5) known.local.ensures.value refl
+                (by_bytes (local_get 5) known.local-2.ensures.value refl
+                    (by_bytes (local_get 7) known.local-3.ensures.value refl
+                        (by_op (i64_binop b_add) known.byte-2.ensures.value refl
+                            (by_const _ known.const64-2.ensures.value
+                                (by_op (i64_binop b_sub) known.byte-3.ensures.value refl
+                                    (by_const _ known.const64-3.ensures.value
+                                        (by_bytes (local_get 7) known.local-4.ensures.value refl
+                                            (by_op (i64_binop b_sub) known.byte-4.ensures.value refl
+                                                (by_op (i64_binop b_and) known.byte-5.ensures.value refl
+                                                    (by_bytes (local_get 1) known.local-5.ensures.value refl
+                                                        (by_op (i64_binop b_add) known.byte-6.ensures.value refl
+                                                            (by_bytes (local_get 5) known.local-6.ensures.value refl
+                                                                (by_op (i64_binop b_sub) known.byte-7.ensures.value refl
+                                                                    (by_bytes (local_set 6) known.local-7.ensures.value refl
+                                                                        (by_bytes (local_get 2) known.local-8.ensures.value refl
+                                                                            (by_const _ known.const64-4.ensures.value
+                                                                                (by_op (i64_binop b_ne) known.byte-8.ensures.value refl
+                                                                                    (by_bytes (local_get 7) known.local-9.ensures.value refl
+                                                                                        (by_const _ known.const64-5.ensures.value
+                                                                                            (by_op (i64_binop b_eq) known.byte-9.ensures.value refl
+                                                                                                (by_op (i32_binop b_and) known.byte-10.ensures.value refl
+                                                                                                    (then_one (emits_if known.empty_block.ensures.value
+                                                                                                            (by_bytes (local_get 2) known.local-10.ensures.value refl
+                                                                                                                (by_bytes (load_i64 8 false 8) known.access.ensures.value (3, omega, refl)
+                                                                                                                    (by_bytes (local_get 5) known.local-11.ensures.value refl
+                                                                                                                        (by_op (i64_binop b_eq) known.byte-11.ensures.value refl
+                                                                                                                            (then_one (emits_if known.empty_block-2.ensures.value
+                                                                                                                                    (by_bytes (local_get 1) known.local-12.ensures.value refl
+                                                                                                                                        (by_bytes (local_get 5) known.local-13.ensures.value refl
+                                                                                                                                            (by_bytes (local_get 2) known.local-14.ensures.value refl
+                                                                                                                                                (by_op (i64_binop b_sub) known.byte-12.ensures.value refl
+                                                                                                                                                    (by_op (i64_binop b_sub) known.byte-13.ensures.value refl
+                                                                                                                                                        (by_bytes (local_set 6) known.local-15.ensures.value refl
+                                                                                                                                                            (emits_nil _)))))))
+                                                                                                                                    known.byte-14.ensures.value)
+                                                                                                                                (emits_nil _))))))
+                                                                                                            known.byte-15.ensures.value)
+                                                                                                        (by_bytes (local_get 6) known.local-16.ensures.value refl
+                                                                                                            (by_const _ known.const64-6.ensures.value
+                                                                                                                (by_op (i64_binop b_shr_u) known.byte-16.ensures.value refl
+                                                                                                                    (by_bytes (local_get 6) known.local-17.ensures.value refl
+                                                                                                                        (by_const _ known.const64-7.ensures.value
+                                                                                                                            (by_op (i64_binop b_and) known.byte-17.ensures.value refl
+                                                                                                                                (by_const _ known.const64-8.ensures.value
+                                                                                                                                    (by_op (i64_binop b_ne) known.byte-18.ensures.value refl
+                                                                                                                                        (by_op (i64_extend_i32_u) known.byte-19.ensures.value refl
+                                                                                                                                            (by_op (i64_binop b_add) known.byte-20.ensures.value refl
+                                                                                                                                                (by_bytes memory_grow known.memory_op-2.ensures.value refl
+                                                                                                                                                    (by_const _ known.const64-9.ensures.value
+                                                                                                                                                        (by_op (i64_binop b_eq) known.byte-21.ensures.value refl
+                                                                                                                                                            (then_one (emits_if known.empty_block-3.ensures.value
+                                                                                                                                                                    (emits_append (when_locked known.args.locked (unlock_code known.args.head)) known.unlock_if.ensures.value
+                                                                                                                                                                    (by_const _ known.const64-10.ensures.value
+                                                                                                                                                                    (by_op (return) known.byte-22.ensures.value refl
+                                                                                                                                                                    (emits_nil _))))
+                                                                                                                                                                    known.byte-23.ensures.value)
+                                                                                                                                                                (by_bytes (local_get 5) known.local-18.ensures.value refl
+                                                                                                                                                                    (by_bytes memory_size known.memory_op-3.ensures.value refl
+                                                                                                                                                                    (by_const _ known.const64-11.ensures.value
+                                                                                                                                                                    (by_op (i64_binop b_shl) known.byte-24.ensures.value refl
+                                                                                                                                                                    (by_bytes (local_get 5) known.local-19.ensures.value refl
+                                                                                                                                                                    (by_op (i64_binop b_sub) known.byte-25.ensures.value refl
+                                                                                                                                                                    (by_bytes (call 0) known.call.ensures.value refl
+                                                                                                                                                                    (by_bytes (br 0) known.branch.ensures.value refl
+                                                                                                                                                                    (emits_nil _))))))))))))))))))))))))))))))))))))))))))))))))

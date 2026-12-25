@@ -39,6 +39,11 @@ use crate::wasi;
 use base::ItemId;
 
 ghost { from RattleWasm.Decoding use ascii };
+ghost { from RattleWasm.Encoding use sleb, uleb };
+ghost {
+    from Rattle.wasm64_backend.specs.Runtime use
+        IsMapPages, grow_code, lock_code, round_up_code, search_code, take_code, unlock_code, when_locked
+};
 
 const START_ID: u64 = 2003;
 const PANIC_ID: u64 = 2004;
@@ -554,7 +559,9 @@ fn code_offset(out: &Emit) -> u32 {
     (out.len() as u64 & 0xffff_ffff) as u32
 }
 
-fn call(out: &mut Emit, calls: &mut Vec<CallSite>, target: ItemId) {
+fn call(out: &mut Emit, calls: &mut Vec<CallSite>, target: ItemId)
+    ensures { out.new ≡ out.old ++ 0x10 ∷ uleb 0 }
+{
     out.byte(0x10);
     let offset = code_offset(out);
     out.u32(0);
@@ -618,45 +625,97 @@ const I64_EXTEND_I32_U: u8 = 0xad;
 const NEXT: u64 = 0;
 const END_AT: u64 = 8;
 
-fn local(out: &mut Emit, op: u8, index: u32) {
+fn local(out: &mut Emit, op: u8, index: u32)
+    ensures { out.new ≡ out.old ++ op ∷ uleb index }
+{
     out.byte(op);
     out.u32(index);
 }
 
-fn const64(out: &mut Emit, value: i64) {
+/// An `i64.const` of the 64-bit pattern `bits`.
+fn const64(out: &mut Emit, bits: u64)
+    ensures { out.new ≡ out.old ++ 0x42 ∷ sleb bits }
+{
     out.byte(I64_CONST);
-    out.i64(value);
+    out.i64_bits(bits);
 }
 
 /// An 8-byte load or store, with its alignment and the offset of its field.
-fn access(out: &mut Emit, op: u8, offset: u64) {
+fn access(out: &mut Emit, op: u8, offset: u64)
+    ensures { out.new ≡ out.old ++ (op ∷ uleb 3 ++ uleb offset) }
+{
     out.byte(op);
     out.u32(3);
     out.u64(offset);
 }
 
-fn empty_block(out: &mut Emit, op: u8) {
+fn empty_block(out: &mut Emit, op: u8)
+    ensures { out.new ≡ out.old ++ [ op, 0x40 ] }
+{
     out.byte(op);
     out.byte(0x40);
 }
 
-fn memory_op(out: &mut Emit, op: u8) {
+fn memory_op(out: &mut Emit, op: u8)
+    ensures { out.new ≡ out.old ++ [ op, 0x00 ] }
+{
     out.byte(op);
+    out.byte(0x00);
+}
+
+/// An `i32.const` of a value below 2^31, whose bytes are those of the same i64.
+fn const32(out: &mut Emit, value: u64)
+    ensures { out.new ≡ out.old ++ 0x41 ∷ sleb value }
+{
+    out.byte(I32_CONST);
+    out.i64_bits(value);
+}
+
+/// A `br` or `br_if` to the block `depth` blocks out.
+fn branch(out: &mut Emit, op: u8, depth: u32)
+    ensures { out.new ≡ out.old ++ op ∷ uleb depth }
+{
+    out.byte(op);
+    out.u32(depth);
+}
+
+/// An atomic access to an i32 at offset 0, with a 4-byte alignment.
+fn atomic32(out: &mut Emit, code: u32)
+    ensures { out.new ≡ out.old ++ (0xfe ∷ uleb code ++ uleb 2 ++ uleb 0) }
+{
+    out.byte(0xfe);
+    out.u32(code);
+    out.u32(2);
+    out.u64(0);
+}
+
+/// `memory.fill` of memory 0.
+fn fill(out: &mut Emit)
+    ensures { out.new ≡ out.old ++ (0xfc ∷ uleb 11 ++ uleb 0) }
+{
+    out.byte(0xfc);
+    out.u32(11);
     out.byte(0x00);
 }
 
 /// Rounds the i64 on the stack up to a multiple of `PAGE`. The caller makes sure that it does not
 /// pass the largest u64.
-fn round_up(out: &mut Emit) {
-    const64(out, (PAGE - 1) as i64);
+fn round_up(out: &mut Emit)
+    ensures { specs.Emits out.old out.new round_up_code }
+{
+    const64(out, PAGE - 1);
     out.byte(I64_ADD);
-    const64(out, (!(PAGE - 1)).cast_signed());
+    const64(out, !(PAGE - 1));
     out.byte(I64_AND);
 }
 
 /// `_map_pages(size)`. Locals: 0 `size`, 1 `need`, 2 `prev`, 3 `range`, 4 its end, 5 the memory's
-/// end, 6 the bytes that the memory grows by, 7 the alignment of the mapping, 8 its start.
-fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8> {
+/// end, 6 the bytes that the memory grows by, 7 the alignment of the mapping, 8 its start. Each pass of
+/// its outer loop walks the list for a range of `need` bytes, then grows the memory and gives the new
+/// pages back, so that the next pass finds them.
+fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
+    ensures { IsMapPages head locked result }
+{
     let mut out = Emit::new();
     // A size of 0 maps nothing, as on Linux, and neither does one whose rounding passes the
     // largest u64.
@@ -667,7 +726,7 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
     out.byte(RETURN);
     out.byte(END);
     local(&mut out, LOCAL_GET, 0);
-    const64(&mut out, (!(PAGE - 1)).cast_signed());
+    const64(&mut out, !(PAGE - 1));
     out.byte(I64_GT_U);
     empty_block(&mut out, IF);
     const64(&mut out, 0);
@@ -676,214 +735,25 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
     local(&mut out, LOCAL_GET, 0);
     round_up(&mut out);
     local(&mut out, LOCAL_SET, 1);
-    const64(&mut out, PAGE as i64);
+    const64(&mut out, PAGE);
     local(&mut out, LOCAL_SET, 7);
     local(&mut out, LOCAL_GET, 1);
-    const64(&mut out, HUGE as i64);
+    const64(&mut out, HUGE);
     out.byte(I64_GE_U);
     empty_block(&mut out, IF);
-    const64(&mut out, HUGE as i64);
+    const64(&mut out, HUGE);
     local(&mut out, LOCAL_SET, 7);
     out.byte(END);
-    if locked {
-        lock(&mut out, head);
-    }
-
-    // Each pass looks for a range of `need` bytes, then grows the memory and gives the new
-    // pages back, so that the next pass finds them.
+    lock_if(&mut out, head, locked);
     empty_block(&mut out, LOOP);
-    const64(&mut out, head.cast_signed());
+    const64(&mut out, head);
     local(&mut out, LOCAL_SET, 2);
     empty_block(&mut out, BLOCK);
     empty_block(&mut out, LOOP);
-    local(&mut out, LOCAL_GET, 2);
-    access(&mut out, I64_LOAD, NEXT);
-    local(&mut out, LOCAL_TEE, 3);
-    out.byte(I64_EQZ);
-    out.byte(BR_IF);
-    out.u32(1);
-    local(&mut out, LOCAL_GET, 3);
-    access(&mut out, I64_LOAD, END_AT);
-    local(&mut out, LOCAL_SET, 4);
-    // The first aligned start in the range. Addresses stay far below the largest u64, so these
-    // sums do not wrap.
-    local(&mut out, LOCAL_GET, 3);
-    local(&mut out, LOCAL_GET, 7);
-    out.byte(I64_ADD);
-    const64(&mut out, 1);
-    out.byte(I64_SUB);
-    const64(&mut out, 0);
-    local(&mut out, LOCAL_GET, 7);
-    out.byte(I64_SUB);
-    out.byte(I64_AND);
-    local(&mut out, LOCAL_TEE, 8);
-    local(&mut out, LOCAL_GET, 1);
-    out.byte(I64_ADD);
-    local(&mut out, LOCAL_GET, 4);
-    out.byte(I64_LE_U);
-    empty_block(&mut out, IF);
-    local(&mut out, LOCAL_GET, 8);
-    local(&mut out, LOCAL_GET, 3);
-    out.byte(I64_EQ);
-    empty_block(&mut out, IF);
-    local(&mut out, LOCAL_GET, 4);
-    local(&mut out, LOCAL_GET, 3);
-    out.byte(I64_SUB);
-    local(&mut out, LOCAL_GET, 1);
-    out.byte(I64_EQ);
-    empty_block(&mut out, IF);
-    // The whole range: `prev` skips it.
-    local(&mut out, LOCAL_GET, 2);
-    local(&mut out, LOCAL_GET, 3);
-    access(&mut out, I64_LOAD, NEXT);
-    access(&mut out, I64_STORE, NEXT);
-    out.byte(ELSE);
-    // Its start: the rest is a range at `range + need`, at least `PAGE` long, in its place.
-    local(&mut out, LOCAL_GET, 3);
-    local(&mut out, LOCAL_GET, 1);
-    out.byte(I64_ADD);
-    local(&mut out, LOCAL_GET, 3);
-    access(&mut out, I64_LOAD, NEXT);
-    access(&mut out, I64_STORE, NEXT);
-    local(&mut out, LOCAL_GET, 3);
-    local(&mut out, LOCAL_GET, 1);
-    out.byte(I64_ADD);
-    local(&mut out, LOCAL_GET, 4);
-    access(&mut out, I64_STORE, END_AT);
-    local(&mut out, LOCAL_GET, 2);
-    local(&mut out, LOCAL_GET, 3);
-    local(&mut out, LOCAL_GET, 1);
-    out.byte(I64_ADD);
-    access(&mut out, I64_STORE, NEXT);
-    out.byte(END);
-    out.byte(ELSE);
-    // Its middle: the range keeps the bytes before the mapping, and the bytes after it, if any,
-    // become a range after it.
-    local(&mut out, LOCAL_GET, 8);
-    local(&mut out, LOCAL_GET, 1);
-    out.byte(I64_ADD);
-    local(&mut out, LOCAL_GET, 4);
-    out.byte(I64_NE);
-    empty_block(&mut out, IF);
-    local(&mut out, LOCAL_GET, 8);
-    local(&mut out, LOCAL_GET, 1);
-    out.byte(I64_ADD);
-    local(&mut out, LOCAL_GET, 3);
-    access(&mut out, I64_LOAD, NEXT);
-    access(&mut out, I64_STORE, NEXT);
-    local(&mut out, LOCAL_GET, 8);
-    local(&mut out, LOCAL_GET, 1);
-    out.byte(I64_ADD);
-    local(&mut out, LOCAL_GET, 4);
-    access(&mut out, I64_STORE, END_AT);
-    local(&mut out, LOCAL_GET, 3);
-    local(&mut out, LOCAL_GET, 8);
-    local(&mut out, LOCAL_GET, 1);
-    out.byte(I64_ADD);
-    access(&mut out, I64_STORE, NEXT);
-    out.byte(END);
-    local(&mut out, LOCAL_GET, 3);
-    local(&mut out, LOCAL_GET, 8);
-    access(&mut out, I64_STORE, END_AT);
-    out.byte(END);
-    // A mapping starts as zeros, and the list wrote to these bytes.
-    local(&mut out, LOCAL_GET, 8);
-    out.byte(I32_CONST);
-    out.i64(0);
-    local(&mut out, LOCAL_GET, 1);
-    out.byte(0xfc);
-    out.u32(11);
-    out.byte(0x00);
-    if locked {
-        unlock(&mut out, head);
-    }
-    local(&mut out, LOCAL_GET, 8);
-    out.byte(RETURN);
-    out.byte(END);
-    local(&mut out, LOCAL_GET, 3);
-    local(&mut out, LOCAL_SET, 2);
-    out.byte(BR);
-    out.u32(0);
+    search_step(&mut out, head, locked);
     out.byte(END);
     out.byte(END);
-
-    // No range fits, and `prev` is the last range or the head. An aligned mapping grows the
-    // memory by `need` past the first aligned address from its end, so that the next pass finds
-    // it whole; the last range may start before that address. Any other grows the memory by the
-    // bytes that the last range lacks if it ends where the memory does, else by `need`.
-    memory_op(&mut out, MEMORY_SIZE);
-    const64(&mut out, 16);
-    out.byte(I64_SHL);
-    local(&mut out, LOCAL_SET, 5);
-    local(&mut out, LOCAL_GET, 5);
-    local(&mut out, LOCAL_GET, 7);
-    out.byte(I64_ADD);
-    const64(&mut out, 1);
-    out.byte(I64_SUB);
-    const64(&mut out, 0);
-    local(&mut out, LOCAL_GET, 7);
-    out.byte(I64_SUB);
-    out.byte(I64_AND);
-    local(&mut out, LOCAL_GET, 1);
-    out.byte(I64_ADD);
-    local(&mut out, LOCAL_GET, 5);
-    out.byte(I64_SUB);
-    local(&mut out, LOCAL_SET, 6);
-    local(&mut out, LOCAL_GET, 2);
-    const64(&mut out, head.cast_signed());
-    out.byte(I64_NE);
-    local(&mut out, LOCAL_GET, 7);
-    const64(&mut out, PAGE as i64);
-    out.byte(I64_EQ);
-    out.byte(I32_AND);
-    empty_block(&mut out, IF);
-    local(&mut out, LOCAL_GET, 2);
-    access(&mut out, I64_LOAD, END_AT);
-    local(&mut out, LOCAL_GET, 5);
-    out.byte(I64_EQ);
-    empty_block(&mut out, IF);
-    local(&mut out, LOCAL_GET, 1);
-    local(&mut out, LOCAL_GET, 5);
-    local(&mut out, LOCAL_GET, 2);
-    out.byte(I64_SUB);
-    out.byte(I64_SUB);
-    local(&mut out, LOCAL_SET, 6);
-    out.byte(END);
-    out.byte(END);
-    // The page count rounds up without adding to the bytes, which may be near the largest u64.
-    local(&mut out, LOCAL_GET, 6);
-    const64(&mut out, 16);
-    out.byte(I64_SHR_U);
-    local(&mut out, LOCAL_GET, 6);
-    const64(&mut out, 0xffff);
-    out.byte(I64_AND);
-    const64(&mut out, 0);
-    out.byte(I64_NE);
-    out.byte(I64_EXTEND_I32_U);
-    out.byte(I64_ADD);
-    memory_op(&mut out, MEMORY_GROW);
-    const64(&mut out, -1);
-    out.byte(I64_EQ);
-    empty_block(&mut out, IF);
-    if locked {
-        unlock(&mut out, head);
-    }
-    const64(&mut out, 0);
-    out.byte(RETURN);
-    out.byte(END);
-    local(&mut out, LOCAL_GET, 5);
-    memory_op(&mut out, MEMORY_SIZE);
-    const64(&mut out, 16);
-    out.byte(I64_SHL);
-    local(&mut out, LOCAL_GET, 5);
-    out.byte(I64_SUB);
-    if locked {
-        call(&mut out, calls, free_pages_id());
-    } else {
-        call(&mut out, calls, unmap_pages_id());
-    }
-    out.byte(BR);
-    out.u32(0);
+    grow_memory(&mut out, calls, head, locked);
     out.byte(END);
     // Every pass ends in a return or a branch back.
     out.byte(0x00);
@@ -893,36 +763,241 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
 
 /// Takes the free-list lock at the word after `head`, retrying until its compare-exchange changes
 /// 0 to 1. Leaves the stack as it found it.
-fn lock(out: &mut Emit, head: u64) {
+fn lock(out: &mut Emit, head: u64)
+    ensures { specs.Emits out.old out.new (lock_code head) }
+{
     empty_block(out, LOOP);
-    const64(out, head.wrapping_add(8).cast_signed());
-    out.byte(I32_CONST);
-    out.i64(0);
-    out.byte(I32_CONST);
-    out.i64(1);
+    const64(out, head.wrapping_add(8));
+    const32(out, 0);
+    const32(out, 1);
     // i32.atomic.rmw.cmpxchg, with a 4-byte alignment.
-    out.byte(0xfe);
-    out.u32(0x48);
-    out.u32(2);
-    out.u64(0);
+    atomic32(out, 0x48);
     // Old value 0 means the lock was free; loop while it was not.
     out.byte(0x45);
     out.byte(0x45);
-    out.byte(BR_IF);
-    out.u32(0);
+    branch(out, BR_IF, 0);
     out.byte(END);
 }
 
 /// Releases the free-list lock.
-fn unlock(out: &mut Emit, head: u64) {
-    const64(out, head.wrapping_add(8).cast_signed());
-    out.byte(I32_CONST);
-    out.i64(0);
+fn unlock(out: &mut Emit, head: u64)
+    ensures { specs.Emits out.old out.new (unlock_code head) }
+{
+    const64(out, head.wrapping_add(8));
+    const32(out, 0);
     // i32.atomic.store, with a 4-byte alignment.
-    out.byte(0xfe);
-    out.u32(0x17);
-    out.u32(2);
-    out.u64(0);
+    atomic32(out, 0x17);
+}
+
+/// The range at `range` fits from `start`: takes the mapping from it, zeroes the mapping and returns
+/// its start.
+fn take_range(out: &mut Emit, head: u64, locked: bool)
+    ensures { specs.Emits out.old out.new (take_code head locked) }
+{
+    local(out, LOCAL_GET, 8);
+    local(out, LOCAL_GET, 3);
+    out.byte(I64_EQ);
+    empty_block(out, IF);
+    local(out, LOCAL_GET, 4);
+    local(out, LOCAL_GET, 3);
+    out.byte(I64_SUB);
+    local(out, LOCAL_GET, 1);
+    out.byte(I64_EQ);
+    empty_block(out, IF);
+    // The whole range: `prev` skips it.
+    local(out, LOCAL_GET, 2);
+    local(out, LOCAL_GET, 3);
+    access(out, I64_LOAD, NEXT);
+    access(out, I64_STORE, NEXT);
+    out.byte(ELSE);
+    // Its start: the rest is a range at `range + need`, at least `PAGE` long, in its place.
+    local(out, LOCAL_GET, 3);
+    local(out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
+    local(out, LOCAL_GET, 3);
+    access(out, I64_LOAD, NEXT);
+    access(out, I64_STORE, NEXT);
+    local(out, LOCAL_GET, 3);
+    local(out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
+    local(out, LOCAL_GET, 4);
+    access(out, I64_STORE, END_AT);
+    local(out, LOCAL_GET, 2);
+    local(out, LOCAL_GET, 3);
+    local(out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
+    access(out, I64_STORE, NEXT);
+    out.byte(END);
+    out.byte(ELSE);
+    // Its middle: the range keeps the bytes before the mapping, and the bytes after it, if any,
+    // become a range after it.
+    local(out, LOCAL_GET, 8);
+    local(out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
+    local(out, LOCAL_GET, 4);
+    out.byte(I64_NE);
+    empty_block(out, IF);
+    local(out, LOCAL_GET, 8);
+    local(out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
+    local(out, LOCAL_GET, 3);
+    access(out, I64_LOAD, NEXT);
+    access(out, I64_STORE, NEXT);
+    local(out, LOCAL_GET, 8);
+    local(out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
+    local(out, LOCAL_GET, 4);
+    access(out, I64_STORE, END_AT);
+    local(out, LOCAL_GET, 3);
+    local(out, LOCAL_GET, 8);
+    local(out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
+    access(out, I64_STORE, NEXT);
+    out.byte(END);
+    local(out, LOCAL_GET, 3);
+    local(out, LOCAL_GET, 8);
+    access(out, I64_STORE, END_AT);
+    out.byte(END);
+    // A mapping starts as zeros, and the list wrote to these bytes.
+    local(out, LOCAL_GET, 8);
+    const32(out, 0);
+    local(out, LOCAL_GET, 1);
+    fill(out);
+    unlock_if(out, head, locked);
+    local(out, LOCAL_GET, 8);
+    out.byte(RETURN);
+}
+
+/// One step of the walk down the free list from `prev`: leaves the inner block when the list ends,
+/// and takes a range that fits.
+fn search_step(out: &mut Emit, head: u64, locked: bool)
+    ensures { specs.Emits out.old out.new (search_code head locked) }
+{
+    local(out, LOCAL_GET, 2);
+    access(out, I64_LOAD, NEXT);
+    local(out, LOCAL_TEE, 3);
+    out.byte(I64_EQZ);
+    branch(out, BR_IF, 1);
+    local(out, LOCAL_GET, 3);
+    access(out, I64_LOAD, END_AT);
+    local(out, LOCAL_SET, 4);
+    // The first aligned start in the range. Addresses stay far below the largest u64, so these
+    // sums do not wrap.
+    local(out, LOCAL_GET, 3);
+    local(out, LOCAL_GET, 7);
+    out.byte(I64_ADD);
+    const64(out, 1);
+    out.byte(I64_SUB);
+    const64(out, 0);
+    local(out, LOCAL_GET, 7);
+    out.byte(I64_SUB);
+    out.byte(I64_AND);
+    local(out, LOCAL_TEE, 8);
+    local(out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
+    local(out, LOCAL_GET, 4);
+    out.byte(I64_LE_U);
+    empty_block(out, IF);
+    take_range(out, head, locked);
+    out.byte(END);
+    local(out, LOCAL_GET, 3);
+    local(out, LOCAL_SET, 2);
+    branch(out, BR, 0);
+}
+
+/// No range fits, and `prev` is the last range or the head. An aligned mapping grows the memory by
+/// `need` past the first aligned address from its end, so that the next pass finds it whole; the last
+/// range may start before that address. Any other grows the memory by the bytes that the last range
+/// lacks if it ends where the memory does, else by `need`. The new pages go back to the list through
+/// `_free_pages`, or `_unmap_pages` without threads, and the walk starts again.
+fn grow_memory(out: &mut Emit, calls: &mut Vec<CallSite>, head: u64, locked: bool)
+    ensures { specs.Emits out.old out.new (grow_code head locked) }
+{
+    let target = if locked { free_pages_id() } else { unmap_pages_id() };
+    memory_op(out, MEMORY_SIZE);
+    const64(out, 16);
+    out.byte(I64_SHL);
+    local(out, LOCAL_SET, 5);
+    local(out, LOCAL_GET, 5);
+    local(out, LOCAL_GET, 7);
+    out.byte(I64_ADD);
+    const64(out, 1);
+    out.byte(I64_SUB);
+    const64(out, 0);
+    local(out, LOCAL_GET, 7);
+    out.byte(I64_SUB);
+    out.byte(I64_AND);
+    local(out, LOCAL_GET, 1);
+    out.byte(I64_ADD);
+    local(out, LOCAL_GET, 5);
+    out.byte(I64_SUB);
+    local(out, LOCAL_SET, 6);
+    local(out, LOCAL_GET, 2);
+    const64(out, head);
+    out.byte(I64_NE);
+    local(out, LOCAL_GET, 7);
+    const64(out, PAGE);
+    out.byte(I64_EQ);
+    out.byte(I32_AND);
+    empty_block(out, IF);
+    local(out, LOCAL_GET, 2);
+    access(out, I64_LOAD, END_AT);
+    local(out, LOCAL_GET, 5);
+    out.byte(I64_EQ);
+    empty_block(out, IF);
+    local(out, LOCAL_GET, 1);
+    local(out, LOCAL_GET, 5);
+    local(out, LOCAL_GET, 2);
+    out.byte(I64_SUB);
+    out.byte(I64_SUB);
+    local(out, LOCAL_SET, 6);
+    out.byte(END);
+    out.byte(END);
+    // The page count rounds up without adding to the bytes, which may be near the largest u64.
+    local(out, LOCAL_GET, 6);
+    const64(out, 16);
+    out.byte(I64_SHR_U);
+    local(out, LOCAL_GET, 6);
+    const64(out, 0xffff);
+    out.byte(I64_AND);
+    const64(out, 0);
+    out.byte(I64_NE);
+    out.byte(I64_EXTEND_I32_U);
+    out.byte(I64_ADD);
+    memory_op(out, MEMORY_GROW);
+    const64(out, u64::MAX);
+    out.byte(I64_EQ);
+    empty_block(out, IF);
+    unlock_if(out, head, locked);
+    const64(out, 0);
+    out.byte(RETURN);
+    out.byte(END);
+    local(out, LOCAL_GET, 5);
+    memory_op(out, MEMORY_SIZE);
+    const64(out, 16);
+    out.byte(I64_SHL);
+    local(out, LOCAL_GET, 5);
+    out.byte(I64_SUB);
+    call(out, calls, target);
+    branch(out, BR, 0);
+}
+
+/// Gives the free-list lock back if the program has threads.
+fn unlock_if(out: &mut Emit, head: u64, locked: bool)
+    ensures { specs.Emits out.old out.new (when_locked locked (unlock_code head)) }
+{
+    if locked {
+        unlock(out, head);
+    }
+}
+
+/// Takes the free-list lock if the program has threads.
+fn lock_if(out: &mut Emit, head: u64, locked: bool)
+    ensures { specs.Emits out.old out.new (when_locked locked (lock_code head)) }
+{
+    if locked {
+        lock(out, head);
+    }
 }
 
 fn atomic_i64_load(out: &mut Emit, offset: u64) {
@@ -1039,7 +1114,7 @@ fn spawn_code(config: ThreadConfig, calls: &mut Vec<CallSite>) -> Vec<u8> {
         local(&mut out, LOCAL_GET, 3);
         out.byte(I64_ADD);
         if align > 1 {
-            const64(&mut out, (align - 1).cast_signed());
+            const64(&mut out, align - 1);
             out.byte(I64_ADD);
             out.byte(I64_CONST);
             out.i64_bits(!(align - 1));
@@ -1141,7 +1216,7 @@ fn free_pages_code(head: u64) -> Vec<u8> {
     local(&mut out, LOCAL_SET, 2);
 
     // Finds `prev`, the last range before `start`, or the head.
-    const64(&mut out, head.cast_signed());
+    const64(&mut out, head);
     local(&mut out, LOCAL_SET, 3);
     empty_block(&mut out, BLOCK);
     empty_block(&mut out, LOOP);
@@ -1180,7 +1255,7 @@ fn free_pages_code(head: u64) -> Vec<u8> {
 
     // So does a range that ends at its start.
     local(&mut out, LOCAL_GET, 3);
-    const64(&mut out, head.cast_signed());
+    const64(&mut out, head);
     out.byte(I64_NE);
     empty_block(&mut out, IF);
     local(&mut out, LOCAL_GET, 3);
