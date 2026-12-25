@@ -1,0 +1,1100 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Runs for the wasm64 scalar leaves: constants, address and load rvalues, scalar stores, returns
+-- and the remaining scalar rvalue assignments from the bytes `emit_statement` states.
+
+from RattleGenerated.Prelude use ThisTarget
+mod LeafRuns ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from native.List use get_elem?, length, set
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb, ltb-eq-true_iff
+from RattleDenotation.Expressions use Locals, update, offset_by
+from RattleLanguage.Syntax use Local
+from RattleLanguage.Value use Value, bool, float, int, ptr
+from RattleMemory.Memory use Block, has_address, Memory as MirMemory
+from RattleWasm.Aggregates use in_slot, slot_apart
+from RattleWasm.Bodies use ReturnsUnder, RunsUnder, returns_then, runs_nil, runs_then
+from RattleWasm.Calls use return_through
+from RattleWasm.Execution use
+    Executes, exec_const, exec_drop, exec_global_get, exec_global_set, exec_i64_binop, exec_load_f,
+    exec_load_i64, exec_local_get, exec_local_set, exec_memory_copy, exec_store_f, exec_store_i64,
+    executes_append, executes_cons, executes_nil, executes_nil-steps, executes_to, executes_to-steps, loaded_i64, with_code,
+    exec_const-steps, exec_drop-steps, exec_global_get-steps, exec_global_set-steps,
+    exec_i64_binop-steps, exec_load_f-steps, exec_load_i64-steps, exec_local_get-steps,
+    exec_local_set-steps, exec_memory_copy-steps, exec_store_f-steps, exec_store_i64-steps
+from RattleWasm.Encoding use float_bytes
+from RattleWasm.Machine use Frame, State, eval_i64, frame_function, overflows, valid_width, vfloat
+from RattleWasm.Matching use Encodes, Home, Homes, Matches, matches_keep, matches_store, stored, suits, word_of
+from RattleWasm.Memory use Memory as WasmMemory, copy, in_bounds, load_le, store_le
+from RattleWasm.FloatSimulation use float_home, load_float_local, load_float_local_steps
+from RattleWasm.Pointers use
+    digit, element_address, field_address, load_int, store_int, store_le_digit, store_le_low,
+    store_le_writes, store_found, written
+from RattleWasm.PointerValues use load_float, store_float, store_wide, store_wide_constant_through
+from RattleWasm.Proofs.Memory use
+    byte_at, load_le_same, pages_unchanged, store_le_outside, store_le_pages
+from RattleWasm.Simulation use address_code, load_local, load_local_steps, push_address, push_address_steps, reads_back
+from RattleWasm.Syntax use
+    BinOp, Instr, Module, b_add, b_eq, b_mul, b_sub, cnil, code_of, const, drop, global_get, global_set,
+    i32_wrap_i64, i64_binop, if_else, load_f, load_i64, local_get, local_set, memory_copy,
+    memory_fill, return, store_f, store_i64, unreachable
+from RattleWasm.Values use Val, i64_add, i64_eq, i64_mul, two64, vi32, vi64, wrap32
+from Rattle.wasm64_backend.specs use
+    Adds, AddsAll, AddsSome, Emits, PushesOperand, PushesProjections, PushesTermTable,
+    PushesMethodSlot, PushesTableArg, BundleParts, PassesResult, CopiesResult, ReturnsCode,
+    StoresValue, StoresWideConstant, AssignsScalar, EmitsRvalue, EmitsLeaf, PushesPlace,
+    emits_append, emits_cons, emits_nil, emits_of_adds_all, frame_address, home_offset,
+    scalar_bytes, scalar_load, scalar_store, format_of, signed_scalar, constant_val, load_half,
+    store_half, constant_halves,
+    extra_at, tmp_at, offset_or_zero
+from Rattle.wasm64_backend.types use abi-Scalar as Scalar, abi-ValueKind as ValueKind, codegen-LocalInfo as LocalInfo
+from Rattle.mir.types use ty-Format as MirFormat
+from Rattle.wasm64_backend.crate.proofs.Statements use
+    HomesFit, Supplies, operand_runs, push_val, value_format, value_val, home_of, scalar_format,
+    int_load, int_store, float_value
+use Rattle.wasm64_backend.crate.proofs.Runs as runs
+from Rattle.mir.types use rvalue-Operand as Operand, rvalue-Projection as Projection, rvalue-Rvalue as Rvalue-variants
+from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place
+from RattleIeee.Float use Format, binary32, binary64
+
+-- ## Constants
+
+-- A constant push `const (vi64 value)` runs under any outer frames and pushed value on the stack.
+pub const_runs : {m : Module} {s : State} {old new : List ℕ} {value : ℕ}
+    → Adds old new (const (vi64 value))
+    → (code : List Instr) × Emits old new code
+      × RunsUnder m code s (record s { stack = vi64 value ∷ s.stack }) []
+unfolding exec_const
+const_runs {m = m} {s = s} {old = old} {new = new} {value = value} adds =
+  ( [ const (vi64 value) ]
+  , emits_cons adds (emits_nil new)
+  , record {
+      run = λ fs. exec_const m (record s { frames = fs }) (vi64 value);
+      counts = λ _ _. refl;
+    } )
+
+
+-- A constant push of any wasm value runs under any outer frames.
+pub val_const_runs : {m : Module} {s : State} {old new : List ℕ} {v : Val}
+    → Adds old new (const v)
+    → (code : List Instr) × Emits old new code
+      × RunsUnder m code s (record s { stack = v ∷ s.stack }) []
+unfolding exec_const
+val_const_runs {m = m} {s = s} {old = old} {new = new} {v = v} adds =
+  ( [ const v ]
+  , emits_cons adds (emits_nil new)
+  , record {
+      run = λ fs. exec_const m (record s { frames = fs }) v;
+      counts = λ _ _. refl;
+    } )
+
+-- ## Runs of single instructions under any outer frames
+
+-- Change the end state of a run by an equality that holds for every list of outer frames.
+pub runs_to_state : {m : Module} {code : List Instr} {s t t' : State}
+    → ((fs : List Frame) → record t { frames = fs } ≡ record t' { frames = fs })
+    → RunsUnder m code s t [] → RunsUnder m code s t' []
+runs_to_state {m = m} {s = s} {t = t} {t' = t'} same r = record {
+  run = λ fs. executes_to (ap (λ st. with_code st cnil) (same fs)) (r.run fs);
+  counts = λ fs gs.
+    executes_to-steps (ap (λ st. with_code st cnil) (same fs)) (r.run fs)
+    ∙ r.counts fs gs
+    ∙ sym (executes_to-steps (ap (λ st. with_code st cnil) (same gs)) (r.run gs));
+}
+
+pub drop_runs : {m : Module} (s : State) (v : Val) (below : List Val)
+    → s.stack ≡ v ∷ below
+    → RunsUnder m [ drop ] s (record s { stack = below }) []
+drop_runs {m = m} s v below top = record {
+  run = λ fs. exec_drop m (record s { frames = fs }) v below top;
+  counts = λ fs gs.
+    exec_drop-steps m (record s { frames = fs }) v below top
+    ∙ sym (exec_drop-steps m (record s { frames = gs }) v below top);
+}
+
+pub local_get_runs : {m : Module} (s : State) (index : ℕ) (v : Val)
+    → get_elem? s.locals index ≡ some v
+    → RunsUnder m [ local_get index ] s (record s { stack = v ∷ s.stack }) []
+local_get_runs {m = m} s index v found = record {
+  run = λ fs. exec_local_get m (record s { frames = fs }) index v found;
+  counts = λ fs gs.
+    exec_local_get-steps m (record s { frames = fs }) index v found
+    ∙ sym (exec_local_get-steps m (record s { frames = gs }) index v found);
+}
+
+pub local_set_runs : {m : Module} (s : State) (index : ℕ) (v : Val) (below : List Val)
+    → s.stack ≡ v ∷ below → ltb index (length s.locals) ≡ true
+    → RunsUnder m [ local_set index ] s
+        (record s { locals = set s.locals index v; stack = below }) []
+local_set_runs {m = m} s index v below top inside = record {
+  run = λ fs. exec_local_set m (record s { frames = fs }) index v below top inside;
+  counts = λ fs gs.
+    exec_local_set-steps m (record s { frames = fs }) index v below top inside
+    ∙ sym (exec_local_set-steps m (record s { frames = gs }) index v below top inside);
+}
+
+pub global_get_runs : {m : Module} (s : State) (index : ℕ) (v : Val)
+    → get_elem? s.globals index ≡ some v
+    → RunsUnder m [ global_get index ] s (record s { stack = v ∷ s.stack }) []
+global_get_runs {m = m} s index v found = record {
+  run = λ fs. exec_global_get m (record s { frames = fs }) index v found;
+  counts = λ fs gs.
+    exec_global_get-steps m (record s { frames = fs }) index v found
+    ∙ sym (exec_global_get-steps m (record s { frames = gs }) index v found);
+}
+
+pub global_set_runs : {m : Module} (s : State) (index : ℕ) (v : Val) (below : List Val)
+    → s.stack ≡ v ∷ below → ltb index (length s.globals) ≡ true
+    → RunsUnder m [ global_set index ] s
+        (record s { globals = set s.globals index v; stack = below }) []
+global_set_runs {m = m} s index v below top inside = record {
+  run = λ fs. exec_global_set m (record s { frames = fs }) index v below top inside;
+  counts = λ fs gs.
+    exec_global_set-steps m (record s { frames = fs }) index v below top inside
+    ∙ sym (exec_global_set-steps m (record s { frames = gs }) index v below top inside);
+}
+
+pub i64_binop_runs : {m : Module} (s : State) (op : BinOp) (x y : ℕ) (result : Val) (below : List Val)
+    → s.stack ≡ vi64 y ∷ vi64 x ∷ below
+    → eval_i64 op x y ≡ some result → overflows 64 op x y ≡ false
+    → RunsUnder m [ i64_binop op ] s (record s { stack = result ∷ below }) []
+i64_binop_runs {m = m} s op x y result below top value fine = record {
+  run = λ fs. exec_i64_binop m (record s { frames = fs }) op x y result below top value fine;
+  counts = λ fs gs.
+    exec_i64_binop-steps m (record s { frames = fs }) op x y result below top value fine
+    ∙ sym (exec_i64_binop-steps m (record s { frames = gs }) op x y result below top value fine);
+}
+
+pub load_i64_runs : {m : Module} (s : State) (width : ℕ) (signed : Bool)
+    (offset address : ℕ) (below : List Val)
+    → s.stack ≡ vi64 address ∷ below
+    → (valid_width width && in_bounds s.mem (address + offset) width) ≡ true
+    → RunsUnder m [ load_i64 width signed offset ] s
+        (record s { stack = vi64 (loaded_i64 width signed (load_le width s.mem (address + offset))) ∷ below }) []
+load_i64_runs {m = m} s width signed offset address below top fits = record {
+  run = λ fs. exec_load_i64 m (record s { frames = fs }) width signed offset address below top fits;
+  counts = λ fs gs.
+    exec_load_i64-steps m (record s { frames = fs }) width signed offset address below top fits
+    ∙ sym (exec_load_i64-steps m (record s { frames = gs }) width signed offset address below top fits);
+}
+
+pub store_i64_runs : {m : Module} (s : State) (width offset address value : ℕ) (below : List Val)
+    → s.stack ≡ vi64 value ∷ vi64 address ∷ below
+    → (valid_width width && in_bounds s.mem (address + offset) width) ≡ true
+    → RunsUnder m [ store_i64 width offset ] s
+        (record s { stack = below; mem = store_le width value s.mem (address + offset) }) []
+store_i64_runs {m = m} s width offset address value below top fits = record {
+  run = λ fs. exec_store_i64 m (record s { frames = fs }) width offset address value below top fits;
+  counts = λ fs gs.
+    exec_store_i64-steps m (record s { frames = fs }) width offset address value below top fits
+    ∙ sym (exec_store_i64-steps m (record s { frames = gs }) width offset address value below top fits);
+}
+
+pub load_f_runs : {m : Module} (s : State) (f : Format) (offset address : ℕ) (below : List Val)
+    → s.stack ≡ vi64 address ∷ below
+    → in_bounds s.mem (address + offset) (float_bytes f) ≡ true
+    → RunsUnder m [ load_f f offset ] s
+        (record s { stack = vfloat f (load_le (float_bytes f) s.mem (address + offset)) ∷ below }) []
+load_f_runs {m = m} s f offset address below top fits = record {
+  run = λ fs. exec_load_f m (record s { frames = fs }) f offset address below top fits;
+  counts = λ fs gs.
+    exec_load_f-steps m (record s { frames = fs }) f offset address below top fits
+    ∙ sym (exec_load_f-steps m (record s { frames = gs }) f offset address below top fits);
+}
+
+pub store_f_runs : {m : Module} (s : State) (f : Format) (offset address value : ℕ) (below : List Val)
+    → s.stack ≡ vfloat f value ∷ vi64 address ∷ below
+    → in_bounds s.mem (address + offset) (float_bytes f) ≡ true
+    → RunsUnder m [ store_f f offset ] s
+        (record s { stack = below; mem = store_le (float_bytes f) value s.mem (address + offset) }) []
+store_f_runs {m = m} s RattleIeee.Float.binary32 offset address value below top fits = record {
+  run = λ fs. exec_store_f m (record s { frames = fs }) binary32 offset address value below top fits;
+  counts = λ fs gs.
+    exec_store_f-steps m (record s { frames = fs }) binary32 offset address value below top fits
+    ∙ sym (exec_store_f-steps m (record s { frames = gs }) binary32 offset address value below top fits);
+}
+store_f_runs {m = m} s RattleIeee.Float.binary64 offset address value below top fits = record {
+  run = λ fs. exec_store_f m (record s { frames = fs }) binary64 offset address value below top fits;
+  counts = λ fs gs.
+    exec_store_f-steps m (record s { frames = fs }) binary64 offset address value below top fits
+    ∙ sym (exec_store_f-steps m (record s { frames = gs }) binary64 offset address value below top fits);
+}
+
+pub memory_copy_runs : {m : Module} (s : State) (dest source count : ℕ) (below : List Val)
+    → s.stack ≡ vi64 count ∷ vi64 source ∷ vi64 dest ∷ below
+    → (in_bounds s.mem dest count && in_bounds s.mem source count) ≡ true
+    → RunsUnder m [ memory_copy ] s
+        (record s { stack = below; mem = copy s.mem dest source count }) []
+memory_copy_runs {m = m} s dest source count below top fits = record {
+  run = λ fs. exec_memory_copy m (record s { frames = fs }) dest source count below top fits;
+  counts = λ fs gs.
+    exec_memory_copy-steps m (record s { frames = fs }) dest source count below top fits
+    ∙ sym (exec_memory_copy-steps m (record s { frames = gs }) dest source count below top fits);
+}
+
+pub push_address_runs : {m : Module} (s : State) (frame_local frame offset : ℕ)
+    → get_elem? s.locals frame_local ≡ some (vi64 frame)
+    → frame + offset < two64
+    → RunsUnder m (address_code frame_local offset) s
+        (record s { stack = vi64 (frame + offset) ∷ s.stack }) []
+push_address_runs {m = m} s frame_local frame offset found small = record {
+  run = λ fs. push_address m (record s { frames = fs }) frame_local frame offset found small;
+  counts = λ fs gs.
+    push_address_steps m (record s { frames = fs }) frame_local frame offset found small
+    ∙ sym (push_address_steps m (record s { frames = gs }) frame_local frame offset found small);
+}
+
+-- Loading an integer local runs under any outer frames.
+pub load_local_runs : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (local : Local) (home : Home) (value : Value)
+    → (matched : Matches homes frame_local locals memory s)
+    → (at : homes local ≡ some home) → (has : locals local ≡ some value)
+    → RunsUnder m (address_code frame_local home.offset ++ [ load_i64 home.width home.signed 0 ]) s
+        (record s { stack = vi64 (word_of value) ∷ s.stack }) []
+load_local_runs {homes = homes} {frame_local = frame_local} {locals = locals} {memory = memory}
+    m s local home value matched at has = record {
+  run = λ fs. load_local m (record s { frames = fs }) local home value
+      (matches_keep matched refl refl refl) at has;
+  counts = λ fs gs.
+    load_local_steps m (record s { frames = fs }) local home value
+        (matches_keep matched refl refl refl) at has
+    ∙ sym (load_local_steps m (record s { frames = gs }) local home value
+        (matches_keep matched refl refl refl) at has);
+}
+
+-- Loading a float local runs under any outer frames.
+pub load_float_local_runs : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (local : Local) (home : Home) (f : Format) (bits : ℕ)
+    → (matched : Matches homes frame_local locals memory s)
+    → (at : homes local ≡ some home) → (has : locals local ≡ some (float f bits))
+    → RunsUnder m (address_code frame_local home.offset ++ [ load_f f 0 ]) s
+        (record s { stack = vfloat f bits ∷ s.stack }) []
+load_float_local_runs {homes = homes} {frame_local = frame_local} {locals = locals} {memory = memory}
+    m s local home f bits matched at has = record {
+  run = λ fs. load_float_local m (record s { frames = fs }) local home f bits
+      (matches_keep matched refl refl refl) at has;
+  counts = λ fs gs.
+    load_float_local_steps m (record s { frames = fs }) local home f bits
+        (matches_keep matched refl refl refl) at has
+    ∙ sym (load_float_local_steps m (record s { frames = gs }) local home f bits
+        (matches_keep matched refl refl refl) at has);
+}
+
+-- Copying a scalar local inside operand emission: its address code and load, as the emitted code
+-- bytes name them.
+copy_int_operand_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (local : Local) (info : LocalInfo) (scalar : Scalar) (value : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals local ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+    → values local ≡ some value
+    → scalar_format scalar ≡ none
+    → PushesOperand frame locals (Operand.Copy local) old new
+    → (code : List Instr) × Emits old new code
+      × RunsUnder m code s (record s { stack = value_val value ∷ s.stack }) []
+copy_int_operand_runs {homes = homes} {frame = frame} {values = values} {memory = memory}
+    {locals = locals} {old = old} {new = new} m s local info scalar value matched fit found kind has
+    plain (named, named_is, loaded, at, shape, middle, address, load) =
+  let same : named ≡ info = some-injective named info (sym named_is ∙ found) in
+  let address_is : AddsAll old middle (frame_address frame info.offset) =
+    subst (λ i. AddsAll old middle (frame_address frame i.offset)) same address in
+  let home = home_of info scalar in
+  let at_home : homes local ≡ some home = fit.home_is local info scalar found kind in
+  let lives = matched.lives local home at_home in
+  let plain_value : value_format value ≡ none = fit.kind_is local info scalar value found kind has ∙ plain in
+  elim shape [
+    | inl scalar_shape ↦
+        let kinds : ValueKind.Scalar loaded ≡ ValueKind.Scalar scalar =
+          sym scalar_shape.0 ∙ ap (λ i. i.kind) same ∙ kind in
+        let loaded_is : loaded ≡ scalar = cc only (kinds) in
+        let load_some : Adds middle new (load_i64 (scalar_bytes scalar) (signed_scalar scalar) 0) =
+          subst (λ opt. AddsSome middle new opt) (int_load scalar plain lives.0)
+            (subst (λ a. AddsSome middle new (scalar_load scalar a)) scalar_shape.1
+              (subst (λ k. AddsSome middle new (scalar_load k at)) loaded_is load)) in
+        let load_instr_is : scalar_load scalar 0
+            ≡ some (load_i64 (scalar_bytes scalar) (signed_scalar scalar) 0) =
+          int_load scalar plain lives.0 in
+        let value_is : value_val value ≡ vi64 (word_of value) =
+          ap (λ fmt. push_val fmt (word_of value)) plain_value in
+        let load_run = load_local_runs m s local home value matched at_home has in
+        let retarget = runs_to_state
+          (λ fs. ap (λ v. record (record s { frames = fs }) { stack = v ∷ s.stack }) (sym value_is))
+          load_run in
+        ( frame_address frame info.offset ++ [ load_i64 (scalar_bytes scalar) (signed_scalar scalar) 0 ]
+        , emits_append (frame_address frame info.offset)
+            (emits_of_adds_all (frame_address frame info.offset) address_is)
+            (emits_cons load_some (emits_nil new))
+        , retarget )
+    | inr fixed ↦ absurd (cc only (sym fixed ∙ ap (λ i. i.kind) same ∙ kind)) ]
+
+copy_float_operand_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (local : Local) (info : LocalInfo) (format : MirFormat) (value : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals local ≡ some info → info.kind ≡ ValueKind.Scalar (Scalar.Float format)
+    → values local ≡ some value
+    → PushesOperand frame locals (Operand.Copy local) old new
+    → (code : List Instr) × Emits old new code
+      × RunsUnder m code s (record s { stack = value_val value ∷ s.stack }) []
+copy_float_operand_runs {homes = homes} {frame = frame} {values = values} {memory = memory}
+    {locals = locals} {old = old} {new = new} m s local info format value matched fit found kind has
+    (named, named_is, loaded, at, shape, middle, address, load) =
+  let same : named ≡ info = some-injective named info (sym named_is ∙ found) in
+  let address_is : AddsAll old middle (frame_address frame info.offset) =
+    subst (λ i. AddsAll old middle (frame_address frame i.offset)) same address in
+  let home = home_of info (Scalar.Float format) in
+  let at_home : homes local ≡ some home = fit.home_is local info (Scalar.Float format) found kind in
+  let lives = matched.lives local home at_home in
+  let is_format : value_format value ≡ scalar_format (Scalar.Float format) =
+    fit.kind_is local info (Scalar.Float format) value found kind has in
+  let f : Format = format_of format in
+  let float_is = float_value value f is_format in
+  elim shape [
+    | inl scalar_shape ↦
+        let loaded_is : loaded ≡ Scalar.Float format = cc only (sym scalar_shape.0 ∙ ap (λ i. i.kind) same ∙ kind) in
+        let load_some : Adds middle new (load_f f 0) =
+          subst (λ opt. AddsSome middle new opt) (refl {A = Option Instr} {a = some (load_f f 0)})
+            (subst (λ a. AddsSome middle new (scalar_load (Scalar.Float format) a)) scalar_shape.1
+              (subst (λ k. AddsSome middle new (scalar_load k at)) loaded_is load)) in
+        let value_is : value_val value ≡ vfloat f (word_of value) =
+          ap (λ fmt. push_val fmt (word_of value)) is_format in
+        let load_run = load_float_local_runs m s local home f (word_of value) matched at_home
+          (has ∙ ap some float_is) in
+        let retarget = runs_to_state
+          (λ fs. ap (λ v. record (record s { frames = fs }) { stack = v ∷ s.stack }) (sym value_is))
+          load_run in
+        ( frame_address frame info.offset ++ [ load_f f 0 ]
+        , emits_append (frame_address frame info.offset)
+            (emits_of_adds_all (frame_address frame info.offset) address_is)
+            (emits_cons load_some (emits_nil new))
+        , retarget )
+    | inr fixed ↦ absurd (cc only (sym fixed ∙ ap (λ i. i.kind) same ∙ kind)) ]
+
+copy_operand_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (local : Local) (info : LocalInfo) (scalar : Scalar) (value : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals local ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+    → values local ≡ some value
+    → PushesOperand frame locals (Operand.Copy local) old new
+    → (code : List Instr) × Emits old new code
+      × RunsUnder m code s (record s { stack = value_val value ∷ s.stack }) []
+copy_operand_runs m s local info Scalar.Bool value matched fit found kind has pushes =
+  copy_int_operand_runs m s local info Scalar.Bool value matched fit found kind has refl pushes
+copy_operand_runs m s local info (Scalar.Signed t) value matched fit found kind has pushes =
+  copy_int_operand_runs m s local info (Scalar.Signed t) value matched fit found kind has refl pushes
+copy_operand_runs m s local info (Scalar.Unsigned t) value matched fit found kind has pushes =
+  copy_int_operand_runs m s local info (Scalar.Unsigned t) value matched fit found kind has refl pushes
+copy_operand_runs m s local info (Scalar.Float format) value matched fit found kind has pushes =
+  copy_float_operand_runs m s local info format value matched fit found kind has pushes
+
+-- A pushed operand runs under any outer frames to `value_val value` on top of the stack.
+pub pushes_operand_runs : {homes : Homes} {frame : ℕ} {values : Locals}
+    {memory : MirMemory} {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (operand : Operand) (value : Value)
+    → Matches homes frame values memory s → HomesFit locals homes values
+    → Supplies locals values operand value
+    → PushesOperand frame locals operand old new
+    → (code : List Instr) × Emits old new code
+      × RunsUnder m code s (record s { stack = value_val value ∷ s.stack }) []
+pushes_operand_runs {old = old} {new = new} m s (Operand.Copy local) value matched fit
+    (info, scalar, found, kind, has) pushes =
+  copy_operand_runs m s local info scalar value matched fit found kind has pushes
+pushes_operand_runs {old = old} {new = new} m s (Operand.Constant ty bits) value matched fit
+    (scalar, of_ty, pushed_is) (named, named_of, adds) =
+  let same : named ≡ scalar = some-injective named scalar (sym named_of ∙ of_ty) in
+  let adds_is : Adds old new (const (value_val value)) =
+    subst (λ v. Adds old new (const v)) pushed_is
+      (subst (λ k. Adds old new (const (constant_val k bits))) same adds) in
+  val_const_runs {m = m} {s = s} {old = old} {new = new} {v = value_val value} adds_is
+pushes_operand_runs m s (Operand.WideConstant _ _) value matched fit supplies pushes =
+  absurd (false≢true supplies)
+
+
+-- ## Addresses and projections
+
+-- Adding a field offset to an address already on the stack. The result is the possibly wrapped
+-- sum; a zero offset pushes nothing and leaves the address as it was.
+pub offset_add_runs : {m : Module} (s : State) (base offset : ℕ)
+    → (end : ℕ) × RunsUnder m (cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ])
+        (record s { stack = vi64 base ∷ s.stack })
+        (record s { stack = vi64 end ∷ s.stack }) []
+offset_add_runs {m = m} s base offset = by_zero (eqb offset 0) refl
+  where
+    start : State
+    start = record s { stack = vi64 base ∷ s.stack }
+    by_zero : (zeroish : Bool) → eqb offset 0 ≡ zeroish
+        → (end : ℕ) × RunsUnder m (cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ])
+            start (record s { stack = vi64 end ∷ s.stack }) []
+    by_zero true is_zero =
+      ( base
+      , subst (λ code. RunsUnder m code start start [])
+          (sym (ap (λ zeroish. cond zeroish [] [ const (vi64 offset), i64_binop b_add ]) is_zero))
+          (record {
+            run = λ fs. executes_nil m (record start { frames = fs });
+            counts = λ fs gs.
+              executes_nil-steps m (record start { frames = fs })
+              ∙ sym (executes_nil-steps m (record start { frames = gs }));
+          }) )
+    by_zero false not_zero =
+      ( i64_add base offset
+      , subst (λ code. RunsUnder m code start (record s { stack = vi64 (i64_add base offset) ∷ s.stack }) [])
+          (sym (ap (λ zeroish. cond zeroish [] [ const (vi64 offset), i64_binop b_add ]) not_zero))
+          (runs_then const_run add_run) )
+      where
+        after_const : State
+        after_const = record start { stack = vi64 offset ∷ vi64 base ∷ s.stack }
+        end : ℕ
+        end = i64_add base offset
+        const_run : RunsUnder m [ const (vi64 offset) ] start after_const []
+        const_run = record {
+          run = λ fs. exec_const m (record start { frames = fs }) (vi64 offset);
+          counts = λ fs gs.
+            exec_const-steps m (record start { frames = fs }) (vi64 offset)
+            ∙ sym (exec_const-steps m (record start { frames = gs }) (vi64 offset));
+        }
+        add_run : RunsUnder m [ i64_binop b_add ] after_const
+            (record s { stack = vi64 end ∷ s.stack }) []
+        add_run = record {
+          run = λ fs. exec_i64_binop m (record after_const { frames = fs })
+              b_add base offset (vi64 end) s.stack refl refl refl;
+          counts = λ fs gs.
+            exec_i64_binop-steps m (record after_const { frames = fs })
+              b_add base offset (vi64 end) s.stack refl refl refl
+            ∙ sym (exec_i64_binop-steps m (record after_const { frames = gs })
+              b_add base offset (vi64 end) s.stack refl refl refl);
+        }
+
+mutual
+  -- The values of the operands that an element or further projection pushes.
+  pub data ProjectionArgs (locals : List LocalInfo) (values : Locals) : (ps : List Projection) → Type 0 where
+    args_nil : ProjectionArgs locals values []
+    args_field : {a b : ℕ} {rest : List Projection}
+        → ProjectionArgs locals values rest → ProjectionArgs locals values (Projection.Field a b ∷ rest)
+    args_element : {index : Operand} {rest : List Projection}
+        (value : Value) (n : ℕ) → (value_val value ≡ vi64 n) → Supplies locals values index value
+        → ProjectionArgs locals values rest → ProjectionArgs locals values (Projection.Element index ∷ rest)
+    args_further : {count : Operand} {rest : List Projection}
+        (value : Value) (n : ℕ) → (value_val value ≡ vi64 n) → Supplies locals values count value
+        → ProjectionArgs locals values rest → ProjectionArgs locals values (Projection.Further count ∷ rest)
+    args_unaligned : {rest : List Projection}
+        → ProjectionArgs locals values rest → ProjectionArgs locals values (Projection.Unaligned ∷ rest)
+
+-- The code `PushesProjections` adds runs from any address on the stack to the projected address.
+pub pushes_projections_runs : {homes : Homes} {frame : ℕ} {values : Locals}
+    {memory : MirMemory} {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (matched : Matches homes frame values memory s)
+    (fit : HomesFit locals homes values) (projections : List Projection)
+    (push : PushesProjections frame locals projections old new)
+    (args : ProjectionArgs locals values projections) (base : ℕ)
+    → (code : List Instr) × Emits old new code
+      × (end : ℕ) × RunsUnder m code
+          (record s { stack = vi64 base ∷ s.stack })
+          (record s { stack = vi64 end ∷ s.stack }) []
+unfolding const_runs matches_keep pushes_operand_runs
+pushes_projections_runs {old = old} {new = new} m s matched fit [] push args_nil base =
+  ( [], subst (λ n. Emits old n []) (sym push) (emits_nil old), base
+  , runs_nil m (record s { stack = vi64 base ∷ s.stack }) )
+pushes_projections_runs {old = old} {new = new} m s matched fit (Projection.Field _ _ ∷ rest)
+    (offset, mid, address, rest_push) (args_field rest_args) base =
+  let step = offset_add_runs s base offset in
+  let rest_run = pushes_projections_runs m s matched fit rest rest_push rest_args step.0 in
+  let first_emits = emits_of_adds_all _ address in
+  ( cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ] ++ rest_run.0
+  , emits_append (cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ])
+      first_emits rest_run.1
+  , rest_run.2
+  , runs_then step.1 rest_run.3 )
+pushes_projections_runs {old = old} {new = new} m s matched fit (Projection.Element index ∷ rest)
+    (stride, a, b, pushes, adds, rest_push)
+    (args_element value n same supplies rest_args) base =
+  let start = record s { stack = vi64 base ∷ s.stack } in
+  let matched_start = matches_keep matched refl refl refl in
+  let pushed = pushes_operand_runs m start index value matched_start fit supplies pushes in
+  let pushed_retarget = runs_to_state
+    (λ fs. ap (λ v. record (record s { frames = fs }) { stack = v ∷ vi64 base ∷ s.stack }) same)
+    pushed.2 in
+  let (m1, h1, rest_adds) = adds in
+  let (m2, h2, rest_adds2) = rest_adds in
+  let (m3, h3, ends) = rest_adds2 in
+  let after_push = record s { stack = vi64 n ∷ vi64 base ∷ s.stack } in
+  let const_run = const_runs {m = m} {s = after_push} {old = a} {new = m1} {value = stride} h1 in
+  let mul_run = i64_binop_runs
+    (record s { stack = vi64 stride ∷ vi64 n ∷ vi64 base ∷ s.stack })
+    b_mul n stride (vi64 (i64_mul n stride)) (vi64 base ∷ s.stack) refl refl refl in
+  let add_run = i64_binop_runs
+    (record s { stack = vi64 (i64_mul n stride) ∷ vi64 base ∷ s.stack })
+    b_add base (i64_mul n stride) (vi64 (i64_add base (i64_mul n stride)))
+    s.stack refl refl refl in
+  let prefix_run = runs_then pushed_retarget (runs_then const_run.2 (runs_then mul_run add_run)) in
+  let end = i64_add base (i64_mul n stride) in
+  let rest_run = pushes_projections_runs m s matched fit rest rest_push rest_args end in
+  let rest_emits = subst (λ x. Emits x new rest_run.0) ends rest_run.1 in
+  let first_emits = emits_append pushed.0 pushed.1
+    (emits_cons h1 (emits_cons h2 (emits_cons h3 (emits_nil m3)))) in
+  ( (pushed.0 ++ [ const (vi64 stride), i64_binop b_mul, i64_binop b_add ]) ++ rest_run.0
+  , emits_append (pushed.0 ++ [ const (vi64 stride), i64_binop b_mul, i64_binop b_add ])
+      first_emits rest_emits
+  , rest_run.2
+  , runs_then prefix_run rest_run.3 )
+pushes_projections_runs {old = old} {new = new} m s matched fit (Projection.Further count ∷ rest)
+    (stride, a, b, pushes, adds, rest_push)
+    (args_further value n same supplies rest_args) base =
+  let start = record s { stack = vi64 base ∷ s.stack } in
+  let matched_start = matches_keep matched refl refl refl in
+  let pushed = pushes_operand_runs m start count value matched_start fit supplies pushes in
+  let pushed_retarget = runs_to_state
+    (λ fs. ap (λ v. record (record s { frames = fs }) { stack = v ∷ vi64 base ∷ s.stack }) same)
+    pushed.2 in
+  let (m1, h1, rest_adds) = adds in
+  let (m2, h2, rest_adds2) = rest_adds in
+  let (m3, h3, ends) = rest_adds2 in
+  let after_push = record s { stack = vi64 n ∷ vi64 base ∷ s.stack } in
+  let const_run = const_runs {m = m} {s = after_push} {old = a} {new = m1} {value = stride} h1 in
+  let mul_run = i64_binop_runs
+    (record s { stack = vi64 stride ∷ vi64 n ∷ vi64 base ∷ s.stack })
+    b_mul n stride (vi64 (i64_mul n stride)) (vi64 base ∷ s.stack) refl refl refl in
+  let add_run = i64_binop_runs
+    (record s { stack = vi64 (i64_mul n stride) ∷ vi64 base ∷ s.stack })
+    b_add base (i64_mul n stride) (vi64 (i64_add base (i64_mul n stride)))
+    s.stack refl refl refl in
+  let prefix_run = runs_then pushed_retarget (runs_then const_run.2 (runs_then mul_run add_run)) in
+  let end = i64_add base (i64_mul n stride) in
+  let rest_run = pushes_projections_runs m s matched fit rest rest_push rest_args end in
+  let rest_emits = subst (λ x. Emits x new rest_run.0) ends rest_run.1 in
+  let first_emits = emits_append pushed.0 pushed.1
+    (emits_cons h1 (emits_cons h2 (emits_cons h3 (emits_nil m3)))) in
+  ( (pushed.0 ++ [ const (vi64 stride), i64_binop b_mul, i64_binop b_add ]) ++ rest_run.0
+  , emits_append (pushed.0 ++ [ const (vi64 stride), i64_binop b_mul, i64_binop b_add ])
+      first_emits rest_emits
+  , rest_run.2
+  , runs_then prefix_run rest_run.3 )
+pushes_projections_runs m s matched fit (Projection.Unaligned ∷ rest) rest_push (args_unaligned rest_args) base =
+  pushes_projections_runs m s matched fit rest rest_push rest_args base
+
+-- A place's address: its pointer operand, then its projections.
+pub pushes_place_runs : {homes : Homes} {frame : ℕ} {values : Locals}
+    {memory : MirMemory} {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (matched : Matches homes frame values memory s)
+    (fit : HomesFit locals homes values) (place : Place) (pointer_value : Value)
+    (base : ℕ) (pointer_same : value_val pointer_value ≡ vi64 base)
+    (pointer_supplies : Supplies locals values place.pointer pointer_value)
+    (place_push : PushesPlace frame locals place old new)
+    (projection_args : ProjectionArgs locals values place.projections)
+    → (code : List Instr) × Emits old new code
+      × (end : ℕ) × RunsUnder m code s (record s { stack = vi64 end ∷ s.stack }) []
+pushes_place_runs {homes = homes} {frame = frame} {values = values} {memory = memory}
+    {locals = locals} {old = old} {new = new} m s matched fit place pointer_value base pointer_same
+    pointer_supplies (mid, pointer_push, proj_push) args =
+  let pointer_run = pushes_operand_runs m s place.pointer pointer_value matched fit pointer_supplies pointer_push in
+  let pointer_retarget = runs_to_state
+    (λ fs. ap (λ v. record (record s { frames = fs }) { stack = v ∷ s.stack }) pointer_same)
+    pointer_run.2 in
+  let proj = pushes_projections_runs m s matched fit place.projections proj_push args base in
+  ( pointer_run.0 ++ proj.0
+  , emits_append pointer_run.0 pointer_run.1 proj.1
+  , proj.2
+  , runs_then pointer_retarget proj.3 )
+
+int_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old mid1 mid2 new : List ℕ}
+    (m : Module) (s : State) (target : ℕ) (info : LocalInfo) (scalar : Scalar) (value : Value)
+    (rvalue : List Instr) (after : List Val)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals target ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+    → suits (home_of info scalar) value ≡ true
+    → value_format value ≡ scalar_format scalar
+    → (plain : scalar_format scalar ≡ none)
+    → get_elem? after frame ≡ get_elem? s.locals frame
+    → AddsAll old mid1 (frame_address frame info.offset)
+    → Emits mid1 mid2 rvalue
+    → RunsUnder m rvalue
+        (record s { stack = vi64 (matched.frame + info.offset) ∷ s.stack })
+        (record s { locals = after; stack = value_val value ∷ vi64 (matched.frame + info.offset) ∷ s.stack }) []
+    → AddsSome mid2 new (scalar_store scalar 0)
+    → (code : List Instr) × Emits old new code
+      × RunsUnder m code s
+          (record s { locals = after;
+            mem = store_le (scalar_bytes scalar) (word_of value) s.mem (matched.frame + info.offset) }) []
+      × Matches homes frame (update values target value) memory
+          (record s { locals = after;
+            mem = store_le (scalar_bytes scalar) (word_of value) s.mem (matched.frame + info.offset) })
+int_assign_runs {homes = homes} {frame = frame} {values = values} {memory = memory}
+    {locals = locals} {old = old} {mid1 = mid1} {mid2 = mid2} {new = new} m s target info scalar value
+    rvalue after matched fit found kind suited is_format plain same address emitted computes store =
+  let home = home_of info scalar in
+  let at = fit.home_is target info scalar found kind in
+  let lives = matched.lives target home at in
+  let addr : ℕ = matched.frame + info.offset in
+  let small : addr < two64 = grind_qf (lives.0, lives.2) in
+  let address_run = push_address_runs s frame matched.frame info.offset matched.frame_is small in
+  let plain_value : value_format value ≡ none = is_format ∙ plain in
+  let value_is : value_val value ≡ vi64 (word_of value) =
+    ap (λ fmt. push_val fmt (word_of value)) plain_value in
+  let canon = runs_to_state
+    (λ fs. ap (λ v. record (record s { frames = fs }) { locals = after; stack = v ∷ vi64 addr ∷ s.stack })
+      value_is)
+    computes in
+  let fits : (valid_width (scalar_bytes scalar) && in_bounds s.mem (addr + 0) (scalar_bytes scalar)) ≡ true =
+    grind_qf (lives.0, lives.1) in
+  let set_state = record s { locals = after } in
+  let store_start = record set_state { stack = vi64 (word_of value) ∷ vi64 addr ∷ s.stack } in
+  let raw_store = store_i64_runs store_start (scalar_bytes scalar) 0 addr (word_of value) s.stack refl fits in
+  let no_off : addr + 0 ≡ addr = omega in
+  let store_run = runs_to_state
+    (λ fs. ap (λ a. record (record s { frames = fs })
+        { locals = after; stack = s.stack; mem = store_le (scalar_bytes scalar) (word_of value) s.mem a })
+      no_off)
+    raw_store in
+  let stores = subst (λ opt. AddsSome mid2 new opt) (int_store scalar plain lives.0) store in
+  let store_emits = emits_cons stores (emits_nil new) in
+  let code = frame_address frame info.offset ++ (rvalue ++ [ store_i64 (scalar_bytes scalar) 0 ]) in
+  let emits = emits_append (frame_address frame info.offset)
+    (emits_of_adds_all (frame_address frame info.offset) address)
+    (emits_append rvalue emitted store_emits) in
+  let combined = runs_then address_run (runs_then canon store_run) in
+  let kept : Matches homes frame values memory set_state = matches_keep matched same refl refl in
+  let same_frame : kept.frame ≡ matched.frame = grind_qf (kept.frame_is, matched.frame_is, same) in
+  let stored0 = matches_store target home value kept at suited in
+  let landed = subst
+    (λ fr. Matches homes frame (update values target value) memory
+      (record set_state { mem = store_le (scalar_bytes scalar) (word_of value) s.mem (fr + info.offset) }))
+    same_frame stored0 in
+  ( code, emits, combined, landed )
+
+pub float_bytes_shape : (format : MirFormat) → float_bytes (format_of format) ≡ scalar_bytes (Scalar.Float format)
+float_bytes_shape MirFormat.Binary32 = refl
+float_bytes_shape MirFormat.Binary64 = refl
+
+float_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old mid1 mid2 new : List ℕ}
+    (m : Module) (s : State) (target : ℕ) (info : LocalInfo) (format : MirFormat) (value : Value)
+    (rvalue : List Instr) (after : List Val)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals target ≡ some info → info.kind ≡ ValueKind.Scalar (Scalar.Float format)
+    → suits (home_of info (Scalar.Float format)) value ≡ true
+    → value_format value ≡ scalar_format (Scalar.Float format)
+    → get_elem? after frame ≡ get_elem? s.locals frame
+    → AddsAll old mid1 (frame_address frame info.offset)
+    → Emits mid1 mid2 rvalue
+    → RunsUnder m rvalue
+        (record s { stack = vi64 (matched.frame + info.offset) ∷ s.stack })
+        (record s { locals = after; stack = value_val value ∷ vi64 (matched.frame + info.offset) ∷ s.stack }) []
+    → AddsSome mid2 new (scalar_store (Scalar.Float format) 0)
+    → (code : List Instr) × Emits old new code
+      × RunsUnder m code s
+          (record s { locals = after;
+            mem = store_le (scalar_bytes (Scalar.Float format)) (word_of value) s.mem
+              (matched.frame + info.offset) }) []
+      × Matches homes frame (update values target value) memory
+          (record s { locals = after;
+            mem = store_le (scalar_bytes (Scalar.Float format)) (word_of value) s.mem
+              (matched.frame + info.offset) })
+float_assign_runs {homes = homes} {frame = frame} {values = values} {memory = memory}
+    {locals = locals} {old = old} {mid1 = mid1} {mid2 = mid2} {new = new} m s target info format value
+    rvalue after matched fit found kind suited is_format same address emitted computes store =
+  let f : Format = format_of format in
+  let home = home_of info (Scalar.Float format) in
+  let at = fit.home_is target info (Scalar.Float format) found kind in
+  let lives = matched.lives target home at in
+  let addr : ℕ = matched.frame + info.offset in
+  let small : addr < two64 = grind_qf (lives.0, lives.2) in
+  let address_run = push_address_runs s frame matched.frame info.offset matched.frame_is small in
+  let float_is = float_value value f is_format in
+  let suited_float = subst (λ v. suits home v ≡ true) float_is suited in
+  let shape = float_home home f (word_of value) suited_float in
+  let no_off : addr + 0 ≡ addr = omega in
+  let widths : float_bytes f ≡ scalar_bytes (Scalar.Float format) = float_bytes_shape format in
+  let bound_scalar : in_bounds s.mem (addr + 0) (scalar_bytes (Scalar.Float format)) ≡ true =
+    subst (λ a. in_bounds s.mem a (scalar_bytes (Scalar.Float format)) ≡ true) (sym no_off) lives.1 in
+  let fits : in_bounds s.mem (addr + 0) (float_bytes f) ≡ true =
+    subst (λ w. in_bounds s.mem (addr + 0) w ≡ true) (sym widths) bound_scalar in
+  let value_is : value_val value ≡ vfloat f (word_of value) =
+    ap (λ fmt. push_val fmt (word_of value)) is_format in
+  let canon = runs_to_state
+    (λ fs. ap (λ v. record (record s { frames = fs }) { locals = after; stack = v ∷ vi64 addr ∷ s.stack })
+      value_is)
+    computes in
+  let set_state = record s { locals = after } in
+  let store_start = record set_state { stack = vfloat f (word_of value) ∷ vi64 addr ∷ s.stack } in
+  let raw_store = store_f_runs store_start f 0 addr (word_of value) s.stack refl fits in
+  let store_run = runs_to_state {t' = record set_state { stack = s.stack;
+      mem = store_le (float_bytes f) (word_of value) s.mem (matched.frame + info.offset) }}
+    (λ fs. ap (λ a. record (record s { frames = fs })
+        { locals = after; stack = s.stack; mem = store_le (float_bytes f) (word_of value) s.mem a })
+      no_off)
+    raw_store in
+  let code = frame_address frame info.offset ++ (rvalue ++ [ store_f f 0 ]) in
+  let emits = emits_append (frame_address frame info.offset)
+    (emits_of_adds_all (frame_address frame info.offset) address)
+    (emits_append rvalue emitted (emits_cons store (emits_nil new))) in
+  let combined0 = runs_then address_run (runs_then canon store_run) in
+  let combined = runs_to_state {t' = record s { locals = after;
+      mem = store_le (scalar_bytes (Scalar.Float format)) (word_of value) s.mem
+        (matched.frame + info.offset) }}
+    (λ fs. ap (λ w. record (record s { frames = fs })
+        { locals = after; stack = s.stack;
+          mem = store_le w (word_of value) s.mem (matched.frame + info.offset) })
+      widths)
+    combined0 in
+  let kept : Matches homes frame values memory set_state = matches_keep matched same refl refl in
+  let same_frame : kept.frame ≡ matched.frame = grind_qf (kept.frame_is, matched.frame_is, same) in
+  let stored0 = matches_store target home value kept at suited in
+  let landed = subst
+    (λ fr. Matches homes frame (update values target value) memory
+      (record set_state { mem = store_le (scalar_bytes (Scalar.Float format)) (word_of value) s.mem (fr + info.offset) }))
+    same_frame stored0 in
+  ( code, emits, combined, landed )
+
+-- ## Scalar assignments
+
+-- An assignment `target = rvalue` to a scalar local, with the rvalue's code running as a
+-- `RunsUnder` and storing its value at the target's home.
+pub assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old mid1 mid2 new : List ℕ}
+    (m : Module) (s : State) (target : ℕ) (info : LocalInfo) (scalar : Scalar) (value : Value)
+    (rvalue : List Instr) (after : List Val)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals target ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+    → suits (home_of info scalar) value ≡ true
+    → value_format value ≡ scalar_format scalar
+    → get_elem? after frame ≡ get_elem? s.locals frame
+    → AddsAll old mid1 (frame_address frame info.offset)
+    → Emits mid1 mid2 rvalue
+    → RunsUnder m rvalue
+        (record s { stack = vi64 (matched.frame + info.offset) ∷ s.stack })
+        (record s { locals = after; stack = value_val value ∷ vi64 (matched.frame + info.offset) ∷ s.stack }) []
+    → AddsSome mid2 new (scalar_store scalar 0)
+    → (code : List Instr) × Emits old new code
+      × RunsUnder m code s
+          (record s { locals = after;
+            mem = store_le (scalar_bytes scalar) (word_of value) s.mem (matched.frame + info.offset) }) []
+      × Matches homes frame (update values target value) memory
+          (record s { locals = after;
+            mem = store_le (scalar_bytes scalar) (word_of value) s.mem (matched.frame + info.offset) })
+assign_runs m s target info Scalar.Bool value rvalue after matched fit found kind suited is_format same
+    address emitted computes store =
+  int_assign_runs m s target info Scalar.Bool value rvalue after matched fit found kind suited is_format
+    refl same address emitted computes store
+assign_runs m s target info (Scalar.Signed t) value rvalue after matched fit found kind suited is_format
+    same address emitted computes store =
+  int_assign_runs m s target info (Scalar.Signed t) value rvalue after matched fit found kind suited
+    is_format refl same address emitted computes store
+assign_runs m s target info (Scalar.Unsigned t) value rvalue after matched fit found kind suited is_format
+    same address emitted computes store =
+  int_assign_runs m s target info (Scalar.Unsigned t) value rvalue after matched fit found kind suited
+    is_format refl same address emitted computes store
+assign_runs m s target info (Scalar.Float format) value rvalue after matched fit found kind suited is_format
+    same address emitted computes store =
+  float_assign_runs m s target info format value rvalue after matched fit found kind suited is_format
+    same address emitted computes store
+
+
+-- A scalar assignment whose rvalue pushed a place address: the place code runs after the target's
+-- address and leaves the place address on top; the target's store follows.
+pub address_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old mid1 mid2 new : List ℕ}
+    (m : Module) (s : State) (target : ℕ) (info : LocalInfo) (scalar : Scalar) (value : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals target ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+    → suits (home_of info scalar) value ≡ true
+    → value_format value ≡ scalar_format scalar
+    → (address : AddsAll old mid1 (frame_address frame info.offset))
+    → (rvalue_code : List Instr) → (rvalue_emits : Emits mid1 mid2 rvalue_code)
+    → (place_end : ℕ) → (rvalue_run : RunsUnder m rvalue_code
+          (record s { stack = vi64 (matched.frame + info.offset) ∷ s.stack })
+          (record s { stack = vi64 place_end ∷ vi64 (matched.frame + info.offset) ∷ s.stack }) [])
+    → (place_is : value_val value ≡ vi64 place_end)
+    → (store_add : AddsSome mid2 new (scalar_store scalar 0))
+    → (code : List Instr) × Emits old new code
+      × RunsUnder m code s
+          (record s { locals = s.locals;
+            mem = store_le (scalar_bytes scalar) (word_of value) s.mem (matched.frame + info.offset) }) []
+      × Matches homes frame (update values target value) memory
+          (record s { locals = s.locals;
+            mem = store_le (scalar_bytes scalar) (word_of value) s.mem (matched.frame + info.offset) })
+address_assign_runs {homes = homes} {frame = frame} {values = values} {memory = memory}
+    {locals = locals} {old = old} {mid1 = mid1} {mid2 = mid2} {new = new}
+    m s target info scalar value matched fit found kind suited is_format address rvalue_code rvalue_emits
+    place_end rvalue_run place_is store_add =
+  let addr : ℕ = matched.frame + info.offset in
+  let rv_run = runs_to_state {t' = record s { stack = value_val value ∷ vi64 addr ∷ s.stack }}
+    (λ fs. ap (λ v. record (record s { frames = fs }) { stack = v ∷ vi64 addr ∷ s.stack }) (sym place_is))
+    rvalue_run in
+  let out = assign_runs m s target info scalar value rvalue_code s.locals matched fit found kind suited
+    is_format refl address rvalue_emits rv_run store_add in
+  ( out.0, out.1, out.2, out.3 )
+
+-- A scalar rvalue loads an integer scalar from the place address on top of the stack.
+pub load_int_runs : {m : Module} {s : State} {old mid new : List ℕ}
+    (scalar : Scalar) (plain : scalar_format scalar ≡ none) (valid : valid_width (scalar_bytes scalar) ≡ true)
+    (place_code : List Instr) (place_emits : Emits old mid place_code)
+    (place_end : ℕ) (place_run : RunsUnder m place_code s
+        (record s { stack = vi64 place_end ∷ s.stack }) [])
+    (load_add : AddsSome mid new (scalar_load scalar 0))
+    (fits : (valid_width (scalar_bytes scalar) && in_bounds s.mem (place_end + 0) (scalar_bytes scalar)) ≡ true)
+    → (code : List Instr) × Emits old new code
+      × RunsUnder m code s
+          (record s { stack = vi64 (loaded_i64 (scalar_bytes scalar) (signed_scalar scalar)
+              (load_le (scalar_bytes scalar) s.mem (place_end + 0))) ∷ s.stack }) []
+load_int_runs {m = m} {s = s} {old = old} {mid = mid} {new = new}
+    scalar plain valid place_code place_emits place_end place_run load_add fits =
+  let adds : Adds mid new (load_i64 (scalar_bytes scalar) (signed_scalar scalar) 0) =
+    subst (λ opt. AddsSome mid new opt) (int_load scalar plain valid) load_add in
+  let raw = load_i64_runs (record s { stack = vi64 place_end ∷ s.stack })
+    (scalar_bytes scalar) (signed_scalar scalar) 0 place_end s.stack refl fits in
+  ( place_code ++ [ load_i64 (scalar_bytes scalar) (signed_scalar scalar) 0 ]
+  , emits_append place_code place_emits (emits_cons adds (emits_nil new))
+  , runs_then place_run raw )
+
+-- A scalar rvalue loads a float scalar from the place address on top of the stack.
+pub load_float_runs : {m : Module} {s : State} {old mid new : List ℕ}
+    (format : MirFormat)
+    (place_code : List Instr) (place_emits : Emits old mid place_code)
+    (place_end : ℕ) (place_run : RunsUnder m place_code s
+        (record s { stack = vi64 place_end ∷ s.stack }) [])
+    (load_add : AddsSome mid new (scalar_load (Scalar.Float format) 0))
+    (fits : in_bounds s.mem (place_end + 0) (float_bytes (format_of format)) ≡ true)
+    → (code : List Instr) × Emits old new code
+      × RunsUnder m code s
+          (record s { stack = vfloat (format_of format)
+              (load_le (float_bytes (format_of format)) s.mem (place_end + 0)) ∷ s.stack }) []
+load_float_runs {m = m} {s = s} {old = old} {mid = mid} {new = new}
+    format place_code place_emits place_end place_run load_add fits =
+  let raw = load_f_runs (record s { stack = vi64 place_end ∷ s.stack })
+    (format_of format) 0 place_end s.stack refl fits in
+  ( place_code ++ [ load_f (format_of format) 0 ]
+  , emits_append place_code place_emits (emits_cons load_add (emits_nil new))
+  , runs_then place_run raw )
+
+-- A scalar assignment whose rvalue loads an integer scalar from a place's address.
+pub load_int_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old mid1 place_mid mid2 new : List ℕ}
+    (m : Module) (s : State) (target : ℕ) (info : LocalInfo) (scalar : Scalar) (value : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals target ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+    → suits (home_of info scalar) value ≡ true
+    → value_format value ≡ scalar_format scalar
+    → (address : AddsAll old mid1 (frame_address frame info.offset))
+    → (place_code : List Instr) → (place_emits : Emits mid1 place_mid place_code)
+    → (place_end : ℕ) → (place_run : RunsUnder m place_code
+          (record s { stack = vi64 (matched.frame + info.offset) ∷ s.stack })
+          (record s { stack = vi64 place_end ∷ vi64 (matched.frame + info.offset) ∷ s.stack }) [])
+    → (plain : scalar_format scalar ≡ none) (valid : valid_width (scalar_bytes scalar) ≡ true)
+    → (load_add : AddsSome place_mid mid2 (scalar_load scalar 0))
+    → (loaded_is : value_val value ≡ vi64 (loaded_i64 (scalar_bytes scalar) (signed_scalar scalar)
+          (load_le (scalar_bytes scalar) s.mem (place_end + 0))))
+    → (fits : (valid_width (scalar_bytes scalar) && in_bounds s.mem (place_end + 0) (scalar_bytes scalar)) ≡ true)
+    → (store_add : AddsSome mid2 new (scalar_store scalar 0))
+    → (code : List Instr) × Emits old new code
+      × RunsUnder m code s
+          (record s { locals = s.locals;
+            mem = store_le (scalar_bytes scalar) (word_of value) s.mem (matched.frame + info.offset) }) []
+      × Matches homes frame (update values target value) memory
+          (record s { locals = s.locals;
+            mem = store_le (scalar_bytes scalar) (word_of value) s.mem (matched.frame + info.offset) })
+load_int_assign_runs {homes = homes} {frame = frame} {values = values} {memory = memory}
+    {locals = locals} {old = old} {mid1 = mid1} {place_mid = place_mid} {mid2 = mid2} {new = new}
+    m s target info scalar value matched fit found kind suited is_format address place_code place_emits
+    place_end place_run plain valid load_add loaded_is fits store_add =
+  let addr : ℕ = matched.frame + info.offset in
+  let rv = load_int_runs scalar plain valid place_code place_emits place_end place_run load_add fits in
+  let rv_run = runs_to_state {t' = record s { stack = value_val value ∷ vi64 addr ∷ s.stack }}
+    (λ fs. ap (λ v. record (record s { frames = fs }) { stack = v ∷ vi64 addr ∷ s.stack }) (sym loaded_is))
+    rv.2 in
+  let out = assign_runs m s target info scalar value rv.0 s.locals matched fit found kind suited
+    is_format refl address rv.1 rv_run store_add in
+  ( out.0, out.1, out.2, out.3 )
+
+-- A scalar assignment whose rvalue loads a float scalar from a place's address.
+pub load_float_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old mid1 place_mid mid2 new : List ℕ}
+    (m : Module) (s : State) (target : ℕ) (info : LocalInfo) (format : MirFormat) (value : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals target ≡ some info → info.kind ≡ ValueKind.Scalar (Scalar.Float format)
+    → suits (home_of info (Scalar.Float format)) value ≡ true
+    → value_format value ≡ scalar_format (Scalar.Float format)
+    → (address : AddsAll old mid1 (frame_address frame info.offset))
+    → (place_code : List Instr) → (place_emits : Emits mid1 place_mid place_code)
+    → (place_end : ℕ) → (place_run : RunsUnder m place_code
+          (record s { stack = vi64 (matched.frame + info.offset) ∷ s.stack })
+          (record s { stack = vi64 place_end ∷ vi64 (matched.frame + info.offset) ∷ s.stack }) [])
+    → (load_add : AddsSome place_mid mid2 (scalar_load (Scalar.Float format) 0))
+    → (loaded_is : value_val value ≡ vfloat (format_of format)
+          (load_le (float_bytes (format_of format)) s.mem (place_end + 0)))
+    → (fits : in_bounds s.mem (place_end + 0) (float_bytes (format_of format)) ≡ true)
+    → (store_add : AddsSome mid2 new (scalar_store (Scalar.Float format) 0))
+    → (code : List Instr) × Emits old new code
+      × RunsUnder m code s
+          (record s { locals = s.locals;
+            mem = store_le (scalar_bytes (Scalar.Float format)) (word_of value) s.mem
+              (matched.frame + info.offset) }) []
+      × Matches homes frame (update values target value) memory
+          (record s { locals = s.locals;
+            mem = store_le (scalar_bytes (Scalar.Float format)) (word_of value) s.mem
+              (matched.frame + info.offset) })
+load_float_assign_runs {homes = homes} {frame = frame} {values = values} {memory = memory}
+    {locals = locals} {old = old} {mid1 = mid1} {place_mid = place_mid} {mid2 = mid2} {new = new}
+    m s target info format value matched fit found kind suited is_format address place_code place_emits
+    place_end place_run load_add loaded_is fits store_add =
+  let addr : ℕ = matched.frame + info.offset in
+  let rv = load_float_runs format place_code place_emits place_end place_run load_add fits in
+  let rv_run = runs_to_state {t' = record s { stack = value_val value ∷ vi64 addr ∷ s.stack }}
+    (λ fs. ap (λ v. record (record s { frames = fs }) { stack = v ∷ vi64 addr ∷ s.stack }) (sym loaded_is))
+    rv.2 in
+  let out = assign_runs m s target info (Scalar.Float format) value rv.0 s.locals matched fit found kind suited
+    is_format refl address rv.1 rv_run store_add in
+  ( out.0, out.1, out.2, out.3 )
+
+-- An assignment whose rvalue pushes the constant `n`, such as a size, alignment, constant value,
+-- static pointer or direct function pointer.
+pub const_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old mid1 mid2 new : List ℕ}
+    (m : Module) (s : State) (target : ℕ) (info : LocalInfo) (scalar : Scalar) (value : Value)
+    (n : ℕ)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals target ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+    → suits (home_of info scalar) value ≡ true
+    → value_format value ≡ scalar_format scalar
+    → value_val value ≡ vi64 n
+    → get_elem? s.locals frame ≡ get_elem? s.locals frame
+    → (address : AddsAll old mid1 (frame_address frame info.offset))
+    → (const_adds : Adds mid1 mid2 (const (vi64 n)))
+    → (store_add : AddsSome mid2 new (scalar_store scalar 0))
+    → (code : List Instr) × Emits old new code
+      × RunsUnder m code s
+          (record s { locals = s.locals;
+            mem = store_le (scalar_bytes scalar) (word_of value) s.mem (matched.frame + info.offset) }) []
+      × Matches homes frame (update values target value) memory
+          (record s { locals = s.locals;
+            mem = store_le (scalar_bytes scalar) (word_of value) s.mem (matched.frame + info.offset) })
+unfolding val_const_runs
+const_assign_runs {homes = homes} {frame = frame} {values = values} {memory = memory}
+    {locals = locals} {old = old} {mid1 = mid1} {mid2 = mid2} {new = new} m s target info scalar value
+    n matched fit found kind suited is_format pushed_is same address const_adds store_add =
+  let addr : ℕ = matched.frame + info.offset in
+  let start = record s { stack = vi64 addr ∷ s.stack } in
+  let c_raw = val_const_runs {m = m} {s = start} {old = mid1} {new = mid2} {v = vi64 n} const_adds in
+  let rv_run = runs_to_state
+    (λ fs. ap (λ v. record (record s { frames = fs }) { stack = v ∷ vi64 addr ∷ s.stack }) (sym pushed_is))
+    c_raw.2 in
+  let emitted = emits_cons const_adds (emits_nil mid2) in
+  let out = assign_runs m s target info scalar value [ const (vi64 n) ] s.locals matched fit found kind suited
+    is_format refl address emitted rv_run store_add in
+  ( out.0, out.1, out.2, out.3 )
+
+-- An assignment whose rvalue pushes one MIR operand: an operand, choose-bits.
+pub operand_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old mid1 mid2 new : List ℕ}
+    (m : Module) (s : State) (target : ℕ) (info : LocalInfo) (scalar : Scalar) (value : Value)
+    (operand : Operand)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals target ≡ some info → info.kind ≡ ValueKind.Scalar scalar
+    → suits (home_of info scalar) value ≡ true
+    → value_format value ≡ scalar_format scalar
+    → (address : AddsAll old mid1 (frame_address frame info.offset))
+    → (supplies : Supplies locals values operand value)
+    → (pushes : PushesOperand frame locals operand mid1 mid2)
+    → (store_add : AddsSome mid2 new (scalar_store scalar 0))
+    → (code : List Instr) × Emits old new code
+      × RunsUnder m code s
+          (record s { locals = s.locals;
+            mem = store_le (scalar_bytes scalar) (word_of value) s.mem (matched.frame + info.offset) }) []
+      × Matches homes frame (update values target value) memory
+          (record s { locals = s.locals;
+            mem = store_le (scalar_bytes scalar) (word_of value) s.mem (matched.frame + info.offset) })
+operand_assign_runs {homes = homes} {frame = frame} {values = values} {memory = memory}
+    {locals = locals} {old = old} {mid1 = mid1} {mid2 = mid2} {new = new} m s target info scalar value
+    operand matched fit found kind suited is_format address supplies pushes store_add =
+  let addr : ℕ = matched.frame + info.offset in
+  let start = record s { stack = vi64 addr ∷ s.stack } in
+  let matched_start = matches_keep matched refl refl refl in
+  let pushed = pushes_operand_runs m start operand value matched_start fit supplies pushes in
+  let out = assign_runs m s target info scalar value pushed.0 s.locals matched fit found kind suited
+    is_format refl address pushed.1 pushed.2 store_add in
+  ( out.0, out.1, out.2, out.3 )
+
+-- ## Return itself
+
+-- A bare `return` leaves the function through any open body frames, passing the top `count`
+-- values of the state before it to the caller.
+pub returns_here : {m : Module} (s : State) (count : ℕ) → ReturnsUnder m [ return ] s s count
+returns_here {m} s count = record {
+  leaves = λ between caller_locals caller_stack caller_code outer rest outside.
+    ( 1
+    , rw (return_through
+          (record s { code = rest; outcome = none;
+            frames = between ++ frame_function count caller_locals caller_stack caller_code ∷ outer })
+          between count caller_locals caller_stack caller_code outer outside)
+        refl );
+}
+
+
+-- `local_get sp; global_set 0` restores the caller's stack pointer from local `sp`.
+pub restore_stack_runs : {m : Module} (s : State) (sp sp_value : ℕ)
+    → get_elem? s.locals sp ≡ some (vi64 sp_value)
+    → ltb 0 (length s.globals) ≡ true
+    → RunsUnder m [ local_get sp, global_set 0 ] s
+        (record s { globals = set s.globals 0 (vi64 sp_value) }) []
+restore_stack_runs {m = m} s sp sp_value found inside =
+  let get_run = local_get_runs s sp (vi64 sp_value) found in
+  let after_get = record s { stack = vi64 sp_value ∷ s.stack } in
+  let set_run = global_set_runs after_get 0 (vi64 sp_value) s.stack refl inside in
+  runs_then get_run set_run
+
+-- A `return` with no result value: the stack-pointer restore followed by `return`.
+pub return_none_runs : {m : Module} {s : State} {old a b new : List ℕ}
+    (sp sp_value count : ℕ)
+    → get_elem? s.locals sp ≡ some (vi64 sp_value)
+    → ltb 0 (length s.globals) ≡ true
+    → Emits old a [ local_get sp, global_set 0 ]
+    → b ≡ a
+    → Adds b new return
+    → (code : List Instr) × Emits old new code
+      × ReturnsUnder m code s (record s { globals = set s.globals 0 (vi64 sp_value) }) count
+return_none_runs {m = m} {s = s} {old = old} {a = a} {b = b} {new = new}
+    sp sp_value count found inside prefix_emits same return_adds =
+  let restore = restore_stack_runs s sp sp_value found inside in
+  let restore_state = record s { globals = set s.globals 0 (vi64 sp_value) } in
+  let ret = returns_then restore (returns_here restore_state count) in
+  let passes_emits : Emits a b [] = subst (λ x. Emits a x []) (sym same) (emits_nil a) in
+  let ret_emits : Emits b new [ return ] = emits_cons return_adds (emits_nil new) in
+  ( [ local_get sp, global_set 0 ] ++ [ return ]
+  , emits_append (local_get sp ∷ global_set 0 ∷ []) prefix_emits (emits_append [] passes_emits ret_emits)
+  , ret )
+
+-- A `return` of one operand value: the stack-pointer restore, the operand push, then `return`.
+pub return_operand_runs : {m : Module} {homes : Homes} {frame : ℕ} {values : Locals}
+    {memory : MirMemory} {locals : List LocalInfo} {s : State} {old a b new : List ℕ}
+    (sp sp_value count : ℕ) (operand : Operand) (value : Value)
+    → get_elem? s.locals sp ≡ some (vi64 sp_value)
+    → ltb 0 (length s.globals) ≡ true
+    → Emits old a [ local_get sp, global_set 0 ]
+    → HomesFit locals homes values
+    → Matches homes frame values memory (record s { globals = set s.globals 0 (vi64 sp_value) })
+    → Supplies locals values operand value
+    → PushesOperand frame locals operand a b
+    → Adds b new return
+    → (code : List Instr) × Emits old new code
+      × ReturnsUnder m code s
+          (record s { globals = set s.globals 0 (vi64 sp_value); stack = value_val value ∷ s.stack }) count
+return_operand_runs {m = m} {homes = homes} {frame = frame} {values = values}
+    {memory = memory} {locals = locals} {s = s} {old = old} {a = a} {b = b} {new = new}
+    sp sp_value count operand value found inside prefix_emits fit restore_matches supplies pushes return_adds =
+  let restore = restore_stack_runs s sp sp_value found inside in
+  let restore_state = record s { globals = set s.globals 0 (vi64 sp_value) } in
+  let pushed = pushes_operand_runs m restore_state operand value restore_matches fit supplies pushes in
+  let result_state = record restore_state { stack = value_val value ∷ restore_state.stack } in
+  let prefix = runs_then restore pushed.2 in
+  let ret = returns_then prefix (returns_here result_state count) in
+  let ret_emits : Emits b new [ return ] = emits_cons return_adds (emits_nil new) in
+  ( [ local_get sp, global_set 0 ] ++ (pushed.0 ++ [ return ])
+  , emits_append (local_get sp ∷ global_set 0 ∷ []) prefix_emits (emits_append pushed.0 pushed.1 ret_emits)
+  , ret )
