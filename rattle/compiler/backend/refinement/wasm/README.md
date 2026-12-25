@@ -207,7 +207,8 @@ and the x86-64 and Linux layers.
   frame pointer's alignment, the offset's alignment from `align_up` and a clear range of the
   frame. `stack_slot` gives it for a slot in wasm64's stack below `stack_top` (8 MiB), past the
   frame pointer that `aligned_prologue` makes, from a type's alignment that is a power of two no
-  larger than the frame's `2 ^ k`, as `emit_prologue`'s contract states for each local. At a free slot, MIR's tests pass and the allocation is defined (`slot_allocates`), it
+  larger than the frame's `2 ^ k`, as `emit_prologue`'s contract states for each local and
+  `emit_with_storage`'s `slot` contract states for the slot, with its offset a multiple of it. At a free slot, MIR's tests pass and the allocation is defined (`slot_allocates`), it
   keeps the match (`matches_allocate`), and the space above the slot stays clear for a nested
   slot (`slot_clear_above`). The new block keeps the blocks clear below the frame
   (`allocate_keeps_clear`); a store through a pointer (`store_keeps_clear`) and a free
@@ -331,8 +332,9 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   allocator. `stack_slot` takes the frame's clear range as a premise. `Codegen`'s invariant
   keeps the frame's alignment a power of two no smaller than each local's alignment, from
   `Codegen::new` and through each witness scope, and `emit_prologue` states that it emits the
-  masked prologue with that alignment; no contract yet bounds a `WithStorage` slot's alignment
-  by it, and no lemma yet joins the backend's emitted bytes to `aligned_prologue`'s run. An aggregate argument
+  masked prologue with that alignment. `emit_with_storage` refuses a slot that is aligned more than
+  the storage that `storage_extent` found in `Codegen::new`, which the invariant keeps no larger than
+  the frame's alignment, so its `slot` contract bounds the slot's alignment by it. No lemma yet joins the backend's emitted bytes to `aligned_prologue`'s run. An aggregate argument
   other than a 128-bit integer is copied by `copy_argument`, and `aggregate_argument` gives the
   callee's MIR local its value from that copy, and `call_argument` ties a call's homes to the
   callee's `AggregateMatches`. Its premises are the facts that the codegen's contracts give:
