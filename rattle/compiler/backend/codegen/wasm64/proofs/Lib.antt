@@ -15,6 +15,7 @@ pub mod Data
 pub mod Runtime
 pub mod Shapes
 pub mod Frame
+pub mod Fixed
 
 mod proofs ⦃this_target : ThisTarget⦄ where
 
@@ -35,7 +36,6 @@ from Rattle.wasm64_backend.crate.needs use
     codegen-impl-Codegen-a-emit_statement-returns-clause-out-goal,
     codegen-impl-Codegen-a-emit_body-returns-clause-out-goal,
     codegen-vectors-impl-Codegen-a-emit_swizzled-returns-clause-grows-goal,
-    codegen-vectors-impl-Codegen-a-emit_to_bitmask-loop-lane-preserved-goal,
     codegen-arith-impl-Codegen-a-emit_mul_add-returns-2-clause-keeps-goal,
     codegen-impl-Codegen-a-align_exp-returns-goal,
     codegen-impl-Codegen-a-active_layouts-returns-goal,
@@ -55,20 +55,19 @@ from Rattle.wasm64_backend.crate.needs use
     codegen-calls-impl-Codegen-a-emit_term_table-returns-then-index-outer_term_count-clause-out-goal,
     codegen-calls-impl-Codegen-a-emit_bundle_table-returns-clause-out-goal,
     codegen-calls-impl-Codegen-a-emit_bundle_table-loop-at-init-goal,
-    codegen-memory-impl-Codegen-a-assign_construct-loop-index-preserved-2-goal,
     codegen-memory-impl-Codegen-a-emit_variant_at_address-loop-variant-init-goal,
     codegen-memory-impl-Codegen-a-emit_variant_at_address-loop-variant-preserved-2-goal,
 
     codegen-calls-impl-Codegen-a-emit_bundle_table-returns-in_err-emit_term_table-clause-out-goal,
     codegen-calls-impl-Codegen-a-emit_bundle_table-returns-in_err-emit_term_table-clause-grows-goal,
-    codegen-calls-impl-Codegen-a-emit_unit_intrinsic-returns-clause-out-goal,
-    codegen-calls-impl-Codegen-a-emit_shared_wait-returns-clause-out-goal,
-    codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-emit_operand_scalar-3-clause-out-goal,
-    codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-offset-clause-out-goal,
-    codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-clause-out-goal,
-    codegen-calls-impl-Codegen-a-emit_report-returns-in_err-offset-clause-out-goal,
-    codegen-calls-impl-Codegen-a-emit_report-returns-in_err-emit_operand_scalar-2-clause-out-goal,
-    codegen-calls-impl-Codegen-a-emit_report-returns-clause-out-goal,
+    codegen-calls-impl-Codegen-a-emit_unit_intrinsic-returns-clause-grows-goal,
+    codegen-calls-impl-Codegen-a-emit_shared_wait-returns-clause-grows-goal,
+    codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-emit_operand_scalar-3-clause-grows-goal,
+    codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-offset-clause-grows-goal,
+    codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-clause-grows-goal,
+    codegen-calls-impl-Codegen-a-emit_report-returns-in_err-offset-clause-grows-goal,
+    codegen-calls-impl-Codegen-a-emit_report-returns-in_err-emit_operand_scalar-2-clause-grows-goal,
+    codegen-calls-impl-Codegen-a-emit_report-returns-clause-grows-goal,
     codegen-calls-impl-Codegen-a-emit_call_indirect-returns-clause-out-goal,
     codegen-calls-impl-Codegen-a-emit_call_indirect-loop-each-init-goal,
     codegen-calls-impl-Codegen-a-emit_call-loop-passing-init-goal,
@@ -81,11 +80,8 @@ from Rattle.wasm64_backend.crate.needs use
     codegen-calls-impl-Codegen-a-emit_call_indirect-returns-in_err-offset-clause-grows-goal,
     codegen-calls-impl-Codegen-a-emit_argument-returns-clause-out-goal,
     codegen-calls-impl-Codegen-a-emit_argument-returns-clause-grows-goal,
-    codegen-memory-impl-Codegen-a-assign_repeat-returns-clause-out-goal,
+    codegen-memory-impl-Codegen-a-assign_repeat-returns-clause-grows-goal,
     codegen-memory-impl-Codegen-a-emit_variant_at_address-returns-else-shape_variant_count-clause-out-goal,
-    codegen-memory-impl-Codegen-a-emit_bulk-returns-in_err-info-clause-out-goal,
-    codegen-memory-impl-Codegen-a-emit_bulk-returns-else-kind-clause-out-goal,
-    codegen-memory-impl-Codegen-a-emit_bulk-returns-clause-out-goal,
 
 
 
@@ -151,8 +147,8 @@ from RattleLanguage.Value use width
 from Rattle.mir.specs.Meaning use int_ty_of
 from Prim.Native.Nat use bit_and, bit_or, ◌/◌, ◌-◌, ◌%◌, ◌+◌, ◌*◌
 from RattleWasm.Syntax use Instr, b_and, const, i64_binop, i64_extend_s, b_lt_s, b_gt_s, b_add, global_get, global_set, local_get, local_set, unreachable, b_eq, memory_copy
-from Rattle.wasm64_backend.specs use appends_then, by_op, emits_cons, emits_nil, emits_if, emits_of_adds_all, signed_canonical, unsigned_canonical,
-    body_end, active_layout
+from Rattle.wasm64_backend.specs use appends_then, by_op, emits_cons, emits_nil, emits_append, emits_if, emits_of_adds_all, signed_canonical, unsigned_canonical,
+    body_end, active_layout, emits_body_step
 from Rattle.layout.specs.Types.Layouts use Layouts as SpecLayouts
 from Rattle.core.specs.Lemmas.Unsafe.Elements use with_last
 from RattleWasm.Values use vf32, vf64, vi64
@@ -410,18 +406,37 @@ codegen-impl-Codegen-a-emit_operand_scalar-returns-clause-out known = elim known
 
 
 
--- The second address is taken with the frame local the first call left unchanged.
+-- Two runs of instructions one after the other are the run of both.
+pub adds-all-then : (xs : List Instr) {ys : List Instr} {a b c : List ℕ} → AddsAll a b xs → AddsAll b c ys → AddsAll a c (xs ++ ys)
+adds-all-then [] first rest = rw (← first) rest
+adds-all-then (x ∷ xs) first rest = (first.0, first.1, adds-all-then xs first.2 rest)
+
+-- Both runs named: inference cannot split a joined list, so a caller whose second run is not yet
+-- fixed by the expected type names it here.
+pub adds-all-join : (xs ys : List Instr) {a b c : List ℕ} → AddsAll a b xs → AddsAll b c ys → AddsAll a c (xs ++ ys)
+adds-all-join xs ys first rest = adds-all-then xs {ys = ys} first rest
+
+-- The second home is read with the frame local and locals the first call left unchanged.
 pub codegen-memory-impl-Codegen-a-copy_slot-returns-clause-out {𝓁} : codegen-memory-impl-Codegen-a-copy_slot-returns-clause-out-goal {𝓁}
 codegen-memory-impl-Codegen-a-copy_slot-returns-clause-out known =
-    let frame = ap (λ it. it.frame_local.field-0) known.local_address.ensures.same in
-    inr (known.local_address.ensures.out.0, known.local_address-2.ensures.out.0, known.if-size-size.size,
-      known.borrow-local_address.new.out, known.borrow-local_address-2.new.out,
-      known.local_address.ensures.out.1,
-      subst (λ f. AddsAll known.borrow-local_address.new.out known.borrow-local_address-2.new.out
-          (frame_address f known.local_address-2.ensures.out.0))
-        frame known.local_address-2.ensures.out.1,
+    let kept = known.local_address.ensures.same in
+    let home2 : AddsAll known.borrow-local_address.new.out known.borrow-local_address-2.new.out
+        (frame_address known.args.self.old.frame_local.field-0 (home_offset known.args.self.old.locals known.args.src_local)) =
+      rw (ap (λ it. it.frame_local.field-0) kept, ap (λ it. it.locals) kept) at known.local_address-2.ensures.home in
+    let home1 : AddsAll known.args.self.old.out known.borrow-local_address.new.out
+        (frame_address known.args.self.old.frame_local.field-0 (home_offset known.args.self.old.locals known.args.local)) =
+      known.local_address.ensures.home in
+    let tail : AddsAll known.borrow-local_address-2.new.out known.args.self.new.out
+        [ const (vi64 known.if-size-size.size), memory_copy ] =
       (known.borrow-i64_const.new.out, known.i64_const.ensures.out,
-        (known.args.self.new.out, known.memory_copy.ensures.out, refl)))
+        (known.args.self.new.out, known.memory_copy.ensures.out, refl)) in
+    inr (known.if-size-size.size,
+      let src = frame_address known.args.self.old.frame_local.field-0
+          (home_offset known.args.self.old.locals known.args.src_local) in
+      let dst = frame_address known.args.self.old.frame_local.field-0
+          (home_offset known.args.self.old.locals known.args.local) in
+      let rest = [ const (vi64 known.if-size-size.size), memory_copy ] in
+      emits_of_adds_all (dst ++ src ++ rest) (adds-all-join (dst ++ src) rest (adds-all-join dst src home1 home2) tail))
 
 pub grows-from-pushes-constant : {old new : List ℕ} (scalar : Scalar) (bits : ℕ) → PushesConstant scalar bits old new → Grows old new
 grows-from-pushes-constant scalar bits adds = grows-from-adds (const (constant_val scalar bits)) adds
@@ -457,11 +472,6 @@ codegen-impl-Codegen-a-i32_const-returns-clause-out known =
         known.op.ensures.out known.i64.ensures.value) )
 
 -- Thirteen helper calls in a row are past what `grind` chains alone.
--- Two runs of instructions one after the other are the run of both.
-pub adds-all-then : (xs : List Instr) {ys : List Instr} {a b c : List ℕ} → AddsAll a b xs → AddsAll b c ys → AddsAll a c (xs ++ ys)
-adds-all-then [] first rest = rw (← first) rest
-adds-all-then (x ∷ xs) first rest = (first.0, first.1, adds-all-then xs first.2 rest)
-
 pub codegen-calls-impl-Codegen-a-emit_read_constant-returns-clause-out {𝓁} :
     codegen-calls-impl-Codegen-a-emit_read_constant-returns-clause-out-goal {𝓁}
 codegen-calls-impl-Codegen-a-emit_read_constant-returns-clause-out known =
@@ -545,23 +555,23 @@ codegen-calls-impl-Codegen-a-emit_bundle_table-returns-in_err-emit_term_table-cl
        ⨾ known.emit_term_table.ensures.grows)
       (ap (λ it. it.out) known.end-self)
 
-pub codegen-calls-impl-Codegen-a-emit_unit_intrinsic-returns-clause-out {𝓁} : codegen-calls-impl-Codegen-a-emit_unit_intrinsic-returns-clause-out-goal {𝓁}
-codegen-calls-impl-Codegen-a-emit_unit_intrinsic-returns-clause-out known =
+pub codegen-calls-impl-Codegen-a-emit_unit_intrinsic-returns-clause-grows {𝓁} : codegen-calls-impl-Codegen-a-emit_unit_intrinsic-returns-clause-grows-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_unit_intrinsic-returns-clause-grows known =
     elim known.match-intrinsic.branch [
       | inl w0 ↦
           grows-then-eq _ _ _ (grows-refl known.args.self.old.out) (ap (λ it. it.out) w0.end-self)
       | inr (inl w0) ↦
-            w0.emit_operands_scalar.ensures.out
+            w0.emit_operands_scalar.ensures.grows
           ⨾ w0.call_routine.ensures.grows
       | inr (inr (inl w0)) ↦
-            w0.emit_operands_scalar-in-AtomicStore.ensures.out
-          ⨾ w0.atomic_op.ensures.out
+            w0.emit_operands_scalar-in-AtomicStore.ensures.grows
+          ⨾ w0.atomic_op.ensures.grows
       | inr (inr (inr (inl w0))) ↦
             w0.op.ensures.grows
           ⨾ w0.uleb32.ensures.grows
           ⨾ w0.op-in-Fence.ensures.grows
       | inr (inr (inr (inr (inl w0)))) ↦
-            w0.emit_wasi_call.ensures.out
+            w0.emit_wasi_call.ensures.grows
           ⨾ w0.op-in-SystemCall.ensures.grows
       | inr (inr (inr (inr (inr (inl w0))))) ↦
           elim w0.after-match-len.branch [
@@ -570,9 +580,9 @@ codegen-calls-impl-Codegen-a-emit_unit_intrinsic-returns-clause-out known =
                   (grows-refl known.args.self.old.out)
                   (ap (λ it. it.out) w1.end-self)
             | inr (inl w1) ↦
-                w1.emit_lone_timed_wait.ensures.out
+                w1.emit_lone_timed_wait.ensures.grows
             | inr (inr (inl w1)) ↦
-                w1.emit_shared_wait.ensures.out
+                w1.emit_shared_wait.ensures.grows
             | inr (inr (inr w1)) ↦
                 grows-then-eq _ _ _
                   (grows-refl known.args.self.old.out)
@@ -605,8 +615,8 @@ codegen-calls-impl-Codegen-a-emit_unit_intrinsic-returns-clause-out known =
           grows-then-eq _ _ _ (grows-refl known.args.self.old.out) (ap (λ it. it.out) w0.end-self)
       ]
 
-pub codegen-calls-impl-Codegen-a-emit_shared_wait-returns-clause-out {𝓁} : codegen-calls-impl-Codegen-a-emit_shared_wait-returns-clause-out-goal {𝓁}
-codegen-calls-impl-Codegen-a-emit_shared_wait-returns-clause-out known =
+pub codegen-calls-impl-Codegen-a-emit_shared_wait-returns-clause-grows {𝓁} : codegen-calls-impl-Codegen-a-emit_shared_wait-returns-clause-grows-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_shared_wait-returns-clause-grows known =
       (let b1 : Grows known.args.self.old.out known.match-next.self.out =
           elim known.match-next.branch [
             | inl w0 ↦
@@ -631,8 +641,8 @@ codegen-calls-impl-Codegen-a-emit_shared_wait-returns-clause-out known =
     ⨾ known.uleb64.ensures.grows
     ⨾ known.op-3.ensures.grows
 
-pub codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-emit_operand_scalar-3-clause-out {𝓁} : codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-emit_operand_scalar-3-clause-out-goal {𝓁}
-codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-emit_operand_scalar-3-clause-out known =
+pub codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-emit_operand_scalar-3-clause-grows {𝓁} : codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-emit_operand_scalar-3-clause-grows-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-emit_operand_scalar-3-clause-grows known =
     grows-then-eq _ _ _
       (  grows-from-eq known.extra-block.ensures.out
        ⨾ known.emit_operand_scalar.ensures.grows
@@ -654,8 +664,8 @@ codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-emit_operand_sc
        ⨾ known.emit_operand_scalar-3.ensures.grows)
       (ap (λ it. it.out) known.end-self)
 
-pub codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-offset-clause-out {𝓁} : codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-offset-clause-out-goal {𝓁}
-codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-offset-clause-out known =
+pub codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-offset-clause-grows {𝓁} : codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-offset-clause-grows-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-offset-clause-grows known =
     grows-then-eq _ _ _
       (  grows-from-eq known.extra-block.ensures.out
        ⨾ known.emit_operand_scalar.ensures.grows
@@ -697,8 +707,8 @@ codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-in_err-offset-clause-o
        ⨾ known.site_index-offset.ensures.grows)
       (ap (λ it. it.out) known.end-self)
 
-pub codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-clause-out {𝓁} : codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-clause-out-goal {𝓁}
-codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-clause-out known =
+pub codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-clause-grows {𝓁} : codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-clause-grows-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-clause-grows known =
       grows-from-eq known.extra-block.ensures.out
     ⨾ known.emit_operand_scalar.ensures.grows
     ⨾ known.load_scalar_at.ensures.grows
@@ -740,8 +750,8 @@ codegen-calls-impl-Codegen-a-emit_lone_timed_wait-returns-clause-out known =
     ⨾ known.op-11.ensures.grows
     ⨾ known.op-12.ensures.grows
 
-pub codegen-calls-impl-Codegen-a-emit_report-returns-in_err-offset-clause-out {𝓁} : codegen-calls-impl-Codegen-a-emit_report-returns-in_err-offset-clause-out-goal {𝓁}
-codegen-calls-impl-Codegen-a-emit_report-returns-in_err-offset-clause-out known =
+pub codegen-calls-impl-Codegen-a-emit_report-returns-in_err-offset-clause-grows {𝓁} : codegen-calls-impl-Codegen-a-emit_report-returns-in_err-offset-clause-grows-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_report-returns-in_err-offset-clause-grows known =
     grows-then-eq _ _ _
       (  grows-from-eq known.extra-iovec.ensures.out
        ⨾ grows-from-eq known.extra-errno.ensures.out
@@ -766,8 +776,8 @@ codegen-calls-impl-Codegen-a-emit_report-returns-in_err-offset-clause-out known 
        ⨾ known.site_index-offset.ensures.grows)
       (ap (λ it. it.out) known.end-self)
 
-pub codegen-calls-impl-Codegen-a-emit_report-returns-in_err-emit_operand_scalar-2-clause-out {𝓁} : codegen-calls-impl-Codegen-a-emit_report-returns-in_err-emit_operand_scalar-2-clause-out-goal {𝓁}
-codegen-calls-impl-Codegen-a-emit_report-returns-in_err-emit_operand_scalar-2-clause-out known =
+pub codegen-calls-impl-Codegen-a-emit_report-returns-in_err-emit_operand_scalar-2-clause-grows {𝓁} : codegen-calls-impl-Codegen-a-emit_report-returns-in_err-emit_operand_scalar-2-clause-grows-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_report-returns-in_err-emit_operand_scalar-2-clause-grows known =
     grows-then-eq _ _ _
       (  grows-from-eq known.extra-iovec.ensures.out
        ⨾ grows-from-eq known.extra-errno.ensures.out
@@ -781,8 +791,8 @@ codegen-calls-impl-Codegen-a-emit_report-returns-in_err-emit_operand_scalar-2-cl
        ⨾ known.emit_operand_scalar-2.ensures.grows)
       (ap (λ it. it.out) known.end-self)
 
-pub codegen-calls-impl-Codegen-a-emit_report-returns-clause-out {𝓁} : codegen-calls-impl-Codegen-a-emit_report-returns-clause-out-goal {𝓁}
-codegen-calls-impl-Codegen-a-emit_report-returns-clause-out known =
+pub codegen-calls-impl-Codegen-a-emit_report-returns-clause-grows {𝓁} : codegen-calls-impl-Codegen-a-emit_report-returns-clause-grows-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_report-returns-clause-grows known =
       grows-from-eq known.extra-iovec.ensures.out
     ⨾ grows-from-eq known.extra-errno.ensures.out
     ⨾ known.local_get.ensures.grows
@@ -1271,8 +1281,8 @@ codegen-calls-impl-Codegen-a-emit_argument-returns-clause-grows known =
             ]
       ]
 
-pub codegen-memory-impl-Codegen-a-assign_repeat-returns-clause-out {𝓁} : codegen-memory-impl-Codegen-a-assign_repeat-returns-clause-out-goal {𝓁}
-codegen-memory-impl-Codegen-a-assign_repeat-returns-clause-out known =
+pub codegen-memory-impl-Codegen-a-assign_repeat-returns-clause-grows {𝓁} : codegen-memory-impl-Codegen-a-assign_repeat-returns-clause-grows-goal {𝓁}
+codegen-memory-impl-Codegen-a-assign_repeat-returns-clause-grows known =
     elim known.match-kind_of_shape.branch [
       | inl w0 ↦
             w0.emit_operand_scalar-in-Scalar.ensures.grows
@@ -1332,177 +1342,9 @@ codegen-memory-impl-Codegen-a-emit_variant_at_address-returns-else-shape_variant
        ⨾ known.local_set-2.ensures.grows)
       (ap (λ it. it.out) known.end-self)
 
-pub codegen-memory-impl-Codegen-a-emit_bulk-returns-in_err-info-clause-out {𝓁} : codegen-memory-impl-Codegen-a-emit_bulk-returns-in_err-info-clause-out-goal {𝓁}
-codegen-memory-impl-Codegen-a-emit_bulk-returns-in_err-info-clause-out known =
-    grows-then-eq _ _ _
-      (  known.emit_operands_scalar-in-CompareBytes.ensures.out
-       ⨾ known.local_set.ensures.grows
-       ⨾ known.local_set-in-CompareBytes.ensures.grows
-       ⨾ known.local_set-in-CompareBytes-2.ensures.grows
-       ⨾ known.i64_const.ensures.grows
-       ⨾ known.local_set-in-CompareBytes-3.ensures.grows
-       ⨾ known.op-in-CompareBytes.ensures.grows
-       ⨾ known.op-in-CompareBytes-2.ensures.grows
-       ⨾ known.op-in-CompareBytes-3.ensures.grows
-       ⨾ known.op-in-CompareBytes-4.ensures.grows
-       ⨾ known.local_get.ensures.grows
-       ⨾ known.op-in-CompareBytes-5.ensures.grows
-       ⨾ known.op-in-CompareBytes-6.ensures.grows
-       ⨾ known.uleb32.ensures.grows
-       ⨾ known.local_get-in-CompareBytes.ensures.grows
-       ⨾ known.op-in-CompareBytes-7.ensures.grows
-       ⨾ known.uleb32-in-CompareBytes.ensures.grows
-       ⨾ known.uleb64.ensures.grows
-       ⨾ known.local_get-in-CompareBytes-2.ensures.grows
-       ⨾ known.op-in-CompareBytes-8.ensures.grows
-       ⨾ known.uleb32-in-CompareBytes-2.ensures.grows
-       ⨾ known.uleb64-in-CompareBytes.ensures.grows
-       ⨾ known.op-in-CompareBytes-9.ensures.grows
-       ⨾ known.op-in-CompareBytes-10.ensures.grows
-       ⨾ known.op-in-CompareBytes-11.ensures.grows
-       ⨾ known.i64_const-in-CompareBytes.ensures.grows
-       ⨾ known.i64_const-in-CompareBytes-2.ensures.grows
-       ⨾ known.local_get-in-CompareBytes-3.ensures.grows
-       ⨾ known.op-in-CompareBytes-12.ensures.grows
-       ⨾ known.uleb32-in-CompareBytes-3.ensures.grows
-       ⨾ known.uleb64-in-CompareBytes-2.ensures.grows
-       ⨾ known.local_get-in-CompareBytes-4.ensures.grows
-       ⨾ known.op-in-CompareBytes-13.ensures.grows
-       ⨾ known.uleb32-in-CompareBytes-4.ensures.grows
-       ⨾ known.uleb64-in-CompareBytes-3.ensures.grows
-       ⨾ known.op-in-CompareBytes-14.ensures.grows
-       ⨾ known.op-in-CompareBytes-15.ensures.grows
-       ⨾ known.local_set-in-CompareBytes-4.ensures.grows
-       ⨾ known.op-in-CompareBytes-16.ensures.grows
-       ⨾ known.uleb32-in-CompareBytes-5.ensures.grows
-       ⨾ known.op-in-CompareBytes-17.ensures.grows
-       ⨾ known.add_to_local.ensures.grows
-       ⨾ known.add_to_local-in-CompareBytes.ensures.grows
-       ⨾ known.add_to_local-in-CompareBytes-2.ensures.grows
-       ⨾ known.op-in-CompareBytes-18.ensures.grows
-       ⨾ known.uleb32-in-CompareBytes-6.ensures.grows
-       ⨾ known.op-in-CompareBytes-19.ensures.grows
-       ⨾ known.op-in-CompareBytes-20.ensures.grows)
-      (ap (λ it. it.out) known.end-self)
-
-pub codegen-memory-impl-Codegen-a-emit_bulk-returns-else-kind-clause-out {𝓁} : codegen-memory-impl-Codegen-a-emit_bulk-returns-else-kind-clause-out-goal {𝓁}
-codegen-memory-impl-Codegen-a-emit_bulk-returns-else-kind-clause-out known =
-    grows-then-eq _ _ _
-      (  known.emit_operands_scalar-in-CompareBytes.ensures.out
-       ⨾ known.local_set.ensures.grows
-       ⨾ known.local_set-in-CompareBytes.ensures.grows
-       ⨾ known.local_set-in-CompareBytes-2.ensures.grows
-       ⨾ known.i64_const.ensures.grows
-       ⨾ known.local_set-in-CompareBytes-3.ensures.grows
-       ⨾ known.op-in-CompareBytes.ensures.grows
-       ⨾ known.op-in-CompareBytes-2.ensures.grows
-       ⨾ known.op-in-CompareBytes-3.ensures.grows
-       ⨾ known.op-in-CompareBytes-4.ensures.grows
-       ⨾ known.local_get.ensures.grows
-       ⨾ known.op-in-CompareBytes-5.ensures.grows
-       ⨾ known.op-in-CompareBytes-6.ensures.grows
-       ⨾ known.uleb32.ensures.grows
-       ⨾ known.local_get-in-CompareBytes.ensures.grows
-       ⨾ known.op-in-CompareBytes-7.ensures.grows
-       ⨾ known.uleb32-in-CompareBytes.ensures.grows
-       ⨾ known.uleb64.ensures.grows
-       ⨾ known.local_get-in-CompareBytes-2.ensures.grows
-       ⨾ known.op-in-CompareBytes-8.ensures.grows
-       ⨾ known.uleb32-in-CompareBytes-2.ensures.grows
-       ⨾ known.uleb64-in-CompareBytes.ensures.grows
-       ⨾ known.op-in-CompareBytes-9.ensures.grows
-       ⨾ known.op-in-CompareBytes-10.ensures.grows
-       ⨾ known.op-in-CompareBytes-11.ensures.grows
-       ⨾ known.i64_const-in-CompareBytes.ensures.grows
-       ⨾ known.i64_const-in-CompareBytes-2.ensures.grows
-       ⨾ known.local_get-in-CompareBytes-3.ensures.grows
-       ⨾ known.op-in-CompareBytes-12.ensures.grows
-       ⨾ known.uleb32-in-CompareBytes-3.ensures.grows
-       ⨾ known.uleb64-in-CompareBytes-2.ensures.grows
-       ⨾ known.local_get-in-CompareBytes-4.ensures.grows
-       ⨾ known.op-in-CompareBytes-13.ensures.grows
-       ⨾ known.uleb32-in-CompareBytes-4.ensures.grows
-       ⨾ known.uleb64-in-CompareBytes-3.ensures.grows
-       ⨾ known.op-in-CompareBytes-14.ensures.grows
-       ⨾ known.op-in-CompareBytes-15.ensures.grows
-       ⨾ known.local_set-in-CompareBytes-4.ensures.grows
-       ⨾ known.op-in-CompareBytes-16.ensures.grows
-       ⨾ known.uleb32-in-CompareBytes-5.ensures.grows
-       ⨾ known.op-in-CompareBytes-17.ensures.grows
-       ⨾ known.add_to_local.ensures.grows
-       ⨾ known.add_to_local-in-CompareBytes.ensures.grows
-       ⨾ known.add_to_local-in-CompareBytes-2.ensures.grows
-       ⨾ known.op-in-CompareBytes-18.ensures.grows
-       ⨾ known.uleb32-in-CompareBytes-6.ensures.grows
-       ⨾ known.op-in-CompareBytes-19.ensures.grows
-       ⨾ known.op-in-CompareBytes-20.ensures.grows)
-      (ap (λ it. it.out) known.end-self)
-
-pub codegen-memory-impl-Codegen-a-emit_bulk-returns-clause-out {𝓁} : codegen-memory-impl-Codegen-a-emit_bulk-returns-clause-out-goal {𝓁}
-codegen-memory-impl-Codegen-a-emit_bulk-returns-clause-out known =
-    elim known.match-op.branch [
-      | inl w0 ↦
-            w0.emit_operands_scalar.ensures.out
-          ⨾ w0.memory_copy.ensures.grows
-      | inr (inl w0) ↦
-            w0.emit_operand_scalar.ensures.grows
-          ⨾ w0.emit_operand_scalar-in-FillBytes.ensures.grows
-          ⨾ w0.op.ensures.grows
-          ⨾ w0.emit_operand_scalar-in-FillBytes-2.ensures.grows
-          ⨾ w0.memory_fill.ensures.grows
-      | inr (inr w0) ↦
-            w0.emit_operands_scalar-in-CompareBytes.ensures.out
-          ⨾ w0.local_set.ensures.grows
-          ⨾ w0.local_set-in-CompareBytes.ensures.grows
-          ⨾ w0.local_set-in-CompareBytes-2.ensures.grows
-          ⨾ w0.i64_const.ensures.grows
-          ⨾ w0.local_set-in-CompareBytes-3.ensures.grows
-          ⨾ w0.op-in-CompareBytes.ensures.grows
-          ⨾ w0.op-in-CompareBytes-2.ensures.grows
-          ⨾ w0.op-in-CompareBytes-3.ensures.grows
-          ⨾ w0.op-in-CompareBytes-4.ensures.grows
-          ⨾ w0.local_get.ensures.grows
-          ⨾ w0.op-in-CompareBytes-5.ensures.grows
-          ⨾ w0.op-in-CompareBytes-6.ensures.grows
-          ⨾ w0.uleb32.ensures.grows
-          ⨾ w0.local_get-in-CompareBytes.ensures.grows
-          ⨾ w0.op-in-CompareBytes-7.ensures.grows
-          ⨾ w0.uleb32-in-CompareBytes.ensures.grows
-          ⨾ w0.uleb64.ensures.grows
-          ⨾ w0.local_get-in-CompareBytes-2.ensures.grows
-          ⨾ w0.op-in-CompareBytes-8.ensures.grows
-          ⨾ w0.uleb32-in-CompareBytes-2.ensures.grows
-          ⨾ w0.uleb64-in-CompareBytes.ensures.grows
-          ⨾ w0.op-in-CompareBytes-9.ensures.grows
-          ⨾ w0.op-in-CompareBytes-10.ensures.grows
-          ⨾ w0.op-in-CompareBytes-11.ensures.grows
-          ⨾ w0.i64_const-in-CompareBytes.ensures.grows
-          ⨾ w0.i64_const-in-CompareBytes-2.ensures.grows
-          ⨾ w0.local_get-in-CompareBytes-3.ensures.grows
-          ⨾ w0.op-in-CompareBytes-12.ensures.grows
-          ⨾ w0.uleb32-in-CompareBytes-3.ensures.grows
-          ⨾ w0.uleb64-in-CompareBytes-2.ensures.grows
-          ⨾ w0.local_get-in-CompareBytes-4.ensures.grows
-          ⨾ w0.op-in-CompareBytes-13.ensures.grows
-          ⨾ w0.uleb32-in-CompareBytes-4.ensures.grows
-          ⨾ w0.uleb64-in-CompareBytes-3.ensures.grows
-          ⨾ w0.op-in-CompareBytes-14.ensures.grows
-          ⨾ w0.op-in-CompareBytes-15.ensures.grows
-          ⨾ w0.local_set-in-CompareBytes-4.ensures.grows
-          ⨾ w0.op-in-CompareBytes-16.ensures.grows
-          ⨾ w0.uleb32-in-CompareBytes-5.ensures.grows
-          ⨾ w0.op-in-CompareBytes-17.ensures.grows
-          ⨾ w0.add_to_local.ensures.grows
-          ⨾ w0.add_to_local-in-CompareBytes.ensures.grows
-          ⨾ w0.add_to_local-in-CompareBytes-2.ensures.grows
-          ⨾ w0.op-in-CompareBytes-18.ensures.grows
-          ⨾ w0.uleb32-in-CompareBytes-6.ensures.grows
-          ⨾ w0.op-in-CompareBytes-19.ensures.grows
-          ⨾ w0.op-in-CompareBytes-20.ensures.grows
-          ⨾ w0.local_address.ensures.grows
-          ⨾ w0.local_get-in-CompareBytes-5.ensures.grows
-          ⨾ w0.store_scalar_op.ensures.grows
-      ]
+pub codegen-calls-impl-Codegen-a-emit_term_table-returns-then-index-outer_term_count-clause-out {𝓁} : codegen-calls-impl-Codegen-a-emit_term_table-returns-then-index-outer_term_count-clause-out-goal {𝓁}
+codegen-calls-impl-Codegen-a-emit_term_table-returns-then-index-outer_term_count-clause-out known =
+    term_known known.in-Some.field-0 known.i64_const.ensures.out
 
 -- What `emit_bundle_table` emits on success is a bundle term's table.
 bundle-term : {T E : Type 0} (x : ℕ) {old : List ℕ} (new : List ℕ) (r : Result T E)
@@ -1512,10 +1354,6 @@ bundle-term : {T E : Type 0} (x : ℕ) {old : List ℕ} (new : List ℕ) (r : Re
     → OnOk r (PushesTermTable x old new)
 bundle-term x new (Ok _) t = term_bundle t.0 t.1 t.2 t.7 t.8 t.9 t.10 t.11
 bundle-term x new (Err _) t = t
-
-pub codegen-calls-impl-Codegen-a-emit_term_table-returns-then-index-outer_term_count-clause-out {𝓁} : codegen-calls-impl-Codegen-a-emit_term_table-returns-then-index-outer_term_count-clause-out-goal {𝓁}
-codegen-calls-impl-Codegen-a-emit_term_table-returns-then-index-outer_term_count-clause-out known =
-    term_known known.in-Some.field-0 known.i64_const.ensures.out
 
 pub codegen-calls-impl-Codegen-a-emit_term_table-returns-clause-out {𝓁} : codegen-calls-impl-Codegen-a-emit_term_table-returns-clause-out-goal {𝓁}
 codegen-calls-impl-Codegen-a-emit_term_table-returns-clause-out known =
@@ -1586,71 +1424,6 @@ codegen-calls-impl-Codegen-a-emit_bundle_table-loop-at-preserved known =
         (rw (ap (λ it. it.field-0) (sym fresh)) at (rw (ap (λ it. it.tmp_f64) known.op.ensures.same, ap (λ it. it.tmp_f64) known.i64_const-2.ensures.same, ap (λ it. it.tmp_f64) known.local_get.ensures.same) at term))
         (grind only (known.store_scalar_op.ensures.out)))),
     grind_qf)
-
-pub codegen-memory-impl-Codegen-a-assign_construct-loop-index-preserved-2 {𝓁} : codegen-memory-impl-Codegen-a-assign_construct-loop-index-preserved-2-goal {𝓁}
-codegen-memory-impl-Codegen-a-assign_construct-loop-index-preserved-2 known =
-  (
-    let b4 : Grows known.args.self.old.out known.match-field_kind.self.out =
-        elim known.match-field_kind.branch [
-          | inl w0 ↦
-              grows-then-eq _ _ _
-                (  (let b1 : Grows known.args.self.old.out w0.if-offset-ne0.self.out =
-                       elim w0.if-offset-ne0.branch [
-                         | inl w1 ↦
-                             grows-then-eq _ _ _
-                               (  known.loop-index.invariant.0
-                                ⨾ w0.local_address.ensures.grows
-                                ⨾ w1.i64_const.ensures.grows
-                                ⨾ w1.op.ensures.grows)
-                               (ap (λ it. it.out) w1.self-is)
-                         | inr w1 ↦
-                             grows-then-eq _ _ _
-                               (  known.loop-index.invariant.0
-                                ⨾ w0.local_address.ensures.grows)
-                               (ap (λ it. it.out) w1.self-is)
-                         ]
-                   in b1)
-                 ⨾ w0.emit_operand_scalar.ensures.grows
-                 ⨾ w0.store_scalar_op.ensures.grows)
-                (ap (λ it. it.out) w0.self-is)
-          | inr (inl w0) ↦
-              grows-then-eq _ _ _
-                (let b3 : Grows known.args.self.old.out w0.if-field_size-gt0.self.out =
-                     elim w0.if-field_size-gt0.branch [
-                       | inl w1 ↦
-                           grows-then-eq _ _ _
-                             (  (let b2 : Grows known.args.self.old.out w1.if-offset-ne0-then-field_size-gt0.self.out =
-                                    elim w1.if-offset-ne0-then-field_size-gt0.branch [
-                                      | inl w2 ↦
-                                          grows-then-eq _ _ _
-                                            (  known.loop-index.invariant.0
-                                             ⨾ w1.local_address-then-field_size-gt0.ensures.grows
-                                             ⨾ w2.i64_const-then-offset-ne0-2.ensures.grows
-                                             ⨾ w2.op-then-offset-ne0-2.ensures.grows)
-                                            (ap (λ it. it.out) w2.self-is)
-                                      | inr w2 ↦
-                                          grows-then-eq _ _ _
-                                            (  known.loop-index.invariant.0
-                                             ⨾ w1.local_address-then-field_size-gt0.ensures.grows)
-                                            (ap (λ it. it.out) w2.self-is)
-                                      ]
-                                in b2)
-                              ⨾ w1.local_address-then-field_size-gt0-2.ensures.grows
-                              ⨾ w1.i64_const-then-field_size-gt0.ensures.grows
-                              ⨾ w1.memory_copy.ensures.grows)
-                             (ap (λ it. it.out) w1.self-is)
-                       | inr w1 ↦
-                           grows-then-eq _ _ _
-                             (known.loop-index.invariant.0)
-                             (ap (λ it. it.out) w1.self-is)
-                       ]
-                 in b3)
-                (ap (λ it. it.out) w0.self-is)
-          | inr (inr w0) ↦
-              grows-then-eq _ _ _ (known.loop-index.invariant.0) (ap (λ it. it.out) w0.self-is)
-          ]
-    in b4
-  , grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
 
 pub codegen-memory-impl-Codegen-a-emit_variant_at_address-loop-variant-init {𝓁} : codegen-memory-impl-Codegen-a-emit_variant_at_address-loop-variant-init-goal {𝓁}
 codegen-memory-impl-Codegen-a-emit_variant_at_address-loop-variant-init known =
@@ -3612,7 +3385,7 @@ codegen-impl-Codegen-a-emit_statement-returns-clause-grows known =
       | inl w ↦
           elim w.match-kind.branch [
             | inl u ↦ elim u.match-rvalue.branch [
-                | inl r ↦ r.emit_unit_intrinsic.ensures.out
+                | inl r ↦ r.emit_unit_intrinsic.ensures.grows
                 | inr r ↦ grows-from-eq (ap (λ it. it.out) r.end-self) ]
             | inr (inl s) ↦
                 s.local_address.ensures.grows ⨾ s.emit_scalar_rvalue.ensures.grows ⨾ s.store_scalar_op.ensures.grows
@@ -3631,7 +3404,7 @@ codegen-impl-Codegen-a-emit_statement-returns-clause-grows known =
       | inr (inr (inr (inl w))) ↦
           w.emit_read_constant.ensures.grows
       | inr (inr (inr (inr (inl w)))) ↦
-          w.emit_bulk.ensures.out
+          w.emit_bulk.ensures.grows
       | inr (inr (inr (inr (inr (inl w))))) ↦
           w.emit_vector.ensures.grows
       | inr (inr (inr (inr (inr (inr (inl w)))))) ↦
@@ -4088,22 +3861,6 @@ codegen-arith-impl-Codegen-a-emit_mul_add-returns-in_err-emit_operand_scalar-3-c
        ⨾ known.push_bits_from_float-2.ensures.grows ⨾ known.local_set-2.ensures.grows
        ⨾ known.emit_operand_scalar-3.ensures.grows)
       (ap (λ it. it.out) known.end-self)
-
--- Lane 0 needs no shift, so its way adds no shift code.
-pub codegen-vectors-impl-Codegen-a-emit_to_bitmask-loop-lane-preserved {𝓁} :
-    codegen-vectors-impl-Codegen-a-emit_to_bitmask-loop-lane-preserved-goal {𝓁}
-codegen-vectors-impl-Codegen-a-emit_to_bitmask-loop-lane-preserved known =
-  (
-      known.loop-lane.invariant.0
-    ⨾ known.emit_mask.ensures.grows
-    ⨾ known.op.ensures.grows
-    ⨾ elim known.if-lane-ne0.branch [
-        | inl w ↦ grows-then-eq _ _ _
-            (w.i64_const-then-lane-ne0.ensures.grows ⨾ w.op-then-lane-ne0.ensures.grows)
-            (ap (λ it. it.out) w.self-is)
-        | inr w ↦ grows-from-eq (ap (λ it. it.out) w.self-is) ]
-    ⨾ known.op-2.ensures.grows
-  , grind_qf, grind_qf, grind_qf, grind_qf, grind_qf)
 
 -- The `else` body's refusal ends the statement with the code of both bodies.
 pub codegen-impl-Codegen-a-emit_statement-returns-in_err-emit_body-2-clause-grows {𝓁}

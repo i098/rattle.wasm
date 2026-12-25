@@ -82,6 +82,10 @@ impl<'a> Codegen<'a> {
         dst_info: LocalInfo,
         rvalue: Rvalue<'_>,
     ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.AssignsFixed self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0
+              self.old.tmp_f64.field-0 local dst_info.size rvalue self.old.out self.new.out)
+        }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
@@ -212,7 +216,11 @@ impl<'a> Codegen<'a> {
         dst_info: LocalInfo,
         operands: mir::List<'_, Operand>,
     ) -> Result<(), Refusal>
-        ensures out { specs.Grows self.old.out self.new.out }
+        ensures out {
+            OnOk result (specs.Repeats self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0 local
+              operands self.old.out self.new.out)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
     {
         let mut iter = operands.clone();
@@ -335,7 +343,11 @@ impl<'a> Codegen<'a> {
         variant: u32,
         fields: mir::List<'_, Operand>,
     ) -> Result<(), Refusal>
-        ensures out { specs.Grows self.old.out self.new.out }
+        ensures out {
+            OnOk result (specs.Constructs self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0 dest
+              fields self.old.out self.new.out)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
     {
         let Some(shape) = self.shape_of_ty(ty) else {
@@ -506,7 +518,8 @@ impl<'a> Codegen<'a> {
         op: BulkOp,
         operands: mir::List<'_, Operand>,
     ) -> Result<(), Refusal>
-        ensures out { specs.Grows self.old.out self.new.out }
+        ensures out { OnOk result (specs.Bulks self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0 local op operands self.old.out self.new.out) }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
     {
         if operands.len() != 3 {
@@ -541,50 +554,7 @@ impl<'a> Codegen<'a> {
                 self.local_set(left);
                 self.i64_const(0);
                 self.local_set(order);
-                // block $done, loop $next
-                self.op(0x02);
-                self.op(0x40);
-                self.op(0x03);
-                self.op(0x40);
-                self.local_get(size);
-                self.op(0x50);
-                self.op(0x0d);
-                self.uleb32(1);
-                self.local_get(left);
-                self.op(0x31);
-                self.uleb32(0);
-                self.uleb64(0);
-                self.local_get(right);
-                self.op(0x31);
-                self.uleb32(0);
-                self.uleb64(0);
-                self.op(0x52);
-                // if the bytes differ: order = left < right ? -1 : 1, then leave
-                self.op(0x04);
-                self.op(0x40);
-                self.i64_const(u64::MAX);
-                self.i64_const(1);
-                self.local_get(left);
-                self.op(0x31);
-                self.uleb32(0);
-                self.uleb64(0);
-                self.local_get(right);
-                self.op(0x31);
-                self.uleb32(0);
-                self.uleb64(0);
-                self.op(0x54);
-                self.op(0x1b);
-                self.local_set(order);
-                self.op(0x0c);
-                self.uleb32(2);
-                self.op(0x0b);
-                self.add_to_local(left, 1);
-                self.add_to_local(right, 1);
-                self.add_to_local(size, u64::MAX);
-                self.op(0x0c);
-                self.uleb32(0);
-                self.op(0x0b);
-                self.op(0x0b);
+                self.compare_bytes(left, right, size, order);
                 let info = self.local_info(local)?;
                 let ValueKind::Scalar(scalar) = info.kind else {
                     return Err(Refusal::IllTyped);
@@ -597,40 +567,87 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    /// An atomic access of `scalar`'s width, through the i64 form of the instruction. Narrow
-    /// results are zero-extended, so a signed result still needs `canonicalize`.
-    /// The contract says only that the code grows, not which `atomic` instruction it adds.
-    pub(super) fn atomic_op(&mut self, atomic: Atomic, scalar: Scalar)
-        ensures out { specs.Grows self.old.out self.new.out }
+    /// Walks `size` bytes at `left` and `right` and leaves in `order` -1, 1 or what it held, as
+    /// `specs.compare_loop` says.
+    fn compare_bytes(&mut self, left: I64Local, right: I64Local, size: I64Local, order: I64Local)
+        ensures out { specs.Emits self.old.out self.new.out (specs.compare_loop left.field-0 right.field-0 size.field-0 order.field-0) }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
-        let bytes = abi::scalar_size(scalar);
-        let opcode = match atomic {
-            Atomic::Load => match bytes {
-                1 => 0x14,
-                2 => 0x15,
-                4 => 0x16,
-                _ => 0x11,
-            },
-            Atomic::Store => match bytes {
-                1 => 0x1b,
-                2 => 0x1c,
-                4 => 0x1d,
-                _ => 0x18,
-            },
-            // From each group's full-width i32 form, the i64 forms come in the order 64, then
-            // 8, 16 and 32 bits after the two i32 narrow forms.
-            Atomic::Rmw(group) => match bytes {
-                1 => group as u32 + 4,
-                2 => group as u32 + 5,
-                4 => group as u32 + 6,
-                _ => group as u32 + 1,
-            },
+        // block $done, loop $next
+        self.op(0x02);
+        self.op(0x40);
+        self.op(0x03);
+        self.op(0x40);
+        self.local_get(size);
+        self.op(0x50);
+        self.op(0x0d);
+        self.uleb32(1);
+        self.load_byte(left);
+        self.load_byte(right);
+        self.op(0x52);
+        // if the bytes differ: order = left < right ? -1 : 1, then leave
+        self.op(0x04);
+        self.op(0x40);
+        self.i64_const(u64::MAX);
+        self.i64_const(1);
+        self.load_byte(left);
+        self.load_byte(right);
+        self.op(0x54);
+        self.op(0x1b);
+        self.local_set(order);
+        self.op(0x0c);
+        self.uleb32(2);
+        self.op(0x0b);
+        self.add_to_local(left, 1);
+        self.add_to_local(right, 1);
+        self.add_to_local(size, u64::MAX);
+        self.op(0x0c);
+        self.uleb32(0);
+        self.op(0x0b);
+        self.op(0x0b);
+    }
+
+    /// The byte at `local`'s address, zero-extended to an i64.
+    fn load_byte(&mut self, local: I64Local)
+        ensures out { specs.AddsAll self.old.out self.new.out (specs.load_byte local.field-0) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        self.local_get(local);
+        self.op(0x31);
+        self.uleb32(0);
+        self.uleb64(0);
+    }
+
+    /// An atomic access of `scalar`'s width, through the i64 form of the instruction. Narrow
+    /// results are zero-extended, so a signed result still needs `canonicalize`.
+    pub(super) fn atomic_op(&mut self, atomic: Atomic, scalar: Scalar)
+        ensures out {
+            specs.AtomicCode atomic (specs.atomic_lane (specs.scalar_bytes scalar)) self.old.out self.new.out
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        let bytes = scalar.bytes();
+        // Each group of seven opcodes starts at its full-width i32 form; its i64 forms come in the
+        // order 64, then 8, 16 and 32 bits after the two i32 narrow forms.
+        let base: u32 = match atomic {
+            Atomic::Load => 0x10,
+            Atomic::Store => 0x17,
+            Atomic::Rmw(group) => group as u32,
+        };
+        // An atomic access has to give its natural alignment.
+        let (index, align): (u32, u32) = match bytes {
+            1 => (4, 0),
+            2 => (5, 1),
+            4 => (6, 2),
+            8 => (1, 3),
+            _ => (1, Codegen::align_exp(bytes, bytes)),
         };
         self.op(0xfe);
-        self.uleb32(opcode);
-        // An atomic access has to give its natural alignment.
-        self.uleb32(Codegen::align_exp(bytes, bytes));
+        self.uleb32(base + index);
+        self.uleb32(align);
         self.uleb64(0);
     }
 
@@ -669,12 +686,8 @@ impl<'a> Codegen<'a> {
     /// Copies one local's bytes into another's, as every local has a frame slot.
     pub(super) fn copy_slot(&mut self, local: Local, src_local: Local) -> Result<(), Refusal>
         ensures out {
-            OnOk result
-              ((self.new.out ≡ self.old.out)
-                ⊎ ((to from size : ℕ) × (first second : List ℕ)
-                    × specs.AddsAll self.old.out first (specs.frame_address self.old.frame_local.field-0 to)
-                    × specs.AddsAll first second (specs.frame_address self.old.frame_local.field-0 from)
-                    × specs.AddsAll second self.new.out [ const (vi64 size), memory_copy ]))
+            OnOk result (specs.CopiesSlot self.old.frame_local.field-0 self.old.locals local src_local
+              self.old.out self.new.out)
         }
         ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
         ensures grows { specs.Grows self.old.out self.new.out }

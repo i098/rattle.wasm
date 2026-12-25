@@ -79,8 +79,16 @@ library to the front end's logic.
   reader, the constant's read. For a constant read it states `ReadsConstant`: nothing for an empty
   `dest`, else the constant's address from the witness's table, a trap on a null one and the copy
   into `dest`.
-  For a bulk or vector statement, and every other rvalue and target, it states only `Grows`: the
-  code it emits starts with the code before it.
+  For an assignment into a fixed-size local it states `AssignsFixed`: a copy of the source's
+  bytes (`CopiesSlot`), a wide constant's halves, an aggregate's fields stored one by one
+  (`Constructs`), a repeat's element stored at each offset (`Repeats`), or the halves of a wide
+  value, cast or operation. For an assignment into a unit local it states `UnitIntrinsic`: the
+  code of an atomic store, fence, wait or wake, a WASI call or a call that unmaps pages,
+  nothing for a prefetch, a spin hint or a black box, and no code for any other rvalue. For a
+  bulk statement it states `Bulks`: the operands and the `memory.copy` or `memory.fill`, or the
+  loop that compares bytes. For a vector statement it states `Vectors`: a copy of the whole
+  vector, or its lanes built, folded or packed into a bitmask one at a time (`PerLane`). For
+  every other rvalue it states only `Grows`: the code it emits starts with the code before it.
 - `map_pages_code`, `free_pages_code` and `unmap_wrapper_code` in `src/runtime.rt` state
   `IsMapPages head locked`, `IsFreePages head` and `IsUnmapWrapper head`: each routine's code is
   the `EncodesCode` of `specs/Runtime.antt`'s instruction list, then `end`. Each step of
