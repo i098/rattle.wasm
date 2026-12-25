@@ -103,6 +103,40 @@ wide_constant_value ty bits v wide gives =
         rw (sym same) (word_is_bits ty (from_bits ty bits) wide ∙ back),
         rw (sym same) (grind_qf (fit, w128)) )
 
+-- Where one operand's halves come from: the home of a copied 128-bit local, or a constant's bits.
+pub data HalvesFrom : Type 0 where
+  in_home : Local → Home → HalvesFrom
+  in_bits : ℕ → HalvesFrom
+
+-- The code that sets `low` and `high` to an operand's halves, as `load_halves` emits it.
+abbrev pub halves_code : (frame_local : ℕ) → HalvesFrom → (low high : ℕ) → List Instr
+halves_code frame_local (in_home _ home) low high = load_halves_code frame_local home.offset low high
+halves_code frame_local (in_bits bits) low high = constant_halves_code bits low high
+
+-- The operand is `v`: the local lives at the home and holds `v`, or the bits are `v`'s 16 bytes.
+abbrev pub HalvesOf : (wide : Homes) → (locals : Locals) → HalvesFrom → Value → Type 0
+HalvesOf wide locals (in_home local home) v = (wide local ≡ some home) × (locals local ≡ some v)
+HalvesOf wide locals (in_bits bits) v = (bits ≡ wide_word v) × (wide_suits v ≡ true)
+
+-- An operand's code sets its two locals to the halves of its value, which is a 128-bit integer in
+-- its range.
+pub load_halves_of : {homes wide : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (from : HalvesFrom) (v : Value) (low high : ℕ)
+    → (w : WideMatches homes wide frame_local locals memory s)
+    → HalvesOf wide locals from v
+    → low < length s.locals → high < length s.locals
+    → eqb low frame_local ≡ false → eqb high frame_local ≡ false
+    → Executes m (halves_code frame_local from low high) s
+        (record s {
+          locals = set (set s.locals low (vi64 (wide_word v % two64))) high (vi64 (wide_word v / two64));
+        })
+      × (wide_suits v ≡ true)
+load_halves_of m s (in_home local home) v low high w (at, has) low_in high_in d1 d2 =
+  ( load_wide_local m s local home v low high w at has low_in high_in d1 d2,
+    (w.holds local home v at has).0 )
+load_halves_of m s (in_bits bits) v low high w (is, suited) low_in high_in d1 d2 =
+  ( rw (← is) (run_constant_halves m s bits low high low_in high_in), suited )
+
 -- `store_wide_constant`: the address on the stack goes to `address`, the constant's halves to
 -- `low` and `high`, and two i64 stores write the 16 bytes.
 abbrev pub store_wide_constant_code : (bits address low high : ℕ) → List Instr
@@ -180,19 +214,19 @@ pub record Loaded (s : State) (fl al ah bl bh x y : ℕ) : Type 0 where
 
 -- `load_halves` of the left operand, then of the right one.
 pub load_both : {homes wide : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
-    (m : Module) (s : State) (left right : Local) (left_home right_home : Home) (a b : Value)
+    (m : Module) (s : State) (left right : HalvesFrom) (a b : Value)
     (al ah bl bh : ℕ)
     → (w : WideMatches homes wide frame_local locals memory s)
-    → wide left ≡ some left_home → locals left ≡ some a
-    → wide right ≡ some right_home → locals right ≡ some b
+    → HalvesOf wide locals left a → HalvesOf wide locals right b
     → apart5 frame_local al ah bl bh ≡ true
     → al < length s.locals → ah < length s.locals → bl < length s.locals → bh < length s.locals
     → (l : Loaded s frame_local al ah bl bh (wide_word a) (wide_word b))
       × (mid : State)
-      × Executes m (load_halves_code frame_local left_home.offset al ah) s mid
-      × Executes m (load_halves_code frame_local right_home.offset bl bh) mid
+      × Executes m (halves_code frame_local left al ah) s mid
+      × Executes m (halves_code frame_local right bl bh) mid
           (record s { locals = l.locals })
-load_both {frame_local = fl} m s left right left_home right_home a b al ah bl bh w lat la rat rb
+      × (wide_suits a ≡ true) × (wide_suits b ≡ true)
+load_both {frame_local = fl} m s left right a b al ah bl bh w la rb
     apart al_in ah_in bl_in bh_in =
   let x = wide_word a in
   let y = wide_word b in
@@ -208,9 +242,8 @@ load_both {frame_local = fl} m s left right left_home right_home a b al ah bl bh
   let len2 : length l2 ≡ length s.locals = grind_qf (len1, length-set (set s.locals al (vi64 (x % two64))) ah (vi64 (x / two64))) in
   let len3 : length (set l2 bl (vi64 (y % two64))) ≡ length s.locals = grind_qf (len2, length-set l2 bl (vi64 (y % two64))) in
   let len4 : length l4 ≡ length s.locals = grind_qf (len3, length-set (set l2 bl (vi64 (y % two64))) bh (vi64 (y / two64))) in
-  let first = load_wide_local m s left left_home a al ah w lat la al_in ah_in
-    (grind_qf (apart)) (grind_qf (apart)) in
-  let second = load_wide_local m s2 right right_home b bl bh w2 rat rb
+  let first = load_halves_of m s left a al ah w la al_in ah_in (grind_qf (apart)) (grind_qf (apart)) in
+  let second = load_halves_of m s2 right b bl bh w2 rb
     (grind_qf (bl_in, len2)) (grind_qf (bh_in, len2)) (grind_qf (apart)) (grind_qf (apart)) in
   ( record {
       locals = l4;
@@ -223,7 +256,7 @@ load_both {frame_local = fl} m s left right left_home right_home a b al ah bl bh
       at_bh = set1 bh _ (grind_qf (bh_in, len3));
       length_is = len4;
     },
-    s2, first, second )
+    s2, first.0, second.0, first.1, second.1 )
 
 -- `store_halves` of a result whose halves are in `rl` and `rh` writes its 16 bytes at the target's
 -- home, and the state then matches MIR's state where the target holds the result.
@@ -363,8 +396,8 @@ wide_bitwise_assign {frame_local = fl} m s op code ty a b v target left right ho
   let x = wide_word (int ty a) in
   let y = wide_word (int ty b) in
   let g : ℕ → ℕ → ℕ = λ p q. f p q % two64 in
-  let loaded = load_both m s left right left_home right_home (int ty a) (int ty b) al ah bl bh w
-    lat la rat rb (grind_qf (apart)) al_in ah_in bl_in bh_in in
+  let loaded = load_both m s (in_home left left_home) (in_home right right_home) (int ty a) (int ty b) al ah
+    bl bh w (lat, la) (rat, rb) (grind_qf (apart)) al_in ah_in bl_in bh_in in
   let l = loaded.0 in
   let s4 = record s { locals = l.locals } in
   let lv = g (x % two64) (y % two64) in
@@ -690,38 +723,37 @@ compare_value ge ty a b v w fa fb c gives =
 compare_value op ty a b v w fa fb c gives = absurd (false≢true c)
 
 
--- `left op right` on 128-bit locals for the six comparisons, as `emit_wide_compare` lowers it:
--- both operands' halves are loaded, the flag is computed and widened to an i64. Where MIR defines
--- the comparison, the code pushes the i64 of MIR's boolean, sets only the four half locals and
--- keeps the frame local, so `wide_matches_keep` keeps the match.
+-- `left op right` on 128-bit operands for the six comparisons, as `emit_wide_compare` lowers it:
+-- each operand's halves are loaded from its local's home or set from its constant's bits, the flag
+-- is computed and widened to an i64. Where MIR defines the comparison, the code pushes the i64 of
+-- MIR's boolean, sets only the four half locals and keeps the frame local, so `wide_matches_keep`
+-- keeps the match.
 pub wide_compare : {homes wide : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
     (m : Module) (s : State) (op : BinaryOp) (ty : IntTy) (a b : ℤ) (v : Value)
-    (left right : Local) (left_home right_home : Home) (al ah bl bh : ℕ)
+    (left right : HalvesFrom) (al ah bl bh : ℕ)
     → (w : WideMatches homes wide frame_local locals memory s)
     → is_compare op ≡ true
     → binary_value op (int ty a) (int ty b) ≡ some v
     → width ty ≡ 128
-    → wide left ≡ some left_home → locals left ≡ some (int ty a)
-    → wide right ≡ some right_home → locals right ≡ some (int ty b)
+    → HalvesOf wide locals left (int ty a) → HalvesOf wide locals right (int ty b)
     → apart5 frame_local al ah bl bh ≡ true
     → al < length s.locals → ah < length s.locals → bl < length s.locals → bh < length s.locals
     → (after : List Val)
       × Executes m
-          (load_halves_code frame_local left_home.offset al ah
-            ++ (load_halves_code frame_local right_home.offset bl bh
+          (halves_code frame_local left al ah
+            ++ (halves_code frame_local right bl bh
               ++ (compare_body op (is_signed ty) al ah bl bh ++ [ i64_extend_i32_u ])))
           s (record s { locals = after; stack = vi64 (word_of v) ∷ s.stack })
       × (get_elem? after frame_local ≡ get_elem? s.locals frame_local)
-wide_compare m s op ty a b v left right left_home right_home al ah bl bh w c gives wide lat la rat rb
-    apart al_in ah_in bl_in bh_in =
+wide_compare m s op ty a b v left right al ah bl bh w c gives wide la rb apart al_in ah_in bl_in bh_in =
   let x = wide_word (int ty a) in
   let y = wide_word (int ty b) in
-  let loaded = load_both m s left right left_home right_home (int ty a) (int ty b) al ah bl bh w
-    lat la rat rb apart al_in ah_in bl_in bh_in in
+  let loaded = load_both m s left right (int ty a) (int ty b) al ah bl bh w la rb apart al_in ah_in
+    bl_in bh_in in
   let l = loaded.0 in
   let s4 = record s { locals = l.locals } in
-  let fa : fits ty a ≡ true = grind_qf ((w.holds left left_home (int ty a) lat la).0) in
-  let fb : fits ty b ≡ true = grind_qf ((w.holds right right_home (int ty b) rat rb).0) in
+  let fa : fits ty a ≡ true = grind_qf (loaded.4) in
+  let fb : fits ty b ≡ true = grind_qf (loaded.5) in
   let flag = cond (compare_flag op (is_signed ty) x y) 1 0 in
   let value : flag ≡ word_of v = compare_value op ty a b v wide fa fb c gives in
   ( l.locals,
@@ -966,8 +998,8 @@ add_sub_prefix {frame_local = fl} m s add ty a b left right left_home right_home
   let x = wide_word (int ty a) in
   let y = wide_word (int ty b) in
   let r = result_word add ty a b in
-  let loaded = load_both m s left right left_home right_home (int ty a) (int ty b) al ah bl bh w
-    lat la rat rb (grind_qf (apart)) al_in ah_in bl_in bh_in in
+  let loaded = load_both m s (in_home left left_home) (in_home right right_home) (int ty a) (int ty b) al ah
+    bl bh w (lat, la) (rat, rb) (grind_qf (apart)) al_in ah_in bl_in bh_in in
   let l = loaded.0 in
   let s4 = record s { locals = l.locals } in
   let lv = add_sub_low add (x % two64) (y % two64) in

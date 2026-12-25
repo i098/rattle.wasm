@@ -35,7 +35,13 @@ from RattleLanguage.Value use Value, fits, from_bits, is_signed, width, aggregat
 from RattleMemory.Memory use Memory as MirMemory
 from RattleTrees.Proofs.Tree use pure-bind
 from RattleTrees.Tree use pure
-from RattleLanguage.Floats use is_pattern
+from RattleLanguage.Floats use forget_nan, is_pattern
+from RattleIeee.Bits use nan_bits
+from RattleLanguage.Target use PointerSize, bits32, bits64
+from RattleLanguage.Syntax use IntTy as IntTy-lang
+from RattleLanguage.Operators use constant_value
+from RattleLanguage.Value use no_provenance
+from RattleWasm.FloatOps use nan_holds
 from RattleLanguage.Options use bind, only_if
 from RattleLanguage.Operators use binary_mode, binary_value, unary_mode, unary_value
 from RattleWasm.Execution use Executes, exec_const, exec_f_binop, exec_f_compare, exec_f_unop, exec_i64_extend_i32_u, exec_local_set, executes_append, executes_cons,
@@ -54,7 +60,7 @@ from RattleWasm.Memory use store_le
 from RattleWasm.Simulation use load_local, push_address, store_local
 from RattleWasm.Syntax use BinOp, const, FBinOp, FRel, FUnOp, Instr, f_compare, fr_ne, f_unop, fb_copysign, fu_abs, fu_neg, b_add, b_div_s, b_sub, i64_binop, local_set, i64_extend_i32_u, Module, f_binop, load_f, load_i64, store_f, store_i64
 from RattleWasm.Values use Val, vf32, vi64
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
 from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
 from native.List use get_elem?, length, length-set, set
 from RattleIntegers.Integer use ℤ
@@ -264,11 +270,13 @@ operand_runs {old = old} {new = new} m s (Operand.Constant ty bits) value matche
   , exec_const m s (value_val value) )
 operand_runs m s (Operand.WideConstant ty bits) value matched fit never pushes = absurd (false≢true never)
 
--- The constants whose MIR read `constant_supplies` follows: booleans, integers of at most 64 bits
--- and floats. A `usize` constant's MIR type rests on the target's pointer size, and a raw pointer
--- or `maybe_nan` constant reads as no wasm scalar value.
+-- The constants whose MIR read `constant_supplies` follows: booleans, `usize`s, raw pointers,
+-- integers of at most 64 bits and floats. A `maybe_nan` constant reads as a `maybe_nan`, which has
+-- no one wasm value; `nan_constant_supplies` covers it.
 abbrev pub is_plain_constant : MirTy → Bool
 is_plain_constant MirTy.Bool = true
+is_plain_constant MirTy.Usize = true
+is_plain_constant MirTy.RawPointer = true
 is_plain_constant (MirTy.Int _) = true
 is_plain_constant (MirTy.Float _) = true
 is_plain_constant _ = false
@@ -297,8 +305,32 @@ bind_only_if : {A : Type 0} (o : Option A) (p : A → Bool) (a : A) → bind o (
 bind_only_if (some x) p a given = ap some (only_if_some (p x) x a given).1
 bind_only_if none p a given = absurd (none-ne-some a given)
 
--- A boolean, integer or float constant that MIR reads as `value` pushes `value`'s wasm value. An
--- integer constant's bits fit its width, so its i64 is the bits, sign-extended when signed.
+bind_only_if_holds : {A : Type 0} (o : Option A) (p : A → Bool) (a : A) → bind o (λ v. only_if (p v) v) ≡ some a
+    → p a ≡ true
+bind_only_if_holds (some x) p a given =
+  let (holds, same) = only_if_some (p x) x a given in rw (← same) holds
+bind_only_if_holds none p a given = absurd (none-ne-some a given)
+
+-- A pointer's address fits a word of either size, and a word fits an i64.
+word_fits : (size : PointerSize) (n : ℕ) → ltb n (256 ^ elim size [ bits32 ↦ 4 | bits64 ↦ 8 ]) ≡ true
+    → n < 2 ^ 64
+word_fits bits32 n small = grind_qf (small)
+word_fits bits64 n small = grind_qf (small)
+
+-- A `usize` is unsigned and fits an i64, on either pointer size: its i64 is its bits.
+usize_constant : (size : PointerSize) (bits : ℕ) (value : Value)
+    → constant_value (Ty.int (elim size [ bits32 ↦ IntTy-lang.u32 | bits64 ↦ IntTy-lang.u64 ])) bits ≡ some value
+    → vi64 (bits % 2 ^ 64) ≡ value_val value
+usize_constant bits32 bits value read =
+  let (small, is) = only_if_some (ltb bits (2 ^ 32)) (int IntTy-lang.u32 (from_bits IntTy-lang.u32 bits)) value read in
+  rw (← is) (ap vi64 (grind_qf (small)))
+usize_constant bits64 bits value read =
+  let (small, is) = only_if_some (ltb bits (2 ^ 64)) (int IntTy-lang.u64 (from_bits IntTy-lang.u64 bits)) value read in
+  rw (← is) (ap vi64 (grind_qf (small)))
+
+-- A boolean, `usize`, raw pointer, integer or float constant that MIR reads as `value` pushes
+-- `value`'s wasm value. An integer constant's bits fit its width, so its i64 is the bits,
+-- sign-extended when signed; a raw pointer's address has its type only below the word's range.
 pub constant_supplies : (context : Context) (ty : MirTy) (bits : ℕ) (scalar : Scalar) (value : Value)
     → scalar_of ty ≡ some scalar → is_plain_constant ty ≡ true
     → scalar_value context (ty_of ty) bits ≡ some value
@@ -306,6 +338,21 @@ pub constant_supplies : (context : Context) (ty : MirTy) (bits : ℕ) (scalar : 
 constant_supplies context MirTy.Bool bits scalar value of_ty plain read =
   let (small, is) = only_if_some (ltb bits 2) (bool (eqb bits 1)) value
     (bind_only_if _ (λ v. has_type context v (ty_of MirTy.Bool)) value read) in
+  rw (← some-injective _ _ of_ty, ← is) (ap vi64 (grind_qf (small)))
+constant_supplies context MirTy.Usize bits scalar value of_ty plain read =
+  let read_is = bind_only_if _ (λ v. has_type context v (ty_of MirTy.Usize)) value read in
+  rw (← some-injective _ _ of_ty) (usize_constant context.declarations.target.pointer_size bits value read_is)
+constant_supplies context MirTy.RawPointer bits scalar value of_ty plain read =
+  let raw : Option Value = some (ptr (record { address = bits; provenance = no_provenance })) in
+  let typed : has_type context value (ty_of MirTy.RawPointer) ≡ true =
+    bind_only_if_holds raw (λ v. has_type context v (ty_of MirTy.RawPointer)) value read in
+  let is : ptr (record { address = bits; provenance = no_provenance }) ≡ value =
+    some-injective _ _ (bind_only_if raw (λ v. has_type context v (ty_of MirTy.RawPointer)) value read) in
+  let typed_ptr : has_type context (ptr (record { address = bits; provenance = no_provenance })) (ty_of MirTy.RawPointer)
+      ≡ true = subst (λ v. has_type context v (ty_of MirTy.RawPointer) ≡ true) (sym is) typed in
+  let fits : ltb bits (256 ^ elim context.declarations.target.pointer_size [ bits32 ↦ 4 | bits64 ↦ 8 ]) ≡ true =
+    grind_qf (typed_ptr) in
+  let small : bits < 2 ^ 64 = word_fits context.declarations.target.pointer_size bits fits in
   rw (← some-injective _ _ of_ty, ← is) (ap vi64 (grind_qf (small)))
 constant_supplies context (MirTy.Int t) bits scalar value of_ty plain read =
   let (small, is) = only_if_some (ltb bits (2 ^ width (int_ty_of t))) (int (int_ty_of t) (from_bits (int_ty_of t) bits)) value
@@ -320,6 +367,31 @@ constant_supplies context (MirTy.Float MirFormat.Binary64) bits scalar value of_
     (bind_only_if _ (λ v. has_type context v (ty_of (MirTy.Float MirFormat.Binary64))) value read) in
   rw (← some-injective _ _ of_ty, ← is) refl
 constant_supplies context ty bits scalar value of_ty plain read = absurd (false≢true plain)
+
+-- A pattern holds the `maybe_nan` it reads as.
+forget_nan_holds : (f : Format) (bits : ℕ) → nan_holds (forget_nan f bits) bits ≡ true
+forget_nan_holds f bits = by_nan (nan_bits f bits) refl
+  where
+    by_nan : (n : Bool) → nan_bits f bits ≡ n → nan_holds (forget_nan f bits) bits ≡ true
+    by_nan true is = grind_qf (is)
+    by_nan false is = grind_qf (is)
+
+-- A `maybe_nan` constant that MIR reads as `value` pushes the float of its bits, and that pattern
+-- holds `value` as `nan_holds` reads a `maybe_nan`: its bits, or for its NaN any NaN's pattern.
+pub nan_constant_supplies : (context : Context) (format : MirFormat) (bits : ℕ) (scalar : Scalar) (value : Value)
+    → scalar_of (MirTy.MaybeNan format) ≡ some scalar
+    → scalar_value context (ty_of (MirTy.MaybeNan format)) bits ≡ some value
+    → (constant_val scalar bits ≡ vfloat (format_of format) bits) × (nan_holds value bits ≡ true)
+nan_constant_supplies context MirFormat.Binary32 bits scalar value of_ty read =
+  let (small, is) = only_if_some (is_pattern binary32 bits) (forget_nan binary32 bits) value
+    (bind_only_if _ (λ v. has_type context v (ty_of (MirTy.MaybeNan MirFormat.Binary32))) value read) in
+  ( rw (← some-injective _ _ of_ty) (ap vf32 (grind_qf (small))),
+    rw (← is) (forget_nan_holds binary32 bits) )
+nan_constant_supplies context MirFormat.Binary64 bits scalar value of_ty read =
+  let (small, is) = only_if_some (is_pattern binary64 bits) (forget_nan binary64 bits) value
+    (bind_only_if _ (λ v. has_type context v (ty_of (MirTy.MaybeNan MirFormat.Binary64))) value read) in
+  ( rw (← some-injective _ _ of_ty) refl, rw (← is) (forget_nan_holds binary64 bits) )
+
 
 
 -- ## Whole assignments
@@ -1407,53 +1479,84 @@ halves_emit {frame = frame} {old = old} {new = new} local info home low high fou
   subst (λ o. Emits old new (wsim.load_halves_code frame o low high)) (ap (λ i. i.offset) same ∙ offset)
     (subst (λ c. Emits old new c) (ties.load_halves_tie frame named.offset low high) emits)
 
--- `target = left op right` for the six comparisons on two copied 128-bit locals, into a boolean
--- local, as `emit_wide_compare` lowers it through the temporaries `tmp` to `tmp_at tmp 3`: the
--- statement's code runs to a state that keeps the wide match of the MIR state where `target` holds
--- MIR's boolean.
+-- What a 128-bit operand gives: a copied local whose `LocalInfo` stands for its 16-byte home and
+-- which holds `value`, or a constant whose bits are `value`'s 16 bytes, as
+-- `wide_constant_supplies` gives from MIR's read of it.
+abbrev pub WideSupplies : List LocalInfo → Homes → Locals → Operand → Value → Type 0
+WideSupplies locals wide values (Operand.Copy local) value =
+    (info : LocalInfo) × (home : Home) × (get_elem? locals local ≡ some info) × (info.offset ≡ home.offset)
+      × (wide local ≡ some home) × (values local ≡ some value)
+WideSupplies _ _ _ (Operand.Constant _ bits) value = (bits ≡ wsim.wide_word value) × (wsim.wide_suits value ≡ true)
+WideSupplies _ _ _ (Operand.WideConstant _ bits) value = (bits ≡ wsim.wide_word value) × (wsim.wide_suits value ≡ true)
+
+-- A 128-bit integer constant that MIR reads as `value` has `value`'s 16 bytes as its bits.
+pub wide_constant_supplies : (context : Context) (t : IntTy) (bits : ℕ) (value : Value)
+    → width (int_ty_of t) ≡ 128
+    → scalar_value context (ty_of (MirTy.Int t)) bits ≡ some value
+    → (bits ≡ wsim.wide_word value) × (wsim.wide_suits value ≡ true)
+wide_constant_supplies context t bits value wide read =
+  let facts = wm.wide_constant_value (int_ty_of t) bits value wide
+    (bind_only_if _ (λ v. has_type context v (ty_of (MirTy.Int t))) value read) in
+  (sym facts.1, facts.2)
+
+-- The bytes `LoadsHalves` names for an operand that gives `value` stand for the code that sets
+-- its halves, from the local's home or from the constant's bits.
+wide_operand : {frame : ℕ} {locals : List LocalInfo} {old new : List ℕ} (wide : Homes) (values : Locals)
+    (operand : Operand) (value : Value) (low high : ℕ)
+    → WideSupplies locals wide values operand value
+    → LoadsHalves frame locals operand low high old new
+    → (source : wm.HalvesFrom) × wm.HalvesOf wide values source value
+      × Emits old new (wm.halves_code frame source low high)
+wide_operand wide values (Operand.Copy local) value low high (info, home, found, offset, at, has) loads =
+  (wm.in_home local home, (at, has), halves_emit local info home low high found offset loads)
+wide_operand wide values (Operand.Constant _ bits) value low high supplies loads = (wm.in_bits bits, supplies, loads)
+wide_operand wide values (Operand.WideConstant _ bits) value low high supplies loads = (wm.in_bits bits, supplies, loads)
+
+-- `target = left op right` for the six comparisons on two 128-bit operands, each a copied local or
+-- a constant, into a boolean local, as `emit_wide_compare` lowers it through the temporaries `tmp`
+-- to `tmp_at tmp 3`: the statement's code runs to a state that keeps the wide match of the MIR
+-- state where `target` holds MIR's boolean.
 pub wide_compare_assign_runs : {homes wide : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
     {locals : List LocalInfo} {old new : List ℕ}
     (m : Module) (s : State) (tmp x : ℕ) (op : BinaryOp) (t : IntTy)
-    (target left right : ℕ) (target_info left_info right_info : LocalInfo) (left_home right_home : Home)
+    (target : ℕ) (left right : Operand) (target_info : LocalInfo)
     (a b : ℤ) (result : Value)
     → (w : WideMatches homes wide frame values memory s) → HomesFit locals homes values
     → wm.is_compare (binary_op_of op) ≡ true
     → binary_value (binary_op_of op) (int (int_ty_of t) a) (int (int_ty_of t) b) ≡ some result
     → width (int_ty_of t) ≡ 128
     → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar Scalar.Bool
-    → get_elem? locals left ≡ some left_info → left_info.offset ≡ left_home.offset → wide left ≡ some left_home
-    → values left ≡ some (int (int_ty_of t) a)
-    → get_elem? locals right ≡ some right_info → right_info.offset ≡ right_home.offset → wide right ≡ some right_home
-    → values right ≡ some (int (int_ty_of t) b)
+    → WideSupplies locals wide values left (int (int_ty_of t) a)
+    → WideSupplies locals wide values right (int (int_ty_of t) b)
     → wm.apart5 frame tmp (tmp_at tmp 1) (tmp_at tmp 2) (tmp_at tmp 3) ≡ true
     → tmp < length s.locals → tmp_at tmp 1 < length s.locals → tmp_at tmp 2 < length s.locals
     → tmp_at tmp 3 < length s.locals
     → suits (home_of target_info Scalar.Bool) result ≡ true
     → value_format result ≡ none
     → AssignsScalar frame locals tmp x target Scalar.Bool
-        (Rvalue-variants.Binary op (MirTy.Int t) (Operand.Copy left) (Operand.Copy right)) old new
+        (Rvalue-variants.Binary op (MirTy.Int t) left right) old new
     → (code : List Instr) × Emits old new code × (u : State) × Executes m code s u
       × WideMatches homes wide frame (update values target result) memory u
 wide_compare_assign_runs {homes = homes} {wide = wide} {frame = frame} {values = values} {memory = memory}
-    {locals = locals} {old = old} m s tmp x op t target left right target_info left_info right_info left_home right_home
-    a b result w fit c gives wide_ty tf tk lf lo lh la rf ro rh rb apart a_in b_in c_in d_in suited plain
+    {locals = locals} {old = old} m s tmp x op t target left right target_info
+    a b result w fit c gives wide_ty tf tk left_gives right_gives apart a_in b_in c_in d_in suited plain
     (mid1, mid2, address, (pieces, pick, emitted), store) =
   let ty = int_ty_of t in
   let body = wm.compare_body (binary_op_of op) (is_signed ty) tmp (tmp_at tmp 1) (tmp_at tmp 2) (tmp_at tmp 3)
     ++ [ i64_extend_i32_u ] in
   let (m1, left_halves, (m2, right_halves, (m3, body_emits, ends))) =
-    subst (λ p. EmitsPieces frame locals [ Operand.Copy left, Operand.Copy right ] mid1 mid2 p)
+    subst (λ p. EmitsPieces frame locals [ left, right ] mid1 mid2 p)
       (wide_pick op t tmp pieces wide_ty c pick) emitted in
-  let loads_left = halves_emit left left_info left_home tmp (tmp_at tmp 1) lf lo left_halves in
-  let loads_right = halves_emit right right_info right_home (tmp_at tmp 2) (tmp_at tmp 3) rf ro right_halves in
-  let emits_rvalue = emits_append _ loads_left
-    (emits_append _ loads_right (subst (λ n. Emits m2 n body) (sym ends) body_emits)) in
+  let l = wide_operand wide values left (int ty a) tmp (tmp_at tmp 1) left_gives left_halves in
+  let r = wide_operand wide values right (int ty b) (tmp_at tmp 2) (tmp_at tmp 3) right_gives right_halves in
+  let emits_rvalue = emits_append _ l.2
+    (emits_append _ r.2 (subst (λ n. Emits m2 n body) (sym ends) body_emits)) in
   let pushed = record s { stack = vi64 (w.matched.frame + target_info.offset) ∷ s.stack } in
   let still : WideMatches homes wide frame values memory pushed = wide_matches_keep w refl refl refl in
-  let run = wm.wide_compare m pushed (binary_op_of op) ty a b result left right left_home right_home tmp (tmp_at tmp 1)
-    (tmp_at tmp 2) (tmp_at tmp 3) still c gives wide_ty lh la rh rb apart a_in b_in c_in d_in in
-  let rvalue = wsim.load_halves_code frame left_home.offset tmp (tmp_at tmp 1)
-    ++ (wsim.load_halves_code frame right_home.offset (tmp_at tmp 2) (tmp_at tmp 3) ++ body) in
+  let run = wm.wide_compare m pushed (binary_op_of op) ty a b result l.0 r.0 tmp (tmp_at tmp 1)
+    (tmp_at tmp 2) (tmp_at tmp 3) still c gives wide_ty l.1 r.1 apart a_in b_in c_in d_in in
+  let rvalue = wm.halves_code frame l.0 tmp (tmp_at tmp 1)
+    ++ (wm.halves_code frame r.0 (tmp_at tmp 2) (tmp_at tmp 3) ++ body) in
   let computes = subst (λ o. Executes m rvalue pushed
       (record pushed { locals = run.0; stack = push_val o (word_of result) ∷ pushed.stack })) (sym plain) run.1 in
   wide_int_assign m s target target_info Scalar.Bool result rvalue run.0 w fit tf tk suited plain refl run.2
