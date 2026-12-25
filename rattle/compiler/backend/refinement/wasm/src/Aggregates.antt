@@ -1,0 +1,411 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Aggregate locals in their wasm homes. The backend keeps a MIR local that is neither a scalar nor
+-- a 128-bit integer (`ValueKind::Fixed`) in `size` bytes of linear memory at a fixed offset from
+-- the frame pointer, as it keeps the other two kinds. `AggregateMatches` adds these homes to
+-- `WideMatches`: each home holds the bytes that MIR's layout encodes the local's value to. With it,
+-- the prologue's copy of an argument passed by address (`copy_argument`) and the stores of a
+-- 128-bit overflowing operation's two fields (`overflowing_fields_join`, `result_fields_join`)
+-- give the MIR state where the aggregate local holds its value.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleDenotation.Expressions use Locals, update
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes, Range, in_range, number_bytes, overwrite, range
+from RattleLanguage.Layout.Scalars use Layout, bool_layout, int_layout
+from RattleLanguage.Layout.Shapes use Shape, aggregate_layout
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Proofs.Bytes use same_type_iff
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl, fits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use IntTy, Local
+from RattleLanguage.Target use little_endian, wasm64
+from RattleLanguage.Types use Concrete, same_type
+from RattleLanguage.Value use Byte, Value, aggregate, bool, fits, int, no_provenance, to_bits, to_values, uninit, width
+from RattleMemory.Memory use Block, has_address, Memory as MirMemory
+from RattleWasm.Execution use Executes
+from RattleWasm.Frames use copy_argument
+from RattleWasm.Machine use State
+from RattleWasm.Matching use Encodes, Home, Homes
+from RattleWasm.Memory use Memory, copy, in_bounds, load_byte, load_le
+from RattleWasm.PointerValues use load_le_digit
+from RattleWasm.Pointers use Holds, digits_are
+from RattleWasm.Proofs.Memory use copy_outside, copy_pages, copy_reads, load_le_same
+from RattleWasm.Simulation use address_code
+from RattleWasm.Syntax use Module, const, local_get, memory_copy
+from RattleWasm.Values use two64, vi64
+from RattleWasm.WideMore use word_is_bits
+from RattleWasm.WideSimulation use WideMatches, wide_matches_keep, wide_word
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The relation
+
+-- Where an aggregate local lives: `offset` bytes past the frame pointer, in `layout.size` bytes
+-- laid out by its type's MIR layout.
+pub record AggregateHome : Type 0 where
+  pub offset : ℕ
+  pub layout : Layout
+
+-- The homes of a function's aggregate locals. A scalar or a 128-bit local has none.
+abbrev pub Aggregates : Type 0
+Aggregates = Local → Option AggregateHome
+
+-- Whether `address` is one of the `size` bytes from `start`. It is the test that `copy_outside`
+-- and `store_le_outside` take.
+abbrev pub in_slot : (start size address : ℕ) → Bool
+in_slot start size address = not (ltb address start) && ltb address (start + size)
+
+-- Linear memory from `address` holds bytes that `layout` encodes `value` to. An uninitialized
+-- byte of the encoding, such as padding, may be anything. Any `nans` will do: a value with a NaN
+-- whose bits are not fixed has whichever bits the encoding gave it.
+abbrev pub Stored : Layout → Value → Memory → (address : ℕ) → Type 0
+Stored layout value mem address =
+    (nans : ℕ) × (encoded : Bytes) × (layout.encode nans value ≡ some encoded)
+    × Holds layout.size encoded mem address
+
+-- `homes` and `wide` place the scalar and 128-bit locals, as `WideMatches` reads them, and `fixed`
+-- places the aggregate locals.
+pub record AggregateMatches (homes wide : Homes) (fixed : Aggregates) (frame_local : ℕ) (locals : Locals)
+    (memory : MirMemory) (s : State) : Type 0 where
+  pub wided : WideMatches homes wide frame_local locals memory s
+  -- A local has a home of one kind at most.
+  pub not_scalar : (local : Local) (home : AggregateHome) → fixed local ≡ some home → homes local ≡ none
+  pub not_wide : (local : Local) (home : AggregateHome) → fixed local ≡ some home → wide local ≡ none
+  pub lives : (local : Local) (home : AggregateHome) → fixed local ≡ some home
+      → (in_bounds s.mem (wided.matched.frame + home.offset) home.layout.size ≡ true)
+        × (wided.matched.frame + home.offset + home.layout.size ≤ two64)
+  pub holds : (local : Local) (home : AggregateHome) (value : Value) → fixed local ≡ some home
+      → locals local ≡ some value
+      → Stored home.layout value s.mem (wided.matched.frame + home.offset)
+  pub apart_scalar : (a b : Local) (first : AggregateHome) (second : Home) → fixed a ≡ some first
+      → homes b ≡ some second
+      → (first.offset + first.layout.size ≤ second.offset) ⊎ (second.offset + second.width ≤ first.offset)
+  pub apart_wide : (a b : Local) (first : AggregateHome) (second : Home) → fixed a ≡ some first
+      → wide b ≡ some second
+      → (first.offset + first.layout.size ≤ second.offset) ⊎ (second.offset + 16 ≤ first.offset)
+  pub apart_fixed : (a b : Local) (first second : AggregateHome) → fixed a ≡ some first
+      → fixed b ≡ some second → eqb a b ≡ false
+      → (first.offset + first.layout.size ≤ second.offset)
+        ⊎ (second.offset + second.layout.size ≤ first.offset)
+  -- No MIR block reaches into an aggregate home.
+  pub private : (id : ℕ) (block : Block) (address : ℕ) (local : Local) (home : AggregateHome)
+      → get_elem? memory id ≡ some block → fixed local ≡ some home
+      → has_address block address ≡ true
+      → in_slot (wided.matched.frame + home.offset) home.layout.size address ≡ false
+
+-- ## Helpers
+
+-- A local with a place is not a local that has none.
+pub other_local : {A : Type 0} (places : Local → Option A) (target local : Local) (a : A)
+    → places target ≡ none → places local ≡ some a → eqb local target ≡ false
+other_local places target local a none_at found = by_same (eqb local target) refl
+  where
+    by_same : (same : Bool) → eqb local target ≡ same → eqb local target ≡ false
+    by_same false is = is
+    by_same true is =
+      let same_local : local ≡ target = (eqb-eq-true_iff local target).0 is in
+      absurd (none-ne-some a (sym none_at ∙ ap places (sym same_local) ∙ found))
+
+-- An update of another local leaves this one's value.
+pub kept_value : (locals : Locals) (target local : Local) (value held : Value)
+    → eqb local target ≡ false → update locals target value local ≡ some held → locals local ≡ some held
+kept_value locals target local value held apart has =
+    subst (λ b. cond b (some value) (locals local) ≡ some held) apart has
+
+-- A byte of a range that lies wholly before or after a slot is not in the slot.
+pub slot_apart : (start size at width i : ℕ)
+    → (at + width ≤ start) ⊎ (start + size ≤ at)
+    → at ≤ i → i < at + width → in_slot start size i ≡ false
+slot_apart start size at width i apart low high = elim apart [
+  | inl below ↦ grind_qf (below, high)
+  | inr above ↦ grind_qf (above, low)
+]
+
+-- ## What keeps the match
+
+-- A write to linear memory only inside a slot that is apart from every scalar and 128-bit home,
+-- and that no MIR block reaches, keeps the wide match. So does a new value of a local that has
+-- neither kind of home.
+abbrev pub wide_matches_outside : {homes wide : Homes} {frame_local : ℕ} {locals : Locals}
+    {memory : MirMemory} {s t : State} (target : Local) (value : Value) (start size : ℕ)
+    → (w : WideMatches homes wide frame_local locals memory s)
+    → homes target ≡ none → wide target ≡ none
+    → get_elem? t.locals frame_local ≡ get_elem? s.locals frame_local
+    → get_elem? t.globals 0 ≡ get_elem? s.globals 0
+    → t.mem.pages ≡ s.mem.pages
+    → ((a : ℕ) → in_slot start size a ≡ false → t.mem.read a ≡ s.mem.read a)
+    → ((local : Local) (home : Home) → homes local ≡ some home
+        → (w.matched.frame + home.offset + home.width ≤ start) ⊎ (start + size ≤ w.matched.frame + home.offset))
+    → ((local : Local) (home : Home) → wide local ≡ some home
+        → (w.matched.frame + home.offset + 16 ≤ start) ⊎ (start + size ≤ w.matched.frame + home.offset))
+    → ((id : ℕ) (block : Block) (address : ℕ) → get_elem? memory id ≡ some block
+        → has_address block address ≡ true → in_slot start size address ≡ false)
+    → WideMatches homes wide frame_local (update locals target value) memory t
+wide_matches_outside {homes} {wide} {frame_local} {locals} {memory} {s} {t} target value start size w
+    no_scalar no_wide same_frame same_pointer pages outside scalar_apart wide_apart blocks_out = record {
+  matched = record {
+    frame = w.matched.frame;
+    frame_is = same_frame ∙ w.matched.frame_is;
+    stack_pointer = same_pointer ∙ w.matched.stack_pointer;
+    apart = w.matched.apart;
+    lives = λ local other found.
+      let old = w.matched.lives local other found in (old.0, rw pages old.1, old.2);
+    holds = λ local other held found has.
+      let old = w.matched.holds local other held found
+        (kept_value locals target local value held (other_local homes target local other no_scalar found) has) in
+      (old.0, load_le_same other.width s.mem t.mem (w.matched.frame + other.offset)
+        (λ i low high. outside i
+          (slot_apart start size (w.matched.frame + other.offset) other.width i (scalar_apart local other found) low high))
+        ∙ old.1);
+    bytes = λ id block address found inside.
+      rw (outside address (blocks_out id block address found inside)) (w.matched.bytes id block address found inside);
+    in_memory = λ id block address found inside. rw pages (w.matched.in_memory id block address found inside);
+    private = w.matched.private;
+  };
+  one_kind = w.one_kind;
+  lives = λ local other found. let old = w.lives local other found in (rw pages old.0, old.1);
+  holds = λ local other held found has.
+    let old = w.holds local other held found
+      (kept_value locals target local value held (other_local wide target local other no_wide found) has) in
+    (old.0, load_le_same 16 s.mem t.mem (w.matched.frame + other.offset)
+      (λ i low high. outside i
+        (slot_apart start size (w.matched.frame + other.offset) 16 i (wide_apart local other found) low high))
+      ∙ old.1);
+  apart_scalar = w.apart_scalar;
+  apart_wide = w.apart_wide;
+  private = w.private;
+}
+
+-- A state that agrees on the frame pointer, the stack pointer and linear memory matches alike.
+abbrev pub aggregate_matches_keep : {homes wide : Homes} {fixed : Aggregates} {frame_local : ℕ}
+    {locals : Locals} {memory : MirMemory} {s t : State}
+    → AggregateMatches homes wide fixed frame_local locals memory s
+    → get_elem? t.locals frame_local ≡ get_elem? s.locals frame_local
+    → get_elem? t.globals 0 ≡ get_elem? s.globals 0
+    → t.mem ≡ s.mem
+    → AggregateMatches homes wide fixed frame_local locals memory t
+aggregate_matches_keep am same_frame same_pointer same_mem = record {
+  wided = wide_matches_keep am.wided same_frame same_pointer same_mem;
+  not_scalar = am.not_scalar;
+  not_wide = am.not_wide;
+  lives = λ local home found. rw same_mem (am.lives local home found);
+  holds = λ local home value found has. rw same_mem (am.holds local home value found has);
+  apart_scalar = am.apart_scalar;
+  apart_wide = am.apart_wide;
+  apart_fixed = am.apart_fixed;
+  private = am.private;
+}
+
+-- A run that changes linear memory only inside an aggregate home, and leaves there bytes that the
+-- home's layout encodes `value` to, matches the MIR state where the home's local holds `value`.
+pub aggregate_matches_write : {homes wide : Homes} {fixed : Aggregates} {frame_local : ℕ}
+    {locals : Locals} {memory : MirMemory} {s t : State} (target : Local) (home : AggregateHome)
+    (value : Value)
+    → (am : AggregateMatches homes wide fixed frame_local locals memory s)
+    → fixed target ≡ some home
+    → get_elem? t.locals frame_local ≡ get_elem? s.locals frame_local
+    → get_elem? t.globals 0 ≡ get_elem? s.globals 0
+    → t.mem.pages ≡ s.mem.pages
+    → ((a : ℕ) → in_slot (am.wided.matched.frame + home.offset) home.layout.size a ≡ false
+        → t.mem.read a ≡ s.mem.read a)
+    → Stored home.layout value t.mem (am.wided.matched.frame + home.offset)
+    → AggregateMatches homes wide fixed frame_local (update locals target value) memory t
+aggregate_matches_write {homes} {wide} {fixed} {frame_local} {locals} {memory} {s} {t} target home value
+    am at same_frame same_pointer pages outside written =
+  let frame : ℕ = am.wided.matched.frame in
+  record {
+    wided = wide_matches_outside target value (frame + home.offset) home.layout.size am.wided
+      (am.not_scalar target home at) (am.not_wide target home at) same_frame same_pointer pages outside
+      (λ local other found. elim (am.apart_scalar target local home other at found) [
+        | inl below ↦ inr (omega)
+        | inr above ↦ inl (omega)
+      ])
+      (λ local other found. elim (am.apart_wide target local home other at found) [
+        | inl below ↦ inr (omega)
+        | inr above ↦ inl (omega)
+      ])
+      (λ id block address found inside. am.private id block address target home found at inside);
+    not_scalar = am.not_scalar;
+    not_wide = am.not_wide;
+    lives = λ local other found. let old = am.lives local other found in (rw pages old.0, old.1);
+    holds = λ local other held found has. fixed_holds local other held found has (eqb local target) refl;
+    apart_scalar = am.apart_scalar;
+    apart_wide = am.apart_wide;
+    apart_fixed = am.apart_fixed;
+    private = am.private;
+  }
+  where
+    fixed_holds : (local : Local) (other : AggregateHome) (held : Value) → fixed local ≡ some other
+        → update locals target value local ≡ some held → (same : Bool) → eqb local target ≡ same
+        → Stored other.layout held t.mem (am.wided.matched.frame + other.offset)
+    fixed_holds local other held found has true is_target =
+      let same_local : local ≡ target = (eqb-eq-true_iff local target).0 is_target in
+      let same_home : other ≡ home = some-injective other home (sym found ∙ ap fixed same_local ∙ at) in
+      let has' : some value ≡ some held =
+        subst (λ b. cond b (some value) (locals local) ≡ some held) is_target has in
+      let same_value : held ≡ value = sym (some-injective value held has') in
+      rw (same_home, same_value) written
+    fixed_holds local other held found has false not_target =
+      let old = am.holds local other held found (kept_value locals target local value held not_target has) in
+      let apart :
+          (am.wided.matched.frame + other.offset + other.layout.size ≤ am.wided.matched.frame + home.offset)
+          ⊎ (am.wided.matched.frame + home.offset + home.layout.size ≤ am.wided.matched.frame + other.offset) =
+        elim (am.apart_fixed local target other home found at not_target) [
+          | inl below ↦ inl (omega)
+          | inr above ↦ inr (omega)
+        ] in
+      (old.0, old.1, old.2, λ i below.
+        rw (outside (am.wided.matched.frame + other.offset + i)
+            (slot_apart (am.wided.matched.frame + home.offset) home.layout.size
+              (am.wided.matched.frame + other.offset) other.layout.size
+              (am.wided.matched.frame + other.offset + i) apart (omega) (omega (below))))
+          (old.3 i below))
+
+-- ## Arguments passed by address
+
+-- The prologue's copy of an aggregate argument: when the caller's bytes at `source` hold the
+-- value, the copy into the parameter's home matches the callee's MIR state where the parameter
+-- holds it. The backend emits the copy only for a home of at least one byte.
+pub aggregate_argument : {homes wide : Homes} {fixed : Aggregates} {frame_local : ℕ} {locals : Locals}
+    {memory : MirMemory} (m : Module) (s : State) (target : Local) (home : AggregateHome) (value : Value)
+    (param source : ℕ)
+    → (am : AggregateMatches homes wide fixed frame_local locals memory s)
+    → fixed target ≡ some home
+    → get_elem? s.locals param ≡ some (vi64 source)
+    → 0 < home.layout.size
+    → in_bounds s.mem source home.layout.size ≡ true
+    → Stored home.layout value s.mem source
+    → let t = record s { mem = copy s.mem (am.wided.matched.frame + home.offset) source home.layout.size } in
+      Executes m (address_code frame_local home.offset
+          ++ [ local_get param, const (vi64 home.layout.size), memory_copy ]) s t
+      × AggregateMatches homes wide fixed frame_local (update locals target value) memory t
+aggregate_argument {frame_local = frame_local} m s target home value param source am at found_param
+    positive room held =
+  let frame : ℕ = am.wided.matched.frame in
+  let size : ℕ = home.layout.size in
+  let dest : ℕ = frame + home.offset in
+  let lives = am.lives target home at in
+  ( copy_argument m s frame_local param frame home.offset source size am.wided.matched.frame_is found_param
+      (omega (lives.1, positive)) (grind_qf (lives.0, room)),
+    aggregate_matches_write target home value am at refl refl (copy_pages s.mem dest source size)
+      (λ a out. copy_outside s.mem dest source size a out)
+      (held.0, held.1, held.2, λ i below. rw (copy_reads s.mem dest source size i below) (held.3 i below)) )
+
+-- ## The fields of a 128-bit overflowing result
+
+-- MIR's value of `overflowing_add`, `overflowing_sub` or `overflowing_mul` on `n`: the struct of
+-- the wrapped number and whether `n` overflowed, as `with_overflow` gives them.
+abbrev pub overflowing_pair : Concrete → IntTy → ℤ → Value
+overflowing_pair own ty n = aggregate own 0 (to_values [ int ty (wrap ty n), bool (not (fits ty n)) ])
+
+-- A property of each byte of an overwrite: of a new byte inside the range, of an old one outside.
+overwrite_below : (r : Range) (new old : Bytes) (i : ℕ) (Holds : Byte → Type 0)
+    → ((j : ℕ) → j < r.size → r.start + j ≡ i → Holds (new j))
+    → (in_range r i ≡ false → Holds (old i))
+    → Holds (overwrite r new old i)
+overwrite_below r new old i Holds inside outside =
+    (elim (in_range r i)
+        as (λ b. in_range r i ≡ b → Holds (elim b [ true ↦ new (i - r.start) | false ↦ old i ])) [
+          | true ↦ λ within. inside (i - r.start) (grind_qf only within) (grind_qf only within)
+          | false ↦ outside
+        ])
+      refl
+
+flag_byte : (c : ℕ) (mem : Memory) (address flag_offset i : ℕ)
+    → load_le 1 mem (address + flag_offset) ≡ c
+    → (j : ℕ) → j < 1 → flag_offset + j ≡ i
+    → Encodes (number_bytes little_endian 1 c no_provenance j) (load_byte mem (address + i))
+flag_byte c mem address flag_offset i flag zero below at =
+  let digit_is = load_le_digit 1 mem (address + flag_offset) c flag 0 (omega) in
+  let place : address + flag_offset + 0 ≡ address + i = omega (at) in
+  sym (ap (λ a. load_byte mem a) place) ∙ digit_is
+flag_byte c mem address flag_offset i flag (suc j) below at = absurd (omega (below))
+
+-- Each byte of the pair's encoding: the number's 16 bytes, the flag's byte, and padding.
+pair_holds : (ty : IntTy) (word c : ℕ) (mem : Memory) (address offset flag_offset : ℕ)
+    → width ty ≡ 128
+    → load_le 16 mem (address + offset) ≡ word
+    → load_le 1 mem (address + flag_offset) ≡ c
+    → (i : ℕ)
+    → Encodes
+        (overwrite (range offset (width ty / 8)) (number_bytes little_endian (width ty / 8) word no_provenance)
+          (overwrite (range flag_offset 1) (number_bytes little_endian 1 c no_provenance) (λ _. uninit)) i)
+        (load_byte mem (address + i))
+pair_holds ty word c mem address offset flag_offset wide low flag i =
+  overwrite_below (range offset (width ty / 8)) (number_bytes little_endian (width ty / 8) word no_provenance)
+    (overwrite (range flag_offset 1) (number_bytes little_endian 1 c no_provenance) (λ _. uninit)) i
+    (λ b. Encodes b (load_byte mem (address + i)))
+    (λ j inside at.
+      let digit_is = load_le_digit 16 mem (address + offset) word low j (omega (inside, wide)) in
+      let place : address + offset + j ≡ address + i = omega (at) in
+      subst (λ b. Encodes b (load_byte mem (address + i))) (sym (digits_are word no_provenance j))
+        (sym (ap (λ a. load_byte mem a) place) ∙ digit_is))
+    (λ _. overwrite_below (range flag_offset 1) (number_bytes little_endian 1 c no_provenance) (λ _. uninit) i
+      (λ b. Encodes b (load_byte mem (address + i)))
+      (λ j inside at. flag_byte c mem address flag_offset i flag j inside at)
+      (λ _. tt))
+
+-- When memory from `address` reads the wrapped number in the 16 bytes at `offset` and the flag in
+-- the byte at `flag_offset`, it holds MIR's pair in a struct with those two fields.
+pub pair_stored : (own : Concrete) (shape : Shape) (ty : IntTy) (n : ℤ) (mem : Memory)
+    (address offset flag_offset : ℕ)
+    → width ty ≡ 128
+    → shape.variants ≡ [ [ record { offset = offset; layout = int_layout wasm64 ty },
+        record { offset = flag_offset; layout = bool_layout wasm64 } ] ]
+    → get_elem? shape.tags 0 ≡ some none
+    → shape.untagged ≡ some 0
+    → load_le 16 mem (address + offset) ≡ wide_word (int ty (wrap ty n))
+    → load_le 1 mem (address + flag_offset) ≡ cond (not (fits ty n)) 1 0
+    → Stored (aggregate_layout wasm64 own shape) (overflowing_pair own ty n) mem address
+pair_stored own shape ty n mem address offset flag_offset wide variants tags untagged low flag =
+  let word : ℕ = to_bits ty (wrap ty n) in
+  let c : ℕ = cond (not (fits ty n)) 1 0 in
+  let encoded : Bytes =
+    overwrite (range offset (width ty / 8)) (number_bytes little_endian (width ty / 8) word no_provenance)
+      (overwrite (range flag_offset 1) (number_bytes little_endian 1 c no_provenance) (λ _. uninit)) in
+  let fit : fits ty (wrap ty n) ≡ true = fits-from_bits ty (to_bits ty n) (to_bits-lt ty n) in
+  let same : same_type own own ≡ true = (same_type_iff own own).1 refl in
+  let encodes : (aggregate_layout wasm64 own shape).encode 0 (overflowing_pair own ty n) ≡ some encoded =
+    rw (same, variants, eqb_IntTy_refl ty, fit, tags, untagged) refl in
+  ( 0, encoded, encodes,
+    λ i _. pair_holds ty word c mem address offset flag_offset wide (low ∙ word_is_bits ty (wrap ty n) wide) flag i )
+
+-- After the stores of a 128-bit overflowing operation's two fields into an aggregate home, as
+-- `overflowing_fields_join` and `result_fields_join` leave them, the home holds MIR's pair, and the
+-- state matches the MIR state where the aggregate local holds it. `slot` of the joins is the
+-- home's offset, for the number's field and the flag's alike.
+pub overflowing_fields_matches : {homes wide : Homes} {fixed : Aggregates} {frame_local : ℕ}
+    {locals : Locals} {memory : MirMemory} {s t : State} (target : Local) (home : AggregateHome)
+    (own : Concrete) (shape : Shape) (ty : IntTy) (n : ℤ) (offset flag_offset : ℕ)
+    → (am : AggregateMatches homes wide fixed frame_local locals memory s)
+    → fixed target ≡ some home
+    → home.layout ≡ aggregate_layout wasm64 own shape
+    → width ty ≡ 128
+    → shape.variants ≡ [ [ record { offset = offset; layout = int_layout wasm64 ty },
+        record { offset = flag_offset; layout = bool_layout wasm64 } ] ]
+    → get_elem? shape.tags 0 ≡ some none
+    → shape.untagged ≡ some 0
+    → offset + 16 ≤ shape.size → flag_offset + 1 ≤ shape.size
+    → get_elem? t.locals frame_local ≡ get_elem? s.locals frame_local
+    → get_elem? t.globals 0 ≡ get_elem? s.globals 0
+    → t.mem.pages ≡ s.mem.pages
+    → ((a : ℕ) → in_slot (am.wided.matched.frame + home.offset + offset) 16 a ≡ false
+        → in_slot (am.wided.matched.frame + home.offset + flag_offset) 1 a ≡ false
+        → t.mem.read a ≡ s.mem.read a)
+    → load_le 16 t.mem (am.wided.matched.frame + home.offset + offset) ≡ wide_word (int ty (wrap ty n))
+    → load_le 1 t.mem (am.wided.matched.frame + home.offset + flag_offset) ≡ cond (not (fits ty n)) 1 0
+    → AggregateMatches homes wide fixed frame_local (update locals target (overflowing_pair own ty n)) memory t
+overflowing_fields_matches {t = t} target home own shape ty n offset flag_offset am at layout_is wide variants
+    tags untagged inside inside_flag same_frame same_pointer pages outside low flag =
+  let start : ℕ = am.wided.matched.frame + home.offset in
+  let size_is : home.layout.size ≡ shape.size = ap (λ (l : Layout). l.size) layout_is in
+  let pair = pair_stored own shape ty n t.mem start offset flag_offset wide variants tags untagged low flag in
+  aggregate_matches_write target home (overflowing_pair own ty n) am at same_frame same_pointer pages
+    (λ a out. outside a (grind_qf (out, size_is, inside)) (grind_qf (out, size_is, inside_flag)))
+    (subst (λ l. Stored l (overflowing_pair own ty n) t.mem start) (sym layout_is) pair)
