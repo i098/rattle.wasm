@@ -1,0 +1,583 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Facts about a compiled program's types, signature and start function.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Program ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, suc-le-suc, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from RattleWasm.Binary use Binary, Body, Export, ExportDesc, FuncType, binary_bytes, export_func, export_memory
+from Rattle.wasm64_backend.specs.Program use FirstStartEmpty, FirstStartTyped, TypedRows, DecodesModule, ProgramFacts
+from Rattle.wasm64_backend.crate.needs use link-start_export_empty-returns-goal, program-compile_program-returns-goal
+from Rattle.wasm64_backend.crate.proofs use nil-of-length, inl, inr
+from Rattle.core.specs.Sequences.Slice use Gets
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from Rattle.wasm64_backend.specs use export_of, functype, memory_export
+from Rattle.wasm64_backend.specs.Check use Typed
+from Rattle.wasm64_backend.specs.Link use ExportsPast
+from RattleWasm.Decoding use
+    ascii, callee_of, datas_of, expand, export_index, func_of, funcs_of, imports_of, is_empty,
+    memory_pages, module_of, read_code, same_bytes, table_of, ◌>>=◌
+from RattleWasm.Proofs.Decoding use Fits
+from RattleWasm.Proofs.Modules use
+    AreFuncs, Decodes, Modeled, callee_of-total, funcs_of-some, table_of-some
+from Rattle.wasm64_backend.specs.Link use AllModeled
+from Rattle.goal_lemmas.specs.Bridge use usual
+from RattleWasm.Syntax use Code, Func, Instr, Module
+from RattleLemmas.Results use IfOk
+from RattleGenerated.Prelude use Result, Ok, Err
+from native.Bool use eqb, eqb-eq-true_iff
+from Rattle.wasm64_backend.types use F32, F64, I32, I64, abi-ValType
+from Rattle.wasm64_backend.contracts use abi-ValType-impl-PartialEq-derived
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
+from native.List use get_elem?, length
+from native.Nat use le_of_suc-le-suc, not-suc-le-zero, zero-lt-suc
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from RattleWasm.Memory use zeroed
+from RattleWasm.Values use vi64
+
+abbrev Row : Type 0
+Row = List abi-ValType × List abi-ValType
+
+-- An index whose element is there is below the length.
+pub get_elem?-some-lt : {A : Type 0} (l : List A) {i : ℕ} {a : A}
+    → get_elem? l i ≡ some a → i < length l
+get_elem?-some-lt [] {a = a} never = absurd (none-ne-some a never)
+get_elem?-some-lt (x ∷ xs) {i = zero} _ = zero-lt-suc _
+get_elem?-some-lt (x ∷ xs) {i = suc i} at = suc-le-suc (get_elem?-some-lt xs at)
+
+-- An index below the length names an element.
+pub get_elem?-exists : {A : Type 0} (xs : List A) {i : ℕ} → i < length xs
+    → (a : A) × (get_elem? xs i ≡ some a)
+get_elem?-exists [] {i = i} h = absurd (not-suc-le-zero h)
+get_elem?-exists (x ∷ xs) {i = zero} _ = (x, refl)
+get_elem?-exists (x ∷ xs) {i = suc i} h = get_elem?-exists xs (le_of_suc-le-suc h)
+
+-- Looking up under a map is looking up and mapping.
+pub get_elem?-map-at : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (a : A)
+    → get_elem? xs i ≡ some a → get_elem? (map f xs) i ≡ some (f a)
+get_elem?-map-at f [] i a found = absurd (none-ne-some a found)
+get_elem?-map-at f (x ∷ xs) zero a found =
+    ap (λ z. some (f z)) (some-injective x a found)
+get_elem?-map-at f (x ∷ xs) (suc i) a found = get_elem?-map-at f xs i a found
+
+-- Mapping twice is mapping the composition.
+pub map-map : {A B C : Type 0} (f : B → C) (g : A → B) (xs : List A)
+    → map f (map g xs) ≡ map (λ x. f (g x)) xs
+map-map f g [] = refl
+map-map f g (x ∷ xs) = ap (λ ys. f (g x) ∷ ys) (map-map f g xs)
+
+-- A lookup before the end of a list is the same lookup in the list with one more element.
+pub get_elem?-append-left : {A : Type 0} (xs : List A) (y : A) {i : ℕ} {a : A}
+    → i < length xs → get_elem? xs i ≡ some a → get_elem? (xs ++ [ y ]) i ≡ some a
+get_elem?-append-left [] y h never = absurd (not-suc-le-zero h)
+get_elem?-append-left (x ∷ xs) y {i = zero} _ found = found
+get_elem?-append-left (x ∷ xs) y {i = suc i} h found =
+    get_elem?-append-left xs y (le_of_suc-le-suc h) found
+
+-- Appending one element puts it at the old length.
+pub get_elem?-append-len : {A : Type 0} (xs : List A) (y : A)
+    → get_elem? (xs ++ [ y ]) (length xs) ≡ some y
+get_elem?-append-len [] y = refl
+get_elem?-append-len (x ∷ xs) y = get_elem?-append-len xs y
+
+-- Dropping the first index of a typed row list leaves the tail typed.
+pub typed-rows-tail : (T : List FuncType) (x : ℕ) (xs : List ℕ) (r : Row) (rs : List Row)
+    → TypedRows T (x ∷ xs) (r ∷ rs) → TypedRows T xs rs
+typed-rows-tail T x xs r rs old k t row a1 a2 = old (suc k) t row a1 a2
+
+-- Extending the type table at its end keeps every existing index's type.
+pub typed-rows-append-type : (T : List FuncType) (extra : FuncType) (ids : List ℕ) (rows : List Row)
+    → TypedRows T ids rows → TypedRows (T ++ [ extra ]) ids rows
+typed-rows-append-type T extra ids rows old k t row a1 a2 =
+    let at = old k t row a1 a2 in
+    get_elem?-append-left T extra (get_elem?-some-lt T at) at
+
+-- Appending one type index for the row at the end of `ids`, with its type entry present.
+pub typed-rows-snoc : (T : List FuncType) (ids : List ℕ) (rows : List Row)
+    (t : ℕ) (row : Row)
+    → TypedRows T ids rows
+    → get_elem? rows (length ids) ≡ some row
+    → get_elem? T t ≡ some (functype row)
+    → TypedRows T (ids ++ [ t ]) rows
+typed-rows-snoc T [] [] t row old row_at table_at zero u v a1 a2 =
+    absurd (none-ne-some v a2)
+typed-rows-snoc T [] [] t row old row_at table_at (suc k) u v a1 a2 =
+    absurd (none-ne-some u a1)
+typed-rows-snoc T [] (r ∷ rs) t row old row_at table_at zero u v a1 a2 =
+    let u_is : u ≡ t = sym (some-injective t u a1) in
+    let v_is : v ≡ r = sym (some-injective r v a2) in
+    let row_is : row ≡ r = sym (some-injective r row row_at) in
+    ap (λ z. get_elem? T z) u_is ∙ table_at ∙ ap (λ rr. some (functype rr)) (row_is ∙ sym v_is)
+typed-rows-snoc T [] (r ∷ rs) t row old row_at table_at (suc k) u v a1 a2 =
+    absurd (none-ne-some u a1)
+typed-rows-snoc T (x ∷ xs) [] t row old row_at table_at zero u v a1 a2 =
+    absurd (none-ne-some v a2)
+typed-rows-snoc T (x ∷ xs) [] t row old row_at table_at (suc k) u v a1 a2 =
+    absurd (none-ne-some v a2)
+typed-rows-snoc T (x ∷ xs) (r ∷ rs) t row old row_at table_at zero u v a1 a2 =
+    let u_is : u ≡ x = sym (some-injective x u a1) in
+    ap (λ z. get_elem? T z) u_is ∙ old zero x v refl a2
+typed-rows-snoc T (x ∷ xs) (r ∷ rs) t row old row_at table_at (suc k) u v a1 a2 =
+    typed-rows-snoc T xs rs t row (typed-rows-tail T x xs r rs old) row_at table_at k u v a1 a2
+
+-- Pushing a new row to the type table types every earlier index and the new last index.
+pub typed-rows-push : (T : List FuncType) (ids : List ℕ) (rows : List Row) (row : Row)
+    → TypedRows T ids rows
+    → get_elem? rows (length ids) ≡ some row
+    → TypedRows (T ++ [ functype row ]) (ids ++ [ length T ]) rows
+typed-rows-push T ids rows row old row_at =
+    typed-rows-snoc (T ++ [ functype row ]) ids rows (length T) row
+      (typed-rows-append-type T (functype row) ids rows old)
+      row_at
+      (get_elem?-append-len T (functype row))
+
+-- A derived `PartialEq` on `ValType` is true only of equal values.
+pub valtype-eq-true {𝓁} : (a b : abi-ValType)
+    → (abi-ValType-impl-PartialEq-derived {𝓁}).eq a b ≡ true → a ≡ b
+valtype-eq-true I32 I32 _ = refl
+valtype-eq-true I32 I64 h = absurd (false≢true h)
+valtype-eq-true I32 F32 h = absurd (false≢true h)
+valtype-eq-true I32 F64 h = absurd (false≢true h)
+valtype-eq-true I64 I32 h = absurd (false≢true h)
+valtype-eq-true I64 I64 _ = refl
+valtype-eq-true I64 F32 h = absurd (false≢true h)
+valtype-eq-true I64 F64 h = absurd (false≢true h)
+valtype-eq-true F32 I32 h = absurd (false≢true h)
+valtype-eq-true F32 I64 h = absurd (false≢true h)
+valtype-eq-true F32 F32 _ = refl
+valtype-eq-true F32 F64 h = absurd (false≢true h)
+valtype-eq-true F64 I32 h = absurd (false≢true h)
+valtype-eq-true F64 I64 h = absurd (false≢true h)
+valtype-eq-true F64 F32 h = absurd (false≢true h)
+valtype-eq-true F64 F64 _ = refl
+
+-- Two lists of value types that the derived equality calls equal are equal.
+pub valtype-list-eq {𝓁} : (xs ys : List abi-ValType)
+    → list_eq (abi-ValType-impl-PartialEq-derived {𝓁}).eq xs ys ≡ true → xs ≡ ys
+valtype-list-eq xs ys h = same_if_list_eq _ xs ys h (λ x y e. valtype-eq-true {𝓁} x y e)
+
+-- A well-typed body list has one type index per body.
+pub typed-length : (types : List FuncType) (ids : List ℕ) (bodies : List Body)
+    → Typed types ids bodies → length ids ≡ length bodies
+typed-length types [] [] _ = refl
+typed-length types [] (b ∷ bs) impossible = elim impossible [ ]
+typed-length types (t ∷ ts) [] impossible = elim impossible [ ]
+typed-length types (t ∷ ts) (b ∷ bs) (_ , rest) = ap suc (typed-length types ts bs rest)
+
+-- `export_func` names a defined function by its index.
+abbrev desc_arg : ExportDesc → Option ℕ
+desc_arg (export_func n) = some n
+desc_arg (export_memory _) = none
+
+pub export_func-inj : (a b : ℕ) → export_func a ≡ export_func b → a ≡ b
+export_func-inj a b p = some-injective a b (ap desc_arg p)
+
+pub same_bytes-refl : (xs : List ℕ) → same_bytes xs xs ≡ true
+same_bytes-refl [] = refl
+same_bytes-refl (x ∷ xs) =
+    grind_qf ((eqb-eq-true_iff x x).1 refl, same_bytes-refl xs)
+
+pub export_index-head : (name : List ℕ) (index : ℕ) (rest : List Export)
+    → export_index name (export_of name index ∷ rest) ≡ some index
+export_index-head name index rest =
+    subst (λ b. cond b (some index) (export_index name rest) ≡ some index)
+      (sym (same_bytes-refl name)) refl
+
+pub export_index-at-head : (name : List ℕ) (index : ℕ) (e : Export) (rest : List Export)
+    → e.name ≡ name → e.desc ≡ export_func index
+    → export_index name (e ∷ rest) ≡ some index
+export_index-at-head name index e rest name_eq desc_eq =
+    let same : same_bytes e.name name ≡ true =
+        subst (λ x. same_bytes x name ≡ true) (sym name_eq) (same_bytes-refl name) in
+    let at_func : export_index name (record { name = e.name; desc = export_func index } ∷ rest)
+          ≡ some index =
+        subst (λ b. cond b (some index) (export_index name rest) ≡ some index)
+          (sym same) refl in
+    subst (λ d. export_index name (record { name = e.name; desc = d } ∷ rest) ≡ some index)
+      (sym desc_eq) at_func
+
+pub exports-past-start : (imported : ℕ) (names : List (List ℕ)) {e : Export} {rest : List Export}
+    → ExportsPast imported names (e ∷ rest)
+    → get_elem? names 0 ≡ some (ascii "_start")
+    → (e.name ≡ ascii "_start")
+      × (index : ℕ) × (e.desc ≡ export_func index) × (imported ≤ index)
+exports-past-start imported [] past head = absurd (none-ne-some (ascii "_start") head)
+exports-past-start imported (n ∷ ns) past head =
+    let n_is : n ≡ ascii "_start" = some-injective n (ascii "_start") head in
+    (past.0 ∙ n_is, past.1.0, past.1.1, past.1.2)
+
+pub first-start-typed-of : (b : Binary) (host_len : ℕ) (rows : List Row)
+    (resolved : List (List ℕ × ℕ)) (memory : Bool)
+    → TypedRows b.types b.funcs rows
+    → FirstStartEmpty host_len rows resolved
+    → length (imports_of b.imports) ≡ host_len
+    → length b.funcs ≡ length rows
+    → b.exports ≡ map (λ p. export_of p.0 p.1) resolved
+          ++ cond memory [ memory_export ] []
+    → FirstStartTyped b
+first-start-typed-of b host_len rows resolved memory typed empty hlen hfuncs hexp =
+    λ e index pos t ty he hname hdesc hidx hf ht.
+      let hpos : pos < length rows =
+          subst (λ n. pos < n) hfuncs (get_elem?-some-lt b.funcs hf) in
+      let found_row = get_elem?-exists rows hpos in
+      let typed_at : get_elem? b.types t ≡ some (functype found_row.0) =
+          typed pos t found_row.0 hf found_row.1 in
+      let ty_eq : ty ≡ functype found_row.0 =
+          some-injective ty (functype found_row.0) (sym ht ∙ typed_at) in
+      let first : get_elem? (map (λ p. export_of p.0 p.1) resolved
+            ++ cond memory [ memory_export ] []) 0 ≡ some e =
+          subst (λ xs. get_elem? xs 0 ≡ some e) hexp he in
+      let row_nil : found_row.0 ≡ ([], []) =
+          elim resolved as (λ rs. rs ≡ resolved → found_row.0 ≡ ([], [])) [
+            | [] ↦ λ req.
+                let first_r : get_elem? (cond memory [ memory_export ] []) 0 ≡ some e =
+                    subst (λ rs. get_elem? (map (λ p. export_of p.0 p.1) rs
+                          ++ cond memory [ memory_export ] []) 0 ≡ some e)
+                      (sym req) first in
+                elim memory as (λ m. m ≡ memory → found_row.0 ≡ ([], [])) [
+                  | true ↦ λ m.
+                      let first_true : get_elem? [ memory_export ] 0 ≡ some e =
+                          subst (λ x. get_elem? (cond x [ memory_export ] []) 0 ≡ some e)
+                            (sym m) first_r in
+                      let e_mem : memory_export ≡ e =
+                          some-injective memory_export e first_true in
+                      let bad : none ≡ some index =
+                          ap desc_arg (ap (λ x. x.desc) e_mem ∙ hdesc) in
+                      absurd (none-ne-some index bad)
+                  | false ↦ λ m.
+                      let first_false : get_elem? [] 0 ≡ some e =
+                          subst (λ x. get_elem? (cond x [ memory_export ] []) 0 ≡ some e)
+                            (sym m) first_r in
+                      absurd (none-ne-some e first_false)
+                ] refl
+            | (name, function) ∷ rest ↦ λ req.
+                let first_r : get_elem? (map (λ p. export_of p.0 p.1) ((name, function) ∷ rest)
+                      ++ cond memory [ memory_export ] []) 0 ≡ some e =
+                    subst (λ rs. get_elem? (map (λ p. export_of p.0 p.1) rs
+                          ++ cond memory [ memory_export ] []) 0 ≡ some e)
+                      (sym req) first in
+                let export_eq : export_of name function ≡ e =
+                    some-injective (export_of name function) e first_r in
+                let name_eq : name ≡ e.name = ap (λ x. x.name) export_eq in
+                let desc_eq : export_func function ≡ e.desc = ap (λ x. x.desc) export_eq in
+                let function_eq : function ≡ index =
+                    export_func-inj function index (desc_eq ∙ hdesc) in
+                let pair_eq : (name, function) ≡ (e.name, index) =
+                    ap (λ n. (n, function)) name_eq
+                    ∙ ap (λ f. (e.name, f)) function_eq in
+                let resolved_first : get_elem? ((name, function) ∷ rest) 0
+                      ≡ some (e.name, index) = ap (λ p. some p) pair_eq in
+                let resolved_first_at : get_elem? resolved 0 ≡ some (e.name, index) =
+                    subst (λ rs. get_elem? rs 0 ≡ some (e.name, index)) req resolved_first in
+                let function_target : function ≡ host_len + pos =
+                    function_eq ∙ hidx ∙ ap (λ n. n + pos) hlen in
+                empty e.name index pos found_row.0 resolved_first_at hname (sym function_eq ∙ function_target) found_row.1
+          ] refl in
+      ty_eq ∙ ap (λ row. functype row) row_nil
+
+pub link-start_export_empty-returns {𝓁} : link-start_export_empty-returns-goal {𝓁}
+link-start_export_empty-returns known =
+    λ hyp name function pos row h0 hname hfn hrow. elim known.after-if-len-eq0.branch [
+      | inl way ↦
+          let mapped = get_elem?-map-at (λ e. (e.name.now, e.function)) known.args.resolved.now 0
+            known.element-resolved.value known.element-resolved.is in
+          let pair_eq : (known.element-resolved.value.name.now, known.element-resolved.value.function)
+                ≡ (name, function) =
+            some-injective (known.element-resolved.value.name.now, known.element-resolved.value.function)
+              (name, function) (sym mapped ∙ h0) in
+          let function_is : function ≡ known.index.result =
+            sym (ap (λ p. p.1) pair_eq) ∙ sym known.index.is in
+          let pos_is : pos ≡ known.pos.result =
+            omega only (hfn, function_is, known.if-index-host_len.is, known.pos.is) in
+          let gets = subst (Gets _ _) known.in-Some.is known.get-function.ensures.value in
+          let found_fn : get_elem? known.args.functions.now known.pos.result
+                ≡ some known.in-Some.field-0.now = gets.1 in
+          let found_rows : get_elem? (map (λ f. (f.params, f.results)) known.args.functions.now)
+                known.pos.result ≡ some (known.in-Some.field-0.now.params, known.in-Some.field-0.now.results) =
+            get_elem?-map-at (λ f. (f.params, f.results)) known.args.functions.now known.pos.result
+              known.in-Some.field-0.now found_fn in
+          let at_pos : get_elem? (map (λ f. (f.params, f.results)) known.args.functions.now) pos
+                ≡ some (known.in-Some.field-0.now.params, known.in-Some.field-0.now.results) =
+            rw pos_is found_rows in
+          let row_is : row ≡ (known.in-Some.field-0.now.params, known.in-Some.field-0.now.results) =
+            sym (some-injective (known.in-Some.field-0.now.params, known.in-Some.field-0.now.results)
+              row (sym at_pos ∙ hrow)) in
+          let params_nil : known.in-Some.field-0.now.params ≡ [] =
+            nil-of-length known.in-Some.field-0.now.params
+              (sym known.len-2.ensures.value ∙ way.if-len-eq0-2.is) in
+          let results_nil : known.in-Some.field-0.now.results ≡ [] =
+            nil-of-length known.in-Some.field-0.now.results
+              (sym way.len-then-len-eq0.ensures.value ∙ way.if-len-eq0-then-len-eq0.is) in
+          let pair_nil : (known.in-Some.field-0.now.params, known.in-Some.field-0.now.results) ≡ ([], []) =
+            ap (λ p. (p, known.in-Some.field-0.now.results)) params_nil
+              ∙ ap (λ q. ([], q)) results_nil in
+          row_is ∙ pair_nil
+      | inr way ↦ absurd (false≢true (sym way.value-is ∙ hyp))
+    ]
+
+
+abbrev func_of-with : (callee : ℕ → Option Instr) (ty : FuncType) (body : Body) → Option Func
+func_of-with callee ty body =
+    read_code callee (2 * length body.code + 2) body.code >>= λ code.
+    cond (eqb code.0.1 0x0b && is_empty code.1)
+      (some (record { params = ty.0; results = ty.1; locals = expand body.locals; body = code.0.0 }))
+      none
+
+pub option-bind-some : {A B : Type 0} (o : Option A) (k : A → Option B) (b : B)
+    → (o >>= k) ≡ some b → (a : A) × (o ≡ some a) × (k a ≡ some b)
+option-bind-some none k b h = absurd (none-ne-some b h)
+option-bind-some (some a) k b h = (a, refl, h)
+
+pub cond-some-true : {A : Type 0} (b : Bool) (x : Option A) (z : A)
+    → cond b x none ≡ some z → (b ≡ true) × (x ≡ some z)
+cond-some-true true x z h = (refl, h)
+cond-some-true false x z h = absurd (none-ne-some z h)
+
+pub func_of-out : (callee : ℕ → Option Instr) (types : List FuncType) (t : ℕ) (body : Body)
+    (ty : FuncType) (f : Func)
+    → get_elem? types t ≡ some ty
+    → func_of callee types t body ≡ some f
+    → (f.params ≡ ty.0) × (f.results ≡ ty.1)
+func_of-out callee types t body ty f at h =
+    let r1 = option-bind-some (get_elem? types t) (λ ty'. func_of-with callee ty' body) f h in
+    let ty_is : r1.0 ≡ ty = some-injective r1.0 ty (sym r1.1 ∙ at) in
+    let k_is : func_of-with callee ty body ≡ some f =
+        subst (λ z. func_of-with callee z body ≡ some f) ty_is r1.2 in
+    let r2 = option-bind-some (read_code callee (2 * length body.code + 2) body.code)
+        (λ code. cond (eqb code.0.1 0x0b && is_empty code.1)
+          (some (record { params = ty.0; results = ty.1; locals = expand body.locals; body = code.0.0 }))
+          none) f k_is in
+    let rec : Func = record { params = ty.0; results = ty.1; locals = expand body.locals; body = r2.0.0.0 } in
+    let ct = cond-some-true (eqb r2.0.0.1 0x0b && is_empty r2.0.1) (some rec) f r2.2 in
+    let f_eq : rec ≡ f = some-injective rec f ct.1 in
+    (sym (ap (λ x. x.params) f_eq), sym (ap (λ x. x.results) f_eq))
+
+pub funcs_of-at : (callee : ℕ → Option Instr) (types : List FuncType) (ts : List ℕ) (bodies : List Body)
+    (fs : List Func) {k : ℕ} (t : ℕ) (body : Body) (f : Func)
+    → funcs_of callee types ts bodies ≡ some fs
+    → get_elem? ts k ≡ some t
+    → get_elem? bodies k ≡ some body
+    → get_elem? fs k ≡ some f
+    → func_of callee types t body ≡ some f
+funcs_of-at callee types [] bodies fs t body f h tt_at bb_at ff_at =
+    absurd (none-ne-some t tt_at)
+funcs_of-at callee types (t0 ∷ ts) [] fs t body f h tt_at bb_at ff_at =
+    absurd (none-ne-some fs h)
+funcs_of-at callee types (t0 ∷ ts) (b0 ∷ bs) fs {k = zero} t body f h tt_at bb_at ff_at =
+    let r1 = option-bind-some (func_of callee types t0 b0)
+        (λ f0. funcs_of callee types ts bs >>= λ fs'. some (f0 ∷ fs')) fs h in
+    let r2 = option-bind-some (funcs_of callee types ts bs) (λ fs'. some (r1.0 ∷ fs')) fs r1.2 in
+    let fs_is : r1.0 ∷ r2.0 ≡ fs = some-injective (r1.0 ∷ r2.0) fs r2.2 in
+    let t_is : t ≡ t0 = sym (some-injective t0 t tt_at) in
+    let body_is : body ≡ b0 = sym (some-injective b0 body bb_at) in
+    let ff_at' : some r1.0 ≡ some f =
+        subst (λ xs. get_elem? xs 0 ≡ some f) (sym fs_is) ff_at in
+    let f_is : r1.0 ≡ f = some-injective r1.0 f ff_at' in
+    let h_t : func_of callee types t b0 ≡ some r1.0 =
+        subst (λ z. func_of callee types z b0 ≡ some r1.0) (sym t_is) r1.1 in
+    let h_b : func_of callee types t body ≡ some r1.0 =
+        subst (λ b. func_of callee types t b ≡ some r1.0) (sym body_is) h_t in
+    subst (λ g. func_of callee types t body ≡ some g) f_is h_b
+funcs_of-at callee types (t0 ∷ ts) (b0 ∷ bs) fs {k = suc k} t body f h tt_at bb_at ff_at =
+    let r1 = option-bind-some (func_of callee types t0 b0)
+        (λ f0. funcs_of callee types ts bs >>= λ fs'. some (f0 ∷ fs')) fs h in
+    let r2 = option-bind-some (funcs_of callee types ts bs) (λ fs'. some (r1.0 ∷ fs')) fs r1.2 in
+    let fs_is : r1.0 ∷ r2.0 ≡ fs = some-injective (r1.0 ∷ r2.0) fs r2.2 in
+    let ff_at' : get_elem? r2.0 k ≡ some f =
+        subst (λ xs. get_elem? xs (suc k) ≡ some f) (sym fs_is) ff_at in
+    funcs_of-at callee types ts bs r2.0 t body f r2.1 tt_at bb_at ff_at'
+
+pub funcs_of-length : (callee : ℕ → Option Instr) (types : List FuncType)
+    (ts : List ℕ) (bodies : List Body) (fs : List Func)
+    → funcs_of callee types ts bodies ≡ some fs → length fs ≡ length ts
+funcs_of-length callee types [] [] fs h =
+    let fs_eq : [] ≡ fs = some-injective [] fs h in
+    sym (ap length fs_eq)
+funcs_of-length callee types (t ∷ ts) [] fs h = absurd (none-ne-some fs h)
+funcs_of-length callee types [] (b ∷ bs) fs h = absurd (none-ne-some fs h)
+funcs_of-length callee types (t ∷ ts) (b ∷ bs) fs h =
+    let r1 = option-bind-some (func_of callee types t b)
+        (λ f0. funcs_of callee types ts bs >>= λ fs'. some (f0 ∷ fs')) fs h in
+    let r2 = option-bind-some (funcs_of callee types ts bs) (λ fs'. some (r1.0 ∷ fs')) fs r1.2 in
+    let fs_is : r1.0 ∷ r2.0 ≡ fs = some-injective (r1.0 ∷ r2.0) fs r2.2 in
+    let rec = funcs_of-length callee types ts bs r2.0 r2.1 in
+    ap length (sym fs_is) ∙ ap suc rec
+
+pub arefuncs-length : (types : List FuncType) (ts : List ℕ) (bodies : List Body)
+    → AreFuncs types ts bodies → length ts ≡ length bodies
+arefuncs-length types [] [] are = refl
+arefuncs-length types (t ∷ ts) (b ∷ bs) are =
+    ap suc (arefuncs-length types ts bs are.2)
+arefuncs-length types [] (b ∷ bs) are = absurd are
+arefuncs-length types (t ∷ ts) [] are = absurd are
+
+pub arefuncs-type-at : (types : List FuncType) (ts : List ℕ) (bodies : List Body)
+    → AreFuncs types ts bodies → (k : ℕ) (t : ℕ) → get_elem? ts k ≡ some t
+    → (ty : FuncType) × (get_elem? types t ≡ some ty)
+arefuncs-type-at types [] [] are k t at = absurd (none-ne-some t at)
+arefuncs-type-at types [] (b ∷ bs) are k t at = absurd are
+arefuncs-type-at types (t0 ∷ ts) [] are k t at = absurd are
+arefuncs-type-at types (t0 ∷ ts) (b0 ∷ bs) are zero t at =
+    let t_is : t0 ≡ t = some-injective t0 t at in
+    (are.0.0, subst (λ z. get_elem? types z ≡ some are.0.0) t_is are.0.1)
+arefuncs-type-at types (t0 ∷ ts) (b0 ∷ bs) are (suc k) t at =
+    arefuncs-type-at types ts bs are.2 k t at
+
+pub record StartExport (imported : ℕ) (exports : List Export) : Type 0 where
+  pub e : Export
+  pub head : get_elem? exports 0 ≡ some e
+  pub name : e.name ≡ ascii "_start"
+  pub index : ℕ
+  pub desc : e.desc ≡ export_func index
+  pub le : imported ≤ index
+
+pub start-export-data : (imported : ℕ) (names : List (List ℕ)) (exports : List Export)
+    → ExportsPast imported names exports → get_elem? names 0 ≡ some (ascii "_start")
+    → StartExport imported exports
+start-export-data imported [] exports past head = absurd (none-ne-some (ascii "_start") head)
+start-export-data imported (n ∷ ns) [] past head = absurd past
+start-export-data imported (n ∷ ns) (e ∷ rest) past head =
+    let got = exports-past-start imported (n ∷ ns) past head in
+    record { e = e; head = refl; name = got.0; index = got.1; desc = got.2; le = got.3 }
+
+pub export-index-of-head : (name : List ℕ) (index : ℕ) (e : Export) (exports : List Export)
+    → get_elem? exports 0 ≡ some e → e.name ≡ name → e.desc ≡ export_func index
+    → export_index name exports ≡ some index
+export-index-of-head name index e [] head name_eq desc_eq = absurd (none-ne-some e head)
+export-index-of-head name index e (e0 ∷ rest) head name_eq desc_eq =
+    let e_is : e0 ≡ e = some-injective e0 e head in
+    let name0 : e0.name ≡ name = ap (λ x. x.name) e_is ∙ name_eq in
+    let desc0 : e0.desc ≡ export_func index = ap (λ x. x.desc) e_is ∙ desc_eq in
+    export_index-at-head name index e0 rest name0 desc0
+
+pub start-func-empty : (b : Binary) (m : Module)
+    (sd : StartExport (length (imports_of b.imports)) b.exports)
+    (callee : ℕ → Option Instr)
+    → funcs_of callee b.types b.funcs b.bodies ≡ some m.funcs
+    → AreFuncs b.types b.funcs b.bodies
+    → FirstStartTyped b
+    → m.start ≡ sd.index - length (imports_of b.imports)
+    → (f : Func) → get_elem? m.funcs m.start ≡ some f → (f.params ≡ []) × (f.results ≡ [])
+start-func-empty b m sd callee funcs_eq arefuncs first_start m_start f hf =
+    let imported = length (imports_of b.imports) in
+    let hpos_export : sd.index ≡ imported + m.start =
+        omega (sd.le, sym m_start) in
+    let hf_lt : m.start < length m.funcs = get_elem?-some-lt m.funcs hf in
+    let flen : length m.funcs ≡ length b.funcs =
+        funcs_of-length callee b.types b.funcs b.bodies m.funcs funcs_eq in
+    let hf_bin_lt : m.start < length b.funcs = subst (λ n. m.start < n) flen hf_lt in
+    let t_ex = get_elem?-exists b.funcs hf_bin_lt in
+    let body_lt : m.start < length b.bodies =
+        subst (λ n. m.start < n) (arefuncs-length b.types b.funcs b.bodies arefuncs) hf_bin_lt in
+    let body_ex = get_elem?-exists b.bodies body_lt in
+    let func_eq : func_of callee b.types t_ex.0 body_ex.0 ≡ some f =
+        funcs_of-at callee b.types b.funcs b.bodies m.funcs t_ex.0 body_ex.0 f
+          funcs_eq t_ex.1 body_ex.1 hf in
+    let ty_ex = arefuncs-type-at b.types b.funcs b.bodies arefuncs m.start t_ex.0 t_ex.1 in
+    let ty_eq : ty_ex.0 ≡ functype ([], []) =
+        first_start sd.e sd.index m.start t_ex.0 ty_ex.0
+          sd.head sd.name sd.desc hpos_export t_ex.1 ty_ex.1 in
+    let out = func_of-out callee b.types t_ex.0 body_ex.0 ty_ex.0 f ty_ex.1 func_eq in
+    (out.0 ∙ ap (λ z. z.0) ty_eq, out.1 ∙ ap (λ z. z.1) ty_eq)
+
+pub ifok-of-eq : {T E : Type 0} {P : T → Type 0} (r : Result T E) (a : T)
+    → r ≡ Ok a → P a → IfOk r P
+ifok-of-eq {P = P} r a eq p = subst (λ x. IfOk x P) (sym eq) p
+
+pub ifok-err : {T E : Type 0} {P : T → Type 0} (r : Result T E) (e : E)
+    → r ≡ Err e → IfOk r P
+ifok-err {P = P} r e eq = subst (λ x. IfOk x P) (sym eq) tt
+
+pub ifok-err-of : {T E : Type 0} {P : T → Type 0} {r : Result T E} {e : E}
+    → r ≡ Err e → IfOk r P
+ifok-err-of {P = P} eq = subst (λ x. IfOk x P) (sym eq) tt
+
+pub ifok-witness : {T E : Type 0} {P : T → Type 0} {r : Result T E} {a : T}
+    → IfOk r P → r ≡ Ok a → P a
+ifok-witness {P = P} h eq = subst (λ x. IfOk x P) eq h
+
+pub program-compile_program-returns {𝓁} : program-compile_program-returns-goal {𝓁}
+program-compile_program-returns ghosts known =
+    elim known.match-link_with_data.branch [
+      | inl way ↦
+          let made = ifok-witness known.link_with_data.ensures.value way.in-Ok-link_with_data.is in
+          let bin = made.0 in
+          let bytes_eq = made.1 in
+          let fits = made.2 in
+          let arefuncs = made.3 in
+          let link_modeled = made.4 in
+          let exports_past = made.5 in
+          let table_holds = made.6 in
+          let first_start = made.7 in
+          let host_modeled : AllModeled (map (λ i. (i.module.now, i.name.now)) known.deref-11.result.now) =
+              grind (usual, known.used_host_imports-host.ensures.value, known.deref-11.ensures.value) in
+          let modeled = link_modeled host_modeled in
+          let names : List (List ℕ) = map (λ e. e.name.now) known.as_slice.result.now in
+          let names_start : get_elem? names 0 ≡ some (ascii "_start") =
+              elim known.if-threads-2.branch [
+                | inl w ↦
+                    let to_app : known.as_slice.result.now
+                          ≡ known.vec!from_array-exports.result ++ [ w.thread_start_export.result ] =
+                        known.as_slice.ensures.value ∙ w.exports-is ∙ w.push-then-threads.ensures.value in
+                    let to_start : known.as_slice.result.now
+                          ≡ [ known.vec!start_export.result ] ++ [ w.thread_start_export.result ] =
+                        to_app ∙ ap (λ xs. xs ++ [ w.thread_start_export.result ])
+                          known.vec!from_array-exports.ensures.value in
+                    let at : get_elem? known.as_slice.result.now 0 ≡ some known.vec!start_export.result =
+                        subst (λ xs. get_elem? xs 0 ≡ some known.vec!start_export.result)
+                          (sym to_start) refl in
+                    get_elem?-map-at (λ e. e.name.now) known.as_slice.result.now 0
+                      known.vec!start_export.result at
+                    ∙ ap (λ n. some n) known.vec!start_export.ensures.value
+                | inr w ↦
+                    let to_start : known.as_slice.result.now ≡ [ known.vec!start_export.result ] =
+                        known.as_slice.ensures.value ∙ w.exports-is
+                        ∙ known.vec!from_array-exports.ensures.value in
+                    let at : get_elem? known.as_slice.result.now 0 ≡ some known.vec!start_export.result =
+                        subst (λ xs. get_elem? xs 0 ≡ some known.vec!start_export.result)
+                          (sym to_start) refl in
+                    get_elem?-map-at (λ e. e.name.now) known.as_slice.result.now 0
+                      known.vec!start_export.result at
+                    ∙ ap (λ n. some n) known.vec!start_export.ensures.value
+              ] in
+          let imported = length (imports_of bin.imports) in
+          let sd = start-export-data imported names bin.exports exports_past names_start in
+          let callee = callee_of (imports_of bin.imports) in
+          let total = callee_of-total (imports_of bin.imports) modeled in
+          let funcs_pair = funcs_of-some callee total bin.types bin.funcs bin.bodies arefuncs in
+          let table_pair = table_of-some imported bin table_holds in
+          let pos = sd.index - imported in
+          let m : Module = record {
+              funcs = funcs_pair.0;
+              globals = map vi64 bin.globals;
+              memory = zeroed (memory_pages bin);
+              start = pos;
+              types = bin.types;
+              table = table_pair.0;
+              datas = datas_of bin.segment;
+          } in
+          let start_eq : export_index (ascii "_start") bin.exports ≡ some sd.index =
+              export-index-of-head (ascii "_start") sd.index sd.e bin.exports sd.head sd.name sd.desc in
+          let module_eq : module_of bin ≡ some m =
+              grind_qf (funcs_pair.1, start_eq, sd.le, table_pair.1) in
+          let decodes : Decodes bin = record {
+              modeled = modeled;
+              funcs = arefuncs;
+              start = (sd.index, start_eq, sd.le);
+              table = table_holds;
+          } in
+          let facts : ProgramFacts ghosts.source m = record {
+              is_for_wasm64 = known.requires.0;
+              has_signature = known.requires.1;
+              has_start_function = λ f hf.
+                start-func-empty bin m sd callee funcs_pair.1 arefuncs first_start refl f hf;
+          } in
+          ifok-of-eq known.match-link_with_data.value way.in-Ok-link_with_data.field-0 way.value-is
+            (bin, bytes_eq, fits, decodes, m, module_eq, facts)
+      | inr way ↦ ifok-err-of way.value-is
+    ]

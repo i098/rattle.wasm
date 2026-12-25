@@ -55,6 +55,13 @@ library to the front end's logic.
   knows (`specs/Link.antt`'s `AllModeled`). `link_with_data` refuses an export or a table entry
   that names a host import, so `_start` and each table slot name a defined function, and it
   checks each body is code.
+- Given a ghost `source` whose program targets wasm64 with `wasi_calls` and whose `main` takes no
+  arguments and returns `u8`, `compile_program` also gives the module that its `Binary` decodes
+  to, and states that the module's start function takes and returns nothing. `specs/Program.antt`
+  names these facts `DecodesModule` and `ProgramFacts`. `link_with_data` checks that an export
+  list whose first export is `_start` gives it a function with empty parameter and result lists
+  (`FirstStartTyped`), and `assemble_module_with_data` keeps each function's parameter and result
+  lists equal to its function-type entry (`TypedRows`).
 - An operand lowering states its code as `EmitsPieces`: pieces of fixed code, and each operand
   read from its home, the frame slot at the offset its `LocalInfo` gives, through
   `PushesOperand` and `LoadsHalves`. `emit_unary`, `emit_binary`, `emit_scalar_rvalue` and the
