@@ -208,7 +208,9 @@ and the x86-64 and Linux layers.
 - `FirstFrame`: the first frame. When the placement puts each static at or above the stack's
   top, as the backend does with its data above the 8 MiB stack, no block of MIR's first memory
   has a byte below that top (`first_clear`), and a mapping of pages at or above it keeps the
-  range clear (`map_keeps_clear`). `placed_first_clear` gives `first_clear` for a placement
+  range clear (`map_keeps_clear`). The runtime's `_map_pages` has a contract on the code it
+  emits, but no proof yet that the addresses it gives are at or above the top, so the mapping's
+  address stays a premise. `placed_first_clear` gives `first_clear` for a placement
   read from a list of addresses at or above the top (`place_of`), which `data::place` gives
   from its base (its `above` contract).
 - `BodyWrites`: a body's writes. `RunsWithin` is a `RunsUnder` run with its `FrameWrites`, beside
