@@ -1,0 +1,355 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Simulation for the wasm64 backend's byte swap and bit reversal: the operand moves to the top of
+-- the i64, the steps of `emit_reverse` swap its bit groups, a rotate by 32 swaps its halves, and
+-- the canonical code pushes the i64 of MIR's value. The group lemmas follow
+-- `codegen/common/words/lemmas/Long/Shuffles.antt`, which RattleWasm cannot import.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use modulo, pos, ℤ
+from RattleIntegers.Proofs.Modulo use modulo-lt
+from RattleLanguage.Bits use bit_at, from_places
+from RattleLanguage.Operators use unary_value
+from RattleLanguage.Syntax use IntTy, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, reverse_bits, swap_bytes
+from RattleLanguage.Value use Value, from_bits, int, to_bits, width
+from RattleWasm.Execution use
+    Executes, exec_const, exec_i64_binop, exec_local_get, exec_local_tee, executes_append, executes_cons,
+    executes_nil, executes_to, get_elem?-set_same, length_set_inside
+from RattleWasm.IntOps use from_own_bits, places_bit, rotl_rotr, rotr_small, rotr_word
+from RattleWasm.Lowerings use canonical, canonical_lowering
+from RattleWasm.Machine use State
+from RattleWasm.Matching use word_of
+from RattleWasm.Pointers use modulo_narrow
+from RattleWasm.Syntax use Instr, Module, b_and, b_or, b_rotl, b_shl, b_shr_u, cnil, const, i64_binop, local_get, local_tee
+from RattleWasm.Values use Val, i64_and, i64_or, i64_shl, i64_shr_u, rotl_in, two64, vi64
+from native.Bits use digit_laws, test_bit, test_bit-mod-two-pow, test_bit-mul-two-pow, test_bit_def, two-pow-pos
+from native.Bool use eqb, leb, ltb, of_all_below
+from native.List use length, set, set-set
+from native.Nat use mod-eq_of_lt, mod-lt, mul-one
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## The code
+
+-- `x = ((x >> shift) & mask) | ((x & mask) << shift)` on the i64 on the stack, with `scratch` as a
+-- copy of `x`: the wasm64 spec's `swap_step`.
+abbrev pub swap_step : (scratch shift mask : ℕ) → List Instr
+swap_step scratch shift mask =
+    [ local_tee scratch, const (vi64 shift), i64_binop b_shr_u, const (vi64 mask), i64_binop b_and,
+      local_get scratch, const (vi64 mask), i64_binop b_and, const (vi64 shift), i64_binop b_shl,
+      i64_binop b_or ]
+
+-- `emit_reverse`'s code: the wasm64 spec's `reverse_code`.
+abbrev pub reverse_code : (scratch : ℕ) (bits : Bool) → List Instr
+reverse_code scratch bits =
+    cond bits
+      (swap_step scratch 1 0x5555_5555_5555_5555
+        ++ (swap_step scratch 2 0x3333_3333_3333_3333 ++ swap_step scratch 4 0x0f0f_0f0f_0f0f_0f0f))
+      []
+    ++ (swap_step scratch 8 0x00ff_00ff_00ff_00ff
+      ++ (swap_step scratch 16 0x0000_ffff_0000_ffff ++ [ const (vi64 32), i64_binop b_rotl ]))
+
+abbrev pub top_shift : IntTy → List Instr
+top_shift ty = cond (ltb (width ty) 64) [ const (vi64 (64 - width ty)), i64_binop b_shl ] []
+
+-- `emit_swap_int`'s code after the operand, on an integer of at most 64 bits.
+abbrev pub swap_body : IntTy → ℕ → Bool → List Instr
+swap_body ty a bits = top_shift ty ++ (reverse_code a bits ++ canonical ty)
+
+abbrev pub step_value : (shift mask y : ℕ) → ℕ
+step_value shift mask y = i64_or (i64_and (i64_shr_u y shift) mask) (i64_shl (i64_and y mask) shift)
+
+-- ## Groups of bits
+
+-- The place whose bit a step brings here.
+abbrev partner : (shift mask place : ℕ) → ℕ
+partner shift mask place = cond (test_bit mask place) (shift + place) (place - shift)
+
+-- Each place is in a low group, or just above one.
+abbrev alternates : (shift mask place : ℕ) → Bool
+alternates shift mask place =
+    let follows = leb shift place && test_bit mask (place - shift) in
+    cond (test_bit mask place) (not follows && ltb (shift + place) 64) follows
+
+step_bit : (shift mask y place : ℕ) → shift < 64 → place < 64 → alternates shift mask place ≡ true
+    → test_bit (step_value shift mask y) place ≡ test_bit y (partner shift mask place)
+step_bit shift mask y place short inside alt =
+    rw (mod-eq_of_lt short) (simp digit_laws (grind_qf only (inside, alt)))
+
+rot_bit : (z i : ℕ) → z < two64 → i < 64 → test_bit (rotl_in 64 z 32) i ≡ test_bit z ((i + 32) % 64)
+rot_bit z i small inside =
+    ap (λ n. test_bit n i) (rotl_rotr z 32 small ∙ rotr_word z 32 small (omega))
+      ∙ test_bit_def _ i
+      ∙ places_bit 64 i (λ place. bit_at z ((place + 32) % 64)) inside
+      ∙ sym (test_bit_def z ((i + 32) % 64))
+
+-- Where each place of the byte swap and of the bit reversal comes from, step by step, checked
+-- for each of the 64 places.
+abbrev bytes_check : ℕ → Bool
+bytes_check i =
+    let j0 = (i + 32) % 64 in
+    let j1 = partner 16 0x0000_ffff_0000_ffff j0 in
+    alternates 16 0x0000_ffff_0000_ffff j0 && ltb j1 64 && alternates 8 0x00ff_00ff_00ff_00ff j1
+    && eqb (partner 8 0x00ff_00ff_00ff_00ff j1) (56 - i / 8 * 8 + i % 8)
+
+each_bytes : (i : ℕ) → i < 64 → bytes_check i ≡ true
+unfolding test_bit
+each_bytes = of_all_below 64 bytes_check refl
+
+abbrev bits_check : ℕ → Bool
+bits_check i =
+    let j0 = (i + 32) % 64 in
+    let j1 = partner 16 0x0000_ffff_0000_ffff j0 in
+    let j2 = partner 8 0x00ff_00ff_00ff_00ff j1 in
+    let j3 = partner 4 0x0f0f_0f0f_0f0f_0f0f j2 in
+    let j4 = partner 2 0x3333_3333_3333_3333 j3 in
+    alternates 16 0x0000_ffff_0000_ffff j0 && ltb j1 64 && alternates 8 0x00ff_00ff_00ff_00ff j1
+    && ltb j2 64 && alternates 4 0x0f0f_0f0f_0f0f_0f0f j2 && ltb j3 64
+    && alternates 2 0x3333_3333_3333_3333 j3 && ltb j4 64 && alternates 1 0x5555_5555_5555_5555 j4
+    && eqb (partner 1 0x5555_5555_5555_5555 j4) (63 - i)
+
+each_bits : (i : ℕ) → i < 64 → bits_check i ≡ true
+unfolding test_bit
+each_bits = of_all_below 64 bits_check refl
+
+-- ## Runs
+
+-- One step from a state whose scratch local the earlier steps set: `same` folds the sets into one.
+step_runs : (m : Module) (t : State) (L : List Val) (a shift mask y : ℕ) (below : List Val)
+    → t.stack ≡ vi64 y ∷ below → ltb a (length t.locals) ≡ true
+    → set t.locals a (vi64 y) ≡ set L a (vi64 y)
+    → Executes m (swap_step a shift mask) t
+        (record t { locals = set L a (vi64 y); stack = vi64 (step_value shift mask y) ∷ below })
+step_runs m t L a shift mask y below top inside same =
+    let t1 = record t { locals = set t.locals a (vi64 y) } in
+    let at = get_elem?-set_same t.locals a (vi64 y) inside in
+    let b = i64_and (i64_shr_u y shift) mask in
+    let c = i64_and y mask in
+    executes_to
+      (ap (λ l. record t { locals = l; stack = vi64 (step_value shift mask y) ∷ below; code = cnil; outcome = none }) same)
+      (executes_cons (exec_local_tee m t a (vi64 y) below top inside)
+        (executes_cons (exec_const m t1 (vi64 shift))
+          (executes_cons
+            (exec_i64_binop m _ b_shr_u y shift (vi64 (i64_shr_u y shift)) below (ap (λ st. vi64 shift ∷ st) top) refl refl)
+            (executes_cons (exec_const m _ (vi64 mask))
+              (executes_cons (exec_i64_binop m _ b_and (i64_shr_u y shift) mask (vi64 b) below refl refl refl)
+                (executes_cons (exec_local_get m _ a (vi64 y) at)
+                  (executes_cons (exec_const m _ (vi64 mask))
+                    (executes_cons (exec_i64_binop m _ b_and y mask (vi64 c) (vi64 b ∷ below) refl refl refl)
+                      (executes_cons (exec_const m _ (vi64 shift))
+                        (executes_cons
+                          (exec_i64_binop m _ b_shl c shift (vi64 (i64_shl c shift)) (vi64 b ∷ below) refl refl refl)
+                          (exec_i64_binop m _ b_or b (i64_shl c shift) (vi64 (step_value shift mask y)) below
+                            refl refl refl)))))))))))
+
+-- `reverse_code` on an i64 `y`: bit `i` of its result is bit `src i` of `y`.
+abbrev Reverses : (m : Module) (a : ℕ) (bits : Bool) (src : ℕ → ℕ) → Type 0
+Reverses m a bits src = (t : State) (y : ℕ) (below : List Val)
+    → t.stack ≡ vi64 y ∷ below → ltb a (length t.locals) ≡ true → y < two64
+    → (z : ℕ) × (r : ℕ) × (r < two64) × ((i : ℕ) → i < 64 → test_bit r i ≡ test_bit y (src i))
+      × Executes m (reverse_code a bits) t (record t { locals = set t.locals a (vi64 z); stack = vi64 r ∷ below })
+
+bytes_core : (m : Module) (a : ℕ) → Reverses m a false (λ i. 56 - i / 8 * 8 + i % 8)
+bytes_core m a t y below top inside small =
+    let L = t.locals in
+    let y1 = step_value 8 0x00ff_00ff_00ff_00ff y in
+    let y2 = step_value 16 0x0000_ffff_0000_ffff y1 in
+    let r = rotl_in 64 y2 32 in
+    let y2_small : y2 < two64 = mod-lt _ (two-pow-pos 64) in
+    let turned : r ≡ _ = rotl_rotr y2 32 y2_small ∙ rotr_word y2 32 y2_small (omega) in
+    let t1 = record t { locals = set L a (vi64 y); stack = vi64 y1 ∷ below } in
+    ( y1, r, subst (λ n. n < two64) (sym turned) (rotr_small y2 32 y2_small (omega))
+    , λ i in64.
+        let holds = each_bytes i in64 in
+        let j0 = (i + 32) % 64 in
+        let j1 = partner 16 0x0000_ffff_0000_ffff j0 in
+        rot_bit y2 i y2_small in64
+          ∙ step_bit 16 0x0000_ffff_0000_ffff y1 j0 (omega) (mod-lt (i + 32) (omega)) (grind_qf only (holds))
+          ∙ step_bit 8 0x00ff_00ff_00ff_00ff y j1 (omega) (grind_qf only (holds)) (grind_qf only (holds))
+          ∙ ap (test_bit y) (grind_qf only (holds))
+    , executes_append (step_runs m t L a 8 0x00ff_00ff_00ff_00ff y below top inside refl)
+        (executes_append
+          (step_runs m t1 L a 16 0x0000_ffff_0000_ffff y1 below refl (length_set_inside L a (vi64 y) inside)
+            (set-set L a (vi64 y) (vi64 y1)))
+          (executes_cons (exec_const m _ (vi64 32))
+            (exec_i64_binop m _ b_rotl y2 32 (vi64 r) below refl refl refl))) )
+
+bits_core : (m : Module) (a : ℕ) → Reverses m a true (λ i. 63 - i)
+bits_core m a t y below top inside small =
+    let L = t.locals in
+    let y1 = step_value 1 0x5555_5555_5555_5555 y in
+    let y2 = step_value 2 0x3333_3333_3333_3333 y1 in
+    let y3 = step_value 4 0x0f0f_0f0f_0f0f_0f0f y2 in
+    let y4 = step_value 8 0x00ff_00ff_00ff_00ff y3 in
+    let y5 = step_value 16 0x0000_ffff_0000_ffff y4 in
+    let r = rotl_in 64 y5 32 in
+    let y5_small : y5 < two64 = mod-lt _ (two-pow-pos 64) in
+    let turned : r ≡ _ = rotl_rotr y5 32 y5_small ∙ rotr_word y5 32 y5_small (omega) in
+    let t1 = record t { locals = set L a (vi64 y); stack = vi64 y1 ∷ below } in
+    let t2 = record t1 { locals = set L a (vi64 y1); stack = vi64 y2 ∷ below } in
+    let t3 = record t2 { locals = set L a (vi64 y2); stack = vi64 y3 ∷ below } in
+    let t4 = record t3 { locals = set L a (vi64 y3); stack = vi64 y4 ∷ below } in
+    ( y4, r, subst (λ n. n < two64) (sym turned) (rotr_small y5 32 y5_small (omega))
+    , λ i in64.
+        let holds = each_bits i in64 in
+        let j0 = (i + 32) % 64 in
+        let j1 = partner 16 0x0000_ffff_0000_ffff j0 in
+        let j2 = partner 8 0x00ff_00ff_00ff_00ff j1 in
+        let j3 = partner 4 0x0f0f_0f0f_0f0f_0f0f j2 in
+        let j4 = partner 2 0x3333_3333_3333_3333 j3 in
+        rot_bit y5 i y5_small in64
+          ∙ step_bit 16 0x0000_ffff_0000_ffff y4 j0 (omega) (mod-lt (i + 32) (omega)) (grind_qf only (holds))
+          ∙ step_bit 8 0x00ff_00ff_00ff_00ff y3 j1 (omega) (grind_qf only (holds)) (grind_qf only (holds))
+          ∙ step_bit 4 0x0f0f_0f0f_0f0f_0f0f y2 j2 (omega) (grind_qf only (holds)) (grind_qf only (holds))
+          ∙ step_bit 2 0x3333_3333_3333_3333 y1 j3 (omega) (grind_qf only (holds)) (grind_qf only (holds))
+          ∙ step_bit 1 0x5555_5555_5555_5555 y j4 (omega) (grind_qf only (holds)) (grind_qf only (holds))
+          ∙ ap (test_bit y) (grind_qf only (holds))
+    , executes_append
+        (executes_append (step_runs m t L a 1 0x5555_5555_5555_5555 y below top inside refl)
+          (executes_append
+            (step_runs m t1 L a 2 0x3333_3333_3333_3333 y1 below refl (length_set_inside L a (vi64 y) inside)
+              (set-set L a (vi64 y) (vi64 y1)))
+            (step_runs m t2 L a 4 0x0f0f_0f0f_0f0f_0f0f y2 below refl (length_set_inside L a (vi64 y1) inside)
+              (set-set L a (vi64 y1) (vi64 y2)))))
+        (executes_append
+          (step_runs m t3 L a 8 0x00ff_00ff_00ff_00ff y3 below refl (length_set_inside L a (vi64 y2) inside)
+            (set-set L a (vi64 y2) (vi64 y3)))
+          (executes_append
+            (step_runs m t4 L a 16 0x0000_ffff_0000_ffff y4 below refl (length_set_inside L a (vi64 y3) inside)
+              (set-set L a (vi64 y3) (vi64 y4)))
+            (executes_cons (exec_const m _ (vi64 32))
+              (exec_i64_binop m _ b_rotl y5 32 (vi64 r) below refl refl refl)))) )
+
+-- ## The operand at the top of the word
+
+byte_width : (ty : IntTy) → leb (width ty) 64 ≡ true → (8 ≤ width ty) × (width ty ≤ 64) × (width ty % 8 ≡ 0)
+byte_width u8 w = (omega, omega, refl)
+byte_width u16 w = (omega, omega, refl)
+byte_width u32 w = (omega, omega, refl)
+byte_width u64 w = (omega, omega, refl)
+byte_width i8 w = (omega, omega, refl)
+byte_width i16 w = (omega, omega, refl)
+byte_width i32 w = (omega, omega, refl)
+byte_width i64 w = (omega, omega, refl)
+byte_width u128 w = absurd (false≢true w)
+byte_width i128 w = absurd (false≢true w)
+
+top_runs : (m : Module) (s : State) (ty : IntTy) (x : ℤ) (below : List Val)
+    → leb (width ty) 64 ≡ true
+    → s.stack ≡ vi64 (modulo x two64) ∷ below
+    → Executes m (top_shift ty) s (record s { stack = vi64 (modulo x two64 * 2 ^ (64 - width ty) % two64) ∷ below })
+top_runs m s ty x below w top = by (ltb (width ty) 64) refl
+  where
+    by : (narrow : Bool) → ltb (width ty) 64 ≡ narrow
+        → Executes m (top_shift ty) s (record s { stack = vi64 (modulo x two64 * 2 ^ (64 - width ty) % two64) ∷ below })
+    by true narrow =
+      let k = 64 - width ty in
+      let wx = modulo x two64 in
+      let (lo, hi, eight) = byte_width ty w in
+      let same : wx * 2 ^ (k % 64) % two64 ≡ wx * 2 ^ k % two64 =
+        ap (λ e. wx * 2 ^ e % two64) (mod-eq_of_lt (omega only (lo))) in
+      rw narrow
+        (subst (λ n. Executes m [ const (vi64 k), i64_binop b_shl ] s (record s { stack = vi64 n ∷ below })) same
+          (executes_cons (exec_const m s (vi64 k))
+            (exec_i64_binop m _ b_shl wx k (vi64 (i64_shl wx k)) below (ap (λ st. vi64 k ∷ st) top) refl refl)))
+    by false wide =
+      let full : width ty ≡ 64 = grind_qf only (w, wide) in
+      let wx = modulo x two64 in
+      let small : wx < two64 = modulo-lt two64 (two-pow-pos 64) x in
+      let same : wx ≡ wx * 2 ^ (64 - width ty) % two64 =
+        sym (ap (λ e. wx * 2 ^ (64 - e) % two64) full ∙ ap (λ n. n % two64) (mul-one wx) ∙ mod-eq_of_lt small) in
+      rw wide
+        (subst (λ n. Executes m [] s (record s { stack = vi64 n ∷ below })) same
+          (executes_to (ap (λ st. record s { stack = st; code = cnil; outcome = none }) top) (executes_nil m s)))
+
+-- The shared run: `f` names, for each place of MIR's result, the place of the operand it comes
+-- from, and `src` the same place moved to the top of the word.
+shuffle_lowering : (m : Module) (s : State) (ty : IntTy) (a : ℕ) (x : ℤ) (below : List Val) (bits : Bool)
+    (src f : ℕ → ℕ)
+    → leb (width ty) 64 ≡ true
+    → ((p : ℕ) → p < width ty → (f p < width ty) × (src p ≡ f p + (64 - width ty)))
+    → Reverses m a bits src
+    → s.stack ≡ vi64 (modulo x two64) ∷ below
+    → ltb a (length s.locals) ≡ true
+    → (z : ℕ) × Executes m (swap_body ty a bits) s
+        (record s { locals = set s.locals a (vi64 z)
+                  ; stack = vi64 (word_of (int ty (from_bits ty (from_places (width ty) (λ p. bit_at (to_bits ty x) (f p)))))) ∷ below })
+shuffle_lowering m s ty a x below bits src f w spots core top inside =
+    let (lo, hi, eight) = byte_width ty w in
+    let wx = modulo x two64 in
+    let k = 64 - width ty in
+    let y = wx * 2 ^ k % two64 in
+    let low = to_bits ty x in
+    let t1 = record s { stack = vi64 y ∷ below } in
+    let (z, r, small, bit, run) = core t1 y below refl inside (mod-lt _ (two-pow-pos 64)) in
+    let t2 = record t1 { locals = set t1.locals a (vi64 z); stack = vi64 r ∷ below } in
+    let ybit : (q : ℕ) → q < width ty → test_bit y (q + k) ≡ test_bit low q =
+      λ q lt.
+        let in64 : ltb (q + k) 64 ≡ true = grind_qf (lt, hi) in
+        let above : leb k (q + k) ≡ true = grind_qf (lt) in
+        let back : q + k - k ≡ q = omega in
+        let inw : ltb q (width ty) ≡ true = grind_qf (lt) in
+        test_bit-mod-two-pow 64 (wx * 2 ^ k) (q + k)
+          ∙ ap (λ b. b && test_bit (wx * 2 ^ k) (q + k)) in64
+          ∙ test_bit-mul-two-pow k wx (q + k)
+          ∙ ap (λ b. b && test_bit wx (q + k - k)) above
+          ∙ ap (test_bit wx) back
+          ∙ sym (ap (λ b. b && test_bit wx q) inw)
+          ∙ sym (test_bit-mod-two-pow (width ty) wx q)
+          ∙ ap (λ n. test_bit n q) (sym (modulo_narrow ty x w)) in
+    let same : from_places (width ty) (λ p. bit_at low (f p)) ≡ r % 2 ^ width ty =
+      from_own_bits (width ty) r (λ p. bit_at low (f p)) λ p lt.
+        let fits = (spots p lt).0 in
+        let at = (spots p lt).1 in
+        sym (test_bit_def low (f p))
+          ∙ sym (ybit (f p) fits)
+          ∙ ap (test_bit y) (sym at)
+          ∙ sym (bit p (omega only (lt, hi)))
+          ∙ test_bit_def r p in
+    ( z
+    , executes_append (top_runs m s ty x below w top)
+        (executes_append run
+          (subst (λ n. Executes m (canonical ty) t2 (record t2 { stack = vi64 (word_of (int ty (from_bits ty n))) ∷ below }))
+            (sym same)
+            (canonical_lowering m t2 ty (pos r) below w (ap (λ n. vi64 n ∷ below) (sym (mod-eq_of_lt small)))))) )
+
+-- MIR's `swap_bytes` on an integer of at most 64 bits, on the operand's i64 on the stack.
+pub swap_bytes_lowering : (m : Module) (s : State) (ty : IntTy) (a : ℕ) (x : ℤ) (v : Value) (below : List Val)
+    → leb (width ty) 64 ≡ true
+    → unary_value swap_bytes (int ty x) ≡ some v
+    → s.stack ≡ vi64 (modulo x two64) ∷ below
+    → ltb a (length s.locals) ≡ true
+    → (z : ℕ) × Executes m (swap_body ty a false) s
+        (record s { locals = set s.locals a (vi64 z); stack = vi64 (word_of v) ∷ below })
+swap_bytes_lowering m s ty a x v below w gives top inside =
+    let (lo, hi, eight) = byte_width ty w in
+    let shuffled =
+      shuffle_lowering m s ty a x below false (λ i. 56 - i / 8 * 8 + i % 8) (λ p. width ty - 8 - p / 8 * 8 + p % 8) w
+        (λ p lt. (omega only (lt, lo, hi, eight), omega only (lt, lo, hi, eight)))
+        (bytes_core m a) top inside in
+    ( shuffled.0
+    , subst (λ u. Executes m (swap_body ty a false) s
+          (record s { locals = set s.locals a (vi64 shuffled.0); stack = vi64 (word_of u) ∷ below }))
+        (some-injective _ _ gives) shuffled.1 )
+
+-- MIR's `reverse_bits` on an integer of at most 64 bits, on the operand's i64 on the stack.
+pub reverse_bits_lowering : (m : Module) (s : State) (ty : IntTy) (a : ℕ) (x : ℤ) (v : Value) (below : List Val)
+    → leb (width ty) 64 ≡ true
+    → unary_value reverse_bits (int ty x) ≡ some v
+    → s.stack ≡ vi64 (modulo x two64) ∷ below
+    → ltb a (length s.locals) ≡ true
+    → (z : ℕ) × Executes m (swap_body ty a true) s
+        (record s { locals = set s.locals a (vi64 z); stack = vi64 (word_of v) ∷ below })
+reverse_bits_lowering m s ty a x v below w gives top inside =
+    let (lo, hi, eight) = byte_width ty w in
+    let shuffled =
+      shuffle_lowering m s ty a x below true (λ i. 63 - i) (λ p. width ty - 1 - p) w
+        (λ p lt. (omega only (lt, lo), omega only (lt, hi)))
+        (bits_core m a) top inside in
+    ( shuffled.0
+    , subst (λ u. Executes m (swap_body ty a true) s
+          (record s { locals = set s.locals a (vi64 shuffled.0); stack = vi64 (word_of u) ∷ below }))
+        (some-injective _ _ gives) shuffled.1 )
