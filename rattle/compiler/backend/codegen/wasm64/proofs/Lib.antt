@@ -38,6 +38,7 @@ from Rattle.wasm64_backend.crate.needs use
     codegen-vectors-impl-Codegen-a-emit_to_bitmask-loop-lane-preserved-goal,
     codegen-arith-impl-Codegen-a-emit_mul_add-returns-2-clause-keeps-goal,
     codegen-impl-Codegen-a-align_exp-returns-goal,
+    codegen-impl-Codegen-a-active_layouts-returns-goal,
     codegen-impl-Codegen-a-f64_const-returns-clause-out-goal,
     codegen-impl-Codegen-a-load_scalar_at-returns-clause-out-goal,
     codegen-impl-Codegen-a-local_address-returns-clause-out-goal,
@@ -151,7 +152,9 @@ from Rattle.mir.specs.Meaning use int_ty_of
 from Prim.Native.Nat use bit_and, bit_or, ◌/◌, ◌-◌, ◌%◌, ◌+◌, ◌*◌
 from RattleWasm.Syntax use Instr, b_and, const, i64_binop, i64_extend_s, b_lt_s, b_gt_s, b_add, global_get, global_set, local_get, local_set, unreachable, b_eq, memory_copy
 from Rattle.wasm64_backend.specs use appends_then, by_op, emits_cons, emits_nil, emits_if, emits_of_adds_all, signed_canonical, unsigned_canonical,
-    body_end
+    body_end, active_layout
+from Rattle.layout.specs.Types.Layouts use Layouts as SpecLayouts
+from Rattle.core.specs.Lemmas.Unsafe.Elements use with_last
 from RattleWasm.Values use vf32, vf64, vi64
 from std.Option use Option, none, some
 from native.Bool use eqb
@@ -167,7 +170,7 @@ from std.List use List, append-nil, append_assoc, [], ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 
-from native.List use length, length-map, length-append, take, take_left, take_of_length-le, take-append_of_le
+from native.List use length, length-map, length-append, take, take_left, take_of_length-le, take-append_of_le, get_elem?
 from RattleWasm.Binary use flatten-map-cons, flatten-map-nil
 
 -- One pass of the signed loop: the code's byte, shift and sign test are those of `sleb`.
@@ -880,6 +883,41 @@ none-of-not-some None _ _ _ = refl
 pub nil-of-length : {A : Type 0} (xs : List A) → length xs ≡ 0 → xs ≡ []
 nil-of-length [] _ = refl
 nil-of-length (_ ∷ _) e = absurd (grind only (e))
+
+-- The active layout is the last scope's layout, or the codegen's own when there is no scope.
+pub active_layout_append : (own : SpecLayouts) (front : List SpecLayouts) (last : SpecLayouts)
+    → active_layout own (front ++ [ last ]) ≡ last
+unfolding active_layout
+active_layout_append own [] last = refl
+active_layout_append own (x ∷ front) last = active_layout_append x front last
+
+pub codegen-impl-Codegen-a-active_layouts-returns {𝓁}
+    : codegen-impl-Codegen-a-active_layouts-returns-goal {𝓁}
+unfolding active_layout
+codegen-impl-Codegen-a-active_layouts-returns known =
+    elim known.match-last.branch [
+      | inl way ↦
+          let gets = rw way.in-Some.is at known.last.ensures.value in
+          let has : get_elem? known.args.self.now.scope_layouts
+              (length known.args.self.now.scope_layouts - 1) ≡ some way.in-Some.field-0.now =
+            rw known.deref.ensures.value at gets.1 in
+          let whole = with_last known.args.self.now.scope_layouts
+              (length known.args.self.now.scope_layouts - 1) (omega only (gets.0)) has in
+          let chain : active_layout known.args.self.now.layouts.now known.args.self.now.scope_layouts
+              ≡ way.in-Some.field-0.now =
+            ap (λ scopes. active_layout known.args.self.now.layouts.now scopes) whole
+              ∙ active_layout_append known.args.self.now.layouts.now
+                  (take (length known.args.self.now.scope_layouts - 1) known.args.self.now.scope_layouts)
+                  way.in-Some.field-0.now in
+          rw way.value-is (sym chain)
+      | inr way ↦
+          let gets = rw way.in-None.is at known.last.ensures.value in
+          let zero_on_deref : length known.deref.result.now ≡ 0 = omega only (gets) in
+          let zero : length known.args.self.now.scope_layouts ≡ 0 =
+            rw known.deref.ensures.value at zero_on_deref in
+          let nil = nil-of-length known.args.self.now.scope_layouts zero in
+          rw (way.value-is, nil) refl
+    ]
 
 pub codegen-calls-impl-Codegen-a-emit_call-loop-passing-init {𝓁} : codegen-calls-impl-Codegen-a-emit_call-loop-passing-init-goal {𝓁}
 codegen-calls-impl-Codegen-a-emit_call-loop-passing-init known =

@@ -195,7 +195,10 @@ bundle witness's table is made at runtime from pages that `_map_pages` gives, be
 depend on the outer witness's table and the table must outlive the call. Any other witness-opened
 term is refused. A local whose type names a witness-opened term gets its layout from the scope's
 types instead of the static layouts. A `WithStorage` slot whose type the scope's types align more
-than the static layouts that sized the frame is refused, as the frame would not align it. The function prologue is deferred until the body is known,
+than the static layouts that sized the frame is refused, as the frame would not align it. The
+`slot` contract of `emit_with_storage` names the alignment its type has in the active layouts
+(`active_align`: the innermost scope's layouts, or the codegen's own when no scope is open), so a
+proof cannot pick a smaller one. The function prologue is deferred until the body is known,
 because witness-scope locals can grow the frame after code generation starts, and every recorded
 call site offset moves past the prologue.
 
