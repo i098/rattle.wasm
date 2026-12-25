@@ -25,7 +25,8 @@ from Rattle.mir.types use rvalue-GenericArg as GenericArg, rvalue-FunctionRef as
 from Rattle.mir.specs.Types.Rvalues.RvalueFunctionRef use FunctionRef
 from Rattle.wasm64_backend.types use abi-Passing as Passing, codegen-Slot as Slot, tables-PARTS_AT, tables-CONSTANT_SLOTS_AT
 from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place
-from Rattle.mir.types use rvalue-Rvalue as Rvalue-variants
+from Rattle.mir.types use rvalue-Rvalue as Rvalue-variants, operator-Intrinsic as Intrinsic-variants
+from Rattle.mir.types use operator-BulkOp as BulkOp
 from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue
 from Rattle.mir.specs.Types.BodyStatement use Statement
 from Rattle.mir.specs.Types.BodyArm use Arm
@@ -59,7 +60,7 @@ from RattleWasm.Syntax use
     fu_nearest, fu_sqrt, fb_sub, fb_add, fb_copysign, i64_clz, i64_ctz, i64_popcnt, i64_extend_i32_u,
     f64_promote_f32, f32_demote_f64, b_rotl, b_rotr, FBinOp, fb_mul, fb_div, i64_trunc_f, i64_trunc_sat_f,
     f_convert_i64, i32_reinterpret_f32, i64_reinterpret_f64, f32_reinterpret_i32, f64_reinterpret_i64, i32_wrap_i64,
-    br, unreachable, memory_copy, global_set, return, global_get, call, call_indirect
+    br, unreachable, memory_copy, memory_fill, block, global_set, return, global_get, call, call_indirect
 from RattleWasm.Values use Val, ValType, sign_extend_low, t_f32, t_f64, t_i32, t_i64, vf32, vf64, vi32, vi64
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -174,6 +175,20 @@ emits_loop {a} {b} {c} {d} {body} opened inner closed =
     let whole : Appends a d (([ 0x03, 0x40 ] ++ inner.0) ++ [ 0x0b ]) =
         appends_then a {b = c} {c = d} ([ 0x03, 0x40 ] ++ inner.0) [ 0x0b ] inside closed in
     emits_cons {a = a} {b = d} {c = d} {first = loop (code_of body)} {rest = []}
+      (_, (inner.0, inner.1, refl), whole)
+      (emits_nil d)
+
+-- A `block` around code the lowering emits between its two ends.
+pub emits_block : {a b c d : List ℕ} {body : List Instr}
+    → Appends a b [ 0x02, 0x40 ] → Emits b c body → Appends c d [ 0x0b ]
+    → Emits a d [ block (code_of body) ]
+unfolding Emits
+emits_block {a} {b} {c} {d} {body} opened inner closed =
+    let inside : Appends a c ([ 0x02, 0x40 ] ++ inner.0) =
+        appends_then a {b = b} {c = c} [ 0x02, 0x40 ] inner.0 opened inner.2 in
+    let whole : Appends a d (([ 0x02, 0x40 ] ++ inner.0) ++ [ 0x0b ]) =
+        appends_then a {b = c} {c = d} ([ 0x02, 0x40 ] ++ inner.0) [ 0x0b ] inside closed in
+    emits_cons {a = a} {b = d} {c = d} {first = block (code_of body)} {rest = []}
       (_, (inner.0, inner.1, refl), whole)
       (emits_nil d)
 
@@ -473,6 +488,12 @@ PushesOperand frame locals (Operand.Copy local) old new =
 PushesOperand frame locals (Operand.Constant ty bits) old new =
     (scalar : Scalar) × (scalar_of ty ≡ some scalar) × PushesConstant scalar bits old new
 PushesOperand _ _ (Operand.WideConstant _ _) _ _ = false ≡ true
+
+-- How `emit_operands_scalar` pushes its operands: each one's scalar, in order.
+abbrev pub PushesOperands : (frame : ℕ) → (locals : List LocalInfo) → List Operand → (old new : List ℕ) → Type 0
+PushesOperands _ _ [] old new = new ≡ old
+PushesOperands frame locals (operand ∷ rest) old new =
+    (middle : List ℕ) × PushesOperand frame locals operand old middle × PushesOperands frame locals rest middle new
 
 -- The code that sets `into` to the 8 bytes `at` bytes into the frame slot at `offset`.
 abbrev pub load_half : (frame offset at into : ℕ) → List Instr
@@ -1910,6 +1931,196 @@ StoresValue frame locals tmp value old new =
           × AddsAll old a (frame_address frame (home_offset locals source))
           × Adds a b (const (vi64 size)) × Adds b new memory_copy)
 
+-- ## Fixed assignments
+
+-- The address `offset` bytes into `local`'s home: the home's address, then the offset added unless
+-- it is 0.
+abbrev pub field_address : (frame : ℕ) → (locals : List LocalInfo) → (local offset : ℕ) → List Instr
+field_address frame locals local offset =
+    frame_address frame (home_offset locals local) ++ cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ]
+
+-- What `copy_slot` emits: nothing when either slot is empty, or else a `memory.copy` from the
+-- home of `from` to the home of `to`, of the smaller slot's size.
+abbrev pub CopiesSlot : (frame : ℕ) → (locals : List LocalInfo) → (to from : ℕ) → (old new : List ℕ) → Type 0
+CopiesSlot frame locals to from old new =
+    (new ≡ old)
+      ⊎ ((size : ℕ) × Emits old new
+          (frame_address frame (home_offset locals to) ++ frame_address frame (home_offset locals from)
+            ++ [ const (vi64 size), memory_copy ]))
+
+-- A loop whose body `body` runs once for each byte offset in local `offset`, from 0 by `stride` while
+-- it is below `total`, as `begin_offset_loop` and `end_offset_loop` write it.
+abbrev pub OffsetLoop : (offset stride total : ℕ) → (body : List ℕ → List ℕ → Type 0) → (old new : List ℕ) → Type 0
+OffsetLoop offset stride total body old new =
+    (a b c d : List ℕ) × AddsAll old a [ const (vi64 0), local_set offset ] × Appends a b [ 0x03, 0x40 ]
+      × body b c
+      × AddsAll c d [ local_get offset, const (vi64 stride), i64_binop b_add, local_tee offset,
+          const (vi64 total), i64_binop b_lt_u, br_if 0 ]
+      × Appends d new [ 0x0b ]
+
+-- What a transmute or `black_box` into a fixed local emits: a copy of its first operand's slot, or
+-- a 128-bit constant's store into the local's home.
+abbrev pub PassesThrough : (frame : ℕ) → (locals : List LocalInfo) → (tmp target : ℕ) → List Operand
+    → (old new : List ℕ) → Type 0
+PassesThrough _ _ _ _ [] _ _ = false ≡ true
+PassesThrough frame locals _ target (Operand.Copy src ∷ _) old new = CopiesSlot frame locals target src old new
+PassesThrough frame locals tmp target (constant ∷ _) old new =
+    (a : List ℕ) × AddsAll old a (frame_address frame (home_offset locals target))
+      × StoresWideConstant frame locals tmp constant a new
+
+-- What `assign_repeat` emits to fill each element of `target` with the one operand, its byte offset in
+-- the temporary after `tmp`: nothing for empty elements; a `memory.fill` for byte-wide scalars; a loop
+-- that stores a scalar from local `value`, the temporary of its type; or a loop that copies the first
+-- element, or the operand's own home, into each element. A constant fixed element is first stored
+-- into the first element.
+abbrev pub Repeats : (frame : ℕ) → (locals : List LocalInfo) → (tmp target : ℕ) → List Operand
+    → (old new : List ℕ) → Type 0
+Repeats frame locals tmp target operands old new =
+    (operand : Operand) × (operands ≡ [ operand ])
+      × ((new ≡ old)
+        ⊎ ((total : ℕ) × (a b : List ℕ) × AddsAll old a (frame_address frame (home_offset locals target))
+            × PushesOperand frame locals operand a b × Emits b new [ i32_wrap_i64, const (vi64 total), memory_fill ])
+        ⊎ ((scalar : Scalar) × (value stride total : ℕ) × (a b : List ℕ) × PushesOperand frame locals operand old a
+            × Adds a b (local_set value)
+            × OffsetLoop (tmp_at tmp 1) stride total
+                (λ c d. (e : List ℕ)
+                  × Emits c e (frame_address frame (home_offset locals target)
+                      ++ [ local_get (tmp_at tmp 1), i64_binop b_add, local_get value ])
+                  × AddsSome e d (scalar_store scalar 0))
+                b new)
+        ⊎ ((from stride total : ℕ) × (a : List ℕ)
+            × (((operand ≡ Operand.Copy from) × (a ≡ old))
+              ⊎ ((from ≡ target) × (b : List ℕ) × AddsAll old b (frame_address frame (home_offset locals target))
+                  × StoresWideConstant frame locals tmp operand b a))
+            × OffsetLoop (tmp_at tmp 1) stride total
+                (λ c d. Emits c d (frame_address frame (home_offset locals target)
+                  ++ [ local_get (tmp_at tmp 1), i64_binop b_add ] ++ frame_address frame (home_offset locals from)
+                  ++ [ const (vi64 stride), memory_copy ]))
+                a new))
+
+-- What `assign_construct` emits for one field, at `offset` past the home of `target`: nothing for a
+-- unit or empty field; a scalar operand and its store; a 128-bit constant's store; or a copy of the
+-- operand's home.
+abbrev pub ConstructsField : (frame : ℕ) → (locals : List LocalInfo) → (tmp target : ℕ) → Operand
+    → (old new : List ℕ) → Type 0
+ConstructsField frame locals tmp target field old new =
+    (new ≡ old)
+      ⊎ ((offset : ℕ) × (scalar : Scalar) × (a b : List ℕ) × Emits old a (field_address frame locals target offset)
+          × PushesOperand frame locals field a b × AddsSome b new (scalar_store scalar 0))
+      ⊎ ((offset : ℕ) × (a : List ℕ) × Emits old a (field_address frame locals target offset)
+          × StoresWideConstant frame locals tmp field a new)
+      ⊎ ((offset size src : ℕ) × (field ≡ Operand.Copy src)
+          × Emits old new (field_address frame locals target offset ++ frame_address frame (home_offset locals src)
+              ++ [ const (vi64 size), memory_copy ]))
+
+abbrev pub ConstructsFields : (frame : ℕ) → (locals : List LocalInfo) → (tmp target : ℕ) → List Operand
+    → (old new : List ℕ) → Type 0
+ConstructsFields _ _ _ _ [] old new = new ≡ old
+ConstructsFields frame locals tmp target (field ∷ rest) old new =
+    (mid : List ℕ) × ConstructsField frame locals tmp target field old mid
+      × ConstructsFields frame locals tmp target rest mid new
+
+-- What `assign_construct` emits: each field in order, then, for a tagged variant, its tag's bits
+-- stored in the tag's `size` bytes at the tag's offset. The layout gives the offsets and the tag,
+-- which the specs do not name.
+abbrev pub Constructs : (frame : ℕ) → (locals : List LocalInfo) → (tmp target : ℕ) → List Operand
+    → (old new : List ℕ) → Type 0
+Constructs frame locals tmp target fields old new =
+    (mid : List ℕ) × ConstructsFields frame locals tmp target fields old mid
+      × ((new ≡ mid)
+        ⊎ ((offset size bits : ℕ) × Emits mid new (field_address frame locals target offset
+            ++ [ const (vi64 bits), store_i64 size 0 ])))
+
+-- What `assign_fixed` emits for `target = rvalue` into a fixed local of `size` bytes, by the rvalue's
+-- kind. `tmp` is the first `i64` temporary and `x` the `f64` one. An rvalue it refuses has no code.
+abbrev pub AssignsFixed : (frame : ℕ) → (locals : List LocalInfo) → (tmp x target size : ℕ) → Rvalue
+    → (old new : List ℕ) → Type 0
+AssignsFixed frame locals _ _ target size (Rvalue-variants.Operand (Operand.Copy src)) old new =
+    ((size ≡ 0) × (new ≡ old))
+      ⊎ Emits old new (frame_address frame (home_offset locals target) ++ frame_address frame (home_offset locals src)
+          ++ [ const (vi64 size), memory_copy ])
+AssignsFixed frame locals tmp _ target _ (Rvalue-variants.Operand constant) old new =
+    (new ≡ old)
+      ⊎ ((a : List ℕ) × LoadsHalves frame locals constant tmp (tmp_at tmp 1) old a
+          × StoresHalves frame tmp (tmp_at tmp 1) a new)
+AssignsFixed frame locals _ _ target size (Rvalue-variants.Load place) old new =
+    ((size ≡ 0) × (mid : List ℕ) × PushesPlace frame locals place old mid × Adds mid new drop)
+      ⊎ ((a b : List ℕ) × AddsAll old a (frame_address frame (home_offset locals target))
+          × PushesPlace frame locals place a b × Emits b new [ const (vi64 size), memory_copy ])
+AssignsFixed frame locals tmp _ target size (Rvalue-variants.Construct _ _ fields) old new =
+    ((size ≡ 0) × (new ≡ old)) ⊎ Constructs frame locals tmp target fields old new
+AssignsFixed frame locals _ _ target _ (Rvalue-variants.Extract source _ _) old new =
+    (new ≡ old)
+      ⊎ ((src offset copied : ℕ) × (source ≡ Operand.Copy src)
+          × Emits old new (frame_address frame (home_offset locals target) ++ field_address frame locals src offset
+              ++ [ const (vi64 copied), memory_copy ]))
+AssignsFixed frame locals tmp _ target _ (Rvalue-variants.Intrinsic (Intrinsic-variants.Repeat _) operands) old new =
+    Repeats frame locals tmp target operands old new
+AssignsFixed frame locals tmp _ target _ (Rvalue-variants.Intrinsic (Intrinsic-variants.Transmute _ _) operands) old new =
+    PassesThrough frame locals tmp target operands old new
+AssignsFixed frame locals tmp _ target _ (Rvalue-variants.Intrinsic (Intrinsic-variants.BlackBox _) operands) old new =
+    PassesThrough frame locals tmp target operands old new
+AssignsFixed frame locals tmp x _ _ (Rvalue-variants.Intrinsic (Intrinsic-variants.Wide op _) operands) old new =
+    AssignsWide op frame locals operands tmp (tmp_at tmp 1) (tmp_at tmp 2) (tmp_at tmp 3)
+      (extra_at x 23) (extra_at x 24) (extra_at x 25) x old new
+AssignsFixed frame locals tmp _ _ _ (Rvalue-variants.Cast from _ value) old new =
+    (mid : List ℕ) × Widens frame locals from value tmp (tmp_at tmp 1) old mid
+      × StoresHalves frame tmp (tmp_at tmp 1) mid new
+AssignsFixed frame locals tmp _ _ _ (Rvalue-variants.TruncatingCast from _ value) old new =
+    (mid : List ℕ) × Widens frame locals from value tmp (tmp_at tmp 1) old mid
+      × StoresHalves frame tmp (tmp_at tmp 1) mid new
+AssignsFixed frame locals tmp x _ _ (Rvalue-variants.Binary op _ left right) old new =
+    (signed : Bool) × AssignsWideBinary op signed frame locals left right tmp (tmp_at tmp 1) (tmp_at tmp 2)
+      (tmp_at tmp 3) (extra_at x 4) (extra_at x 5) x old new
+AssignsFixed frame locals tmp _ _ _ (Rvalue-variants.Unary op _ value) old new =
+    (signed : Bool) × (code : List Instr)
+      × (wide_unary_code op signed tmp (tmp_at tmp 1) (tmp_at tmp 2) (tmp_at tmp 3) ≡ some code)
+      × EmitsPieces frame locals [ value ] old new
+          [ piece_halves tmp (tmp_at tmp 1), piece_code code, piece_store tmp (tmp_at tmp 1) ]
+AssignsFixed _ _ _ _ _ _ _ _ _ = false ≡ true
+
+-- ## Bulk memory
+
+-- One byte at `local`'s address, zero-extended.
+abbrev pub load_byte : (local : ℕ) → List Instr
+load_byte local = [ local_get local, load_i64 1 false 0 ]
+
+-- `CompareBytes`'s walk over the bytes at `left` and `right`, `size` of them, in a loop inside a
+-- block. Each turn leaves the block once `size` is 0. Where the two bytes differ, `order` becomes
+-- -1 if the left one is below the right one and 1 if not, and the walk leaves the block. Else
+-- each address steps on by a byte, `size` goes down by one, and the loop goes on.
+abbrev pub compare_loop : (left right size order : ℕ) → List Instr
+compare_loop left right size order =
+    [ block (code_of [ loop (code_of (
+        [ local_get size, i64_eqz, br_if 1 ] ++ load_byte left ++ load_byte right ++ [ i64_binop b_ne,
+          if_else (code_of ([ const (vi64 0xffff_ffff_ffff_ffff), const (vi64 1) ] ++ load_byte left
+              ++ load_byte right ++ [ i64_binop b_lt_u, select, local_set order, br 2 ])) cnil,
+          local_get left, const (vi64 1), i64_binop b_add, local_set left,
+          local_get right, const (vi64 1), i64_binop b_add, local_set right,
+          local_get size, const (vi64 0xffff_ffff_ffff_ffff), i64_binop b_add, local_set size, br 0 ])) ]) ]
+
+-- What `emit_bulk` emits into `target`, with temporaries from `tmp`. A copy pushes its three
+-- operands and copies. A fill pushes its address, its byte as an i32, and its size, and fills. A
+-- compare keeps its operands in three temporaries and the order it finds, from 0, in a fourth,
+-- walks the bytes, and stores that order as the target's scalar.
+abbrev pub Bulks : (frame : ℕ) → (locals : List LocalInfo) → (tmp target : ℕ) → BulkOp → List Operand
+    → (old new : List ℕ) → Type 0
+Bulks frame locals _ _ BulkOp.CopyBytes operands old new =
+    (mid : List ℕ) × PushesOperands frame locals operands old mid × Adds mid new memory_copy
+Bulks frame locals _ _ BulkOp.CopyNonoverlapping operands old new =
+    (mid : List ℕ) × PushesOperands frame locals operands old mid × Adds mid new memory_copy
+Bulks frame locals _ _ BulkOp.FillBytes operands old new =
+    (to byte size : Operand) × (operands ≡ [ to, byte, size ]) × (a b c d : List ℕ)
+      × PushesOperand frame locals to old a × PushesOperand frame locals byte a b × Adds b c i32_wrap_i64
+      × PushesOperand frame locals size c d × Adds d new memory_fill
+Bulks frame locals tmp target BulkOp.CompareBytes operands old new =
+    (info : LocalInfo) × (get_elem? locals target ≡ some info) × (scalar : Scalar)
+      × (info.kind ≡ ValueKind.Scalar scalar) × (a b c : List ℕ) × PushesOperands frame locals operands old a
+      × Emits a b ([ local_set (tmp_at tmp 2), local_set (tmp_at tmp 1), local_set tmp, const (vi64 0),
+          local_set (tmp_at tmp 3) ] ++ compare_loop tmp (tmp_at tmp 1) (tmp_at tmp 2) (tmp_at tmp 3))
+      × AddsAll b c (frame_address frame (home_offset locals target) ++ [ local_get (tmp_at tmp 3) ])
+      × AddsSome c new (scalar_store scalar 0)
+
 -- ## Returns
 
 -- What `emit_return` adds after it restores the stack pointer, for a result passed by address in
@@ -2175,13 +2386,15 @@ AssignsScalar frame locals tmp x target scalar rvalue old new =
       × EmitsRvalue frame locals tmp x rvalue mid1 mid2
       × AddsSome mid2 new (scalar_store scalar 0)
 
--- How `emit_statement` lowers an assignment into a local of this kind. For a unit or fixed local,
--- only that the code grows at the end.
-abbrev pub AssignsKind : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → (target : ℕ)
+-- How `emit_statement` lowers an assignment into a local of this kind and `size` bytes. For a unit
+-- local, only that the code grows at the end.
+abbrev pub AssignsKind : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → (target size : ℕ)
     → ValueKind → Rvalue → (old new : List ℕ) → Type 0
-AssignsKind frame locals tmp x target (ValueKind.Scalar scalar) rvalue old new =
+AssignsKind frame locals tmp x target _ (ValueKind.Scalar scalar) rvalue old new =
     AssignsScalar frame locals tmp x target scalar rvalue old new
-AssignsKind _ _ _ _ _ _ _ old new = Grows old new
+AssignsKind frame locals tmp x target size ValueKind.Fixed rvalue old new =
+    AssignsFixed frame locals tmp x target size rvalue old new
+AssignsKind _ _ _ _ _ _ ValueKind.Unit _ old new = Grows old new
 
 -- The code `trap_overflow` emits: a load from the last address, which traps.
 abbrev pub trap_load : List Instr
@@ -2195,7 +2408,7 @@ abbrev pub EmitsLeaf : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : 
     → (old new : List ℕ) → Type 0
 EmitsLeaf frame locals tmp x (Statement-variants.Assign target rvalue) old new =
     (info : LocalInfo) × (get_elem? locals target ≡ some info)
-      × AssignsKind frame locals tmp x target info.kind rvalue old new
+      × AssignsKind frame locals tmp x target info.size info.kind rvalue old new
 -- `depth` counts the wasm blocks, loops and ifs that the branch leaves.
 EmitsLeaf _ _ _ _ (Statement-variants.Exit _) old new = (depth : ℕ) × Adds old new (br depth)
 EmitsLeaf _ _ _ _ (Statement-variants.Abort AbortKind.UserAbort) old new = Adds old new unreachable

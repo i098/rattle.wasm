@@ -1,0 +1,620 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The exact code of fixed-size assignments: `assign_fixed`, `assign_construct` and
+-- `assign_repeat`.
+
+from RattleGenerated.Prelude use ThisTarget, ⊤, ℕ
+mod Fixed ⦃this_target : ThisTarget⦄ where
+
+use Rattle.wasm64_backend.crate.needs as goal
+from Rattle.wasm64_backend.specs use
+    by_op, by_bytes, appends_then, emits_cons, emits_nil, emits_append, emits_block, emits_if, emits_loop, Bulks, PushesOperand, load_byte, compare_loop, scalar_store,
+    Adds, AddsAll, AddsSome, Appends, Emits, Grows, ConstructsField, ConstructsFields, PushesOperands, StoresWideConstant, PassesThrough, emits_of_adds_all,
+    frame_address, home_offset, tmp_at
+from Rattle.wasm64_backend.types use codegen-Codegen as Codegen
+from Rattle.wasm64_backend.crate.proofs use nil-of-length, grows-from-emits, grows-from-adds-all, grows-from-eq, adds-all-then, adds-all-join, on-ok-lift, ◌⨾◌
+from Rattle.wasm64_backend.crate.proofs.Wide use none_of_not_some
+from RattleWasm.Syntax use Instr, i64_eqz, br_if, br, select, b_ne, b_lt_u, load_i64, local_set, block, loop, if_else, code_of, cnil, const, i64_binop, b_add, memory_copy, memory_fill, store_i64, i32_wrap_i64, local_get
+from Rattle.mir.types use rvalue-Operand as Operand
+from RattleWasm.Values use vi64
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from native.Bool use eqb
+from Rattle.goal_lemmas.specs.Bridge use usual
+from RattleLemmas.Results use OnOk
+
+-- The parts of the generator's state that a run of helper calls leaves alone. A record, not a
+-- product, so that the two states stay in its type for inference.
+record Kept {T : Type 0} (a b : Codegen T) : Type 0 where
+  frame : a.frame_local ≡ b.frame_local
+  locals : a.locals ≡ b.locals
+  tmp : a.tmp_i64 ≡ b.tmp_i64
+  extra : a.tmp_f64 ≡ b.tmp_f64
+
+kept-eq : {T : Type 0} {a b : Codegen T} → a ≡ b → Kept a b
+kept-eq e = record {
+  frame = ap (λ it. it.frame_local) e; locals = ap (λ it. it.locals) e;
+  tmp = ap (λ it. it.tmp_i64) e; extra = ap (λ it. it.tmp_f64) e }
+
+-- A helper's `same`: only the output changed.
+kept-rec : {T : Type 0} {a b : Codegen T} {o : T} → a ≡ record b { out = o } → Kept a b
+kept-rec e = record {
+  frame = ap (λ it. it.frame_local) e; locals = ap (λ it. it.locals) e;
+  tmp = ap (λ it. it.tmp_i64) e; extra = ap (λ it. it.tmp_f64) e }
+
+kept-then : {T : Type 0} {a b c : Codegen T} → Kept a b → Kept b c → Kept a c
+kept-then p q = record {
+  frame = p.frame ∙ q.frame; locals = p.locals ∙ q.locals; tmp = p.tmp ∙ q.tmp; extra = p.extra ∙ q.extra }
+
+kept-of : {T : Type 0} {a b : Codegen T} → (a.frame_local ≡ b.frame_local) → (a.locals ≡ b.locals)
+    → (a.tmp_i64 ≡ b.tmp_i64) → (a.tmp_f64 ≡ b.tmp_f64) → Kept a b
+kept-of f l t x = record { frame = f; locals = l; tmp = t; extra = x }
+
+-- The offset add after an address, when the offset is not 0.
+offset-added : (offset : ℕ) {a b c d : List ℕ} → eqb offset 0 ≡ false → Adds a b (const (vi64 offset))
+    → Appends b c [ 124 ] → d ≡ c → AddsAll a d (cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ])
+offset-added offset {b = b} {c = c} test first op end = rw test (b, first, (c, ([ 124 ], refl, op), end))
+
+offset-none : (offset : ℕ) {a d : List ℕ} → eqb offset 0 ≡ true → d ≡ a
+    → AddsAll a d (cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ])
+offset-none offset test end = rw test end
+
+-- A constant fixed field: its address, then the constant's store.
+pub codegen-memory-impl-Codegen-a-assign_construct-loop-index-preserved {𝓁}
+    : goal.codegen-memory-impl-Codegen-a-assign_construct-loop-index-preserved-goal {𝓁}
+codegen-memory-impl-Codegen-a-assign_construct-loop-index-preserved known =
+    let now = known.loop-index.invariant in
+    let taken = rw known.in-Some-next.is at known.next-operand.ensures.value.lower in
+    let offset = known.in-Some-shape_offset.field-0 in
+    let k_inv : Kept known.loop-index.self known.args.self.old = kept-of now.1 now.2 now.3 now.4 in
+    let step : AddsAll known.borrow-local_address-else-operand.new.out known.if-offset-ne0-else-operand.self.out
+            (cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ])
+        × (known.if-offset-ne0-else-operand.self
+            ≡ record known.borrow-local_address-else-operand.new { out = known.if-offset-ne0-else-operand.self.out }) =
+      elim known.if-offset-ne0-else-operand.branch [
+        | inl x ↦
+            ( offset-added offset (grind (usual, x.if-offset-ne0-else-operand.is)) x.i64_const-then-offset-ne0.ensures.out
+                x.op-then-offset-ne0.ensures.out (ap (λ it. it.out) x.self-is)
+            , grind only (x.self-is, x.i64_const-then-offset-ne0.ensures.same, x.op-then-offset-ne0.ensures.same) )
+        | inr x ↦
+            ( offset-none offset (grind (usual, x.if-offset-ne0-else-operand.is)) (ap (λ it. it.out) x.self-is)
+            , grind only (x.self-is) ) ] in
+    let ok = known.in_ok-store_wide_constant.is in
+    let k_step = kept-then (kept-rec step.1) (kept-rec known.local_address-else-operand.ensures.same) in
+    let k_all = kept-then (kept-then (kept-rec (rw ok at known.store_wide_constant.ensures.same)) k_step) k_inv in
+    let k_mid = kept-then k_step k_inv in
+    let home = rw (k_inv.frame, k_inv.locals) at known.local_address-else-operand.ensures.home in
+    let stores = rw (k_mid.frame, k_mid.locals, k_mid.tmp) at (rw ok at known.store_wide_constant.ensures.out) in
+    let field : ConstructsField known.args.self.old.frame_local.field-0 known.args.self.old.locals
+        known.args.self.old.tmp_i64.field-0 known.args.dest known.in-Some-next.field-0 known.loop-index.self.out
+        known.borrow-store_wide_constant.new.out =
+      inr (inr (inl (offset, known.if-offset-ne0-else-operand.self.out, emits_of_adds_all _ (adds-all-then (frame_address known.args.self.old.frame_local.field-0 (home_offset known.args.self.old.locals known.args.dest)) home step.0), stores))) in
+    ( now.0 ⨾ known.local_address-else-operand.ensures.grows ⨾ grows-from-adds-all _ step.0
+        ⨾ known.store_wide_constant.ensures.grows
+    , k_all.frame, k_all.locals, k_all.tmp, k_all.extra
+    , λ end rest. now.5 end
+        (subst (λ fs. ConstructsFields known.args.self.old.frame_local.field-0 known.args.self.old.locals
+            known.args.self.old.tmp_i64.field-0 known.args.dest fs known.loop-index.self.out end) (sym taken)
+          (known.borrow-store_wide_constant.new.out, field, rest)) )
+
+-- A field the body ends on: a scalar's store, a copy of a fixed local, or nothing.
+pub codegen-memory-impl-Codegen-a-assign_construct-loop-index-preserved-2 {𝓁}
+    : goal.codegen-memory-impl-Codegen-a-assign_construct-loop-index-preserved-2-goal {𝓁}
+codegen-memory-impl-Codegen-a-assign_construct-loop-index-preserved-2 known =
+    let now = known.loop-index.invariant in
+    let taken = rw known.in-Some-next.is at known.next-operand.ensures.value.lower in
+    let offset = known.in-Some-shape_offset.field-0 in
+    let k_inv : Kept known.loop-index.self known.args.self.old = kept-of now.1 now.2 now.3 now.4 in
+    let done : Kept known.match-field_kind.self known.loop-index.self
+        × Grows known.loop-index.self.out known.match-field_kind.self.out
+        × ConstructsField known.args.self.old.frame_local.field-0 known.args.self.old.locals
+            known.args.self.old.tmp_i64.field-0 known.args.dest known.in-Some-next.field-0 known.loop-index.self.out
+            known.match-field_kind.self.out =
+      elim known.match-field_kind.branch [
+        | inl w ↦
+            let step : AddsAll w.borrow-local_address.new.out w.if-offset-ne0.self.out
+                    (cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ])
+                × (w.if-offset-ne0.self ≡ record w.borrow-local_address.new { out = w.if-offset-ne0.self.out }) =
+              elim w.if-offset-ne0.branch [
+                | inl x ↦
+                    ( offset-added offset (grind (usual, x.if-offset-ne0.is)) x.i64_const.ensures.out x.op.ensures.out
+                        (ap (λ it. it.out) x.self-is)
+                    , grind only (x.self-is, x.i64_const.ensures.same, x.op.ensures.same) )
+                | inr x ↦
+                    ( offset-none offset (grind (usual, x.if-offset-ne0.is)) (ap (λ it. it.out) x.self-is)
+                    , grind only (x.self-is) ) ] in
+            let ok = w.in_ok-emit_operand_scalar.is in
+            let k_step = kept-then (kept-rec step.1) (kept-rec w.local_address.ensures.same) in
+            let k_mid = kept-then k_step k_inv in
+            let home = rw (k_inv.frame, k_inv.locals) at w.local_address.ensures.home in
+            let pushes = rw (k_mid.frame, k_mid.locals) at (rw ok at w.emit_operand_scalar.ensures.out) in
+            let stored = rw (sym (ap (λ it. it.out) w.self-is)) at w.store_scalar_op.ensures.out in
+            ( kept-then (kept-then (kept-then (kept-eq w.self-is) (kept-rec w.store_scalar_op.ensures.same))
+                  (kept-rec (rw ok at w.emit_operand_scalar.ensures.same))) k_step
+            , w.local_address.ensures.grows ⨾ grows-from-adds-all _ step.0 ⨾ w.emit_operand_scalar.ensures.grows
+                ⨾ w.store_scalar_op.ensures.grows ⨾ grows-from-eq (ap (λ it. it.out) w.self-is)
+            , inr (inl (offset, w.in-Scalar.field-0, w.if-offset-ne0.self.out, w.borrow-emit_operand_scalar.new.out,
+                emits_of_adds_all _ (adds-all-then (frame_address known.args.self.old.frame_local.field-0 (home_offset known.args.self.old.locals known.args.dest)) home step.0), pushes, stored)) )
+        | inr (inl w) ↦
+            elim w.if-field_size-gt0.branch [
+              | inl v ↦
+                  let step : AddsAll v.borrow-local_address-then-field_size-gt0.new.out
+                          v.if-offset-ne0-then-field_size-gt0.self.out
+                          (cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ])
+                      × (v.if-offset-ne0-then-field_size-gt0.self
+                          ≡ record v.borrow-local_address-then-field_size-gt0.new
+                              { out = v.if-offset-ne0-then-field_size-gt0.self.out }) =
+                    elim v.if-offset-ne0-then-field_size-gt0.branch [
+                      | inl x ↦
+                          ( offset-added offset (grind (usual, x.if-offset-ne0-then-field_size-gt0.is))
+                              x.i64_const-then-offset-ne0-2.ensures.out x.op-then-offset-ne0-2.ensures.out
+                              (ap (λ it. it.out) x.self-is)
+                          , grind only (x.self-is, x.i64_const-then-offset-ne0-2.ensures.same, x.op-then-offset-ne0-2.ensures.same) )
+                      | inr x ↦
+                          ( offset-none offset (grind (usual, x.if-offset-ne0-then-field_size-gt0.is)) (ap (λ it. it.out) x.self-is)
+                          , grind only (x.self-is) ) ] in
+                  let back = w.self-is ∙ v.self-is in
+                  let dst = frame_address known.args.self.old.frame_local.field-0 (home_offset known.args.self.old.locals known.args.dest) in
+                  let off = cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ] in
+                  let src = frame_address known.args.self.old.frame_local.field-0 (home_offset known.args.self.old.locals v.in-Copy.field-0) in
+                  let cp = [ const (vi64 w.size-field_size.result), memory_copy ] in
+                  let k_step = kept-then (kept-rec step.1) (kept-rec v.local_address-then-field_size-gt0.ensures.same) in
+                  let k_mid = kept-then k_step k_inv in
+                  let home = rw (k_inv.frame, k_inv.locals) at v.local_address-then-field_size-gt0.ensures.home in
+                  let home2 = rw (k_mid.frame, k_mid.locals) at v.local_address-then-field_size-gt0-2.ensures.home in
+                  let tail : AddsAll v.borrow-local_address-then-field_size-gt0-2.new.out known.match-field_kind.self.out
+                      [ const (vi64 w.size-field_size.result), memory_copy ] =
+                    (v.borrow-i64_const-then-field_size-gt0.new.out, v.i64_const-then-field_size-gt0.ensures.out,
+                      (v.borrow-memory_copy.new.out, v.memory_copy.ensures.out, ap (λ it. it.out) back)) in
+                  let code : AddsAll known.loop-index.self.out known.match-field_kind.self.out ((dst ++ off) ++ src ++ cp) =
+                    adds-all-join ((dst ++ off) ++ src) cp (adds-all-join (dst ++ off) src (adds-all-join dst off home step.0) home2) tail in
+                  ( kept-then (kept-then (kept-then (kept-then (kept-eq back) (kept-rec v.memory_copy.ensures.same))
+                        (kept-rec v.i64_const-then-field_size-gt0.ensures.same))
+                        (kept-rec v.local_address-then-field_size-gt0-2.ensures.same)) k_step
+                  , grows-from-adds-all ((dst ++ off) ++ src ++ cp) code
+                  , inr (inr (inr (offset, w.size-field_size.result, v.in-Copy.field-0, v.in-Copy.is,
+                      emits_of_adds_all ((dst ++ off) ++ src ++ cp) code))) )
+              | inr v ↦
+                  let back = w.self-is ∙ v.self-is in
+                  (kept-eq back, grows-from-eq (ap (λ it. it.out) back), inl (ap (λ it. it.out) back)) ]
+        | inr (inr w) ↦
+            (kept-eq w.self-is, grows-from-eq (ap (λ it. it.out) w.self-is), inl (ap (λ it. it.out) w.self-is)) ] in
+    let k_all = kept-then done.0 k_inv in
+    ( now.0 ⨾ done.1
+    , k_all.frame, k_all.locals, k_all.tmp, k_all.extra
+    , λ end rest. now.5 end
+        (subst (λ fs. ConstructsFields known.args.self.old.frame_local.field-0 known.args.self.old.locals
+            known.args.self.old.tmp_i64.field-0 known.args.dest fs known.loop-index.self.out end) (sym taken)
+          (known.match-field_kind.self.out, done.2, rest)) )
+
+-- The loop ends with every field read, then the tag's store for a tagged variant.
+pub codegen-memory-impl-Codegen-a-assign_construct-returns-clause-out {𝓁}
+    : goal.codegen-memory-impl-Codegen-a-assign_construct-returns-clause-out-goal {𝓁}
+codegen-memory-impl-Codegen-a-assign_construct-returns-clause-out known =
+    let now = known.loop-index.invariant in
+    let k_inv : Kept known.loop-index.self known.args.self.old = kept-of now.1 now.2 now.3 now.4 in
+    let none = none_of_not_some known.next.result (sym known.is_some.ensures.value ∙ known.if-is_some.is) in
+    let empty = (rw none at known.next.ensures.value.lower).0 in
+    let fields = now.5 known.loop-index.self.out
+        (subst (λ fs. ConstructsFields known.args.self.old.frame_local.field-0 known.args.self.old.locals
+            known.args.self.old.tmp_i64.field-0 known.args.dest fs known.loop-index.self.out known.loop-index.self.out)
+          (sym empty) refl) in
+    elim known.after-match-shape_tag_at.branch [
+      | inl w ↦
+          let offset = w.in-Some-shape_tag.field-0.0 in
+          let step : AddsAll w.borrow-local_address-in-Some.new.out w.if-tag_offset-ne0.self.out
+              (cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ]) =
+            elim w.if-tag_offset-ne0.branch [
+              | inl x ↦
+                  offset-added offset (grind (usual, x.if-tag_offset-ne0.is)) x.i64_const-then-tag_offset-ne0.ensures.out
+                    x.op-then-tag_offset-ne0.ensures.out (ap (λ it. it.out) x.self-is)
+              | inr x ↦ offset-none offset (grind (usual, x.if-tag_offset-ne0.is)) (ap (λ it. it.out) x.self-is) ] in
+          let home = rw (k_inv.frame, k_inv.locals) at w.local_address-in-Some.ensures.home in
+          let tail : AddsAll w.if-tag_offset-ne0.self.out known.args.self.new.out
+              [ const (vi64 w.mask_bits.result), store_i64 w.in-Some-shape_tag.field-0.1 0 ] =
+            (w.borrow-i64_const-in-Some.new.out, w.i64_const-in-Some.ensures.out,
+              (known.args.self.new.out, rw w.in_ok-store_tag_op.is at w.store_tag_op.ensures.out, refl)) in
+          (known.loop-index.self.out, fields,
+            inr (offset, w.in-Some-shape_tag.field-0.1, w.mask_bits.result,
+              emits_of_adds_all _ (adds-all-then ((frame_address known.args.self.old.frame_local.field-0 (home_offset known.args.self.old.locals known.args.dest)) ++ (cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ])) (adds-all-then (frame_address known.args.self.old.frame_local.field-0 (home_offset known.args.self.old.locals known.args.dest)) home step) tail)))
+      | inr w ↦ (known.loop-index.self.out, fields, inl (ap (λ it. it.out) w.end-self)) ]
+
+
+-- A byte-wide scalar element: the target's home, the operand, and one `memory.fill`.
+pub codegen-memory-impl-Codegen-a-assign_repeat-returns-then-stride-eq1-clause-out {𝓁}
+    : goal.codegen-memory-impl-Codegen-a-assign_repeat-returns-then-stride-eq1-clause-out-goal {𝓁}
+codegen-memory-impl-Codegen-a-assign_repeat-returns-then-stride-eq1-clause-out known =
+    let none = none_of_not_some known.next.result (sym known.is_some.ensures.value ∙ known.if-is_some.is) in
+    let ops : known.args.operands ≡ [ known.in-Some.field-0 ] =
+      sym known.clone-iter.ensures.value
+        ∙ rw known.in-Some.is at known.next-operand.ensures.value.lower
+        ∙ ap (λ l. known.in-Some.field-0 ∷ l) (rw none at known.next.ensures.value.lower).0 in
+    let k : Kept known.borrow-local_address.new known.args.self.old = kept-rec known.local_address.ensures.same in
+    let pushes = rw (k.frame, k.locals) at (rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.out) in
+    let fill : AddsAll known.borrow-emit_operand_scalar.new.out known.args.self.new.out
+        [ i32_wrap_i64, const (vi64 known.args.dst_info.size), memory_fill ] =
+      (known.borrow-op.new.out, ([ 167 ], refl, known.op.ensures.out),
+        (known.borrow-i64_const.new.out, known.i64_const.ensures.out,
+          (known.args.self.new.out, known.memory_fill.ensures.out, refl))) in
+    (known.in-Some.field-0, ops,
+      inr (inl (known.args.dst_info.size, known.borrow-local_address.new.out, known.borrow-emit_operand_scalar.new.out,
+        known.local_address.ensures.home, pushes, emits_of_adds_all _ fill)))
+
+-- A loop over the elements: a scalar kept in its temporary and stored into each, or a copy of the
+-- first element, or of the operand's home, into each.
+pub codegen-memory-impl-Codegen-a-assign_repeat-returns-clause-out {𝓁}
+    : goal.codegen-memory-impl-Codegen-a-assign_repeat-returns-clause-out-goal {𝓁}
+codegen-memory-impl-Codegen-a-assign_repeat-returns-clause-out known =
+    let none = none_of_not_some known.next.result (sym known.is_some.ensures.value ∙ known.if-is_some.is) in
+    let ops : known.args.operands ≡ [ known.in-Some.field-0 ] =
+      sym known.clone-iter.ensures.value
+        ∙ rw known.in-Some.is at known.next-operand.ensures.value.lower
+        ∙ ap (λ l. known.in-Some.field-0 ∷ l) (rw none at known.next.ensures.value.lower).0 in
+    let t = known.tmp-offset.ensures.value in
+    let stride = known.size-stride.result in
+    let total = known.args.dst_info.size in
+    let dst = frame_address known.args.self.old.frame_local.field-0 (home_offset known.args.self.old.locals known.args.local) in
+    (known.in-Some.field-0, ops,
+      elim known.match-kind_of_shape.branch [
+        | inl w ↦
+            let ok = w.in_ok-emit_operand_scalar-2.is in
+            let k : Kept w.borrow-begin_offset_loop.new known.args.self.old = kept-then (kept-rec w.begin_offset_loop.ensures.same)
+                (kept-then (kept-rec w.local_set.ensures.same) (kept-rec (rw ok at w.emit_operand_scalar-in-Scalar.ensures.same))) in
+            let home = rw (k.frame, k.locals) at w.local_address-in-Scalar.ensures.home in
+            let begin = rw t at w.begin_offset_loop.ensures.out in
+            let end = rw t at w.end_offset_loop.ensures.out in
+            let body : AddsAll w.borrow-begin_offset_loop.new.out w.borrow-local_get-in-Scalar.new.out
+                (dst ++ [ local_get (tmp_at known.args.self.old.tmp_i64.field-0 1), i64_binop b_add, local_get _ ]) =
+              adds-all-then dst home
+                (w.borrow-local_get.new.out, rw t at w.local_get.ensures.out,
+                  (w.borrow-op-in-Scalar.new.out, ([ 124 ], refl, w.op-in-Scalar.ensures.out),
+                    (w.borrow-local_get-in-Scalar.new.out, w.local_get-in-Scalar.ensures.out, refl))) in
+            inr (inr (inl (w.in-Scalar.field-0, _, stride, total,
+              w.borrow-emit_operand_scalar-in-Scalar.new.out, w.borrow-local_set.new.out,
+              rw ok at w.emit_operand_scalar-in-Scalar.ensures.out, w.local_set.ensures.out,
+              (begin.0, w.borrow-begin_offset_loop.new.out, w.borrow-store_scalar_op.new.out, end.0,
+                begin.1, begin.2,
+                (w.borrow-local_get-in-Scalar.new.out, emits_of_adds_all _ body, w.store_scalar_op.ensures.out),
+                end.1, end.2))))
+        | inr w ↦
+            let from = w.match-operand.from in
+            let start : Kept w.match-operand.self known.args.self.old
+                × ((((known.in-Some.field-0 ≡ Operand.Copy from) × (w.match-operand.self.out ≡ known.args.self.old.out))
+                  ⊎ ((from ≡ known.args.local) × (b : List ℕ) × AddsAll known.args.self.old.out b dst
+                      × StoresWideConstant known.args.self.old.frame_local.field-0 known.args.self.old.locals
+                          known.args.self.old.tmp_i64.field-0 known.in-Some.field-0 b w.match-operand.self.out))) =
+              elim w.match-operand.branch [
+                | inl x ↦
+                    ( kept-eq x.self-is
+                    , inl (rw (sym x.from-is) at x.in-Copy.is, ap (λ it. it.out) x.self-is) )
+                | inr x ↦
+                    let ok = x.in_ok-store_wide_constant.is in
+                    let k = kept-rec x.local_address-in_default.ensures.same in
+                    ( kept-then (kept-eq x.self-is) (kept-then (kept-rec (rw ok at x.store_wide_constant.ensures.same)) k)
+                    , inr (x.from-is, x.borrow-local_address-in_default.new.out, x.local_address-in_default.ensures.home,
+                        rw (k.frame, k.locals, k.tmp, sym (ap (λ it. it.out) x.self-is))
+                          at (rw ok at x.store_wide_constant.ensures.out)) ) ] in
+            let k1 = kept-then (kept-rec w.begin_offset_loop-in-Fixed.ensures.same) start.0 in
+            let home = rw (k1.frame, k1.locals) at w.local_address-in-Fixed.ensures.home in
+            let k2 = kept-then (kept-rec w.op-in-Fixed.ensures.same)
+                (kept-then (kept-rec w.local_get-in-Fixed.ensures.same) (kept-then (kept-rec w.local_address-in-Fixed.ensures.same) k1)) in
+            let src = frame_address known.args.self.old.frame_local.field-0 (home_offset known.args.self.old.locals from) in
+            let home2 = rw (k2.frame, k2.locals) at w.local_address-in-Fixed-2.ensures.home in
+            let begin = rw t at w.begin_offset_loop-in-Fixed.ensures.out in
+            let end = rw t at w.end_offset_loop-in-Fixed.ensures.out in
+            let tail : AddsAll w.borrow-local_address-in-Fixed-2.new.out w.borrow-memory_copy.new.out
+                [ const (vi64 stride), memory_copy ] =
+              (w.borrow-i64_const-in-Fixed.new.out, w.i64_const-in-Fixed.ensures.out,
+                (w.borrow-memory_copy.new.out, w.memory_copy.ensures.out, refl)) in
+            let body : AddsAll w.borrow-begin_offset_loop-in-Fixed.new.out w.borrow-memory_copy.new.out
+                (dst ++ [ local_get (tmp_at known.args.self.old.tmp_i64.field-0 1), i64_binop b_add ] ++ src
+                  ++ [ const (vi64 stride), memory_copy ]) =
+              let mid = [ local_get (tmp_at known.args.self.old.tmp_i64.field-0 1), i64_binop b_add ] in
+              let cp = [ const (vi64 stride), memory_copy ] in
+              let step : AddsAll w.borrow-local_address-in-Fixed.new.out w.borrow-op-in-Fixed.new.out mid =
+                (w.borrow-local_get-in-Fixed.new.out, rw t at w.local_get-in-Fixed.ensures.out,
+                  (w.borrow-op-in-Fixed.new.out, ([ 124 ], refl, w.op-in-Fixed.ensures.out), refl)) in
+              adds-all-join ((dst ++ mid) ++ src) cp
+                (adds-all-join (dst ++ mid) src (adds-all-join dst mid home step) home2) tail in
+            inr (inr (inr (from, stride, total, w.match-operand.self.out, start.1,
+              (begin.0, w.borrow-begin_offset_loop-in-Fixed.new.out, w.borrow-memory_copy.new.out, end.0,
+                begin.1, begin.2, emits_of_adds_all _ body, end.1, end.2)))) ])
+
+-- Each kind of rvalue: the code its branch wrote, or the helper's own exact code.
+pub codegen-memory-impl-Codegen-a-assign_fixed-returns-clause-out {𝓁}
+    : goal.codegen-memory-impl-Codegen-a-assign_fixed-returns-clause-out-goal {𝓁}
+codegen-memory-impl-Codegen-a-assign_fixed-returns-clause-out known =
+    let frame = known.args.self.old.frame_local.field-0 in
+    let locals = known.args.self.old.locals in
+    let dst = frame_address frame (home_offset locals known.args.local) in
+    elim known.after-match-rvalue.branch [
+      | inl way ↦
+          rw (way.value-is, way.in-Operand.is, way.in-Copy.is) (
+            elim way.match-kind.branch [
+              | inl m ↦
+                  rw m.value-is (elim m.if-size-gt0.branch [
+                    | inl s ↦
+                        let k : Kept s.borrow-local_address.new known.args.self.old = kept-rec s.local_address.ensures.same in
+                        let src = frame_address frame (home_offset locals way.in-Copy.field-0) in
+                        let cp = [ const (vi64 known.args.dst_info.size), memory_copy ] in
+                        let home2 = rw (k.frame, k.locals) at s.local_address-then-size-gt0.ensures.home in
+                        let tail : AddsAll s.borrow-local_address-then-size-gt0.new.out known.args.self.new.out cp =
+                          (s.borrow-i64_const.new.out, s.i64_const.ensures.out,
+                            (known.args.self.new.out, s.memory_copy.ensures.out, refl)) in
+                        inr (emits_of_adds_all ((dst ++ src) ++ cp)
+                          (adds-all-join (dst ++ src) cp (adds-all-join dst src s.local_address.ensures.home home2) tail))
+                    | inr s ↦ inl (grind (usual, s.if-size-gt0.is), ap (λ it. it.out) s.end-self) ])
+              | inr m ↦ rw m.value-is tt ])
+      | inr (inl way) ↦
+          let ok = way.in_ok-load_halves.is in
+          let k : Kept way.borrow-load_halves.new known.args.self.old = kept-rec (rw ok at way.load_halves.ensures.same) in
+          let loads = rw way.tmp.ensures.value at (rw ok at way.load_halves.ensures.out) in
+          let stores = rw (k.frame, way.tmp.ensures.value) at way.store_halves.ensures.out in
+          rw (way.value-is, way.in-Operand.is) (
+            elim way.in_default.is [
+              | inl c ↦ rw c.is (inr (way.borrow-load_halves.new.out, rw c.is at loads, stores))
+              | inr c ↦ rw c.is (inr (way.borrow-load_halves.new.out, rw c.is at loads, stores)) ])
+      | inr (inr (inl way)) ↦
+          let k : Kept way.borrow-local_address-in-Load.new known.args.self.old = kept-rec way.local_address-in-Load.ensures.same in
+          let ok = way.in_ok-_place_info.is in
+          let place = rw (k.frame, k.locals) at (rw ok at way.emit_place_address-_place_info.ensures.out) in
+          let tail : AddsAll way.borrow-emit_place_address-in-Load.new.out known.args.self.new.out
+              [ const (vi64 known.args.dst_info.size), memory_copy ] =
+            (way.borrow-i64_const-in-Load.new.out, way.i64_const-in-Load.ensures.out,
+              (known.args.self.new.out, way.memory_copy-in-Load.ensures.out, refl)) in
+          rw (way.value-is, way.in-Load.is)
+            (inr (way.borrow-local_address-in-Load.new.out, way.borrow-emit_place_address-in-Load.new.out,
+              way.local_address-in-Load.ensures.home, place, emits_of_adds_all _ tail))
+      | inr (inr (inr (inl way))) ↦
+          rw (way.value-is, way.in-Construct.is) (on-ok-lift _ inr way.assign_construct.ensures.out)
+      | inr (inr (inr (inr (inl way)))) ↦
+          let offset = way.in-Some-shape_offset.field-0 in
+          let k : Kept way.borrow-local_address-in-Extract.new known.args.self.old = kept-rec way.local_address-in-Extract.ensures.same in
+          let step : AddsAll way.borrow-local_address-in-Extract-2.new.out way.if-offset-ne0.self.out
+              (cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ]) =
+            elim way.if-offset-ne0.branch [
+              | inl x ↦
+                  offset-added offset (grind (usual, x.if-offset-ne0.is)) x.i64_const-then-offset-ne0.ensures.out
+                    x.op-then-offset-ne0.ensures.out (ap (λ it. it.out) x.self-is)
+              | inr x ↦ offset-none offset (grind (usual, x.if-offset-ne0.is)) (ap (λ it. it.out) x.self-is) ] in
+          let src = frame_address frame (home_offset locals way.in-Copy-operand.field-0) in
+          let off = cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ] in
+          let cp = [ const (vi64 way.size-copy_size.result), memory_copy ] in
+          let home2 = rw (k.frame, k.locals) at way.local_address-in-Extract-2.ensures.home in
+          let tail : AddsAll way.if-offset-ne0.self.out known.args.self.new.out cp =
+            (way.borrow-i64_const-in-Extract.new.out, way.i64_const-in-Extract.ensures.out,
+              (known.args.self.new.out, way.memory_copy-in-Extract.ensures.out, refl)) in
+          rw (way.value-is, way.in-Extract.is)
+            (inr (way.in-Copy-operand.field-0, offset, way.size-copy_size.result, way.in-Copy-operand.is,
+              emits_of_adds_all ((dst ++ (src ++ off)) ++ cp)
+                (adds-all-join (dst ++ (src ++ off)) cp
+                  (adds-all-join dst (src ++ off) way.local_address-in-Extract.ensures.home (adds-all-join src off home2 step))
+                  tail)))
+      | inr (inr (inr (inr (inr (inl way))))) ↦
+          rw (way.value-is, way.in-Intrinsic.is, way.in-Repeat.is) way.assign_repeat.ensures.out
+      | inr (inr (inr (inr (inr (inr (inl way)))))) ↦
+          let taken = rw way.in-Some-next.is at way.next-value.ensures.value.lower in
+          let ops : way.in-Intrinsic.field-1 ≡ way.in-Some-next.field-0 ∷ way.borrow-next.new =
+            sym way.clone-iter.ensures.value ∙ taken in
+          let passes : OnOk way.match-value.value (PassesThrough frame locals known.args.self.old.tmp_i64.field-0
+              known.args.local (way.in-Some-next.field-0 ∷ way.borrow-next.new) known.args.self.old.out known.args.self.new.out) =
+            elim way.match-value.branch [
+              | inl m ↦ rw (m.value-is, m.in-Copy-value.is) m.copy_slot.ensures.out
+              | inr m ↦
+                  let k : Kept m.borrow-local_address-in_default.new known.args.self.old =
+                    kept-rec m.local_address-in_default.ensures.same in
+                  let Want : Type 0 = (a : List ℕ)
+                      × AddsAll known.args.self.old.out a dst
+                      × StoresWideConstant frame locals known.args.self.old.tmp_i64.field-0 way.in-Some-next.field-0
+                          a known.args.self.new.out in
+                  let lifted : OnOk m.store_wide_constant.result Want =
+                    on-ok-lift {G = Want} _ (λ s. (m.borrow-local_address-in_default.new.out, m.local_address-in_default.ensures.home,
+                      rw (k.frame, k.locals, k.tmp) at s)) m.store_wide_constant.ensures.out in
+                  rw m.value-is (elim m.in_default-value.is [
+                    | inl c ↦ rw c.is (rw c.is at lifted)
+                    | inr c ↦ rw c.is (rw c.is at lifted) ]) ] in
+          rw (way.value-is, way.in-Intrinsic-rvalue.is, ops) (
+            elim way.after-match-rvalue-else-rvalue-2.branch [
+              | inl b ↦ rw b.in-Transmute.is passes
+              | inr b ↦ rw b.in-BlackBox.is passes ])
+      | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦
+          rw (way.value-is, way.in-Intrinsic.is, way.in-Wide.is) way.assign_wide.ensures.out
+      | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦
+          elim way.after-match-rvalue-in-Cast-2.branch [
+            | inl c ↦
+                rw (way.value-is, c.in-Cast-rvalue.is)
+                  (rw (c.from-is, c.value-is) at way.assign_wide_cast.ensures.out)
+            | inr c ↦
+                rw (way.value-is, c.in-TruncatingCast.is)
+                  (rw (c.from-is, c.value-is) at way.assign_wide_cast.ensures.out) ]
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦
+          rw (way.value-is, way.in-Binary.is) way.assign_wide_binary.ensures.out
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦
+          rw (way.value-is, way.in-Unary.is) way.assign_wide_unary.ensures.out
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr way)))))))))) ↦ rw way.value-is tt ]
+
+-- The loop pushes the next operand; what it pushed, then the rest's code, is the whole list's.
+pub codegen-arith-impl-Codegen-a-emit_operands_scalar-loop-operand-preserved {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-emit_operands_scalar-loop-operand-preserved-goal {𝓁}
+codegen-arith-impl-Codegen-a-emit_operands_scalar-loop-operand-preserved known =
+    let now = known.loop-operand.invariant in
+    let ok = known.in_ok-emit_operand_scalar.is in
+    let k_inv : Kept known.loop-operand.self known.args.self.old = kept-of now.1 now.2 now.3 now.4 in
+    let k_all = kept-then (kept-rec (rw ok at known.emit_operand_scalar.ensures.same)) k_inv in
+    let pushed = rw (k_inv.frame, k_inv.locals) at (rw ok at known.emit_operand_scalar.ensures.out) in
+    let taken = rw known.in-Some.is at known.next.ensures.value.lower in
+    ( now.0 ⨾ known.emit_operand_scalar.ensures.grows
+    , k_all.frame, k_all.locals, k_all.tmp, k_all.extra
+    , λ end rest. now.5 end
+        (subst (λ os. PushesOperands known.args.self.old.frame_local.field-0 known.args.self.old.locals os
+            known.loop-operand.self.out end) (sym taken)
+          (known.borrow-emit_operand_scalar.new.out, pushed, rest)) )
+
+pub codegen-arith-impl-Codegen-a-emit_operands_scalar-returns-clause-out {𝓁}
+    : goal.codegen-arith-impl-Codegen-a-emit_operands_scalar-returns-clause-out-goal {𝓁}
+codegen-arith-impl-Codegen-a-emit_operands_scalar-returns-clause-out known =
+    let now = known.loop-operand.invariant in
+    let empty = (rw known.in-None.is at known.next.ensures.value.lower).0 in
+    rw (ap (λ it. it.out) known.end-self)
+      (now.5 known.loop-operand.self.out
+        (subst (λ os. PushesOperands known.args.self.old.frame_local.field-0 known.args.self.old.locals os
+            known.loop-operand.self.out known.loop-operand.self.out) (sym empty) refl))
+
+pub codegen-memory-impl-Codegen-a-load_byte-returns-clause-out {𝓁}
+    : goal.codegen-memory-impl-Codegen-a-load_byte-returns-clause-out-goal {𝓁}
+codegen-memory-impl-Codegen-a-load_byte-returns-clause-out known =
+    (known.borrow-local_get.new.out, known.local_get.ensures.out,
+      (known.args.self.new.out,
+        (_, (0, omega, refl), appends_then _ [ 0x31 ] _ known.op.ensures.out
+          (appends_then _ _ _ known.uleb32.ensures.out known.uleb64.ensures.out)),
+        refl))
+
+-- The bytes `compare_bytes` writes one after another are the block, loop and `if` of `compare_loop`.
+pub codegen-memory-impl-Codegen-a-compare_bytes-returns-clause-out {𝓁}
+    : goal.codegen-memory-impl-Codegen-a-compare_bytes-returns-clause-out-goal {𝓁}
+codegen-memory-impl-Codegen-a-compare_bytes-returns-clause-out known =
+    let left = known.args.left.field-0 in
+    let right = known.args.right.field-0 in
+    let size = known.args.size.field-0 in
+    let differs : Emits known.borrow-op-9.new.out known.borrow-uleb32-2.new.out
+        ([ const (vi64 0xffff_ffff_ffff_ffff), const (vi64 1) ] ++ load_byte left ++ load_byte right
+          ++ [ i64_binop b_lt_u, select, local_set known.args.order.field-0, br 2 ]) =
+      emits_cons known.i64_const.ensures.out (emits_cons known.i64_const-2.ensures.out
+        (emits_append (load_byte left) (emits_of_adds_all _ known.load_byte-3.ensures.out)
+          (emits_append (load_byte right) (emits_of_adds_all _ known.load_byte-4.ensures.out)
+            (by_op (i64_binop b_lt_u) known.op-10.ensures.out refl
+              (by_op select known.op-11.ensures.out refl
+                (emits_cons known.local_set.ensures.out
+                  (by_bytes (br 2) (appends_then _ [ 0x0c ] _ known.op-12.ensures.out known.uleb32-2.ensures.out) refl
+                    (emits_nil _)))))))) in
+    let step : Emits known.borrow-op-13.new.out known.borrow-uleb32-3.new.out
+        ([ local_get left, const (vi64 1), i64_binop b_add, local_set left,
+           local_get right, const (vi64 1), i64_binop b_add, local_set right,
+           local_get size, const (vi64 0xffff_ffff_ffff_ffff), i64_binop b_add, local_set size, br 0 ]) =
+      let add = λ (l : ℕ) (bits : ℕ). [ local_get l, const (vi64 bits), i64_binop b_add, local_set l ] in
+      emits_append (add left 1) (emits_of_adds_all (add left 1) known.add_to_local.ensures.out)
+        (emits_append (add right 1) (emits_of_adds_all (add right 1) known.add_to_local-2.ensures.out)
+          (emits_append (add size 0xffff_ffff_ffff_ffff)
+            (emits_of_adds_all (add size 0xffff_ffff_ffff_ffff) known.add_to_local-3.ensures.out)
+            (by_bytes (br 0) (appends_then _ [ 0x0c ] _ known.op-14.ensures.out known.uleb32-3.ensures.out) refl
+              (emits_nil _)))) in
+    let test : Emits known.borrow-op-4.new.out known.borrow-op-7.new.out
+        ([ local_get size, i64_eqz, br_if 1 ] ++ load_byte left ++ load_byte right ++ [ i64_binop b_ne ]) =
+      emits_cons known.local_get.ensures.out
+        (by_op i64_eqz known.op-5.ensures.out refl
+          (by_bytes (br_if 1) (appends_then _ [ 0x0d ] _ known.op-6.ensures.out known.uleb32.ensures.out) refl
+            (emits_append (load_byte left) (emits_of_adds_all _ known.load_byte.ensures.out)
+              (emits_append (load_byte right) (emits_of_adds_all _ known.load_byte-2.ensures.out)
+                (by_op (i64_binop b_ne) known.op-7.ensures.out refl (emits_nil _)))))) in
+    let opened = emits_if (appends_then _ [ 0x04 ] [ 0x40 ] known.op-8.ensures.out known.op-9.ensures.out) differs
+        known.op-13.ensures.out in
+    let body = emits_append ([ local_get size, i64_eqz, br_if 1 ] ++ load_byte left ++ load_byte right ++ [ i64_binop b_ne ])
+        test (emits_append [ if_else (code_of ([ const (vi64 0xffff_ffff_ffff_ffff), const (vi64 1) ] ++ load_byte left
+          ++ load_byte right ++ [ i64_binop b_lt_u, select, local_set known.args.order.field-0, br 2 ])) cnil ] opened step) in
+    let looped = emits_loop (appends_then _ [ 0x03 ] [ 0x40 ] known.op-3.ensures.out known.op-4.ensures.out) body
+        known.op-15.ensures.out in
+    emits_block (appends_then _ [ 0x02 ] [ 0x40 ] known.op.ensures.out known.op-2.ensures.out) looped
+      known.op-16.ensures.out
+
+pub codegen-memory-impl-Codegen-a-compare_bytes-returns-clause-grows {𝓁}
+    : goal.codegen-memory-impl-Codegen-a-compare_bytes-returns-clause-grows-goal {𝓁}
+codegen-memory-impl-Codegen-a-compare_bytes-returns-clause-grows known =
+    grows-from-emits _ (codegen-memory-impl-Codegen-a-compare_bytes-returns-clause-out known)
+
+-- A copy pushes its operands and copies; a fill pushes its three operands and fills; a compare
+-- keeps its operands in temporaries, walks the bytes and stores the order.
+pub codegen-memory-impl-Codegen-a-emit_bulk-returns-clause-out {𝓁}
+    : goal.codegen-memory-impl-Codegen-a-emit_bulk-returns-clause-out-goal {𝓁}
+codegen-memory-impl-Codegen-a-emit_bulk-returns-clause-out known =
+    elim known.match-op.branch [
+      | inl w ↦
+          let ok = w.in_ok-emit_operands_scalar.is in
+          let code : (mid : List ℕ) × PushesOperands known.args.self.old.frame_local.field-0 known.args.self.old.locals
+              known.args.operands known.args.self.old.out mid × Adds mid known.args.self.new.out memory_copy =
+            (w.borrow-emit_operands_scalar.new.out, rw ok at w.emit_operands_scalar.ensures.out, w.memory_copy.ensures.out) in
+          elim w.in-CopyBytes.is [ | inl c ↦ rw c.is code | inr c ↦ rw c.is code ]
+      | inr (inl w) ↦
+          let ok1 = w.in_ok-emit_operand_scalar.is in
+          let ok2 = w.in_ok-emit_operand_scalar-2.is in
+          let ok3 = w.in_ok-emit_operand_scalar-3.is in
+          let k1 : Kept w.borrow-emit_operand_scalar.new known.args.self.old =
+            kept-rec (rw ok1 at w.emit_operand_scalar.ensures.same) in
+          let k2 : Kept w.borrow-op.new known.args.self.old =
+            kept-then (kept-rec w.op.ensures.same)
+              (kept-then (kept-rec (rw ok2 at w.emit_operand_scalar-in-FillBytes.ensures.same)) k1) in
+          let split : known.args.operands
+              ≡ w.in-Some.field-0 ∷ w.in-Some-2.field-0 ∷ w.in-Some-3.field-0 ∷ w.borrow-next-in-FillBytes-2.new =
+            sym w.clone-iter.ensures.value
+              ∙ rw w.in-Some.is at w.next.ensures.value.lower
+              ∙ ap (λ l. w.in-Some.field-0 ∷ l) (rw w.in-Some-2.is at w.next-in-FillBytes.ensures.value.lower)
+              ∙ ap (λ l. w.in-Some.field-0 ∷ w.in-Some-2.field-0 ∷ l)
+                  (rw w.in-Some-3.is at w.next-in-FillBytes-2.ensures.value.lower) in
+          let three = sym known.len.ensures.value ∙ known.if-len-ne3.is in
+          let empty = nil-of-length w.borrow-next-in-FillBytes-2.new (grind only (rw split at three)) in
+          let ops : known.args.operands ≡ [ w.in-Some.field-0, w.in-Some-2.field-0, w.in-Some-3.field-0 ] =
+            split ∙ ap (λ l. w.in-Some.field-0 ∷ w.in-Some-2.field-0 ∷ w.in-Some-3.field-0 ∷ l) empty in
+          rw w.in-FillBytes.is
+            (w.in-Some.field-0, w.in-Some-2.field-0, w.in-Some-3.field-0, ops,
+              w.borrow-emit_operand_scalar.new.out, w.borrow-emit_operand_scalar-in-FillBytes.new.out,
+              w.borrow-op.new.out, w.borrow-emit_operand_scalar-in-FillBytes-2.new.out,
+              rw ok1 at w.emit_operand_scalar.ensures.out,
+              rw (k1.frame, k1.locals) at (rw ok2 at w.emit_operand_scalar-in-FillBytes.ensures.out),
+              ([ 167 ], refl, w.op.ensures.out),
+              rw (k2.frame, k2.locals) at (rw ok3 at w.emit_operand_scalar-in-FillBytes-2.ensures.out),
+              w.memory_fill.ensures.out)
+      | inr (inr w) ↦
+          let ok = w.in_ok-emit_operands_scalar-2.is in
+          let found = rw w.in_ok-info.is at w.local_info-info.ensures.value in
+          let k0 : Kept w.borrow-emit_operands_scalar-in-CompareBytes.new known.args.self.old = kept-of (rw ok at w.emit_operands_scalar-in-CompareBytes.ensures.keeps).0
+              (rw ok at w.emit_operands_scalar-in-CompareBytes.ensures.keeps).1
+              (rw ok at w.emit_operands_scalar-in-CompareBytes.ensures.keeps).2
+              (rw ok at w.emit_operands_scalar-in-CompareBytes.ensures.keeps).3 in
+          let k : Kept w.borrow-compare_bytes.new known.args.self.old =
+            kept-then (kept-rec w.compare_bytes.ensures.same)
+              (kept-then (kept-rec w.local_set-in-CompareBytes-3.ensures.same)
+                (kept-then (kept-rec w.i64_const.ensures.same)
+                  (kept-then (kept-rec w.local_set-in-CompareBytes-2.ensures.same)
+                    (kept-then (kept-rec w.local_set-in-CompareBytes.ensures.same)
+                      (kept-then (kept-rec w.local_set.ensures.same) k0))))) in
+          let t1 = w.tmp.ensures.value in
+          let t2 = w.tmp-in-CompareBytes.ensures.value in
+          let t3 = w.tmp-in-CompareBytes-2.ensures.value in
+          let setup = emits_cons (rw t2 at w.local_set.ensures.out)
+              (emits_cons (rw t1 at w.local_set-in-CompareBytes.ensures.out)
+                (emits_cons w.local_set-in-CompareBytes-2.ensures.out
+                  (emits_cons w.i64_const.ensures.out
+                    (emits_cons (rw t3 at w.local_set-in-CompareBytes-3.ensures.out) (emits_nil _))))) in
+          let walk = rw (t1, t2, t3) at w.compare_bytes.ensures.out in
+          rw w.in-CompareBytes.is
+            (w.in_ok-info.field-0, rw k.locals at found, w.in-Scalar.field-0, w.in-Scalar.is,
+              w.borrow-emit_operands_scalar-in-CompareBytes.new.out, w.borrow-compare_bytes.new.out,
+              w.borrow-local_get.new.out,
+              rw ok at w.emit_operands_scalar-in-CompareBytes.ensures.out,
+              emits_append [ local_set (tmp_at known.args.self.old.tmp_i64.field-0 2), local_set (tmp_at known.args.self.old.tmp_i64.field-0 1),
+                local_set known.args.self.old.tmp_i64.field-0, const (vi64 0), local_set (tmp_at known.args.self.old.tmp_i64.field-0 3) ]
+              setup walk,
+              adds-all-then (frame_address known.args.self.old.frame_local.field-0
+                  (home_offset known.args.self.old.locals known.args.local))
+                (rw (k.frame, k.locals) at w.local_address.ensures.home)
+                (w.borrow-local_get.new.out, rw t3 at w.local_get.ensures.out, refl),
+              w.store_scalar_op.ensures.out)
+    ]
+
+pub codegen-memory-impl-Codegen-a-emit_bulk-returns-clause-grows {𝓁}
+    : goal.codegen-memory-impl-Codegen-a-emit_bulk-returns-clause-grows-goal {𝓁}
+codegen-memory-impl-Codegen-a-emit_bulk-returns-clause-grows known =
+    elim known.match-op.branch [
+      | inl w ↦ w.emit_operands_scalar.ensures.grows ⨾ w.memory_copy.ensures.grows
+      | inr (inl w) ↦
+          w.emit_operand_scalar.ensures.grows ⨾ w.emit_operand_scalar-in-FillBytes.ensures.grows
+            ⨾ w.op.ensures.grows ⨾ w.emit_operand_scalar-in-FillBytes-2.ensures.grows ⨾ w.memory_fill.ensures.grows
+      | inr (inr w) ↦
+          w.emit_operands_scalar-in-CompareBytes.ensures.grows ⨾ w.local_set.ensures.grows
+            ⨾ w.local_set-in-CompareBytes.ensures.grows ⨾ w.local_set-in-CompareBytes-2.ensures.grows
+            ⨾ w.i64_const.ensures.grows ⨾ w.local_set-in-CompareBytes-3.ensures.grows
+            ⨾ w.compare_bytes.ensures.grows ⨾ w.local_address.ensures.grows ⨾ w.local_get.ensures.grows
+            ⨾ w.store_scalar_op.ensures.grows
+    ]
