@@ -388,6 +388,21 @@ and the x86-64 and Linux layers.
   run that halts after `suc n` steps has `StepRuns` (`step_runs_of_quiet_halt`): the clean walk to a
   matching halted MIR state is taken at the halting step, and `suc n - k` drops at each quiet step
   before it.
+- `StepJoin`: the per-step join for runs with non-quiet steps. A finite `Plan` is a chain of
+  quiet big-step `Executes` stretches, each followed by one snapshot-changing step with a clean
+  MIR walk, ending either in a halt (`plan_stop_halted`) or a stable related state. Building from
+  the end, `plan_prepend_executes` and the argument-preparation wrappers
+  (`plan_prepend_prep_size_queries`, `plan_prepend_prep_host_gets`) add quiet prefixes; every
+  intermediate state of a quiet run, at any call stack or mid-statement point, relates to the
+  same MIR state (`related_of_executes`). Related-state builders cover traps (`related_trapped_aborted`,
+  `related_trap_panicked`, `related_trap_overflowed`), exits (`related_exited`), returns
+  (`related_returned`), and an event step that keeps the same MIR running state
+  (`related_running_after_event`, `related_running_after_wrote`). A plan at time zero gives
+  `StepRuns` (`step_runs_of_plan`). Endless loops are handled by `LoopRuns`, a finite cycle with a
+  rank that drops on quiet phases and a non-empty walk at every wrap when running, so
+  `step_runs_of_loop` gives `StepRuns` without a halt. `keeps_at_step_runs` projects any `Keeps`
+  proof to every time of a `StepRuns`, and `map_pages_at_step_runs`, `free_pages_at_step_runs`
+  and `unmap_wrapper_at_step_runs` specialize it to the runtime page routines.
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
@@ -536,9 +551,9 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `IsCompiledFrom` needs about the target, system calls, `main`'s signature, the start function's
   signature and the source's functions, statics and `main`. The backend's `proofs/Theorem.antt`
   proves `IsCompiledFrom` for the module `compile_program` returns under one premise,
-  `ModuleSteps`: a `StepRuns` for every set of calls that may hang. No lemma builds it yet, since
-  the statement and call runs above are big-step and nothing relates a MIR state to every wasm
-  step between them.
+  `ModuleSteps`: a `StepRuns` for every set of calls that may hang. No lemma builds it yet: the
+  statement and call runs above are big-step, and `StepJoin` supplies the finite-plan, loop and
+  runtime-`Keeps` join machinery without yet relating those particular runs to MIR states.
 - Of the twelve modules that the backend's tests write, `read_binary` reads all
   twelve and every function body decodes. `decode` gives a `Module` for the one module with a
   `_start` export; the other eleven are library modules, which export their functions by name
@@ -559,9 +574,11 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `fd_write_step`), but neither says which bytes were written: that needs the raw calls to take
   pointers. `start_calls_main` assumes `_start`'s body is the runtime's `call main; i32.wrap_i64;
   call proc_exit` tail; `start_with_data_calls_main` covers the data-segment prefix before that
-  tail. `PrepArguments` joins the whole argument-preparation sequence (`prep_arguments`, with
-  `widen_pointers`' loop and the `_map_pages` call) into one run, and `RuntimeLift` lifts the
-  runtime routines' `Keeps` proofs to the states `RunsAs.Simulation` relates.
+  tail. `PrepArguments` proves `widen_pointers`' loop and `RuntimeOps` the size queries and host
+  pointer calls of `prep_arguments`; `StepJoin` lets those runs extend a plan as quiet prefixes,
+  but no single run covers the whole `prep_arguments` sequence yet. `RuntimeLift` lifts the
+  runtime routines' `Keeps` proofs to the states `RunsAs.Simulation` relates, and `StepJoin`'s
+  `keeps_at_step_runs` projects them to every time of a `StepRuns`.
 - `//compiler/backend/codegen/wasm64:wasm64_backend_test` proves the backend's own contracts:
   no overflow, no lossy cast and no out-of-bounds index, for every input. It also checks
   `proofs/Theorem.antt`'s `compile_program_compiled_from`, which gives `IsCompiledFrom` from

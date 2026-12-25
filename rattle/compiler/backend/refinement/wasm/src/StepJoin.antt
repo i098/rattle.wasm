@@ -1,0 +1,893 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Non-quiet `StepRuns` joins: finite plans of quiet `Executes` stretches and one clean MIR walk
+-- per snapshot-changing wasm step, related states for traps, exits, returns and event steps,
+-- endless loops with a rank over a finite phase cycle, and the runtime `Keeps` invariant lifted
+-- to every wasm step. From a plan, `tail_runs_of_plan` builds the time-indexed `TailRuns` at its
+-- start time, and `step_runs_of_plan` gives `StepRuns` for a plan that starts at time zero.
+
+from Prim.Native.Nat use zero, suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use HangingCalls, Source, StartsIn, exited, has_aborted, has_exited, has_returned, overflowed, panicked, status_for
+from RattleDenotation.Program use Program
+from RattleMachine.Machine use State as MirState, Step, StepBy, aborted, halted, is_asleep, returned, running, schedules, stopped
+from RattleMachine.Fairness use missed_writes
+from RattleLanguage.Syntax use AbortKind, stack_overflow, u8, user_abort
+from RattleLanguage.Value use int
+from RattleIntegers.Integer use pos
+from RattleDenotation.Platform use Event as PlatformEvent, SystemRequest, calls_in, requested
+from RattleMemory.Memory use ThreadId
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World
+from RattleWasm.Execution use Executes, prepend, run_for_add, with_code
+from RattleWasm.Machine use State as WasmState, run_for, starting
+from RattleWasm.Refinement use RequestOf, matched_events, outcome_status, outcome_status_of, snapshot_of_state
+from RattleWasm.Machine use trace_of
+from RattleWasm.Syntax use Event as WasmEvent
+from RattleWasm.RunsAs use CleanStep, CleanWalk, Related, Shape, Simulation, clean_step, cw_nil, cw_step, state_running
+from RattleWasm.StepSimulation use
+    IsNilWalk, QuietSteps, StepRuns, quiet_of_executes, quiet_related,
+    isnil_of_segment_of_walk, related_halted, related_running, related_same_snapshot,
+    run_for_halted_stays, segment_of_walk
+from RattleWasm.Syntax use Code, Func, Instr, Module, Outcome, Trap, args_get, args_sizes_get, code_of, environ_get, environ_sizes_get, exited as wasm_exited, returned as wasm_returned, trapped as wasm_trapped, wrote
+from RattleWasm.Invariant use Keeps
+from RattleWasm.RuntimeLift use
+    free_pages_at_simulation_time, keeps_at_simulation_time, map_pages_at_simulation_time,
+    unmap_wrapper_at_simulation_time
+from RattleWasm.Allocator use
+    AllocInvCap, FreeValid, free_pages_func, free_pages_instrs, map_pages_instrs, unmap_wrapper_instrs
+from RattleWasm.FreeList use FreeListAt, FreeListOk, huge_align
+from RattleWasm.Memory use Memory, bytes_in
+from RattleWasm.Values use Val, two64, vi64
+from RattleWasm.RuntimeOps use
+    exec_prep_host_gets, exec_prep_size_queries, host_get_instrs, size_query_instrs
+from native.Decide use dec_le
+from native.List use get_elem?, length
+from native.Nat use zero-add, le_dest, le_of_suc-le-suc, lt_of_not-le, le_step, not-suc-le-zero
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, Mem, Mem-prop, Subset, [], map, map-append, mem-append, mem-cast, reverse, reverse-cons, ◌++◌, ◌∷◌
+from std.Logic use ∥∥₁_elim
+from std.Option use none, some
+use std.List.Memᴰ
+use std.Logic.Or
+from std.Path use ap, path_j, refl, subst, subst_refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Transporting clean walks across equal endpoints
+
+pub walk_change :
+    {program : Program} {a b c d : MirState}
+    (w : CleanWalk program a b) → a ≡ c → b ≡ d
+    → CleanWalk program c d
+walk_change {program} {a} {b} {c} {d} w same_a same_b =
+    subst (λ x. CleanWalk program c x) same_b
+      (subst (λ x. CleanWalk program x b) same_a w)
+
+-- A transported walk is still empty exactly when the original one is.
+pub walk_change_nil :
+    {program : Program} {a b c d : MirState}
+    (w : CleanWalk program a b) (same_a : a ≡ c) (same_b : b ≡ d)
+    → IsNilWalk (walk_change w same_a same_b) ≡ IsNilWalk w
+unfolding walk_change
+walk_change_nil {program} {a} {b} {c} {d} w same_a same_b =
+    let left : CleanWalk program c b =
+        subst (λ x. CleanWalk program x b) same_a w in
+    let left_eq : IsNilWalk left ≡ IsNilWalk w =
+        path_j
+          (λ x p. IsNilWalk (subst (λ y. CleanWalk program y b) p w) ≡ IsNilWalk w)
+          (ap IsNilWalk (subst_refl (λ y. CleanWalk program y b) w))
+          same_a in
+    let right_eq : IsNilWalk (subst (λ x. CleanWalk program c x) same_b left) ≡ IsNilWalk left =
+        path_j
+          (λ x p. IsNilWalk (subst (λ y. CleanWalk program c y) p left) ≡ IsNilWalk left)
+          (ap IsNilWalk (subst_refl (λ y. CleanWalk program c y) left))
+          same_b in
+    right_eq ∙ left_eq
+
+-- ## Related MIR states for halting and event steps
+
+-- A wasm state whose outcome is an abort with a matching `Shows` status is related to the
+-- corresponding halted MIR state.
+pub related_trapped_aborted :
+    {wasm : WasmState} {trap : Trap} {kind : AbortKind}
+    (mir_trace : List PlatformEvent)
+    → wasm.outcome ≡ some (wasm_trapped trap)
+    → status_for kind ≡ outcome_status (snapshot_of_state wasm).outcome
+    → Subset (map RequestOf (matched_events (snapshot_of_state wasm).outcome
+        (snapshot_of_state wasm).trace)) (calls_in mir_trace)
+    → Related wasm (halted (aborted kind) mir_trace)
+related_trapped_aborted {wasm} {trap} {kind} mir_trace outcome_eq status_eq subset =
+    related_halted (aborted kind) mir_trace (status_for kind) (calls_in mir_trace)
+      (has_aborted {kind = kind} {trace = mir_trace}) status_eq subset
+
+-- A trap that reports a panic is related to a MIR state aborted by the user.
+pub related_trap_panicked :
+    {wasm : WasmState} {trap : Trap}
+    (mir_trace : List PlatformEvent)
+    (outcome_eq : wasm.outcome ≡ some (wasm_trapped trap))
+    (trap_status : outcome_status_of (wasm_trapped trap) ≡ panicked)
+    (subset : Subset (map RequestOf (matched_events (snapshot_of_state wasm).outcome
+        (snapshot_of_state wasm).trace)) (calls_in mir_trace))
+    → Related wasm (halted (aborted user_abort) mir_trace)
+related_trap_panicked {wasm} {trap} mir_trace outcome_eq trap_status subset =
+    let out : (snapshot_of_state wasm).outcome ≡ some (wasm_trapped trap) = outcome_eq in
+    let status_eq : status_for user_abort
+        ≡ outcome_status (snapshot_of_state wasm).outcome =
+        subst (λ o. panicked ≡ outcome_status o) (sym out)
+          (sym trap_status) in
+    related_trapped_aborted mir_trace outcome_eq status_eq subset
+
+-- A trap that reports an overflow is related to a MIR state aborted by a stack overflow.
+pub related_trap_overflowed :
+    {wasm : WasmState} {trap : Trap}
+    (mir_trace : List PlatformEvent)
+    (outcome_eq : wasm.outcome ≡ some (wasm_trapped trap))
+    (trap_status : outcome_status_of (wasm_trapped trap) ≡ overflowed)
+    (subset : Subset (map RequestOf (matched_events (snapshot_of_state wasm).outcome
+        (snapshot_of_state wasm).trace)) (calls_in mir_trace))
+    → Related wasm (halted (aborted stack_overflow) mir_trace)
+related_trap_overflowed {wasm} {trap} mir_trace outcome_eq trap_status subset =
+    let out : (snapshot_of_state wasm).outcome ≡ some (wasm_trapped trap) = outcome_eq in
+    let status_eq : status_for stack_overflow
+        ≡ outcome_status (snapshot_of_state wasm).outcome =
+        subst (λ o. overflowed ≡ outcome_status o) (sym out)
+          (sym trap_status) in
+    related_trapped_aborted mir_trace outcome_eq status_eq subset
+
+-- A wasm state that has exited with `code` is related to a MIR state that stopped after
+-- requesting `wasi::proc_exit` with that code.
+pub related_exited :
+    {wasm : WasmState} (code : ℕ) (trace : List PlatformEvent)
+    (id : ThreadId) (last : SystemRequest)
+    → wasm.outcome ≡ some (wasm_exited code)
+    → last.arguments ≡ [ code ]
+    → Subset (map RequestOf (matched_events (snapshot_of_state wasm).outcome
+        (snapshot_of_state wasm).trace)) (calls_in trace)
+    → Related wasm (halted stopped (trace ++ [ requested id last ]))
+related_exited {wasm} code trace id last outcome_eq arg_eq subset =
+    let out : (snapshot_of_state wasm).outcome ≡ some (wasm_exited code) = outcome_eq in
+    let status_eq : exited (code % 256)
+        ≡ outcome_status (snapshot_of_state wasm).outcome =
+        subst (λ o. exited (code % 256) ≡ outcome_status o) (sym out) refl in
+    related_halted stopped (trace ++ [ requested id last ]) (exited (code % 256))
+      (calls_in trace) (has_exited trace id last arg_eq) status_eq subset
+
+-- A wasm state that returned is related to a MIR state that returned the zero status byte.
+pub related_returned :
+    {wasm : WasmState} (trace : List PlatformEvent)
+    → wasm.outcome ≡ some wasm_returned
+    → Subset (map RequestOf (matched_events (snapshot_of_state wasm).outcome
+        (snapshot_of_state wasm).trace)) (calls_in trace)
+    → Related wasm (halted (returned (int u8 (pos zero))) trace)
+related_returned {wasm} trace outcome_eq subset =
+    let out : (snapshot_of_state wasm).outcome ≡ some wasm_returned = outcome_eq in
+    let status_eq : exited zero
+        ≡ outcome_status (snapshot_of_state wasm).outcome =
+        subst (λ o. exited zero ≡ outcome_status o) (sym out) refl in
+    related_halted (returned (int u8 (pos zero))) trace (exited zero)
+      (calls_in trace) (has_returned {code = zero} {trace = trace}) status_eq subset
+
+-- ## Plans of finite wasm runs
+
+pub data Plan (source : Source) (m : Module) : (start : ℕ) → (mir : MirState) → Type 0 where
+  stop :
+      (start : ℕ) (mir : MirState)
+      → state_running mir ≡ false
+      → ((k : ℕ) → Related (run_for (start + k) m (starting m)) mir)
+      → Plan source m start mir
+  more :
+      (start : ℕ) (mir : MirState)
+      (instrs : List Instr) (s : WasmState) (t : WasmState) (rest : Code)
+      (q : QuietSteps source m mir instrs s t rest)
+      → with_code s (prepend instrs rest) ≡ run_for start m (starting m)
+      → (next_mir : MirState)
+      → CleanWalk source.program mir next_mir
+      → Plan source m (start + q.run.steps + 1) next_mir
+      → Plan source m start mir
+
+-- ## Plan builders from quiet runs and halts
+
+-- A wasm run that has halted stays at its state, so a halted related state gives a final plan.
+pub plan_stop_halted :
+    {source : Source} {m : Module} {start : ℕ} {mir : MirState}
+    (not_running : state_running mir ≡ false)
+    (outcome : Outcome)
+    (is_halted : (run_for start m (starting m)).outcome ≡ some outcome)
+    (base : Related (run_for start m (starting m)) mir)
+    → Plan source m start mir
+plan_stop_halted {source} {m} {start} {mir} not_running outcome is_halted base =
+    stop start mir not_running related
+  where
+    related : (k : ℕ) → Related (run_for (start + k) m (starting m)) mir
+    related k =
+        let run_eq : run_for (start + k) m (starting m)
+            ≡ run_for start m (starting m) =
+            run_for_add start k m (starting m)
+              ∙ run_for_halted_stays m (run_for start m (starting m)) outcome is_halted k in
+        related_same_snapshot base (ap snapshot_of_state run_eq)
+
+-- Prepend a quiet big-step run to a plan: the states it passes through keep the same MIR state
+-- and its end step takes the given clean walk into the next plan.
+pub plan_prepend_executes :
+    {source : Source} {m : Module} {start : ℕ} {mir : MirState}
+    (instrs : List Instr) (s : WasmState) (t : WasmState) (rest : Code)
+    (run : Executes m instrs s t)
+    (start_eq : with_code s (prepend instrs rest) ≡ run_for start m (starting m))
+    (base : Related (run_for start m (starting m)) mir)
+    (same_events : t.events ≡ s.events)
+    (next_mir : MirState)
+    (walk : CleanWalk source.program mir next_mir)
+    (tail : Plan source m (start + run.steps + 1) next_mir)
+    → Plan source m start mir
+plan_prepend_executes {source} {m} {start} {mir} instrs s t rest run start_eq base
+    same_events next_mir walk tail =
+    let base_with : Related (with_code s (prepend instrs rest)) mir =
+        subst (λ st. Related st mir) (sym start_eq) base in
+    let q : QuietSteps source m mir instrs s t rest = record {
+        run = run;
+        base = base_with;
+        quiet = λ k le. quiet_of_executes _ run same_events k le;
+      } in
+    more start mir instrs s t rest q start_eq next_mir walk tail
+
+-- ## A cursor over a finite boundary
+
+
+abbrev shift_at :
+    (boundary : ℕ) (mir : MirState) (f : ℕ → MirState) → ℕ → MirState
+shift_at zero mir f k = f k
+shift_at (suc n) mir f zero = mir
+shift_at (suc n) mir f (suc k) = shift_at n mir f k
+
+pub shift_at_before :
+    (n k : ℕ) (mir : MirState) (f : ℕ → MirState)
+    → k < n → shift_at n mir f k ≡ mir
+shift_at_before zero k mir f lt = absurd (not-suc-le-zero lt)
+shift_at_before (suc n) zero mir f lt = refl
+shift_at_before (suc n) (suc k) mir f lt =
+    shift_at_before n k mir f (le_of_suc-le-suc lt)
+
+pub shift_at_after :
+    (n k : ℕ) (mir : MirState) (f : ℕ → MirState)
+    → n ≤ k → shift_at n mir f k ≡ f (k - n)
+shift_at_after zero k mir f le =
+    let sub_eq : k - zero ≡ k = omega in
+    sym (ap f sub_eq)
+shift_at_after (suc n) zero mir f le = absurd (not-suc-le-zero le)
+shift_at_after (suc n) (suc k) mir f le =
+    let sub_eq : k - n ≡ suc k - suc n = omega in
+    shift_at_after n k mir f (le_of_suc-le-suc le)
+      ∙ ap f sub_eq
+
+abbrev shift_walks :
+    {program : Program}
+    (boundary : ℕ) (mir next : MirState) (f : ℕ → MirState)
+    (walk : CleanWalk program mir next)
+    (zero_eq : f zero ≡ next)
+    (tail_walk : (k : ℕ) → CleanWalk program (f k) (f (suc k)))
+    (k : ℕ)
+    → CleanWalk program (shift_at boundary mir f k) (shift_at boundary mir f (suc k))
+shift_walks zero mir next f walk zero_eq tail_walk k = tail_walk k
+shift_walks (suc zero) mir next f walk zero_eq tail_walk zero =
+    walk_change walk refl (sym zero_eq)
+shift_walks (suc zero) mir next f walk zero_eq tail_walk (suc k) = tail_walk k
+shift_walks (suc (suc n)) mir next f walk zero_eq tail_walk zero = cw_nil mir
+shift_walks (suc (suc n)) mir next f walk zero_eq tail_walk (suc k) =
+    shift_walks (suc n) mir next f walk zero_eq tail_walk k
+
+pub shift_walks_before_nil :
+    {program : Program}
+    (n k : ℕ) (mir next : MirState) (f : ℕ → MirState)
+    (walk : CleanWalk program mir next) (zero_eq : f zero ≡ next)
+    (tail_walk : (i : ℕ) → CleanWalk program (f i) (f (suc i)))
+    → suc k < n
+    → IsNilWalk (shift_walks n mir next f walk zero_eq tail_walk k) ≡ true
+shift_walks_before_nil zero k mir next f walk zero_eq tail_walk lt =
+    absurd (not-suc-le-zero lt)
+shift_walks_before_nil (suc zero) k mir next f walk zero_eq tail_walk lt =
+    absurd (omega only (lt))
+shift_walks_before_nil (suc (suc n)) zero mir next f walk zero_eq tail_walk lt = refl
+shift_walks_before_nil (suc (suc n)) (suc k) mir next f walk zero_eq tail_walk lt =
+    shift_walks_before_nil (suc n) k mir next f walk zero_eq tail_walk (omega only (lt))
+
+pub shift_walks_after_nil :
+    {program : Program}
+    (n k : ℕ) (mir next : MirState) (f : ℕ → MirState)
+    (walk : CleanWalk program mir next) (zero_eq : f zero ≡ next)
+    (tail_walk : (i : ℕ) → CleanWalk program (f i) (f (suc i)))
+    → n ≤ k
+    → IsNilWalk (shift_walks n mir next f walk zero_eq tail_walk k)
+        ≡ IsNilWalk (tail_walk (k - n))
+shift_walks_after_nil zero k mir next f walk zero_eq tail_walk le =
+    let sub_eq : k - zero ≡ k = omega in
+    let eq : IsNilWalk (tail_walk (k - zero)) ≡ IsNilWalk (tail_walk k) =
+        ap (λ j. IsNilWalk (tail_walk j)) sub_eq in
+    sym eq
+shift_walks_after_nil (suc n) zero mir next f walk zero_eq tail_walk le =
+    absurd (not-suc-le-zero le)
+shift_walks_after_nil (suc zero) (suc k) mir next f walk zero_eq tail_walk le =
+    let sub_eq : k ≡ suc k - suc zero = omega in
+    ap (λ j. IsNilWalk (tail_walk j)) sub_eq
+shift_walks_after_nil (suc (suc n)) (suc k) mir next f walk zero_eq tail_walk le =
+    let rec = shift_walks_after_nil (suc n) k mir next f walk zero_eq tail_walk
+        (le_of_suc-le-suc le) in
+    let sub_eq : k - suc n ≡ suc k - suc (suc n) = omega in
+    rec ∙ ap (λ j. IsNilWalk (tail_walk j)) sub_eq
+
+pub shift_walks_boundary_nil :
+    {program : Program}
+    (n : ℕ) (mir next : MirState) (f : ℕ → MirState)
+    (walk : CleanWalk program mir next) (zero_eq : f zero ≡ next)
+    (tail_walk : (i : ℕ) → CleanWalk program (f i) (f (suc i)))
+    → IsNilWalk (shift_walks (suc n) mir next f walk zero_eq tail_walk n)
+        ≡ IsNilWalk walk
+shift_walks_boundary_nil zero mir next f walk zero_eq tail_walk =
+    walk_change_nil walk refl (sym zero_eq)
+shift_walks_boundary_nil (suc n) mir next f walk zero_eq tail_walk =
+    shift_walks_boundary_nil n mir next f walk zero_eq tail_walk
+
+abbrev shift_rank :
+    (boundary : ℕ) (r0 : ℕ) (tail_rank : ℕ → ℕ) → ℕ → ℕ
+shift_rank zero r0 tail_rank k = tail_rank k
+shift_rank (suc n) r0 tail_rank zero = suc n + r0
+shift_rank (suc n) r0 tail_rank (suc k) = shift_rank n r0 tail_rank k
+
+pub shift_rank_before :
+    (n k r0 : ℕ) (tail_rank : ℕ → ℕ)
+    → k < n → shift_rank n r0 tail_rank k ≡ (n - k) + r0
+shift_rank_before zero k r0 tail_rank lt = absurd (not-suc-le-zero lt)
+shift_rank_before (suc n) zero r0 tail_rank lt = omega
+shift_rank_before (suc n) (suc k) r0 tail_rank lt =
+    let rec = shift_rank_before n k r0 tail_rank (le_of_suc-le-suc lt) in
+    let eq : (n - k) + r0 ≡ (suc n - suc k) + r0 = omega in
+    rec ∙ eq
+
+pub shift_rank_after :
+    (n k r0 : ℕ) (tail_rank : ℕ → ℕ)
+    → n ≤ k → shift_rank n r0 tail_rank k ≡ tail_rank (k - n)
+shift_rank_after zero k r0 tail_rank le =
+    let sub_eq : k - zero ≡ k = omega in
+    sym (ap tail_rank sub_eq)
+shift_rank_after (suc n) zero r0 tail_rank le = absurd (not-suc-le-zero le)
+shift_rank_after (suc n) (suc k) r0 tail_rank le =
+    let rec = shift_rank_after n k r0 tail_rank (le_of_suc-le-suc le) in
+    let sub_eq : k - n ≡ suc k - suc n = omega in
+    rec ∙ ap tail_rank sub_eq
+
+-- ## Tail runs from a starting offset
+
+pub record TailRuns (source : Source) (m : Module) (offset : ℕ) (head : MirState) : Type 0 where
+  pub mir_at : ℕ → MirState
+  pub at_zero : mir_at zero ≡ head
+  pub related : (k : ℕ) → Related (run_for (offset + k) m (starting m)) (mir_at k)
+  pub walks : (k : ℕ) → CleanWalk source.program (mir_at k) (mir_at (suc k))
+  pub rank : ℕ → ℕ
+  pub rank_drops :
+      (k : ℕ)
+      → IsNilWalk (walks k) ≡ true
+      → state_running (mir_at k) ≡ true
+      → rank (suc k) < rank k
+
+-- Extend a tail from the next start time across a quiet stretch and one changing walk.
+pub more_tail :
+    {source : Source} {m : Module} {start : ℕ} {mir : MirState}
+    (instrs : List Instr) (s : WasmState) (t : WasmState) (rest : Code)
+    (q : QuietSteps source m mir instrs s t rest)
+    (start_eq : with_code s (prepend instrs rest) ≡ run_for start m (starting m))
+    (next_mir : MirState)
+    (walk : CleanWalk source.program mir next_mir)
+    (tail : TailRuns source m (start + q.run.steps + 1) next_mir)
+    → TailRuns source m start mir
+more_tail {source} {m} {start} {mir} instrs s t rest q start_eq next_mir walk tail =
+    record {
+      mir_at = mir_at;
+      at_zero = at_zero;
+      related = related;
+      walks = walks;
+      rank = rank;
+      rank_drops = rank_drops;
+    }
+  where
+    mir_at : ℕ → MirState
+    mir_at = shift_at (suc q.run.steps) mir tail.mir_at
+
+    at_zero : mir_at zero ≡ mir
+    at_zero = refl
+
+    related : (k : ℕ) → Related (run_for (start + k) m (starting m)) (mir_at k)
+    related k = elim (dec_le (suc q.run.steps) k) [
+      | yes after ↦
+          let dest = le_dest after in
+          let rel = tail.related dest.0 in
+          let idx_eq : (start + q.run.steps + 1) + dest.0 ≡ start + k =
+              omega only (dest.1) in
+          let rel' : Related (run_for (start + k) m (starting m))
+              (tail.mir_at dest.0) =
+              subst (λ j. Related (run_for j m (starting m)) (tail.mir_at dest.0))
+                idx_eq rel in
+          let sub_eq : k - suc q.run.steps ≡ dest.0 = omega only (dest.1) in
+          let mir_eq : mir_at k ≡ tail.mir_at dest.0 =
+              shift_at_after (suc q.run.steps) k mir tail.mir_at after
+                ∙ ap tail.mir_at sub_eq in
+          subst (λ mm. Related (run_for (start + k) m (starting m)) mm)
+            (sym mir_eq) rel'
+      | no before ↦
+          let lt = lt_of_not-le before in
+          let le : k ≤ q.run.steps = omega only (lt) in
+          let relq = quiet_related q k le in
+          let moved : run_for k m (with_code s (prepend instrs rest))
+              ≡ run_for (start + k) m (starting m) =
+              ap (λ st. run_for k m st) start_eq
+                ∙ sym (run_for_add start k m (starting m)) in
+          let relq' = subst (λ st. Related st mir) moved relq in
+          let mir_eq : mir_at k ≡ mir =
+              shift_at_before (suc q.run.steps) k mir tail.mir_at lt in
+          subst (λ mm. Related (run_for (start + k) m (starting m)) mm)
+            (sym mir_eq) relq'
+    ]
+
+    walks : (k : ℕ) → CleanWalk source.program (mir_at k) (mir_at (suc k))
+    walks = shift_walks (suc q.run.steps) mir next_mir tail.mir_at
+      walk tail.at_zero tail.walks
+
+    rank : ℕ → ℕ
+    rank = shift_rank (suc q.run.steps) (tail.rank zero) tail.rank
+
+    rank_drops :
+        (k : ℕ)
+        → IsNilWalk (walks k) ≡ true
+        → state_running (mir_at k) ≡ true
+        → rank (suc k) < rank k
+    rank_drops k nil run_now = elim (dec_le (suc q.run.steps) k) [
+      | yes after ↦
+          let sub_eq : suc k - suc q.run.steps ≡ suc (k - suc q.run.steps) =
+              omega only (after) in
+          let nil' : IsNilWalk (tail.walks (k - suc q.run.steps)) ≡ true =
+              subst (λ b. b ≡ true)
+                (shift_walks_after_nil (suc q.run.steps) k mir next_mir
+                  tail.mir_at walk tail.at_zero tail.walks after) nil in
+          let mir_eq : mir_at k ≡ tail.mir_at (k - suc q.run.steps) =
+              shift_at_after (suc q.run.steps) k mir tail.mir_at after in
+          let run_now' : state_running (tail.mir_at (k - suc q.run.steps)) ≡ true =
+              subst (λ st. state_running st ≡ true) mir_eq run_now in
+          let tail_lt = tail.rank_drops (k - suc q.run.steps) nil' run_now' in
+          let rank_k : rank k ≡ tail.rank (k - suc q.run.steps) =
+              shift_rank_after (suc q.run.steps) k (tail.rank zero) tail.rank after in
+          let rank_suc : rank (suc k) ≡ tail.rank (suc (k - suc q.run.steps)) =
+              shift_rank_after (suc q.run.steps) (suc k) (tail.rank zero) tail.rank
+                (le_step after)
+                ∙ ap tail.rank sub_eq in
+          let one : tail.rank (suc (k - suc q.run.steps)) < rank k =
+              subst (λ y. tail.rank (suc (k - suc q.run.steps)) < y)
+                (sym rank_k) tail_lt in
+          subst (λ x. x < rank k) (sym rank_suc) one
+      | no before ↦
+          let lt = lt_of_not-le before in
+          elim (dec_le (suc q.run.steps) (suc k)) [
+            | yes next_after ↦
+                let rank_k : rank k ≡ (suc q.run.steps - k) + tail.rank zero =
+                    shift_rank_before (suc q.run.steps) k (tail.rank zero) tail.rank lt in
+                let rank_suc_a : rank (suc k) ≡ tail.rank (suc k - suc q.run.steps) =
+                    shift_rank_after (suc q.run.steps) (suc k) (tail.rank zero)
+                      tail.rank next_after in
+                let sub_eq : suc k - suc q.run.steps ≡ zero =
+                    omega only (lt, next_after) in
+                let rank_suc : rank (suc k) ≡ tail.rank zero =
+                    rank_suc_a ∙ ap tail.rank sub_eq in
+                let base : tail.rank zero < (suc q.run.steps - k) + tail.rank zero =
+                    omega only (lt) in
+                let one : rank (suc k) < (suc q.run.steps - k) + tail.rank zero =
+                    subst (λ x. x < (suc q.run.steps - k) + tail.rank zero)
+                      (sym rank_suc) base in
+                subst (λ y. rank (suc k) < y) (sym rank_k) one
+            | no next_before ↦
+                let lt' = lt_of_not-le next_before in
+                let rank_k : rank k ≡ (suc q.run.steps - k) + tail.rank zero =
+                    shift_rank_before (suc q.run.steps) k (tail.rank zero) tail.rank lt in
+                let rank_suc : rank (suc k) ≡ (suc q.run.steps - suc k) + tail.rank zero =
+                    shift_rank_before (suc q.run.steps) (suc k) (tail.rank zero)
+                      tail.rank lt' in
+                let base : (suc q.run.steps - suc k) + tail.rank zero
+                    < (suc q.run.steps - k) + tail.rank zero =
+                    omega only (lt, lt') in
+                let one : rank (suc k) < (suc q.run.steps - k) + tail.rank zero =
+                    subst (λ x. x < (suc q.run.steps - k) + tail.rank zero)
+                      (sym rank_suc) base in
+                subst (λ y. rank (suc k) < y) (sym rank_k) one
+          ]
+    ]
+
+-- From a finite plan at an arbitrary start time, the tail runs of the global module run.
+pub tail_runs_of_plan :
+    {source : Source} {m : Module} {start : ℕ} {mir : MirState}
+    → Plan source m start mir
+    → TailRuns source m start mir
+tail_runs_of_plan (stop start mir not_running related) =
+    record {
+      mir_at = λ k. mir;
+      at_zero = refl;
+      related = related;
+      walks = λ k. cw_nil mir;
+      rank = λ k. zero;
+      rank_drops = λ k nil run_now.
+          absurd (false≢true (sym not_running ∙ run_now));
+    }
+tail_runs_of_plan (more start mir instrs s t rest q start_eq next_mir walk tail) =
+    more_tail instrs s t rest q start_eq next_mir walk (tail_runs_of_plan tail)
+
+-- A plan from time zero gives the per-step supply.
+pub step_runs_of_plan :
+    {source : Source} {m : Module} {may_hang : HangingCalls} {mir : MirState}
+    (plan : Plan source m zero mir)
+    → StartsIn source mir
+    → StepRuns source m may_hang
+step_runs_of_plan {source} {m} {may_hang} {mir} plan starts =
+    let tr = tail_runs_of_plan plan in
+    record {
+      mir_at = tr.mir_at;
+      starts = subst (λ st. StartsIn source st) (sym tr.at_zero) starts;
+      related = λ k. subst (λ j. Related (run_for j m (starting m)) (tr.mir_at k))
+        (zero-add k) (tr.related k);
+      walks = tr.walks;
+      rank = tr.rank;
+      rank_drops = tr.rank_drops;
+    }
+
+-- ## Endless loops
+
+-- An endless wasm run broken into a finite cycle: at every time the phase is below a positive
+-- period, quiet steps lower the rank, and a wrapping step is a non-empty clean walk whenever
+-- the MIR state is running. The rank gives a finite bound on every quiet stretch, so the run is
+-- a `StepRuns` even though it never halts.
+pub record LoopRuns (source : Source) (m : Module) : Type 0 where
+  pub period : ℕ
+  pub period_pos : zero < period
+  pub phase : ℕ → ℕ
+  pub phase_lt : (k : ℕ) → phase k < period
+  pub mir_at : (k : ℕ) → MirState
+  pub starts : StartsIn source (mir_at zero)
+  pub related : (k : ℕ) → Related (run_for k m (starting m)) (mir_at k)
+  pub walks : (k : ℕ) → CleanWalk source.program (mir_at k) (mir_at (suc k))
+  pub rank : (k : ℕ) → ℕ
+  pub quiet_drop :
+      (k : ℕ) → suc (phase k) < period → rank (suc k) < rank k
+  pub wrap_nonnil :
+      (k : ℕ) → suc (phase k) ≡ period
+      → state_running (mir_at k) ≡ true
+      → IsNilWalk (walks k) ≡ false
+
+pub step_runs_of_loop :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    (d : LoopRuns source m)
+    → StepRuns source m may_hang
+step_runs_of_loop {source} {m} {may_hang} d = record {
+  mir_at = d.mir_at;
+  starts = d.starts;
+  related = d.related;
+  walks = d.walks;
+  rank = d.rank;
+  rank_drops = rank_drops;
+}
+  where
+    rank_drops :
+        (k : ℕ)
+        → IsNilWalk (d.walks k) ≡ true
+        → state_running (d.mir_at k) ≡ true
+        → d.rank (suc k) < d.rank k
+    rank_drops k nil run_now =
+        elim (dec_le (suc (suc (d.phase k))) d.period) [
+          | yes quiet ↦ d.quiet_drop k quiet
+          | no not_quiet ↦
+              let wrap : suc (d.phase k) ≡ d.period =
+                  omega only (d.phase_lt k, not_quiet) in
+              let non_nil : IsNilWalk (d.walks k) ≡ false =
+                  d.wrap_nonnil k wrap run_now in
+              absurd (false≢true (sym non_nil ∙ nil))
+        ]
+
+-- ## Runtime Keeps at every StepRuns time
+
+-- The `Simulation` record a `StepRuns` gives: each clean walk is cut into its stay segment.
+pub step_runs_simulation :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    (sr : StepRuns source m may_hang)
+    → Simulation source m may_hang
+step_runs_simulation sr = record {
+  state = sr.mir_at;
+  starts = sr.starts;
+  related = sr.related;
+  walk = λ time. segment_of_walk (sr.walks time);
+  rank = sr.rank;
+  stays_drop = λ time stay run_now.
+      sr.rank_drops time (isnil_of_segment_of_walk (sr.walks time) stay) run_now;
+}
+
+
+-- A `Keeps` proof for the start function gives its memory invariant at every wasm time of a
+-- `StepRuns`, including the `_start` argument preparation and the runtime library routines.
+pub keeps_at_step_runs :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    {P : Memory → Type 0} {Post : WasmState → Type 0} {Exit : ℕ → WasmState → Type 0}
+    {Ret : WasmState → Type 0} {code : List Instr}
+    (sr : StepRuns source m may_hang)
+    (f : Func)
+    → get_elem? m.funcs m.start ≡ some f
+    → f.body ≡ code_of code
+    → Keeps m P Post Exit Ret code (starting m)
+    → P (starting m).mem
+    → (t : ℕ) → P (run_for t m (starting m)).mem
+keeps_at_step_runs {source} {m} {may_hang} sr f found body keeps pm t =
+    keeps_at_simulation_time (step_runs_simulation sr)
+      f found body keeps pm t
+
+-- When a module's start function is `_map_pages`, its `AllocInvCap` invariant holds at every
+-- time of a `StepRuns`.
+pub map_pages_at_step_runs :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    (sr : StepRuns source m may_hang)
+    {head top floor free_idx size : ℕ} {locked : Bool}
+    (f : Func)
+    → get_elem? m.funcs m.start ≡ some f
+    → f.body ≡ code_of (map_pages_instrs head locked free_idx)
+    → get_elem? m.funcs free_idx ≡ some (free_pages_func head)
+    → (bytes_in (starting m).mem + huge_align ≤ two64 →
+        FreeListOk head top floor (starting m).mem)
+    → (starting m).stack ≡ []
+    → length (starting m).locals ≡ 9
+    → get_elem? (starting m).locals 0 ≡ some (vi64 size)
+    → AllocInvCap head top floor huge_align (starting m).mem
+    → (t : ℕ) → AllocInvCap head top floor huge_align (run_for t m (starting m)).mem
+map_pages_at_step_runs {source} {m} {may_hang} sr {head} {top} {floor} {free_idx} {size}
+    {locked} f found body free_found pre stk len l0 ok0 t =
+    map_pages_at_simulation_time (step_runs_simulation sr)
+      {head = head} {top = top} {floor = floor} {free_idx = free_idx} {size = size}
+      {locked = locked} f found body free_found pre stk len l0 ok0 t
+
+-- When a module's start function is `_free_pages`, its `AllocInvCap` invariant holds at every
+-- time of a `StepRuns`.
+pub free_pages_at_step_runs :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    (sr : StepRuns source m may_hang)
+    {head top floor cap start size : ℕ}
+    (f : Func)
+    → get_elem? m.funcs m.start ≡ some f
+    → f.body ≡ code_of (free_pages_instrs head)
+    → (bytes_in (starting m).mem + cap ≤ two64 →
+        (rs : List (ℕ × ℕ)) × FreeListAt head top floor (starting m).mem rs
+          × FreeValid floor (starting m).mem rs start size)
+    → (starting m).stack ≡ []
+    → length (starting m).locals ≡ 6
+    → get_elem? (starting m).locals 0 ≡ some (vi64 start)
+    → get_elem? (starting m).locals 1 ≡ some (vi64 size)
+    → AllocInvCap head top floor cap (starting m).mem
+    → (t : ℕ) → AllocInvCap head top floor cap (run_for t m (starting m)).mem
+free_pages_at_step_runs {source} {m} {may_hang} sr {head} {top} {floor} {cap} {start} {size}
+    f found body pre stk len l0 l1 ok0 t =
+    free_pages_at_simulation_time (step_runs_simulation sr)
+      {head = head} {top = top} {floor = floor} {cap = cap} {start = start} {size = size}
+      f found body pre stk len l0 l1 ok0 t
+
+-- When a module's start function is the `_unmap_pages` wrapper, its `AllocInvCap` invariant holds
+-- at every time of a `StepRuns`.
+pub unmap_wrapper_at_step_runs :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    (sr : StepRuns source m may_hang)
+    {head top floor cap free_idx start size : ℕ}
+    (f : Func)
+    → get_elem? m.funcs m.start ≡ some f
+    → f.body ≡ code_of (unmap_wrapper_instrs head free_idx)
+    → get_elem? m.funcs free_idx ≡ some (free_pages_func head)
+    → (bytes_in (starting m).mem + cap ≤ two64 →
+        (rs : List (ℕ × ℕ)) × FreeListAt head top floor (starting m).mem rs
+          × FreeValid floor (starting m).mem rs start size)
+    → (starting m).stack ≡ []
+    → length (starting m).locals ≡ 2
+    → get_elem? (starting m).locals 0 ≡ some (vi64 start)
+    → get_elem? (starting m).locals 1 ≡ some (vi64 size)
+    → AllocInvCap head top floor cap (starting m).mem
+    → (t : ℕ) → AllocInvCap head top floor cap (run_for t m (starting m)).mem
+unmap_wrapper_at_step_runs {source} {m} {may_hang} sr
+    {head} {top} {floor} {cap} {free_idx} {start} {size}
+    f found body free_found pre stk len l0 l1 ok0 t =
+    unmap_wrapper_at_simulation_time (step_runs_simulation sr)
+      {head = head} {top = top} {floor = floor} {cap = cap} {free_idx = free_idx}
+      {start = start} {size = size} f found body free_found pre stk len l0 l1 ok0 t
+
+-- ## Mid-statement and call-stack states of a quiet run
+
+-- Every wasm state inside a quiet `Executes` run, whatever frames it carries, is related to the
+-- same MIR state at its time `start + k`. The run's code and frames are not part of the wasm
+-- snapshot `Related` reads, so statement bodies and call stack frames work the same way.
+pub related_of_executes :
+    {source : Source} {m : Module} {start : ℕ} {mir : MirState}
+    {instrs : List Instr} {s t : WasmState} {rest : Code}
+    (run : Executes m instrs s t)
+    (start_eq : with_code s (prepend instrs rest) ≡ run_for start m (starting m))
+    (base : Related (run_for start m (starting m)) mir)
+    (same_events : t.events ≡ s.events)
+    (k : ℕ)
+    → k ≤ run.steps
+    → Related (run_for (start + k) m (starting m)) mir
+related_of_executes {source} {m} {start} {mir} {instrs} {s} {t} {rest}
+    run start_eq base same_events k le =
+    let q_base : Related (with_code s (prepend instrs rest)) mir =
+        subst (λ st. Related st mir) (sym start_eq) base in
+    let q : QuietSteps source m mir instrs s t rest = record {
+        run = run;
+        base = q_base;
+        quiet = λ j le. quiet_of_executes _ run same_events j le;
+      } in
+    let rel_k : Related (run_for k m (with_code s (prepend instrs rest))) mir =
+        quiet_related q k le in
+    let run_eq : run_for (start + k) m (starting m)
+        ≡ run_for k m (with_code s (prepend instrs rest)) =
+        run_for_add start k m (starting m) ∙ sym (ap (run_for k m) start_eq) in
+    subst (λ st. Related st mir) (sym run_eq) rel_k
+
+-- ## Clean walk from one clean MIR step
+
+pub clean_step_schedules :
+    {program : Program} {threads : List Thread} {world : World} {thread : Thread}
+    {after : MirState}
+    (found : get_elem? threads zero ≡ some thread)
+    (awake : is_asleep world zero ≡ false)
+    (by : StepBy program threads world zero thread after)
+    (reads_latest : missed_writes (schedules threads world zero thread found awake by) ≡ [])
+    (shaped : Shape after)
+    → CleanStep program (schedules threads world zero thread found awake by)
+clean_step_schedules {threads} {world} {thread} found awake by reads_latest shaped =
+    clean_step threads world thread found awake by reads_latest shaped
+
+pub clean_walk_of_step :
+    {program : Program} {a b : MirState}
+    (step : Step program a b)
+    (clean : CleanStep program step)
+    → CleanWalk program a b
+clean_walk_of_step {program} {a} {b} step clean =
+    cw_step a b b step clean (cw_nil b)
+
+pub clean_walk_schedules :
+    {program : Program} {threads : List Thread} {world : World} {thread : Thread}
+    {after : MirState}
+    (found : get_elem? threads zero ≡ some thread)
+    (awake : is_asleep world zero ≡ false)
+    (by : StepBy program threads world zero thread after)
+    (reads_latest : missed_writes (schedules threads world zero thread found awake by) ≡ [])
+    (shaped : Shape after)
+    → CleanWalk program (running threads world) after
+clean_walk_schedules {program} {threads} {world} {thread} {after}
+    found awake by reads_latest shaped =
+    cw_step (running threads world) after after
+      (schedules threads world zero thread found awake by)
+      (clean_step_schedules found awake by reads_latest shaped)
+      (cw_nil after)
+
+-- ## `_start` argument preparation as quiet plan prefixes
+
+-- The two WASI size queries at `_start` argument preparation keep the wasm snapshot, so they
+-- extend a plan by one quiet stretch followed by the next clean walk.
+pub plan_prepend_prep_size_queries :
+    {source : Source} {m : Module} {start : ℕ} {mir : MirState}
+    (bounds : ℕ) (s : WasmState) (below : List Val) (rest : Code)
+    (top : s.stack ≡ below)
+    (start_eq : with_code s
+        (prepend (size_query_instrs (bounds + 48) args_sizes_get
+          ++ size_query_instrs (bounds + 56) environ_sizes_get) rest)
+        ≡ run_for start m (starting m))
+    (base : Related (run_for start m (starting m)) mir)
+    (next_mir : MirState)
+    (walk : CleanWalk source.program mir next_mir)
+    (tail : Plan source m (start + (exec_prep_size_queries m s bounds below top).steps + 1)
+        next_mir)
+    → Plan source m start mir
+plan_prepend_prep_size_queries {source} {m} {start} {mir} bounds s below rest top
+    start_eq base next_mir walk tail =
+    plan_prepend_executes
+      (size_query_instrs (bounds + 48) args_sizes_get
+        ++ size_query_instrs (bounds + 56) environ_sizes_get)
+      s (record s { stack = below }) rest
+      (exec_prep_size_queries m s bounds below top) start_eq base refl
+      next_mir walk tail
+
+-- The WASI `args_get` and `environ_get` pointer writes of `_start` argument preparation keep
+-- the wasm snapshot, so they extend a plan the same way.
+pub plan_prepend_prep_host_gets :
+    {source : Source} {m : Module} {start : ℕ} {mir : MirState}
+    (s : WasmState) (argv_value envp_value args_value env_value : ℕ) (below : List Val)
+    (rest : Code)
+    (argv : get_elem? s.locals 5 ≡ some (vi64 argv_value))
+    (args : get_elem? s.locals 7 ≡ some (vi64 args_value))
+    (envp : get_elem? s.locals 6 ≡ some (vi64 envp_value))
+    (env : get_elem? s.locals 8 ≡ some (vi64 env_value))
+    (top : s.stack ≡ below)
+    (start_eq : with_code s
+        (prepend (host_get_instrs 5 7 args_get ++ host_get_instrs 6 8 environ_get) rest)
+        ≡ run_for start m (starting m))
+    (base : Related (run_for start m (starting m)) mir)
+    (next_mir : MirState)
+    (walk : CleanWalk source.program mir next_mir)
+    (tail : Plan source m
+        (start + (exec_prep_host_gets m s argv_value envp_value args_value env_value below
+          argv args envp env top).steps + 1) next_mir)
+    → Plan source m start mir
+plan_prepend_prep_host_gets {source} {m} {start} {mir} s argv_value envp_value args_value
+    env_value below rest argv args envp env top start_eq base next_mir walk tail =
+    plan_prepend_executes
+      (host_get_instrs 5 7 args_get ++ host_get_instrs 6 8 environ_get)
+      s (record s { stack = below }) rest
+      (exec_prep_host_gets m s argv_value envp_value args_value env_value below
+        argv args envp env top)
+      start_eq base refl next_mir walk tail
+
+-- ## Event steps
+
+-- Appending one shown request extends a subset.
+pub subset_append_one :
+    {A : Type 0} {l : List A} {a : A} {shown : List A}
+    (old : Subset l shown) (new : Mem a shown)
+    → Subset (l ++ [ a ]) shown
+subset_append_one {A} {l} {a} {shown} old new x m =
+    Or.elim (Mem-prop {a = x} {l = shown})
+      ((mem-append {a = x} {s = l} {t = [ a ]}).0 m)
+      (λ in_l. old x in_l)
+      (λ in_last.
+        ∥∥₁_elim in_last (Mem-prop {a = x} {l = shown}) λ d.
+          mem-cast (Memᴰ.eq_of_singleton d) new)
+
+-- A run whose wasm state gains one event and stays running relates to the same MIR running
+-- state as before when that request is among its shown calls.
+pub related_running_after_event :
+    {wasm_before wasm_after : WasmState} {e : WasmEvent}
+    {threads : List Thread} {world : World}
+    (bound : length threads ≤ 1)
+    (outcome_before : wasm_before.outcome ≡ none)
+    (outcome_after : wasm_after.outcome ≡ none)
+    (events_eq : wasm_after.events ≡ e ∷ wasm_before.events)
+    (old : Subset (map RequestOf (matched_events wasm_before.outcome (trace_of wasm_before)))
+        (calls_in world.trace))
+    (new_in : Mem (RequestOf e) (calls_in world.trace))
+    → Related wasm_after (running threads world)
+related_running_after_event {wasm_before} {wasm_after} {e} {threads} {world}
+    bound outcome_before outcome_after events_eq old new_in =
+    let before_trace : Subset (map RequestOf (trace_of wasm_before)) (calls_in world.trace) =
+        subst (λ o. Subset (map RequestOf (matched_events o (trace_of wasm_before)))
+            (calls_in world.trace))
+          outcome_before old in
+    let after_matched : matched_events wasm_after.outcome (trace_of wasm_after)
+        ≡ trace_of wasm_after =
+        ap (λ o. matched_events o (trace_of wasm_after)) outcome_after in
+    let trace_eq : trace_of wasm_after ≡ trace_of wasm_before ++ [ e ] =
+        ap reverse events_eq ∙ reverse-cons e wasm_before.events in
+    let map_eq : map RequestOf (trace_of wasm_after)
+        ≡ map RequestOf (trace_of wasm_before) ++ [ RequestOf e ] =
+        ap (map RequestOf) trace_eq ∙ map-append RequestOf (trace_of wasm_before) [ e ] in
+    let subset_after : Subset (map RequestOf (trace_of wasm_after))
+        (calls_in world.trace) =
+        subst (λ l. Subset l (calls_in world.trace)) (sym map_eq)
+          (subset_append_one before_trace new_in) in
+    let subset_matched :
+        Subset (map RequestOf (matched_events wasm_after.outcome (trace_of wasm_after)))
+          (calls_in world.trace) =
+        subst (λ l. Subset (map RequestOf l) (calls_in world.trace))
+          (sym after_matched) subset_after in
+    related_running threads world bound outcome_after subset_matched
+
+-- A `wrote` event step keeps the same related MIR running state when the write's request is
+-- among that state's shown calls.
+pub related_running_after_wrote :
+    {wasm_before wasm_after : WasmState}
+    {fd iovs iovs_len nwritten : ℕ} {bytes : List ℕ}
+    {threads : List Thread} {world : World}
+    (bound : length threads ≤ 1)
+    (outcome_before : wasm_before.outcome ≡ none)
+    (outcome_after : wasm_after.outcome ≡ none)
+    (events_eq : wasm_after.events
+        ≡ wrote fd iovs iovs_len nwritten bytes ∷ wasm_before.events)
+    (old : Subset (map RequestOf (matched_events wasm_before.outcome (trace_of wasm_before)))
+        (calls_in world.trace))
+    (new_in : Mem (RequestOf (wrote fd iovs iovs_len nwritten bytes)) (calls_in world.trace))
+    → Related wasm_after (running threads world)
+related_running_after_wrote {wasm_before} {wasm_after} {fd} {iovs} {iovs_len} {nwritten} {bytes}
+    {threads} {world} bound outcome_before outcome_after events_eq old new_in =
+    related_running_after_event {wasm_before = wasm_before} {wasm_after = wasm_after}
+      {e = wrote fd iovs iovs_len nwritten bytes} {threads = threads} {world = world}
+      bound outcome_before outcome_after events_eq old new_in
