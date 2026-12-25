@@ -18,6 +18,7 @@ ghost { from RattleLemmas.Results use IfOk, OnOk };
 ghost { from native.List use get_elem? };
 ghost { from Rattle.layout.specs.Internal.Functions use IsCurrent };
 ghost { from RattleWasm.Values use sign_extend_low };
+ghost { from Rattle.wasm64_backend.types use abi-Scalar as AbiScalar };
 
 use crate::abi::{self, MAX_LOCAL, Passing, Scalar, Signature, TyInfo, ValType, ValueKind};
 use crate::encode::Emit;
@@ -1070,6 +1071,15 @@ impl<'a> Codegen<'a> {
         arms: mir::List<'_, Arm<'_>>,
         otherwise: Body<'_>,
     ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result ((scalar : AbiScalar) × (a b c : List ℕ) × (specs.float_scalar scalar ≡ false)
+              × specs.StoresSwitched self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0
+                  subject scalar self.old.out a
+              × specs.Appends a b [ 0x02, 0x40 ]
+              × specs.EmitsArms self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0
+                  self.old.tmp_f64.field-0 (specs.switch_mask scalar) arms otherwise b c
+              × specs.Appends c self.new.out [ 0x0b ])
+        }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
@@ -1080,7 +1090,7 @@ impl<'a> Codegen<'a> {
         let width = scalar.bits();
         self.emit_operand_scalar(subject)?;
         if width < 64 {
-            self.i64_const(mask_bits(0xffff_ffff_ffff_ffff, width));
+            self.i64_const((1u64 << width) - 1);
             self.op(0x83);
         }
         self.local_set(self.tmp_i64);
@@ -1091,37 +1101,68 @@ impl<'a> Codegen<'a> {
         self.control.push(false);
 
         let width_mask: u128 = if width < 64 {
-            u128::MAX >> (128 - width)
+            (1u128 << width) - 1
         } else {
             0xffff_ffff_ffff_ffffu128
         };
-        let mut arm_iter = arms.clone();
-        while let Some(arm) = arm_iter.next() {
-            let keys = arm.keys.clone();
-            let body = arm.body.clone();
-            let mut key_iter = keys;
-            while let Some(key) = key_iter.next() {
-                // A key with bits above the switched integer's width can never match its bits.
-                if key <= width_mask {
-                    let key_bits = (key & u64::MAX as u128) as u64;
-                    self.local_get(self.tmp_i64);
-                    self.i64_const(key_bits);
-                    self.op(0x51);
-                    self.op(0x04);
-                    self.op(0x40);
-                    self.control.push(false);
-                    self.emit_body(body.clone())?;
-                    let depth = self.branch_depth(done_index)?;
-                    self.op(0x0c);
-                    self.out.u32(depth);
-                    let _ = self.control.pop();
-                    self.op(0x0b);
-                }
-            }
-        }
-        self.emit_body(otherwise)?;
+        self.emit_arms(arms, otherwise, width_mask, done_index)?;
         let _ = self.control.pop();
         self.op(0x0b);
+        Ok(())
+    }
+
+    /// A switch's arms inside its block, at `done` of `control`, then its otherwise body; a key
+    /// above `mask` gets no test.
+    fn emit_arms(
+        &mut self,
+        arms: mir::List<'_, Arm<'_>>,
+        otherwise: Body<'_>,
+        mask: u128,
+        done: usize,
+    ) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.EmitsArms self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0
+              self.old.tmp_f64.field-0 mask arms otherwise self.old.out self.new.out)
+        }
+        ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+    {
+        let mut arm_iter = arms.clone();
+        while let Some(arm) = arm_iter.next() {
+            self.emit_keys(arm.keys.clone(), arm.body.clone(), mask, done)?;
+        }
+        self.emit_body(otherwise)?;
+        Ok(())
+    }
+
+    /// One arm's key tests, each around the arm's body and a branch out of the block at `done`.
+    fn emit_keys(&mut self, keys: mir::List<'_, u128>, body: Body<'_>, mask: u128, done: usize) -> Result<(), Refusal>
+        ensures out {
+            OnOk result (specs.EmitsKeys self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0
+              self.old.tmp_f64.field-0 mask keys body self.old.out self.new.out)
+        }
+        ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
+        ensures grows { specs.Grows self.old.out self.new.out }
+    {
+        let mut key_iter = keys;
+        while let Some(key) = key_iter.next() {
+            // A key with bits above the switched integer's width can never match its bits.
+            if key <= mask {
+                let key_bits = (key & u64::MAX as u128) as u64;
+                self.local_get(self.tmp_i64);
+                self.i64_const(key_bits);
+                self.op(0x51);
+                self.op(0x04);
+                self.op(0x40);
+                self.control.push(false);
+                self.emit_body(body.clone())?;
+                let depth = self.branch_depth(done)?;
+                self.op(0x0c);
+                self.out.u32(depth);
+                let _ = self.control.pop();
+                self.op(0x0b);
+            }
+        }
         Ok(())
     }
 

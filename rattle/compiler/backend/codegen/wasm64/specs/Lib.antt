@@ -19,10 +19,12 @@ from Rattle.mir.types use
 from Rattle.wasm64_backend.types use
     F32, F64, I32, I64, abi-Scalar as Scalar, abi-ValType, abi-ValueKind as ValueKind,
     codegen-LocalInfo as LocalInfo
-from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.mir.types use rvalue-Operand as Operand, rvalue-Projection as Projection
+from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place
 from Rattle.mir.types use rvalue-Rvalue as Rvalue-variants
 from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue
 from Rattle.mir.specs.Types.BodyStatement use Statement
+from Rattle.mir.specs.Types.BodyArm use Arm
 from Rattle.mir.types use body-Statement as Statement-variants, body-AbortKind as AbortKind
 from Rattle.mir.specs.Bodies use Body as MirBody, TakesStatement, body_of as mir_body_of
 from RattleLanguage.Syntax use skip
@@ -41,7 +43,7 @@ from RattleWasm.Syntax use
     fu_nearest, fu_sqrt, fb_sub, fb_add, fb_copysign, i64_clz, i64_ctz, i64_popcnt, i64_extend_i32_u,
     f64_promote_f32, f32_demote_f64, b_rotl, b_rotr, FBinOp, fb_mul, fb_div, i64_trunc_f, i64_trunc_sat_f,
     f_convert_i64, i32_reinterpret_f32, i64_reinterpret_f64, f32_reinterpret_i32, f64_reinterpret_i64, i32_wrap_i64,
-    br, unreachable
+    br, unreachable, memory_copy, global_set, return
 from RattleWasm.Values use Val, ValType, sign_extend_low, t_f32, t_f64, t_i32, t_i64, vf32, vf64, vi32, vi64
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -1734,6 +1736,92 @@ AssignsWide op frame locals operands al ah bl bh rl rh overflow base old new =
         × StoresField frame first_offset first bl mid2 mid3
         × StoresField frame second_offset second bh mid3 new)
 
+-- ## Stores
+
+-- What `store_wide_constant` adds after the address on the stack: a `drop` of it for
+-- uninitialized bytes, or else the address set into `tmp` and the constant's two halves, set into
+-- the next two temporaries, stored 8 bytes apart through it.
+abbrev pub StoresWideConstant : (frame : ℕ) → (locals : List LocalInfo) → (tmp : ℕ) → Operand
+    → (old new : List ℕ) → Type 0
+StoresWideConstant frame locals tmp operand old new =
+    Adds old new drop
+      ⊎ ((mid1 mid2 : List ℕ) × Adds old mid1 (local_set tmp)
+          × LoadsHalves frame locals operand (tmp_at tmp 1) (tmp_at tmp 2) mid1 mid2
+          × Emits mid2 new
+              [ local_get tmp, local_get (tmp_at tmp 1), store_i64 8 0,
+                local_get tmp, local_get (tmp_at tmp 2), store_i64 8 8 ])
+
+-- ## Places
+
+-- The code `emit_place_address` adds for each projection after the pointer: a field's offset,
+-- which the layout gives, added unless it is 0; an element's or a further place's index times
+-- its stride, added. An `Unaligned` projection adds no code.
+abbrev pub PushesProjections : (frame : ℕ) → (locals : List LocalInfo) → List Projection
+    → (old new : List ℕ) → Type 0
+PushesProjections _ _ [] old new = new ≡ old
+PushesProjections frame locals (Projection.Field _ _ ∷ rest) old new =
+    (offset : ℕ) × (mid : List ℕ) × AddsAll old mid (cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ])
+      × PushesProjections frame locals rest mid new
+PushesProjections frame locals (Projection.Element index ∷ rest) old new =
+    (stride : ℕ) × (a b : List ℕ) × PushesOperand frame locals index old a
+      × AddsAll a b [ const (vi64 stride), i64_binop b_mul, i64_binop b_add ]
+      × PushesProjections frame locals rest b new
+PushesProjections frame locals (Projection.Further count ∷ rest) old new =
+    (stride : ℕ) × (a b : List ℕ) × PushesOperand frame locals count old a
+      × AddsAll a b [ const (vi64 stride), i64_binop b_mul, i64_binop b_add ]
+      × PushesProjections frame locals rest b new
+PushesProjections frame locals (Projection.Unaligned ∷ rest) old new =
+    PushesProjections frame locals rest old new
+
+-- What `emit_place_address` emits: the pointer operand, then each projection's code in order.
+abbrev pub PushesPlace : (frame : ℕ) → (locals : List LocalInfo) → Place → (old new : List ℕ) → Type 0
+PushesPlace frame locals place old new =
+    (mid : List ℕ) × PushesOperand frame locals place.pointer old mid
+      × PushesProjections frame locals place.projections mid new
+
+-- What a `Store` statement emits after the place's address: a scalar operand and its store; a
+-- 128-bit constant's store; a `drop` of the address for a unit or empty value; or a copy of
+-- `size` bytes from the source local's home.
+abbrev pub StoresValue : (frame : ℕ) → (locals : List LocalInfo) → (tmp : ℕ) → Operand
+    → (old new : List ℕ) → Type 0
+StoresValue frame locals tmp value old new =
+    ((scalar : Scalar) × (mid : List ℕ) × PushesOperand frame locals value old mid
+        × AddsSome mid new (scalar_store scalar 0))
+      ⊎ StoresWideConstant frame locals tmp value old new
+      ⊎ Adds old new drop
+      ⊎ ((source : ℕ) × (value ≡ Operand.Copy source) × (size : ℕ) × (a b : List ℕ)
+          × AddsAll old a (frame_address frame (home_offset locals source))
+          × Adds a b (const (vi64 size)) × Adds b new memory_copy)
+
+-- ## Returns
+
+-- What `emit_return` adds after it restores the stack pointer, for a result passed by address in
+-- the hidden result local `hidden`: nothing for an empty result, or that address and then the
+-- constant's store or a copy of `size` bytes from the source local's home.
+abbrev pub CopiesResult : (frame : ℕ) → (locals : List LocalInfo) → (tmp hidden : ℕ) → Operand
+    → (old new : List ℕ) → Type 0
+CopiesResult frame locals tmp hidden operand old new =
+    (new ≡ old)
+      ⊎ ((mid : List ℕ) × Adds old mid (local_get hidden) × StoresWideConstant frame locals tmp operand mid new)
+      ⊎ ((source : ℕ) × (operand ≡ Operand.Copy source) × (size : ℕ) × (a b c : List ℕ)
+          × Adds old a (local_get hidden) × AddsAll a b (frame_address frame (home_offset locals source))
+          × Adds b c (const (vi64 size)) × Adds c new memory_copy)
+
+-- How the result leaves: nothing, the operand's scalar, or a copy through the hidden result local.
+abbrev pub PassesResult : (frame : ℕ) → (locals : List LocalInfo) → (tmp : ℕ) → Operand
+    → (old new : List ℕ) → Type 0
+PassesResult frame locals tmp operand old new =
+    (new ≡ old) ⊎ PushesOperand frame locals operand old new
+      ⊎ ((hidden : ℕ) × CopiesResult frame locals tmp hidden operand old new)
+
+-- What `emit_return` emits: the entry stack pointer, kept in local `sp`, set back into global 0;
+-- the result; and `return`.
+abbrev pub ReturnsCode : (frame : ℕ) → (locals : List LocalInfo) → (tmp : ℕ) → Operand
+    → (old new : List ℕ) → Type 0
+ReturnsCode frame locals tmp operand old new =
+    (sp : ℕ) × (a b : List ℕ) × Emits old a [ local_get sp, global_set 0 ]
+      × PassesResult frame locals tmp operand a b × Adds b new return
+
 -- ## Statements
 
 -- The lowering `emit_binary` picks for `op` on `ty`: a 128-bit compare, for a type with no scalar,
@@ -1796,43 +1884,121 @@ EmitsLeaf _ _ _ _ (Statement-variants.Exit _) old new = (depth : ℕ) × Adds ol
 EmitsLeaf _ _ _ _ (Statement-variants.Abort AbortKind.UserAbort) old new = Adds old new unreachable
 EmitsLeaf _ _ _ _ (Statement-variants.Abort _) old new = Emits old new trap_load
 EmitsLeaf _ _ _ _ Statement-variants.Unreachable old new = Adds old new unreachable
+EmitsLeaf frame locals tmp _ (Statement-variants.Return value) old new = ReturnsCode frame locals tmp value old new
+EmitsLeaf frame locals tmp _ (Statement-variants.Store place value) old new =
+    (mid : List ℕ) × PushesPlace frame locals place old mid × StoresValue frame locals tmp value mid new
 EmitsLeaf _ _ _ _ (Statement-variants.Label _) _ _ = false ≡ true
 EmitsLeaf _ _ _ _ (Statement-variants.Block _) _ _ = false ≡ true
 EmitsLeaf _ _ _ _ (Statement-variants.Loop _) _ _ = false ≡ true
 EmitsLeaf _ _ _ _ (Statement-variants.Cond _ _ _) _ _ = false ≡ true
 EmitsLeaf _ _ _ _ _ old new = Grows old new
 
+-- What `emit_with_storage` emits before its body: the address of `local`'s home, the address
+-- `offset` bytes into the frame, where the storage starts, and a store of that address into the
+-- local, as the scalar the local holds.
+abbrev pub OpensStorage : (frame : ℕ) → (locals : List LocalInfo) → (local : ℕ) → (old new : List ℕ) → Type 0
+OpensStorage frame locals local old new =
+    (info : LocalInfo) × (get_elem? locals local ≡ some info) × (scalar : Scalar)
+      × (info.kind ≡ ValueKind.Scalar scalar) × (offset : ℕ) × (a b : List ℕ)
+      × AddsAll old a (frame_address frame (home_offset locals local)) × AddsAll a b (frame_address frame offset)
+      × AddsSome b new (scalar_store scalar 0)
+
+-- ## Switches
+
+-- The widest key a switch on `scalar` can match: all ones in its width, at most 64 bits.
+abbrev pub switch_mask : Scalar → ℕ
+switch_mask scalar = cond (ltb (8 * scalar_bytes scalar) 64) (2 ^ (8 * scalar_bytes scalar) - 1) (2 ^ 64 - 1)
+
+-- The subject of a switch on `scalar`, its high bits cleared when it is narrower than 64 bits,
+-- saved in `tmp`.
+abbrev pub StoresSwitched : (frame : ℕ) → (locals : List LocalInfo) → (tmp : ℕ) → Operand → Scalar
+    → (old new : List ℕ) → Type 0
+StoresSwitched frame locals tmp subject scalar old new =
+    (a b : List ℕ) × PushesOperand frame locals subject old a
+      × AddsAll a b (cond (ltb (8 * scalar_bytes scalar) 64)
+          [ const (vi64 (switch_mask scalar)), i64_binop b_and ] [])
+      × Adds b new (local_set tmp)
+
 -- What `emit_body` emits for a body: each statement's code, one after another. A block, a loop
 -- and a `Cond` put their bodies' code between the bytes that open and close a wasm `block`,
 -- `loop` or `if`; a loop ends its body with a branch back to its top.
-pub data EmitsBody (frame : ℕ) (locals : List LocalInfo) (tmp x : ℕ) : MirBody → (old new : List ℕ) → Type 0 where
-  body_end : {body : MirBody} {old : List ℕ}
-      → mir_body_of body ≡ skip → EmitsBody frame locals tmp x body old old
-  body_leaf : {body rest : MirBody} {first : Statement} {old mid new : List ℕ}
-      → TakesStatement body (some first) rest
-      → EmitsLeaf frame locals tmp x first old mid
-      → EmitsBody frame locals tmp x rest mid new
-      → EmitsBody frame locals tmp x body old new
-  body_block : {body rest inner : MirBody} {old a b c new : List ℕ}
-      → TakesStatement body (some (Statement-variants.Block inner)) rest
-      → Appends old a [ 0x02, 0x40 ] → EmitsBody frame locals tmp x inner a b → Appends b c [ 0x0b ]
-      → EmitsBody frame locals tmp x rest c new
-      → EmitsBody frame locals tmp x body old new
-  body_loop : {body rest inner : MirBody} {old a b c new : List ℕ}
-      → TakesStatement body (some (Statement-variants.Loop inner)) rest
-      → Appends old a [ 0x03, 0x40 ] → EmitsBody frame locals tmp x inner a b
-      → Appends b c [ 0x0c, 0x00, 0x0b ]
-      → EmitsBody frame locals tmp x rest c new
-      → EmitsBody frame locals tmp x body old new
-  body_cond : {body rest yes_body no_body : MirBody} {condition : Operand}
-      {old a b c d e f g h new : List ℕ}
-      → TakesStatement body (some (Statement-variants.Cond condition yes_body no_body)) rest
-      → PushesOperand frame locals condition old a
-      → Adds a b (const (vi64 0)) → Adds b c (i64_binop b_ne) → Appends c d [ 0x04, 0x40 ]
-      → EmitsBody frame locals tmp x yes_body d e → Appends e f [ 0x05 ]
-      → EmitsBody frame locals tmp x no_body f g → Appends g h [ 0x0b ]
-      → EmitsBody frame locals tmp x rest h new
-      → EmitsBody frame locals tmp x body old new
+mutual
+  pub data EmitsBody (frame : ℕ) : (locals : List LocalInfo) → (tmp x : ℕ) → MirBody → (old new : List ℕ) → Type 0 where
+    body_end : {locals : List LocalInfo} {tmp x : ℕ} {body : MirBody} {old : List ℕ}
+        → mir_body_of body ≡ skip → EmitsBody frame locals tmp x body old old
+    body_leaf : {locals : List LocalInfo} {tmp x : ℕ} {body rest : MirBody} {first : Statement} {old mid new : List ℕ}
+        → TakesStatement body (some first) rest
+        → EmitsLeaf frame locals tmp x first old mid
+        → EmitsBody frame locals tmp x rest mid new
+        → EmitsBody frame locals tmp x body old new
+    body_block : {locals : List LocalInfo} {tmp x : ℕ} {body rest inner : MirBody} {old a b c new : List ℕ}
+        → TakesStatement body (some (Statement-variants.Block inner)) rest
+        → Appends old a [ 0x02, 0x40 ] → EmitsBody frame locals tmp x inner a b → Appends b c [ 0x0b ]
+        → EmitsBody frame locals tmp x rest c new
+        → EmitsBody frame locals tmp x body old new
+    body_loop : {locals : List LocalInfo} {tmp x : ℕ} {body rest inner : MirBody} {old a b c new : List ℕ}
+        → TakesStatement body (some (Statement-variants.Loop inner)) rest
+        → Appends old a [ 0x03, 0x40 ] → EmitsBody frame locals tmp x inner a b
+        → Appends b c [ 0x0c, 0x00, 0x0b ]
+        → EmitsBody frame locals tmp x rest c new
+        → EmitsBody frame locals tmp x body old new
+    body_cond : {locals : List LocalInfo} {tmp x : ℕ} {body rest yes_body no_body : MirBody} {condition : Operand}
+        {old a b c d e f g h new : List ℕ}
+        → TakesStatement body (some (Statement-variants.Cond condition yes_body no_body)) rest
+        → PushesOperand frame locals condition old a
+        → Adds a b (const (vi64 0)) → Adds b c (i64_binop b_ne) → Appends c d [ 0x04, 0x40 ]
+        → EmitsBody frame locals tmp x yes_body d e → Appends e f [ 0x05 ]
+        → EmitsBody frame locals tmp x no_body f g → Appends g h [ 0x0b ]
+        → EmitsBody frame locals tmp x rest h new
+        → EmitsBody frame locals tmp x body old new
+    body_storage : {locals : List LocalInfo} {tmp x : ℕ} {body rest inner : MirBody} {local : ℕ} {ty : _} {old a b new : List ℕ}
+        → TakesStatement body (some (Statement-variants.WithStorage local ty inner)) rest
+        → OpensStorage frame locals local old a → EmitsBody frame locals tmp x inner a b
+        → EmitsBody frame locals tmp x rest b new
+        → EmitsBody frame locals tmp x body old new
+    body_witness : {locals vars : List LocalInfo} {tmp x index : ℕ} {body rest inner : MirBody} {table : Operand}
+        {trait_id : _} {terms : _} {variables : _} {old a b c new : List ℕ}
+        → TakesStatement body (some (Statement-variants.WithWitness table trait_id terms variables inner)) rest
+        → PushesOperand frame locals table old a → Adds a b (local_set (extra_at x index))
+        → EmitsBody frame (locals ++ vars) tmp x inner b c
+        → EmitsBody frame locals tmp x rest c new
+        → EmitsBody frame locals tmp x body old new
+    body_switch : {locals : List LocalInfo} {tmp x : ℕ} {body rest otherwise : MirBody} {subject : Operand} {arms : List Arm}
+        {scalar : Scalar} {old a b c d new : List ℕ}
+        → TakesStatement body (some (Statement-variants.Switch subject arms otherwise)) rest
+        → float_scalar scalar ≡ false
+        → StoresSwitched frame locals tmp subject scalar old a → Appends a b [ 0x02, 0x40 ]
+        → EmitsArms frame locals tmp x (switch_mask scalar) arms otherwise b c → Appends c d [ 0x0b ]
+        → EmitsBody frame locals tmp x rest d new
+        → EmitsBody frame locals tmp x body old new
+
+  -- A switch's arms inside its block: each arm's keys, then the otherwise body.
+  pub data EmitsArms (frame : ℕ) : (locals : List LocalInfo) → (tmp x mask : ℕ)
+      → List Arm → MirBody → (old new : List ℕ) → Type 0 where
+    arms_end : {locals : List LocalInfo} {tmp x mask : ℕ} {otherwise : MirBody} {old new : List ℕ}
+        → EmitsBody frame locals tmp x otherwise old new
+        → EmitsArms frame locals tmp x mask [] otherwise old new
+    arms_next : {locals : List LocalInfo} {tmp x mask : ℕ} {arm : Arm} {rest : List Arm} {otherwise : MirBody} {old mid new : List ℕ}
+        → EmitsKeys frame locals tmp x mask arm.keys arm.body old mid
+        → EmitsArms frame locals tmp x mask rest otherwise mid new
+        → EmitsArms frame locals tmp x mask (arm ∷ rest) otherwise old new
+
+  -- An arm's keys, each a test of `tmp` around the arm's body and a `br` out of the switch's
+  -- block. A key above `mask` gets none, as the switched integer's bits can never be it.
+  pub data EmitsKeys (frame : ℕ) : (locals : List LocalInfo) → (tmp x mask : ℕ)
+      → List ℕ → MirBody → (old new : List ℕ) → Type 0 where
+    keys_end : {locals : List LocalInfo} {tmp x mask : ℕ} {body : MirBody} {old : List ℕ} → EmitsKeys frame locals tmp x mask [] body old old
+    keys_skip : {locals : List LocalInfo} {tmp x mask : ℕ} {key : ℕ} {keys : List ℕ} {body : MirBody} {old new : List ℕ}
+        → leb key mask ≡ false
+        → EmitsKeys frame locals tmp x mask keys body old new
+        → EmitsKeys frame locals tmp x mask (key ∷ keys) body old new
+    keys_test : {locals : List LocalInfo} {tmp x mask : ℕ} {key : ℕ} {keys : List ℕ} {body : MirBody} {depth : ℕ} {old a b c d e new : List ℕ}
+        → leb key mask ≡ true
+        → AddsAll old a [ local_get tmp, const (vi64 (key % 2 ^ 64)), i64_binop b_eq ]
+        → Appends a b [ 0x04, 0x40 ] → EmitsBody frame locals tmp x body b c
+        → Adds c d (br depth) → Appends d e [ 0x0b ]
+        → EmitsKeys frame locals tmp x mask keys body e new
+        → EmitsKeys frame locals tmp x mask (key ∷ keys) body old new
 
 -- What `emit_statement` emits for one statement. `frame` is the frame pointer's local, `tmp` the
 -- first `i64` temporary and `x` the scratch `f64` local.
@@ -1849,6 +2015,15 @@ EmitsStatement frame locals tmp x (Statement-variants.Cond condition yes_body no
       × Adds a b (const (vi64 0)) × Adds b c (i64_binop b_ne) × Appends c d [ 0x04, 0x40 ]
       × EmitsBody frame locals tmp x yes_body d e × Appends e f [ 0x05 ]
       × EmitsBody frame locals tmp x no_body f g × Appends g new [ 0x0b ]
+EmitsStatement frame locals tmp x (Statement-variants.WithStorage local _ inner) old new =
+    (a : List ℕ) × OpensStorage frame locals local old a × EmitsBody frame locals tmp x inner a new
+EmitsStatement frame locals tmp x (Statement-variants.Switch subject arms otherwise) old new =
+    (scalar : Scalar) × (a b c : List ℕ) × float_scalar scalar ≡ false
+      × StoresSwitched frame locals tmp subject scalar old a × Appends a b [ 0x02, 0x40 ]
+      × EmitsArms frame locals tmp x (switch_mask scalar) arms otherwise b c × Appends c new [ 0x0b ]
+EmitsStatement frame locals tmp x (Statement-variants.WithWitness table _ _ _ inner) old new =
+    (index : ℕ) × (vars : List LocalInfo) × (a b : List ℕ) × PushesOperand frame locals table old a
+      × Adds a b (local_set (extra_at x index)) × EmitsBody frame (locals ++ vars) tmp x inner b new
 EmitsStatement frame locals tmp x statement old new = EmitsLeaf frame locals tmp x statement old new
 
 -- A statement's code, then the rest of the body's.
@@ -1871,9 +2046,12 @@ emits_body_step (Statement-variants.Vector v0 v1) taken leaf rest = body_leaf {f
 emits_body_step (Statement-variants.Bulk v0 v1 v2) taken leaf rest = body_leaf {first = Statement-variants.Bulk v0 v1 v2} taken leaf rest
 emits_body_step (Statement-variants.Call v0 v1 v2) taken leaf rest = body_leaf {first = Statement-variants.Call v0 v1 v2} taken leaf rest
 emits_body_step (Statement-variants.ReadConstant v0 v1 v2 v3) taken leaf rest = body_leaf {first = Statement-variants.ReadConstant v0 v1 v2 v3} taken leaf rest
-emits_body_step (Statement-variants.WithStorage v0 v1 v2) taken leaf rest = body_leaf {first = Statement-variants.WithStorage v0 v1 v2} taken leaf rest
-emits_body_step (Statement-variants.WithWitness v0 v1 v2 v3 v4) taken leaf rest = body_leaf {first = Statement-variants.WithWitness v0 v1 v2 v3 v4} taken leaf rest
-emits_body_step (Statement-variants.Switch v0 v1 v2) taken leaf rest = body_leaf {first = Statement-variants.Switch v0 v1 v2} taken leaf rest
+emits_body_step (Statement-variants.WithStorage _ _ _) taken (_, opened, inner) rest =
+    body_storage taken opened inner rest
+emits_body_step (Statement-variants.WithWitness _ _ _ _ _) taken (_, _, _, _, pushed, set, inner) rest =
+    body_witness taken pushed set inner rest
+emits_body_step (Statement-variants.Switch _ _ _) taken (_, _, _, _, float, stored, opened, arms, closed) rest =
+    body_switch taken float stored opened arms closed rest
 emits_body_step (Statement-variants.Exit v0) taken leaf rest = body_leaf {first = Statement-variants.Exit v0} taken leaf rest
 emits_body_step (Statement-variants.Return v0) taken leaf rest = body_leaf {first = Statement-variants.Return v0} taken leaf rest
 emits_body_step (Statement-variants.Label v0) taken leaf rest = body_leaf {first = Statement-variants.Label v0} taken leaf rest
