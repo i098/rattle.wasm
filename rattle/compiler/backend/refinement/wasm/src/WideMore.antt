@@ -692,7 +692,8 @@ compare_value op ty a b v w fa fb c gives = absurd (false≢true c)
 
 -- `left op right` on 128-bit locals for the six comparisons, as `emit_wide_compare` lowers it:
 -- both operands' halves are loaded, the flag is computed and widened to an i64. Where MIR defines
--- the comparison, the code pushes the i64 of MIR's boolean and keeps the match.
+-- the comparison, the code pushes the i64 of MIR's boolean, sets only the four half locals and
+-- keeps the frame local, so `wide_matches_keep` keeps the match.
 pub wide_compare : {homes wide : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
     (m : Module) (s : State) (op : BinaryOp) (ty : IntTy) (a b : ℤ) (v : Value)
     (left right : Local) (left_home right_home : Home) (al ah bl bh : ℕ)
@@ -704,14 +705,13 @@ pub wide_compare : {homes wide : Homes} {frame_local : ℕ} {locals : Locals} {m
     → wide right ≡ some right_home → locals right ≡ some (int ty b)
     → apart5 frame_local al ah bl bh ≡ true
     → al < length s.locals → ah < length s.locals → bl < length s.locals → bh < length s.locals
-    → (t : State)
+    → (after : List Val)
       × Executes m
           (load_halves_code frame_local left_home.offset al ah
             ++ (load_halves_code frame_local right_home.offset bl bh
               ++ (compare_body op (is_signed ty) al ah bl bh ++ [ i64_extend_i32_u ])))
-          s t
-      × (t.stack ≡ vi64 (word_of v) ∷ s.stack)
-      × WideMatches homes wide frame_local locals memory t
+          s (record s { locals = after; stack = vi64 (word_of v) ∷ s.stack })
+      × (get_elem? after frame_local ≡ get_elem? s.locals frame_local)
 wide_compare m s op ty a b v left right left_home right_home al ah bl bh w c gives wide lat la rat rb
     apart al_in ah_in bl_in bh_in =
   let x = wide_word (int ty a) in
@@ -724,14 +724,12 @@ wide_compare m s op ty a b v left right left_home right_home al ah bl bh w c giv
   let fb : fits ty b ≡ true = grind_qf ((w.holds right right_home (int ty b) rat rb).0) in
   let flag = cond (compare_flag op (is_signed ty) x y) 1 0 in
   let value : flag ≡ word_of v = compare_value op ty a b v wide fa fb c gives in
-  let t = record s4 { stack = vi64 (word_of v) ∷ s.stack } in
-  ( t,
+  ( l.locals,
     executes_append loaded.2 (executes_append loaded.3 (executes_append
       (run_compare_body m s4 op (is_signed ty) al ah bl bh x y c l.at_al l.at_ah l.at_bl l.at_bh)
       (executes_to (ap (λ n. record s4 { stack = vi64 n ∷ s.stack; code = cnil; outcome = none }) value)
         (exec_i64_extend_i32_u m _ flag s.stack refl)))),
-    refl,
-    wide_matches_keep {t = t} w l.frame_is refl refl )
+    l.frame_is )
 
 -- ## Overflow of a 128-bit add or subtract
 
