@@ -1,0 +1,1375 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Unbounded run invariants for the wasm64 machine model.
+--
+-- `Executes` and `RunsUnder` need a step count known up front, so they do not cover loops whose
+-- trip count depends on memory (such as walking a free list or spinning on a lock). This module
+-- gives two tools that need no step count:
+--
+-- 1. `RunInvariant m I`: a whole-machine state fact kept by every `step m`, lifted to `run_for`
+--    and `Run m`. `AtMem P` lifts a memory fact `P : Memory → Type 0`, and `exec_ins_pure_mem`
+--    discharges every non-writing instruction.
+-- 2. `Keeps m P Post Exit Ret code s`: a structured, step-by-step guarantee that running `code`
+--    from `s` keeps `P` on linear memory at every single step (including inside nested blocks,
+--    loops of any or unbounded length, `if`/`else`, `br`/`br_if`, `call`, `return`, `memory.fill`,
+--    `memory.grow`, atomics and traps), and establishes `Post`, `Exit` or `Ret` when it leaves
+--    `code`. `keeps_adequacy` turns a `Keeps` proof of a module's start function into
+--    `(t : ℕ) → P (r.state t).mem` for every `r : Run m`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from RattleWasm.Execution use prepend, prepend_append, prepend_nil, run_for_add, with_code
+from RattleWasm.Machine use
+    Frame, Run, State, as_lane, atomic_trap, do_branch, do_return, eval_i32, eval_i64, exec_ins,
+    finish, finish_frames, frame_block, frame_function, frame_loop, halt_returned, lane_val,
+    overflows, pop_args, run_for, sign_extend64, starting, step, step_br_if, trap_state,
+    valid_width, zeroes
+from RattleWasm.Memory use Memory, fill, grow, in_bounds, load_le, may_grow, store_le
+from RattleWasm.Syntax use
+    BinOp, Code, Func, Instr, Lane, Module, Outcome, Trap, a_cmpxchg, a_load, a_rmw, a_store,
+    atomic, atomic_fence, atomic_notify, atomic_wait32, block, br, br_if, call, call_indirect,
+    ccons, cnil, code_of, const, data_drop, drop, f32_demote_f64, f32_reinterpret_i32,
+    f64_promote_f32, f64_reinterpret_i64, f_binop, f_compare, f_convert_i64, f_unop, global_get,
+    global_set, host, i32_binop, i32_eqz as ins_i32_eqz, i32_reinterpret_f32, i32_wrap_i64,
+    i64_binop, i64_clz as ins_i64_clz, i64_ctz as ins_i64_ctz, i64_eqz as ins_i64_eqz,
+    i64_extend_i32_s, i64_extend_i32_u, i64_extend_s, i64_popcnt as ins_i64_popcnt,
+    i64_reinterpret_f64, i64_trunc_f, i64_trunc_sat_f, if_else, if_i32, load_f, load_i32,
+    load_i64, local_get, local_set, local_tee, loop, memory_copy, memory_fill, memory_grow,
+    memory_init, memory_size, nop, return, returned, select, store_f, store_i32, store_i64,
+    trap_call_stack, trap_out_of_bounds, trap_unreachable, trapped, unreachable
+from RattleWasm.Values use
+    Val, i32_eqz, i64_eqz, two64, vf32, vf64, vi32, vi64, wrap64
+from RattleWasm.Encoding use lane_wide, lane_width
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, set, take
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+
+-- ## Part 1: Whole-machine step invariants
+
+-- A state fact preserved by every single step of `m`.
+pub record RunInvariant (m : Module) (I : State → Type 0) : Type 0 where
+  pub keeps : (s : State) → I s → I (step m s)
+
+-- A step invariant holds after any number of steps from a starting state that satisfies it.
+pub run_for_keeps : {m : Module} {I : State → Type 0}
+    → RunInvariant m I → (n : ℕ) (s : State) → I s → I (run_for n m s)
+run_for_keeps _ zero _ held = held
+run_for_keeps {m = m} inv (suc n) s held = run_for_keeps inv n (step m s) (inv.keeps s held)
+
+-- One extra step after `run_for n`.
+pub run_for_suc : (n : ℕ) (m : Module) (s : State) → run_for (suc n) m s ≡ step m (run_for n m s)
+run_for_suc zero _ _ = refl
+run_for_suc (suc n) m s = run_for_suc n m (step m s)
+
+-- Every `Run m` agrees with `run_for` on `starting m`.
+pub run_eq_run_for : (m : Module) (r : Run m) (t : ℕ)
+    → r.state t ≡ run_for t m (starting m)
+run_eq_run_for m r zero = r.starts
+run_eq_run_for m r (suc t) =
+    r.steps t ∙ ap (step m) (run_eq_run_for m r t) ∙ sym (run_for_suc t m (starting m))
+
+-- A step invariant that holds at `starting m` holds at every time of every `Run m`.
+pub run_keeps : {m : Module} {I : State → Type 0}
+    → RunInvariant m I → (r : Run m) → I (starting m) → (t : ℕ) → I (r.state t)
+run_keeps {m = m} {I = I} inv r start t =
+    subst I (sym (run_eq_run_for m r t)) (run_for_keeps inv t (starting m) start)
+
+-- Lifts a memory fact `P` to a state fact.
+abbrev pub AtMem : (Memory → Type 0) → State → Type 0
+AtMem P s = P s.mem
+
+-- Preserves `P` on linear memory whenever a step leaves `mem` unchanged.
+pub keeps_mem_same : {m : Module} {P : Memory → Type 0} {s : State}
+    → (step m s).mem ≡ s.mem → P s.mem → P (step m s).mem
+keeps_mem_same {P = P} same held = subst P (sym same) held
+
+-- Memory-preservation lemmas for frame transitions and non-writing instructions.
+
+pub finish_mem_same : (s : State) → (finish s).mem ≡ s.mem
+finish_mem_same s = by_frames s.frames
+  where
+    by_frames : (fs : List Frame) → (finish_frames s fs).mem ≡ s.mem
+    by_frames [] = refl
+    by_frames (frame_block _ _ _ ∷ _) = refl
+    by_frames (frame_loop _ _ _ ∷ _) = refl
+    by_frames (frame_function _ _ _ _ ∷ _) = refl
+
+pub do_return_mem_same : (s : State) (fs : List Frame) → (do_return s fs).mem ≡ s.mem
+do_return_mem_same s [] = refl
+do_return_mem_same s (frame_block _ _ _ ∷ rest) = do_return_mem_same s rest
+do_return_mem_same s (frame_loop _ _ _ ∷ rest) = do_return_mem_same s rest
+do_return_mem_same s (frame_function _ _ _ _ ∷ _) = refl
+
+pub do_branch_mem_same : (s : State) (d : ℕ) (fs : List Frame) → (do_branch s d fs).mem ≡ s.mem
+do_branch_mem_same s zero [] = refl
+do_branch_mem_same s (suc _) [] = refl
+do_branch_mem_same s zero (frame_block _ _ _ ∷ _) = refl
+do_branch_mem_same s zero (frame_loop _ _ _ ∷ _) = refl
+do_branch_mem_same s zero (frame_function count cl cs cc ∷ rest) =
+    do_return_mem_same s (frame_function count cl cs cc ∷ rest)
+do_branch_mem_same s (suc d) (frame_block _ _ _ ∷ rest) = do_branch_mem_same s d rest
+do_branch_mem_same s (suc d) (frame_loop _ _ _ ∷ rest) = do_branch_mem_same s d rest
+do_branch_mem_same s (suc _) (frame_function _ _ _ _ ∷ _) = refl
+
+-- Instructions that never change linear memory.
+abbrev pub is_pure_instr : Instr → Bool
+is_pure_instr nop = true
+is_pure_instr (const _) = true
+is_pure_instr drop = true
+is_pure_instr select = true
+is_pure_instr (local_get _) = true
+is_pure_instr (local_set _) = true
+is_pure_instr (local_tee _) = true
+is_pure_instr (global_get _) = true
+is_pure_instr (global_set _) = true
+is_pure_instr (i32_binop _) = true
+is_pure_instr (i64_binop _) = true
+is_pure_instr ins_i32_eqz = true
+is_pure_instr ins_i64_eqz = true
+is_pure_instr i32_wrap_i64 = true
+is_pure_instr i64_extend_i32_u = true
+is_pure_instr i64_extend_i32_s = true
+is_pure_instr ins_i64_clz = true
+is_pure_instr ins_i64_ctz = true
+is_pure_instr ins_i64_popcnt = true
+is_pure_instr (i64_extend_s _) = true
+is_pure_instr (f_unop _ _) = true
+is_pure_instr (f_binop _ _) = true
+is_pure_instr (f_compare _ _) = true
+is_pure_instr (i64_trunc_f _ _) = true
+is_pure_instr (i64_trunc_sat_f _ _) = true
+is_pure_instr (f_convert_i64 _ _) = true
+is_pure_instr f32_demote_f64 = true
+is_pure_instr f64_promote_f32 = true
+is_pure_instr i32_reinterpret_f32 = true
+is_pure_instr i64_reinterpret_f64 = true
+is_pure_instr f32_reinterpret_i32 = true
+is_pure_instr f64_reinterpret_i64 = true
+is_pure_instr (load_i32 _ _ _) = true
+is_pure_instr (load_i64 _ _ _) = true
+is_pure_instr (load_f _ _) = true
+is_pure_instr memory_size = true
+is_pure_instr (data_drop _) = true
+is_pure_instr (atomic a_load _ _) = true
+is_pure_instr (atomic_notify _) = true
+is_pure_instr (atomic_wait32 _) = true
+is_pure_instr atomic_fence = true
+is_pure_instr (call _) = true
+is_pure_instr (call_indirect _) = true
+is_pure_instr return = true
+is_pure_instr (br _) = true
+is_pure_instr (br_if _) = true
+is_pure_instr (block _) = true
+is_pure_instr (loop _) = true
+is_pure_instr (if_else _ _) = true
+is_pure_instr (if_i32 _ _) = true
+is_pure_instr unreachable = true
+is_pure_instr _ = false
+
+-- Every instruction accepted by `is_pure_instr` leaves linear memory unchanged.
+pub exec_ins_pure_mem : (m : Module) (s : State) (ins : Instr)
+    → is_pure_instr ins ≡ true
+    → (exec_ins m s ins).mem ≡ s.mem
+exec_ins_pure_mem m s nop _ = refl
+exec_ins_pure_mem m s (const _) _ = refl
+exec_ins_pure_mem m s drop _ = grind_qf
+exec_ins_pure_mem m s select _ = grind_qf
+exec_ins_pure_mem m s (local_get _) _ = grind_qf
+exec_ins_pure_mem m s (local_set _) _ = grind_qf
+exec_ins_pure_mem m s (local_tee _) _ = grind_qf
+exec_ins_pure_mem m s (global_get _) _ = grind_qf
+exec_ins_pure_mem m s (global_set _) _ = grind_qf
+exec_ins_pure_mem m s (i32_binop _) _ = grind_qf
+exec_ins_pure_mem m s (i64_binop _) _ = grind_qf
+exec_ins_pure_mem m s ins_i32_eqz _ = grind_qf
+exec_ins_pure_mem m s ins_i64_eqz _ = grind_qf
+exec_ins_pure_mem m s i32_wrap_i64 _ = grind_qf
+exec_ins_pure_mem m s i64_extend_i32_u _ = grind_qf
+exec_ins_pure_mem m s i64_extend_i32_s _ = grind_qf
+exec_ins_pure_mem m s ins_i64_clz _ = grind_qf
+exec_ins_pure_mem m s ins_i64_ctz _ = grind_qf
+exec_ins_pure_mem m s ins_i64_popcnt _ = grind_qf
+exec_ins_pure_mem m s (i64_extend_s _) _ = grind_qf
+exec_ins_pure_mem m s (f_unop _ _) _ = grind_qf
+exec_ins_pure_mem m s (f_binop _ _) _ = grind_qf
+exec_ins_pure_mem m s (f_compare _ _) _ = grind_qf
+exec_ins_pure_mem m s (i64_trunc_f _ _) _ = grind_qf
+exec_ins_pure_mem m s (i64_trunc_sat_f _ _) _ = grind_qf
+exec_ins_pure_mem m s (f_convert_i64 _ _) _ = grind_qf
+exec_ins_pure_mem m s f32_demote_f64 _ = grind_qf
+exec_ins_pure_mem m s f64_promote_f32 _ = grind_qf
+exec_ins_pure_mem m s i32_reinterpret_f32 _ = grind_qf
+exec_ins_pure_mem m s i64_reinterpret_f64 _ = grind_qf
+exec_ins_pure_mem m s f32_reinterpret_i32 _ = grind_qf
+exec_ins_pure_mem m s f64_reinterpret_i64 _ = grind_qf
+exec_ins_pure_mem m s (load_i32 _ _ _) _ = grind_qf
+exec_ins_pure_mem m s (load_i64 _ _ _) _ = grind_qf
+exec_ins_pure_mem m s (load_f _ _) _ = grind_qf
+exec_ins_pure_mem m s memory_size _ = refl
+exec_ins_pure_mem m s (data_drop _) _ = grind_qf
+exec_ins_pure_mem m s (atomic a_load _ _) _ = grind_qf
+exec_ins_pure_mem m s (atomic_notify _) _ = grind_qf
+exec_ins_pure_mem m s (atomic_wait32 _) _ = grind_qf
+exec_ins_pure_mem m s atomic_fence _ = refl
+exec_ins_pure_mem m s (call _) _ = grind_qf
+exec_ins_pure_mem m s (call_indirect _) _ = grind_qf
+exec_ins_pure_mem m s return _ = do_return_mem_same s s.frames
+exec_ins_pure_mem m s (br d) _ = do_branch_mem_same s d s.frames
+exec_ins_pure_mem m s (br_if d) _ = by_stack s.stack
+  where
+    by_flag : (rest : List Val) (flag : ℕ) (z : Bool) → eqb flag 0 ≡ z
+        → (cond z (record s { stack = rest }) (do_branch (record s { stack = rest }) d s.frames)).mem ≡ s.mem
+    by_flag _ _ true _ = refl
+    by_flag rest _ false _ = do_branch_mem_same (record s { stack = rest }) d s.frames
+    by_val : (v : Val) (rest : List Val)
+        → (step_br_if (record s { stack = v ∷ rest }) d).mem ≡ s.mem
+    by_val (vi32 flag) rest = by_flag rest flag (eqb flag 0) refl
+    by_val (vi64 _) _ = refl
+    by_val (vf32 _) _ = refl
+    by_val (vf64 _) _ = refl
+    by_stack : (st : List Val) → (step_br_if (record s { stack = st }) d).mem ≡ s.mem
+    by_stack [] = refl
+    by_stack (v ∷ rest) = by_val v rest
+exec_ins_pure_mem m s (block _) _ = refl
+exec_ins_pure_mem m s (loop _) _ = refl
+exec_ins_pure_mem m s (if_else _ _) _ = grind_qf
+exec_ins_pure_mem m s (if_i32 _ _) _ = grind_qf
+exec_ins_pure_mem m s unreachable _ = refl
+exec_ins_pure_mem m s (atomic a_store _ _) h = absurd (false≢true h)
+exec_ins_pure_mem m s (atomic (a_rmw _) _ _) h = absurd (false≢true h)
+exec_ins_pure_mem m s (atomic a_cmpxchg _ _) h = absurd (false≢true h)
+exec_ins_pure_mem m s (store_i32 _ _) h = absurd (false≢true h)
+exec_ins_pure_mem m s (store_i64 _ _) h = absurd (false≢true h)
+exec_ins_pure_mem m s (store_f _ _) h = absurd (false≢true h)
+exec_ins_pure_mem m s memory_grow h = absurd (false≢true h)
+exec_ins_pure_mem m s memory_fill h = absurd (false≢true h)
+exec_ins_pure_mem m s memory_copy h = absurd (false≢true h)
+exec_ins_pure_mem m s (memory_init _) h = absurd (false≢true h)
+exec_ins_pure_mem m s (host _) h = absurd (false≢true h)
+
+-- ## Part 2: Structured unbounded step-preserving runs
+
+-- Result of running `code` before `rest` from state `s` under outer frames `fs` for up to `fuel`
+-- steps. In every constructor, `P` holds on linear memory at every step up to `fuel` (for `stay`)
+-- or up to the step `j` that leaves `code`.
+pub data StepResult (m : Module) (P : Memory → Type 0) (Post : State → Type 0)
+    (Exit : ℕ → State → Type 0) (Ret : State → Type 0)
+    (code : List Instr) (s : State) (fs : List Frame) (rest : Code) (fuel : ℕ) : Type 0 where
+  stay :
+      ((i : ℕ) → i ≤ fuel → P (run_for i m (with_code (record s { frames = fs }) (prepend code rest))).mem)
+      → StepResult m P Post Exit Ret code s fs rest fuel
+  done_normal :
+      (j : ℕ) → j ≤ fuel → (t : State)
+      → ((i : ℕ) → i ≤ j → P (run_for i m (with_code (record s { frames = fs }) (prepend code rest))).mem)
+      → run_for j m (with_code (record s { frames = fs }) (prepend code rest)) ≡ with_code t rest
+      → t.frames ≡ fs
+      → Post t
+      → StepResult m P Post Exit Ret code s fs rest fuel
+  done_exit :
+      (j : ℕ) → 0 < j → j ≤ fuel → (d : ℕ) (t : State) (c : Code) (g : List Frame)
+      → ((i : ℕ) → i ≤ j → P (run_for i m (with_code (record s { frames = fs }) (prepend code rest))).mem)
+      → run_for j m (with_code (record s { frames = fs }) (prepend code rest))
+          ≡ do_branch (record t { code = c; frames = g; outcome = none }) d fs
+      → Exit d t
+      → StepResult m P Post Exit Ret code s fs rest fuel
+  done_return :
+      (j : ℕ) → j ≤ fuel → (t : State) (c : Code) (g : List Frame)
+      → ((i : ℕ) → i ≤ j → P (run_for i m (with_code (record s { frames = fs }) (prepend code rest))).mem)
+      → run_for j m (with_code (record s { frames = fs }) (prepend code rest))
+          ≡ do_return (record t { code = c; frames = g; outcome = none }) fs
+      → Ret t
+      → StepResult m P Post Exit Ret code s fs rest fuel
+  done_trap :
+      (j : ℕ) → j ≤ fuel → (t : State) (tr : Trap)
+      → ((i : ℕ) → i ≤ j → P (run_for i m (with_code (record s { frames = fs }) (prepend code rest))).mem)
+      → run_for j m (with_code (record s { frames = fs }) (prepend code rest)) ≡ trap_state t tr
+      → StepResult m P Post Exit Ret code s fs rest fuel
+
+-- `code` keeps `P` on linear memory at every step from `s`, for every fuel, frame list and tail,
+-- and leaves through `Post`, `Exit`, `Ret` or a trap.
+abbrev pub Keeps : (m : Module) (P : Memory → Type 0) (Post : State → Type 0)
+    (Exit : ℕ → State → Type 0) (Ret : State → Type 0) (code : List Instr) (s : State) → Type 0
+Keeps m P Post Exit Ret code s =
+    P s.mem → (fuel : ℕ) (fs : List Frame) (rest : Code)
+    → StepResult m P Post Exit Ret code s fs rest fuel
+
+-- Splits a memory invariant across two consecutive phases of lengths `j` and `k`.
+mem_split : {m : Module} {P : Memory → Type 0} {start next : State} {j k : ℕ}
+    → ((i : ℕ) → i ≤ j → P (run_for i m start).mem)
+    → run_for j m start ≡ next
+    → ((i : ℕ) → i ≤ k → P (run_for i m next).mem)
+    → (i : ℕ) → i ≤ j + k → P (run_for i m start).mem
+mem_split {m} {P} {start} {next} {j} {k} first landed second i bound =
+    let split : (i ≤ j) ⊎ (j ≤ i) = omega in
+    elim split [
+      | inl before ↦ first i before
+      | inr after ↦
+          let diff : ℕ = i - j in
+          let sum_eq : j + diff ≡ i = omega only after in
+          let moved : run_for i m start ≡ run_for diff m next =
+            ap (λ n. run_for n m start) (sym sum_eq)
+              ∙ run_for_add j diff m start
+              ∙ ap (run_for diff m) landed in
+          subst P (sym (ap (λ x. x.mem) moved)) (second diff (omega only (bound, after)))
+    ]
+
+-- A single step preserves `P` on memory for all `i ≤ 1`.
+mem_zero_one : {m : Module} {P : Memory → Type 0} {start : State}
+    → P start.mem → P (step m start).mem → (i : ℕ) → i ≤ 1 → P (run_for i m start).mem
+mem_zero_one p0 _ zero _ = p0
+mem_zero_one _ p1 (suc zero) _ = p1
+mem_zero_one _ _ (suc (suc _)) le = absurd (omega le)
+
+-- Extends a memory invariant from `i ≤ k` to `i ≤ suc k`.
+mem_snoc : {m : Module} {P : Memory → Type 0} {start : State} {k : ℕ}
+    → ((i : ℕ) → i ≤ k → P (run_for i m start).mem)
+    → P (run_for (suc k) m start).mem
+    → (i : ℕ) → i ≤ suc k → P (run_for i m start).mem
+mem_snoc {P = P} {k = k} prev last i li =
+    let cmp : (i ≤ k) ⊎ (i ≡ suc k) = omega only li in
+    elim cmp [
+      | inl before ↦ prev i before
+      | inr at_end ↦ subst (λ n. P (run_for n _ _).mem) (sym at_end) last
+    ]
+
+-- Halted states keep memory unchanged forever.
+halted_run_mem : (m : Module) (s : State) (o : Outcome) (k : ℕ)
+    → (run_for k m (record s { outcome = some o })).mem ≡ s.mem
+halted_run_mem _ _ _ zero = refl
+halted_run_mem m s o (suc k) = halted_run_mem m s o k
+
+-- Weakens the exit, normal and return postconditions of a `StepResult`.
+pub step_result_weaken : {m : Module} {P : Memory → Type 0}
+    {Post Post' : State → Type 0} {Exit Exit' : ℕ → State → Type 0} {Ret Ret' : State → Type 0}
+    {code : List Instr} {s : State} {fs : List Frame} {rest : Code} {fuel : ℕ}
+    → ((t : State) → Post t → Post' t)
+    → ((d : ℕ) (t : State) → Exit d t → Exit' d t)
+    → ((t : State) → Ret t → Ret' t)
+    → StepResult m P Post Exit Ret code s fs rest fuel
+    → StepResult m P Post' Exit' Ret' code s fs rest fuel
+step_result_weaken fp _ _ (stay mems) = stay mems
+step_result_weaken fp _ _ (done_normal j le t mems eq fr post) =
+    done_normal j le t mems eq fr (fp t post)
+step_result_weaken _ fe _ (done_exit j jpos le d t c g mems eq ex) =
+    done_exit j jpos le d t c g mems eq (fe d t ex)
+step_result_weaken _ _ fr (done_return j le t c g mems eq ret) =
+    done_return j le t c g mems eq (fr t ret)
+step_result_weaken _ _ _ (done_trap j le t tr mems eq) =
+    done_trap j le t tr mems eq
+
+pub keeps_weaken : {m : Module} {P : Memory → Type 0}
+    {Post Post' : State → Type 0} {Exit Exit' : ℕ → State → Type 0} {Ret Ret' : State → Type 0}
+    {code : List Instr} {s : State}
+    → ((t : State) → Post t → Post' t)
+    → ((d : ℕ) (t : State) → Exit d t → Exit' d t)
+    → ((t : State) → Ret t → Ret' t)
+    → Keeps m P Post Exit Ret code s
+    → Keeps m P Post' Exit' Ret' code s
+keeps_weaken fp fe fr k p fuel fs rest = step_result_weaken fp fe fr (k p fuel fs rest)
+
+-- Exposes the memory invariant `P s.mem` held on entry while constructing a `Keeps` proof.
+pub keeps_with_mem : {m : Module} {P : Memory → Type 0}
+    {Post : State → Type 0} {Exit : ℕ → State → Type 0} {Ret : State → Type 0}
+    {code : List Instr} {s : State}
+    → (P s.mem → Keeps m P Post Exit Ret code s)
+    → Keeps m P Post Exit Ret code s
+keeps_with_mem f p = f p p
+
+-- Strengthens the memory invariant `P` of a `StepResult` to a weaker `Q`.
+pub step_result_lift_mem : {m : Module} {P Q : Memory → Type 0}
+    {Post : State → Type 0} {Exit : ℕ → State → Type 0} {Ret : State → Type 0}
+    {code : List Instr} {s : State} {fs : List Frame} {rest : Code} {fuel : ℕ}
+    → ((mem : Memory) → P mem → Q mem)
+    → StepResult m P Post Exit Ret code s fs rest fuel
+    → StepResult m Q Post Exit Ret code s fs rest fuel
+step_result_lift_mem f (stay mems) = stay (λ i le. f _ (mems i le))
+step_result_lift_mem f (done_normal j le t mems eq fr post) =
+    done_normal j le t (λ i li. f _ (mems i li)) eq fr post
+step_result_lift_mem f (done_exit j jpos le d t c g mems eq ex) =
+    done_exit j jpos le d t c g (λ i li. f _ (mems i li)) eq ex
+step_result_lift_mem f (done_return j le t c g mems eq ret) =
+    done_return j le t c g (λ i li. f _ (mems i li)) eq ret
+step_result_lift_mem f (done_trap j le t tr mems eq) =
+    done_trap j le t tr (λ i li. f _ (mems i li)) eq
+
+-- Shifts a `StepResult` back across a prefix of `j` steps that reached `next`.
+step_shift : {m : Module} {P : Memory → Type 0}
+    {Post : State → Type 0} {Exit : ℕ → State → Type 0} {Ret : State → Type 0}
+    {code tail_code : List Instr} {s t : State} {fs : List Frame} {rest tail_rest : Code}
+    {fuel j : ℕ}
+    → j ≤ fuel
+    → ((i : ℕ) → i ≤ j → P (run_for i m (with_code (record s { frames = fs }) (prepend code rest))).mem)
+    → run_for j m (with_code (record s { frames = fs }) (prepend code rest))
+        ≡ with_code (record t { frames = fs }) (prepend tail_code tail_rest)
+    → StepResult m P Post Exit Ret tail_code t fs tail_rest (fuel - j)
+    → (tail_rest ≡ rest)
+    → StepResult m P Post Exit Ret code s fs rest fuel
+step_shift {m} {P} {Post = Post} {Exit = Exit} {Ret = Ret} {code = code} {tail_code = tail_code}
+    {s} {t} {fs} {rest} {fuel = fuel} {j = j} j_le mems landed res r_eq =
+    go (subst (λ r. StepResult m P Post Exit Ret tail_code t fs r (fuel - j)) r_eq res)
+  where
+    start : State
+    start = with_code (record s { frames = fs }) (prepend code rest)
+
+    go : StepResult m P Post Exit Ret tail_code t fs rest (fuel - j)
+        → StepResult m P Post Exit Ret code s fs rest fuel
+    go (stay more) =
+        let both = mem_split {P = P} mems (landed ∙ ap (λ r. with_code (record t { frames = fs }) (prepend tail_code r)) r_eq) more in
+        stay (λ i li. both i (omega only (j_le, li)))
+    go (done_normal k kl u more eq fr post) =
+        let total : ℕ = j + k in
+        let eq_total : run_for total m start ≡ with_code u rest =
+          run_for_add j k m start
+            ∙ ap (run_for k m) (landed ∙ ap (λ r. with_code (record t { frames = fs }) (prepend tail_code r)) r_eq)
+            ∙ eq in
+        done_normal total (omega only (j_le, kl)) u
+          (mem_split {P = P} mems (landed ∙ ap (λ r. with_code (record t { frames = fs }) (prepend tail_code r)) r_eq) more)
+          eq_total fr post
+    go (done_exit k kpos kl d u c g more eq ex) =
+        let total : ℕ = j + k in
+        let eq_total : run_for total m start ≡ do_branch (record u { code = c; frames = g; outcome = none }) d fs =
+          run_for_add j k m start
+            ∙ ap (run_for k m) (landed ∙ ap (λ r. with_code (record t { frames = fs }) (prepend tail_code r)) r_eq)
+            ∙ eq in
+        done_exit total (omega only kpos) (omega only (j_le, kl)) d u c g
+          (mem_split {P = P} mems (landed ∙ ap (λ r. with_code (record t { frames = fs }) (prepend tail_code r)) r_eq) more)
+          eq_total ex
+    go (done_return k kl u c g more eq ret) =
+        let total : ℕ = j + k in
+        let eq_total : run_for total m start ≡ do_return (record u { code = c; frames = g; outcome = none }) fs =
+          run_for_add j k m start
+            ∙ ap (run_for k m) (landed ∙ ap (λ r. with_code (record t { frames = fs }) (prepend tail_code r)) r_eq)
+            ∙ eq in
+        done_return total (omega only (j_le, kl)) u c g
+          (mem_split {P = P} mems (landed ∙ ap (λ r. with_code (record t { frames = fs }) (prepend tail_code r)) r_eq) more)
+          eq_total ret
+    go (done_trap k kl u trp more eq) =
+        let total : ℕ = j + k in
+        let eq_total : run_for total m start ≡ trap_state u trp =
+          run_for_add j k m start
+            ∙ ap (run_for k m) (landed ∙ ap (λ r. with_code (record t { frames = fs }) (prepend tail_code r)) r_eq)
+            ∙ eq in
+        done_trap total (omega only (j_le, kl)) u trp
+          (mem_split {P = P} mems (landed ∙ ap (λ r. with_code (record t { frames = fs }) (prepend tail_code r)) r_eq) more)
+          eq_total
+
+-- ## Core combinators: nil, seq, cons
+
+pub keeps_nil : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    → ((fs : List Frame) → Post (record s { frames = fs }))
+    → Keeps m P Post Exit Ret [] s
+keeps_nil {P = P} {s = s} post p fuel fs rest =
+    done_normal zero omega (record s { frames = fs })
+      (λ i li. let z : i ≡ zero = omega only li in subst (λ n. P (run_for n _ _).mem) (sym z) p)
+      refl refl (post fs)
+
+-- Sequential composition: runs `xs`, then `ys` from any state satisfying `Mid`, with no step count.
+pub keeps_then : {m : Module} {P : Memory → Type 0}
+    {Mid Post : State → Type 0} {Exit : ℕ → State → Type 0} {Ret : State → Type 0}
+    {xs ys : List Instr} {s : State}
+    → Keeps m P Mid Exit Ret xs s
+    → ((t : State) → Mid t → Keeps m P Post Exit Ret ys t)
+    → Keeps m P Post Exit Ret (xs ++ ys) s
+keeps_then {m} {P} {Mid = Mid} {Post = Post} {Exit = Exit} {Ret = Ret}
+    {xs = xs} {ys} {s} first second p fuel fs rest =
+    combine (first p fuel fs (prepend ys rest))
+  where
+    combine : StepResult m P Mid Exit Ret xs s fs (prepend ys rest) fuel
+        → StepResult m P Post Exit Ret (xs ++ ys) s fs rest fuel
+    combine (stay mems) =
+        stay (λ i li.
+          subst P
+            (sym (ap (λ c. (run_for i m (with_code (record s { frames = fs }) c)).mem)
+              (prepend_append xs ys rest)))
+            (mems i li))
+    combine (done_trap j jl t tr mems eq) =
+        let eq' : run_for j m (with_code (record s { frames = fs }) (prepend (xs ++ ys) rest))
+            ≡ trap_state t tr =
+          ap (λ c. run_for j m (with_code (record s { frames = fs }) c)) (prepend_append xs ys rest) ∙ eq in
+        done_trap j jl t tr
+          (λ i li.
+            subst P
+              (sym (ap (λ c. (run_for i m (with_code (record s { frames = fs }) c)).mem)
+                (prepend_append xs ys rest)))
+              (mems i li))
+          eq'
+    combine (done_exit j jpos jl d t c g mems eq ex) =
+        let eq' : run_for j m (with_code (record s { frames = fs }) (prepend (xs ++ ys) rest))
+            ≡ do_branch (record t { code = c; frames = g; outcome = none }) d fs =
+          ap (λ cd. run_for j m (with_code (record s { frames = fs }) cd)) (prepend_append xs ys rest) ∙ eq in
+        done_exit j jpos jl d t c g
+          (λ i li.
+            subst P
+              (sym (ap (λ cd. (run_for i m (with_code (record s { frames = fs }) cd)).mem)
+                (prepend_append xs ys rest)))
+              (mems i li))
+          eq' ex
+    combine (done_return j jl t c g mems eq ret) =
+        let eq' : run_for j m (with_code (record s { frames = fs }) (prepend (xs ++ ys) rest))
+            ≡ do_return (record t { code = c; frames = g; outcome = none }) fs =
+          ap (λ cd. run_for j m (with_code (record s { frames = fs }) cd)) (prepend_append xs ys rest) ∙ eq in
+        done_return j jl t c g
+          (λ i li.
+            subst P
+              (sym (ap (λ cd. (run_for i m (with_code (record s { frames = fs }) cd)).mem)
+                (prepend_append xs ys rest)))
+              (mems i li))
+          eq' ret
+    combine (done_normal j jl t mems eq fr mid) =
+        let mem_t : P t.mem = subst P (ap (λ x. x.mem) eq) (mems j omega) in
+        let mems' : (i : ℕ) → i ≤ j
+            → P (run_for i m (with_code (record s { frames = fs }) (prepend (xs ++ ys) rest))).mem =
+          λ i li.
+            subst P
+              (sym (ap (λ cd. (run_for i m (with_code (record s { frames = fs }) cd)).mem)
+                (prepend_append xs ys rest)))
+              (mems i li) in
+        let eq' : run_for j m (with_code (record s { frames = fs }) (prepend (xs ++ ys) rest))
+            ≡ with_code (record t { frames = fs }) (prepend ys rest) =
+          ap (λ cd. run_for j m (with_code (record s { frames = fs }) cd)) (prepend_append xs ys rest)
+            ∙ eq ∙ ap (λ f. with_code (record t { frames = f }) (prepend ys rest)) fr in
+        step_shift jl mems' eq' (second t mid mem_t (fuel - j) fs rest) refl
+
+pub keeps_cons : {m : Module} {P : Memory → Type 0}
+    {Mid Post : State → Type 0} {Exit : ℕ → State → Type 0} {Ret : State → Type 0}
+    {x : Instr} {ys : List Instr} {s : State}
+    → Keeps m P Mid Exit Ret [ x ] s
+    → ((t : State) → Mid t → Keeps m P Post Exit Ret ys t)
+    → Keeps m P Post Exit Ret (x ∷ ys) s
+keeps_cons {x = x} {ys = ys} first second = keeps_then {xs = [ x ]} {ys = ys} first second
+
+-- ## Single-instruction helpers
+
+-- A single non-control instruction that steps into `t` with `P t.mem` and `Post t`.
+pub keeps_single_ok : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {ins : Instr} {s t : State}
+    → ((fs : List Frame) (rest : Code)
+        → exec_ins m (record s { code = rest; frames = fs; outcome = none }) ins
+            ≡ with_code (record t { frames = fs }) rest)
+    → P t.mem
+    → ((fs : List Frame) → Post (record t { frames = fs }))
+    → Keeps m P Post Exit Ret [ ins ] s
+keeps_single_ok {P = P} {ins = ins} {s = s} {t} stepped pt post p zero fs rest =
+    stay (λ i li. let z : i ≡ zero = omega only li in subst (λ n. P (run_for n _ _).mem) (sym z) p)
+keeps_single_ok {m} {P} {ins = ins} {s = s} {t} stepped pt post p (suc fuel) fs rest =
+    let s1 : run_for 1 m (with_code (record s { frames = fs }) (ccons ins rest))
+        ≡ with_code (record t { frames = fs }) rest = stepped fs rest in
+    done_normal 1 omega (record t { frames = fs })
+      (mem_zero_one {m = m} {P = P} p (subst P (sym (ap (λ x. x.mem) s1)) pt))
+      s1 refl (post fs)
+
+-- A single instruction that traps with `tr` (memory is unchanged).
+pub keeps_single_trap : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {ins : Instr} {s t : State} {tr : Trap}
+    → ((fs : List Frame) (rest : Code)
+        → exec_ins m (record s { code = rest; frames = fs; outcome = none }) ins
+            ≡ trap_state (record t { code = rest; frames = fs; outcome = none }) tr)
+    → t.mem ≡ s.mem
+    → Keeps m P Post Exit Ret [ ins ] s
+keeps_single_trap {P = P} {ins = ins} {s = s} {t} {tr} stepped same p zero fs rest =
+    stay (λ i li. let z : i ≡ zero = omega only li in subst (λ n. P (run_for n _ _).mem) (sym z) p)
+keeps_single_trap {m} {P} {ins = ins} {s = s} {t} {tr} stepped same p (suc fuel) fs rest =
+    let s1 : run_for 1 m (with_code (record s { frames = fs }) (ccons ins rest))
+        ≡ trap_state (record t { code = rest; frames = fs; outcome = none }) tr = stepped fs rest in
+    done_trap 1 omega (record t { code = rest; frames = fs; outcome = none }) tr
+      (mem_zero_one {m = m} {P = P} p (subst P (sym (ap (λ x. x.mem) s1 ∙ same)) p))
+      s1
+
+-- ## Instructions used by `_map_pages` and `_free_pages`
+
+pub keeps_const : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State} (v : Val)
+    → ((fs : List Frame) → Post (record s { stack = v ∷ s.stack; frames = fs }))
+    → Keeps m P Post Exit Ret [ const v ] s
+keeps_const {P = P} {s = s} v post p =
+    keeps_single_ok {t = record s { stack = v ∷ s.stack }} (λ _ _. refl) p post p
+
+pub keeps_local_get : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State} (index : ℕ) (v : Val)
+    → get_elem? s.locals index ≡ some v
+    → ((fs : List Frame) → Post (record s { stack = v ∷ s.stack; frames = fs }))
+    → Keeps m P Post Exit Ret [ local_get index ] s
+keeps_local_get {s = s} index v found post p =
+    keeps_single_ok {t = record s { stack = v ∷ s.stack }} (λ _ _. rw found refl) p post p
+
+pub keeps_local_set : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    (index : ℕ) (v : Val) (below : List Val)
+    → s.stack ≡ v ∷ below
+    → ltb index (length s.locals) ≡ true
+    → ((fs : List Frame) → Post (record s { locals = set s.locals index v; stack = below; frames = fs }))
+    → Keeps m P Post Exit Ret [ local_set index ] s
+keeps_local_set {s = s} index v below top inside post p =
+    keeps_single_ok {t = record s { locals = set s.locals index v; stack = below }}
+      (λ _ _. rw (top, inside) refl) p post p
+
+pub keeps_local_tee : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    (index : ℕ) (v : Val) (below : List Val)
+    → s.stack ≡ v ∷ below
+    → ltb index (length s.locals) ≡ true
+    → ((fs : List Frame) → Post (record s { locals = set s.locals index v; frames = fs }))
+    → Keeps m P Post Exit Ret [ local_tee index ] s
+keeps_local_tee {s = s} index v below top inside post p =
+    keeps_single_ok {t = record s { locals = set s.locals index v }}
+      (λ _ _. rw (top, inside) refl) p post p
+
+pub keeps_i64_binop : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    (op : BinOp) (x y : ℕ) (result : Val) (below : List Val)
+    → s.stack ≡ vi64 y ∷ vi64 x ∷ below
+    → eval_i64 op x y ≡ some result
+    → overflows 64 op x y ≡ false
+    → ((fs : List Frame) → Post (record s { stack = result ∷ below; frames = fs }))
+    → Keeps m P Post Exit Ret [ i64_binop op ] s
+keeps_i64_binop {s = s} op x y result below top val ok post p =
+    keeps_single_ok {t = record s { stack = result ∷ below }}
+      (λ _ _. rw (top, val, ok) refl) p post p
+
+pub keeps_i32_binop : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    (op : BinOp) (x y : ℕ) (result : Val) (below : List Val)
+    → s.stack ≡ vi32 y ∷ vi32 x ∷ below
+    → eval_i32 op x y ≡ some result
+    → overflows 32 op x y ≡ false
+    → ((fs : List Frame) → Post (record s { stack = result ∷ below; frames = fs }))
+    → Keeps m P Post Exit Ret [ i32_binop op ] s
+keeps_i32_binop {s = s} op x y result below top val ok post p =
+    keeps_single_ok {t = record s { stack = result ∷ below }}
+      (λ _ _. rw (top, val, ok) refl) p post p
+
+pub keeps_i64_eqz : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State} (n : ℕ) (below : List Val)
+    → s.stack ≡ vi64 n ∷ below
+    → ((fs : List Frame) → Post (record s { stack = vi32 (i64_eqz n) ∷ below; frames = fs }))
+    → Keeps m P Post Exit Ret [ ins_i64_eqz ] s
+keeps_i64_eqz {s = s} n below top post p =
+    keeps_single_ok {t = record s { stack = vi32 (i64_eqz n) ∷ below }}
+      (λ _ _. rw top refl) p post p
+
+pub keeps_i32_eqz : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State} (n : ℕ) (below : List Val)
+    → s.stack ≡ vi32 n ∷ below
+    → ((fs : List Frame) → Post (record s { stack = vi32 (i32_eqz n) ∷ below; frames = fs }))
+    → Keeps m P Post Exit Ret [ ins_i32_eqz ] s
+keeps_i32_eqz {s = s} n below top post p =
+    keeps_single_ok {t = record s { stack = vi32 (i32_eqz n) ∷ below }}
+      (λ _ _. rw top refl) p post p
+
+pub keeps_i64_extend_i32_u : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State} (n : ℕ) (below : List Val)
+    → s.stack ≡ vi32 n ∷ below
+    → ((fs : List Frame) → Post (record s { stack = vi64 n ∷ below; frames = fs }))
+    → Keeps m P Post Exit Ret [ i64_extend_i32_u ] s
+keeps_i64_extend_i32_u {s = s} n below top post p =
+    keeps_single_ok {t = record s { stack = vi64 n ∷ below }}
+      (λ _ _. rw top refl) p post p
+
+pub keeps_memory_size : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    → ((fs : List Frame) → Post (record s { stack = vi64 s.mem.pages ∷ s.stack; frames = fs }))
+    → Keeps m P Post Exit Ret [ memory_size ] s
+keeps_memory_size {s = s} post p =
+    keeps_single_ok {t = record s { stack = vi64 s.mem.pages ∷ s.stack }}
+      (λ _ _. refl) p post p
+
+pub keeps_load_i64 : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    (width : ℕ) (signed : Bool) (offset address : ℕ) (below : List Val)
+    → s.stack ≡ vi64 address ∷ below
+    → (valid_width width && in_bounds s.mem (address + offset) width) ≡ true
+    → ((fs : List Frame) → Post (record s {
+          stack = vi64 (cond signed (sign_extend64 width (load_le width s.mem (address + offset)))
+            (wrap64 (load_le width s.mem (address + offset)))) ∷ below;
+          frames = fs;
+        }))
+    → Keeps m P Post Exit Ret [ load_i64 width signed offset ] s
+keeps_load_i64 {s = s} width signed offset address below top fits post p =
+    keeps_single_ok {t = record s {
+        stack = vi64 (cond signed (sign_extend64 width (load_le width s.mem (address + offset)))
+          (wrap64 (load_le width s.mem (address + offset)))) ∷ below;
+      }} (λ _ _. rw (top, fits) refl) p post p
+
+-- `load_i64` that allows out-of-bounds to trap (leaving memory unchanged).
+pub keeps_load_i64_maybe : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    (width : ℕ) (signed : Bool) (offset address : ℕ) (below : List Val)
+    → s.stack ≡ vi64 address ∷ below
+    → ((valid_width width && in_bounds s.mem (address + offset) width) ≡ true
+        → (fs : List Frame) → Post (record s {
+            stack = vi64 (cond signed (sign_extend64 width (load_le width s.mem (address + offset)))
+              (wrap64 (load_le width s.mem (address + offset)))) ∷ below;
+            frames = fs;
+          }))
+    → Keeps m P Post Exit Ret [ load_i64 width signed offset ] s
+keeps_load_i64_maybe {m} {P} {Post} {Exit} {Ret} {s = s} width signed offset address below top post p fuel fs rest =
+    by_fits (valid_width width && in_bounds s.mem (address + offset) width) refl
+  where
+    by_fits : (ok : Bool)
+        → (valid_width width && in_bounds s.mem (address + offset) width) ≡ ok
+        → StepResult m P Post Exit Ret [ load_i64 width signed offset ] s fs rest fuel
+    by_fits true fits =
+        keeps_single_ok {t = record s {
+            stack = vi64 (cond signed (sign_extend64 width (load_le width s.mem (address + offset)))
+              (wrap64 (load_le width s.mem (address + offset)))) ∷ below;
+          }} (λ _ _. rw (top, fits) refl) p (post fits) p fuel fs rest
+    by_fits false oob =
+        keeps_single_trap {t = s} {tr = trap_out_of_bounds} (λ _ _. rw (top, oob) refl) refl p fuel fs rest
+
+pub keeps_unreachable : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    → Keeps m P Post Exit Ret [ unreachable ] s
+keeps_unreachable {s = s} = keeps_single_trap {t = s} {tr = trap_unreachable} (λ _ _. refl) refl
+
+-- ## Memory-mutating instructions used by `_map_pages` and `_free_pages`
+
+-- `store_i64`: requires `P` on the updated memory when in bounds; out-of-bounds traps cleanly.
+pub keeps_store_i64 : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    (width offset address value : ℕ) (below : List Val)
+    → s.stack ≡ vi64 value ∷ vi64 address ∷ below
+    → ((valid_width width && in_bounds s.mem (address + offset) width) ≡ true
+        → P s.mem → P (store_le width value s.mem (address + offset)))
+    → ((valid_width width && in_bounds s.mem (address + offset) width) ≡ true
+        → (fs : List Frame) → Post (record s {
+            stack = below;
+            mem = store_le width value s.mem (address + offset);
+            frames = fs;
+          }))
+    → Keeps m P Post Exit Ret [ store_i64 width offset ] s
+keeps_store_i64 {m} {P} {Post} {Exit} {Ret} {s = s} width offset address value below top keeps post p fuel fs rest =
+    by_fits (valid_width width && in_bounds s.mem (address + offset) width) refl
+  where
+    by_fits : (ok : Bool)
+        → (valid_width width && in_bounds s.mem (address + offset) width) ≡ ok
+        → StepResult m P Post Exit Ret [ store_i64 width offset ] s fs rest fuel
+    by_fits true fits =
+        keeps_single_ok {t = record s {
+            stack = below;
+            mem = store_le width value s.mem (address + offset);
+          }} (λ _ _. rw (top, fits) refl) (keeps fits p) (post fits) p fuel fs rest
+    by_fits false oob =
+        keeps_single_trap {t = s} {tr = trap_out_of_bounds} (λ _ _. rw (top, oob) refl) refl p fuel fs rest
+
+-- `memory.fill`: requires `P` on the filled memory when in bounds; out-of-bounds traps cleanly.
+pub keeps_memory_fill : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    (dest value count : ℕ) (below : List Val)
+    → s.stack ≡ vi64 count ∷ vi32 value ∷ vi64 dest ∷ below
+    → (in_bounds s.mem dest count ≡ true → P s.mem → P (fill s.mem dest value count))
+    → (in_bounds s.mem dest count ≡ true
+        → (fs : List Frame) → Post (record s {
+            stack = below;
+            mem = fill s.mem dest value count;
+            frames = fs;
+          }))
+    → Keeps m P Post Exit Ret [ memory_fill ] s
+keeps_memory_fill {m} {P} {Post} {Exit} {Ret} {s = s} dest value count below top keeps post p fuel fs rest =
+    by_fits (in_bounds s.mem dest count) refl
+  where
+    by_fits : (ok : Bool) → in_bounds s.mem dest count ≡ ok
+        → StepResult m P Post Exit Ret [ memory_fill ] s fs rest fuel
+    by_fits true fits =
+        keeps_single_ok {t = record s {
+            stack = below;
+            mem = fill s.mem dest value count;
+          }} (λ _ _. rw (top, fits) refl) (keeps fits p) (post fits) p fuel fs rest
+    by_fits false oob =
+        keeps_single_trap {t = s} {tr = trap_out_of_bounds} (λ _ _. rw (top, oob) refl) refl p fuel fs rest
+
+-- `memory.grow`: handles both success (requires `P (grow s.mem delta)`) and failure (returns -1).
+pub keeps_memory_grow : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    (delta : ℕ) (below : List Val)
+    → s.stack ≡ vi64 delta ∷ below
+    → (may_grow s.mem delta ≡ true → P s.mem → P (grow s.mem delta))
+    → (may_grow s.mem delta ≡ true
+        → (fs : List Frame) → Post (record s {
+            mem = grow s.mem delta;
+            stack = vi64 s.mem.pages ∷ below;
+            frames = fs;
+          }))
+    → (may_grow s.mem delta ≡ false
+        → (fs : List Frame) → Post (record s {
+            stack = vi64 (two64 - 1) ∷ below;
+            frames = fs;
+          }))
+    → Keeps m P Post Exit Ret [ memory_grow ] s
+keeps_memory_grow {m} {P} {Post} {Exit} {Ret} {s = s} delta below top keeps post_ok post_fail p fuel fs rest =
+    by_grow (may_grow s.mem delta) refl
+  where
+    by_grow : (ok : Bool) → may_grow s.mem delta ≡ ok
+        → StepResult m P Post Exit Ret [ memory_grow ] s fs rest fuel
+    by_grow true ok =
+        keeps_single_ok {t = record s {
+            mem = grow s.mem delta;
+            stack = vi64 s.mem.pages ∷ below;
+          }} (λ _ _. rw (top, ok) refl) (keeps ok p) (post_ok ok) p fuel fs rest
+    by_grow false cant =
+        keeps_single_ok {t = record s {
+            stack = vi64 (two64 - 1) ∷ below;
+          }} (λ _ _. rw (top, cant) refl) p (post_fail cant) p fuel fs rest
+
+as_lane_val : (wide : Bool) (v : ℕ) → as_lane wide (lane_val wide v) ≡ some v
+as_lane_val true _ = refl
+as_lane_val false _ = refl
+
+-- `atomic a_store`: handles in-bounds + aligned store (requiring `P` on the updated memory),
+-- and traps cleanly on out-of-bounds or unaligned addresses.
+pub keeps_atomic_store : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    (lane : Lane) (offset address value : ℕ) (below : List Val)
+    → s.stack ≡ lane_val (lane_wide lane) value ∷ vi64 address ∷ below
+    → (atomic_trap s.mem (address + offset) (lane_width lane) ≡ none
+        → P s.mem → P (store_le (lane_width lane) value s.mem (address + offset)))
+    → (atomic_trap s.mem (address + offset) (lane_width lane) ≡ none
+        → (fs : List Frame) → Post (record s {
+            stack = below;
+            mem = store_le (lane_width lane) value s.mem (address + offset);
+            frames = fs;
+          }))
+    → Keeps m P Post Exit Ret [ atomic a_store lane offset ] s
+keeps_atomic_store {m} {P} {Post} {Exit} {Ret} {s = s} lane offset address value below top keeps post p fuel fs rest =
+    by_trap (atomic_trap s.mem (address + offset) (lane_width lane)) refl
+  where
+    by_trap : (res : Option Trap)
+        → atomic_trap s.mem (address + offset) (lane_width lane) ≡ res
+        → StepResult m P Post Exit Ret [ atomic a_store lane offset ] s fs rest fuel
+    by_trap none ok =
+        keeps_single_ok {t = record s {
+            stack = below;
+            mem = store_le (lane_width lane) value s.mem (address + offset);
+          }} (λ _ _. rw (top, as_lane_val (lane_wide lane) value, ok) refl) (keeps ok p) (post ok) p fuel fs rest
+    by_trap (some trp) bad =
+        keeps_single_trap {t = s} {tr = trp} (λ _ _. rw (top, as_lane_val (lane_wide lane) value, bad) refl) refl p fuel fs rest
+
+-- `atomic a_cmpxchg`: handles both matching replacement (requiring `P` on the updated memory),
+-- mismatch (leaving memory unchanged), and out-of-bounds / unaligned traps.
+pub keeps_atomic_cmpxchg : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    (lane : Lane) (offset address expected replacement : ℕ) (below : List Val)
+    → s.stack ≡ lane_val (lane_wide lane) replacement
+        ∷ lane_val (lane_wide lane) expected ∷ vi64 address ∷ below
+    → (let w = lane_width lane in
+       let e = address + offset in
+       let old = load_le w s.mem e in
+       atomic_trap s.mem e w ≡ none
+       → eqb old (expected % 2 ^ (8 * w)) ≡ true
+       → P s.mem → P (store_le w replacement s.mem e))
+    → (let w = lane_width lane in
+       let e = address + offset in
+       let old = load_le w s.mem e in
+       atomic_trap s.mem e w ≡ none
+       → (fs : List Frame) → Post (record s {
+           stack = lane_val (lane_wide lane) old ∷ below;
+           mem = cond (eqb old (expected % 2 ^ (8 * w))) (store_le w replacement s.mem e) s.mem;
+           frames = fs;
+         }))
+    → Keeps m P Post Exit Ret [ atomic a_cmpxchg lane offset ] s
+keeps_atomic_cmpxchg {m} {P} {Post} {Exit} {Ret} {s = s} lane offset address expected replacement below top keeps post p fuel fs rest =
+    by_trap (atomic_trap s.mem (address + offset) (lane_width lane)) refl
+  where
+    w : ℕ
+    w = lane_width lane
+    e : ℕ
+    e = address + offset
+    old : ℕ
+    old = load_le w s.mem e
+    by_trap : (res : Option Trap) → atomic_trap s.mem e w ≡ res
+        → StepResult m P Post Exit Ret [ atomic a_cmpxchg lane offset ] s fs rest fuel
+    by_trap (some trp) bad =
+        keeps_single_trap {t = s} {tr = trp}
+          (λ _ _. rw (top, as_lane_val (lane_wide lane) expected, as_lane_val (lane_wide lane) replacement, bad) refl)
+          refl p fuel fs rest
+    by_trap none ok = by_eq (eqb old (expected % 2 ^ (8 * w))) refl
+      where
+        by_eq : (hit : Bool) → eqb old (expected % 2 ^ (8 * w)) ≡ hit
+            → StepResult m P Post Exit Ret [ atomic a_cmpxchg lane offset ] s fs rest fuel
+        by_eq true hit =
+            let pm : P (cond true (store_le w replacement s.mem e) s.mem) = keeps ok hit p in
+            keeps_single_ok {t = record s {
+                stack = lane_val (lane_wide lane) old ∷ below;
+                mem = cond (eqb old (expected % 2 ^ (8 * w))) (store_le w replacement s.mem e) s.mem;
+              }}
+              (λ _ _. rw (top, as_lane_val (lane_wide lane) expected, as_lane_val (lane_wide lane) replacement, ok, hit) refl)
+              (subst P (sym (rw hit refl)) pm) (post ok) p fuel fs rest
+        by_eq false miss =
+            keeps_single_ok {t = record s {
+                stack = lane_val (lane_wide lane) old ∷ below;
+                mem = cond (eqb old (expected % 2 ^ (8 * w))) (store_le w replacement s.mem e) s.mem;
+              }}
+              (λ _ _. rw (top, as_lane_val (lane_wide lane) expected, as_lane_val (lane_wide lane) replacement, ok, miss) refl)
+              (subst P (sym (rw miss refl)) p) (post ok) p fuel fs rest
+
+-- ## Control combinators: br, br_if, return, block, if_else, loop, call
+
+pub keeps_br : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State} (d : ℕ)
+    → Exit d s
+    → Keeps m P Post Exit Ret [ br d ] s
+keeps_br {P = P} {s = s} d ex p zero fs rest =
+    stay (λ i li. let z : i ≡ zero = omega only li in subst (λ n. P (run_for n _ _).mem) (sym z) p)
+keeps_br {m} {P} {s = s} d ex p (suc fuel) fs rest =
+    let start : State = with_code (record s { frames = fs }) (ccons (br d) rest) in
+    let s1 : run_for 1 m start
+        ≡ do_branch (record s { code = rest; frames = fs; outcome = none }) d fs = refl in
+    done_exit 1 omega omega d s rest fs
+      (mem_zero_one {m = m} {P = P} {start = start} p
+        (subst P (sym (ap (λ x. x.mem) s1 ∙ do_branch_mem_same (record s { code = rest; frames = fs; outcome = none }) d fs)) p))
+      s1 ex
+
+pub keeps_br_if : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    (d flag : ℕ) (below : List Val)
+    → s.stack ≡ vi32 flag ∷ below
+    → (eqb flag 0 ≡ true → (fs : List Frame) → Post (record s { stack = below; frames = fs }))
+    → (eqb flag 0 ≡ false → Exit d (record s { stack = below }))
+    → Keeps m P Post Exit Ret [ br_if d ] s
+keeps_br_if {m} {P} {Post} {Exit} {Ret} {s = s} d flag below top fall taken p fuel fs rest =
+    by_flag (eqb flag 0) refl fuel
+  where
+    by_flag : (z : Bool) → eqb flag 0 ≡ z → (k : ℕ)
+        → StepResult m P Post Exit Ret [ br_if d ] s fs rest k
+    by_flag true is_z k =
+        keeps_single_ok {t = record s { stack = below }} (λ _ _. rw (top, is_z) refl) p (fall is_z) p k fs rest
+    by_flag false nz zero =
+        stay (λ i li. let z0 : i ≡ zero = omega only li in subst (λ n. P (run_for n _ _).mem) (sym z0) p)
+    by_flag false nz (suc k) =
+        let start : State = with_code (record s { frames = fs }) (ccons (br_if d) rest) in
+        let after = record s { stack = below; code = rest; frames = fs; outcome = none } in
+        let s1 : run_for 1 m start ≡ do_branch after d fs = rw (top, nz) refl in
+        done_exit 1 omega omega d (record s { stack = below }) rest fs
+          (mem_zero_one {m = m} {P = P} {start = start} p
+            (subst P (sym (ap (λ x. x.mem) s1 ∙ do_branch_mem_same after d fs)) p))
+          s1 (taken nz)
+
+pub keeps_return : {m : Module} {P : Memory → Type 0} {Post : State → Type 0}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    → Ret s
+    → Keeps m P Post Exit Ret [ return ] s
+keeps_return {P = P} {s = s} ret p zero fs rest =
+    stay (λ i li. let z : i ≡ zero = omega only li in subst (λ n. P (run_for n _ _).mem) (sym z) p)
+keeps_return {m} {P} {s = s} ret p (suc fuel) fs rest =
+    let start : State = with_code (record s { frames = fs }) (ccons return rest) in
+    let s1 : run_for 1 m start
+        ≡ do_return (record s { code = rest; frames = fs; outcome = none }) fs = refl in
+    done_return 1 omega s rest fs
+      (mem_zero_one {m = m} {P = P} {start = start} p
+        (subst P (sym (ap (λ x. x.mem) s1 ∙ do_return_mem_same (record s { code = rest; frames = fs; outcome = none }) fs)) p))
+      s1 ret
+
+-- Splits `exit` at depth 0 (leaving the block) from `suc d` (escaping further out).
+abbrev pub ShiftExit : (ℕ → State → Type 0) → (State → Type 0) → ℕ → State → Type 0
+ShiftExit Outer InnerPost zero t = InnerPost t
+ShiftExit Outer InnerPost (suc d) t = Outer d t
+
+-- `block`: enters `body` with a block frame. Normal exit and `br 0` both leave to `Post` with the
+-- entry stack restored; `br (suc d)` becomes `br d`; `return` stays `return`.
+pub keeps_block : {m : Module} {P : Memory → Type 0}
+    {BodyPost Post : State → Type 0} {Exit : ℕ → State → Type 0} {Ret : State → Type 0}
+    {body : List Instr} {s : State}
+    → Keeps m P BodyPost (ShiftExit Exit BodyPost) Ret body s
+    → ((t : State) (fs : List Frame) → BodyPost t → Post (record t { stack = s.stack; frames = fs }))
+    → Keeps m P Post Exit Ret [ block (code_of body) ] s
+keeps_block {m} {P} {body = body} {s} inner restack p zero fs rest =
+    stay (λ i li. let z : i ≡ zero = omega only li in subst (λ n. P (run_for n _ _).mem) (sym z) p)
+keeps_block {m} {P} {BodyPost = BodyPost} {Post = Post} {Exit = Exit} {Ret = Ret}
+    {body = body} {s} inner restack p (suc fuel) fs rest =
+    go (inner p fuel fs' cnil)
+  where
+    start : State
+    start = with_code (record s { frames = fs }) (ccons (block (code_of body)) rest)
+    fs' : List Frame
+    fs' = frame_block s.stack 0 rest ∷ fs
+    entered : step m start ≡ with_code (record s { frames = fs' }) (prepend body cnil)
+    entered = ap (λ cd. with_code (record s { frames = fs' }) cd) (sym (prepend_nil body))
+    mem_lift : (k : ℕ)
+        → ((i : ℕ) → i ≤ k → P (run_for i m (with_code (record s { frames = fs' }) (prepend body cnil))).mem)
+        → (i : ℕ) → i ≤ suc k → P (run_for i m start).mem
+    mem_lift _ _ zero _ = p
+    mem_lift _ mems (suc i') li =
+        subst P (sym (ap (λ x. x.mem) (ap (run_for i' m) entered))) (mems i' (omega only li))
+
+    go : StepResult m P BodyPost (ShiftExit Exit BodyPost) Ret body s fs' cnil fuel
+        → StepResult m P Post Exit Ret [ block (code_of body) ] s fs rest (suc fuel)
+    go (stay mems) = stay (mem_lift fuel mems)
+    go (done_trap j jl t tr mems eq) =
+        done_trap (suc j) (omega only jl) t tr (mem_lift j mems) (ap (run_for j m) entered ∙ eq)
+    go (done_return j jl t c g mems eq ret) =
+        done_return (suc j) (omega only jl) t c g (mem_lift j mems) (ap (run_for j m) entered ∙ eq) ret
+    go (done_exit j _ jl zero t c g mems eq bpost) =
+        done_normal (suc j) (omega only jl) (record t { stack = s.stack; frames = fs })
+          (mem_lift j mems) (ap (run_for j m) entered ∙ eq) refl (restack t fs bpost)
+    go (done_exit j _ jl (suc d) t c g mems eq ex) =
+        done_exit (suc j) omega (omega only jl) d t c g (mem_lift j mems) (ap (run_for j m) entered ∙ eq) ex
+    go (done_normal j jl t mems eq fr bpost) =
+        let pt : P t.mem = subst P (ap (λ x. x.mem) eq) (mems j omega) in
+        let at_end : run_for (suc j) m start ≡ with_code (record t { frames = fs' }) cnil =
+          ap (run_for j m) entered ∙ eq ∙ ap (λ f. with_code (record t { frames = f }) cnil) fr in
+        let cmp : (j ≡ fuel) ⊎ (suc j ≤ fuel) = omega in elim cmp [
+          | inl eq_f ↦ stay (subst (λ k. (i : ℕ) → i ≤ suc k → P (run_for i m start).mem) eq_f (mem_lift j mems))
+          | inr lt_f ↦
+              let at_after : run_for (suc (suc j)) m start
+                  ≡ with_code (record t { stack = s.stack; frames = fs }) rest =
+                run_for_suc (suc j) m start ∙ ap (step m) at_end in
+              done_normal (suc (suc j)) (omega only lt_f) (record t { stack = s.stack; frames = fs })
+                (mem_snoc {m = m} {P = P} {start = start} (mem_lift j mems)
+                  (subst P (sym (ap (λ x. x.mem) at_after)) pt))
+                at_after refl (restack t fs bpost)
+        ]
+
+-- `if_else`: pops the `i32` flag, runs the chosen branch in a block frame, and restores the stack
+-- below the flag on normal exit or `br 0`.
+pub keeps_if_else : {m : Module} {P : Memory → Type 0}
+    {BranchPost Post : State → Type 0} {Exit : ℕ → State → Type 0} {Ret : State → Type 0}
+    {then_list else_list : List Instr} {s : State} (flag : ℕ) (below : List Val)
+    → s.stack ≡ vi32 flag ∷ below
+    → (eqb flag 0 ≡ false → Keeps m P BranchPost (ShiftExit Exit BranchPost) Ret then_list (record s { stack = below }))
+    → (eqb flag 0 ≡ true → Keeps m P BranchPost (ShiftExit Exit BranchPost) Ret else_list (record s { stack = below }))
+    → ((t : State) (fs : List Frame) → BranchPost t → Post (record t { stack = below; frames = fs }))
+    → Keeps m P Post Exit Ret [ if_else (code_of then_list) (code_of else_list) ] s
+keeps_if_else {m} {P} {then_list = then_list} {else_list} {s} flag below top when_then when_else restack
+    p zero fs rest =
+    stay (λ i li. let z : i ≡ zero = omega only li in subst (λ n. P (run_for n _ _).mem) (sym z) p)
+keeps_if_else {m} {P} {BranchPost = BranchPost} {Post = Post} {Exit = Exit} {Ret = Ret}
+    {then_list = then_list} {else_list} {s} flag below top when_then when_else restack
+    p (suc fuel) fs rest =
+    by_flag (eqb flag 0) refl
+  where
+    run_branch : (chosen : List Instr)
+        → Keeps m P BranchPost (ShiftExit Exit BranchPost) Ret chosen (record s { stack = below })
+        → step m (with_code (record s { frames = fs })
+              (ccons (if_else (code_of then_list) (code_of else_list)) rest))
+            ≡ with_code (record s { stack = below; frames = frame_block below 0 rest ∷ fs }) (prepend chosen cnil)
+        → StepResult m P Post Exit Ret [ if_else (code_of then_list) (code_of else_list) ] s fs rest (suc fuel)
+    run_branch chosen body entered = go (body p fuel (frame_block below 0 rest ∷ fs) cnil)
+      where
+        start : State
+        start = with_code (record s { frames = fs })
+              (ccons (if_else (code_of then_list) (code_of else_list)) rest)
+        fs' : List Frame
+        fs' = frame_block below 0 rest ∷ fs
+        mem_lift : (k : ℕ)
+            → ((i : ℕ) → i ≤ k → P (run_for i m (with_code (record s { stack = below; frames = fs' }) (prepend chosen cnil))).mem)
+            → (i : ℕ) → i ≤ suc k → P (run_for i m start).mem
+        mem_lift _ _ zero _ = p
+        mem_lift _ mems (suc i') li =
+            subst P (sym (ap (λ x. x.mem) (ap (run_for i' m) entered))) (mems i' (omega only li))
+        go : StepResult m P BranchPost (ShiftExit Exit BranchPost) Ret chosen (record s { stack = below }) fs' cnil fuel
+            → StepResult m P Post Exit Ret [ if_else (code_of then_list) (code_of else_list) ] s fs rest (suc fuel)
+        go (stay mems) = stay (mem_lift fuel mems)
+        go (done_trap j jl t trp mems eq) =
+            done_trap (suc j) (omega only jl) t trp (mem_lift j mems) (ap (run_for j m) entered ∙ eq)
+        go (done_return j jl t c g mems eq ret) =
+            done_return (suc j) (omega only jl) t c g (mem_lift j mems) (ap (run_for j m) entered ∙ eq) ret
+        go (done_exit j _ jl zero t c g mems eq bpost) =
+            done_normal (suc j) (omega only jl) (record t { stack = below; frames = fs })
+              (mem_lift j mems) (ap (run_for j m) entered ∙ eq) refl (restack t fs bpost)
+        go (done_exit j _ jl (suc d) t c g mems eq ex) =
+            done_exit (suc j) omega (omega only jl) d t c g (mem_lift j mems) (ap (run_for j m) entered ∙ eq) ex
+        go (done_normal j jl t mems eq fr bpost) =
+            let pt : P t.mem = subst P (ap (λ x. x.mem) eq) (mems j omega) in
+            let at_end : run_for (suc j) m start ≡ with_code (record t { frames = fs' }) cnil =
+              ap (run_for j m) entered ∙ eq ∙ ap (λ f. with_code (record t { frames = f }) cnil) fr in
+            let cmp : (j ≡ fuel) ⊎ (suc j ≤ fuel) = omega in elim cmp [
+              | inl eq_f ↦ stay (subst (λ k. (i : ℕ) → i ≤ suc k → P (run_for i m start).mem) eq_f (mem_lift j mems))
+              | inr lt_f ↦
+                  let at_after : run_for (suc (suc j)) m start
+                      ≡ with_code (record t { stack = below; frames = fs }) rest =
+                    run_for_suc (suc j) m start ∙ ap (step m) at_end in
+                  done_normal (suc (suc j)) (omega only lt_f) (record t { stack = below; frames = fs })
+                    (mem_snoc {m = m} {P = P} {start = start} (mem_lift j mems)
+                      (subst P (sym (ap (λ x. x.mem) at_after)) pt))
+                    at_after refl (restack t fs bpost)
+            ]
+    by_flag : (is_z : Bool) → eqb flag 0 ≡ is_z
+        → StepResult m P Post Exit Ret [ if_else (code_of then_list) (code_of else_list) ] s fs rest (suc fuel)
+    by_flag false nz = run_branch then_list (when_then nz) (rw (top, nz, ← prepend_nil then_list) refl)
+    by_flag true is_z = run_branch else_list (when_else is_z) (rw (top, is_z, ← prepend_nil else_list) refl)
+
+-- Runs iterations of a loop's body under its frame `lf`, with fuel bounded structurally by `bound`.
+data IterRes (m : Module) (P : Memory → Type 0) (BodyPost : State → Type 0)
+    (Exit : ℕ → State → Type 0) (Ret : State → Type 0)
+    (body : List Instr) (fs : List Frame) (lf : List Frame) (u : State) (k : ℕ) : Type 0 where
+  it_stay : ((i : ℕ) → i ≤ k → P (run_for i m (with_code (record u { frames = lf }) (prepend body cnil))).mem)
+      → IterRes m P BodyPost Exit Ret body fs lf u k
+  it_normal : (j : ℕ) → j ≤ k → (t : State)
+      → ((i : ℕ) → i ≤ j → P (run_for i m (with_code (record u { frames = lf }) (prepend body cnil))).mem)
+      → run_for j m (with_code (record u { frames = lf }) (prepend body cnil))
+          ≡ with_code (record t { frames = lf }) cnil
+      → BodyPost t → IterRes m P BodyPost Exit Ret body fs lf u k
+  it_exit : (j : ℕ) → 0 < j → j ≤ k → (d : ℕ) (t : State) (c : Code) (g : List Frame)
+      → ((i : ℕ) → i ≤ j → P (run_for i m (with_code (record u { frames = lf }) (prepend body cnil))).mem)
+      → run_for j m (with_code (record u { frames = lf }) (prepend body cnil))
+          ≡ do_branch (record t { code = c; frames = g; outcome = none }) d fs
+      → Exit d t → IterRes m P BodyPost Exit Ret body fs lf u k
+  it_return : (j : ℕ) → j ≤ k → (t : State) (c : Code) (g : List Frame)
+      → ((i : ℕ) → i ≤ j → P (run_for i m (with_code (record u { frames = lf }) (prepend body cnil))).mem)
+      → run_for j m (with_code (record u { frames = lf }) (prepend body cnil))
+          ≡ do_return (record t { code = c; frames = g; outcome = none }) fs
+      → Ret t → IterRes m P BodyPost Exit Ret body fs lf u k
+  it_trap : (j : ℕ) → j ≤ k → (t : State) (tr : Trap)
+      → ((i : ℕ) → i ≤ j → P (run_for i m (with_code (record u { frames = lf }) (prepend body cnil))).mem)
+      → run_for j m (with_code (record u { frames = lf }) (prepend body cnil)) ≡ trap_state t tr
+      → IterRes m P BodyPost Exit Ret body fs lf u k
+
+-- `loop`: runs `body` any number of times (including never terminating, like a spin lock).
+-- `Inv` must hold on entry and whenever `body` executes `br 0` (with stack reset to `s.stack`).
+-- Falling off the end of `body` exits the loop normally to `Post`.
+pub keeps_loop : {m : Module} {P : Memory → Type 0}
+    {Inv BodyPost Post : State → Type 0} {Exit : ℕ → State → Type 0} {Ret : State → Type 0}
+    {body : List Instr} {s : State}
+    → Inv s
+    → ((u : State) → u.stack ≡ s.stack → Inv u
+        → Keeps m P BodyPost (ShiftExit Exit Inv) Ret body u)
+    → ((t : State) (fs : List Frame) → BodyPost t → Post (record t { stack = s.stack; frames = fs }))
+    → ((t : State) → Inv t → Inv (record t { stack = s.stack }))
+    → Keeps m P Post Exit Ret [ loop (code_of body) ] s
+keeps_loop {P = P} {s = s} _ _ _ _ p zero _ _ =
+    stay (λ i li. let z : i ≡ zero = omega only li in subst (λ n. P (run_for n _ _).mem) (sym z) p)
+keeps_loop {m} {P} {Inv} {BodyPost} {Post} {Exit} {Ret} {body} {s} inv0 step_body restack inv_restack
+    p (suc fuel') fs rest =
+    from_iter fuel' mem_lift (iter fuel' fuel' omega s refl inv0 p)
+  where
+    start : State
+    start = with_code (record s { frames = fs }) (ccons (loop (code_of body)) rest)
+    lf : List Frame
+    lf = frame_loop s.stack (code_of body) rest ∷ fs
+    entered : step m start ≡ with_code (record s { frames = lf }) (prepend body cnil)
+    entered = ap (λ cd. with_code (record s { frames = lf }) cd) (sym (prepend_nil body))
+    mem_lift : (k : ℕ)
+        → ((i : ℕ) → i ≤ k → P (run_for i m (with_code (record s { frames = lf }) (prepend body cnil))).mem)
+        → (i : ℕ) → i ≤ suc k → P (run_for i m start).mem
+    mem_lift _ _ zero _ = p
+    mem_lift _ mems (suc i') li =
+        subst P (sym (ap (λ x. x.mem) (ap (run_for i' m) entered))) (mems i' (omega only li))
+
+    shift_iter : {u next_u : State} {k j : ℕ} → j ≤ k
+        → ((i : ℕ) → i ≤ j → P (run_for i m (with_code (record u { frames = lf }) (prepend body cnil))).mem)
+        → run_for j m (with_code (record u { frames = lf }) (prepend body cnil))
+            ≡ with_code (record next_u { frames = lf }) (prepend body cnil)
+        → IterRes m P BodyPost Exit Ret body fs lf next_u (k - j)
+        → IterRes m P BodyPost Exit Ret body fs lf u k
+    shift_iter jl mems back (it_stay more) =
+        let both = mem_split {P = P} mems back more in
+        it_stay (λ i li. both i (omega only (jl, li)))
+    shift_iter {u} {j = j} jl mems back (it_normal j2 jl2 t more eq bpost) =
+        it_normal (j + j2) (omega only (jl, jl2)) t (mem_split {P = P} mems back more)
+          (run_for_add j j2 m (with_code (record u { frames = lf }) (prepend body cnil)) ∙ ap (run_for j2 m) back ∙ eq)
+          bpost
+    shift_iter {u} {j = j} jl mems back (it_exit j2 j2pos jl2 d t c g more eq ex) =
+        it_exit (j + j2) (omega only j2pos) (omega only (jl, jl2)) d t c g (mem_split {P = P} mems back more)
+          (run_for_add j j2 m (with_code (record u { frames = lf }) (prepend body cnil)) ∙ ap (run_for j2 m) back ∙ eq)
+          ex
+    shift_iter {u} {j = j} jl mems back (it_return j2 jl2 t c g more eq ret) =
+        it_return (j + j2) (omega only (jl, jl2)) t c g (mem_split {P = P} mems back more)
+          (run_for_add j j2 m (with_code (record u { frames = lf }) (prepend body cnil)) ∙ ap (run_for j2 m) back ∙ eq)
+          ret
+    shift_iter {u} {j = j} jl mems back (it_trap j2 jl2 t trp more eq) =
+        it_trap (j + j2) (omega only (jl, jl2)) t trp (mem_split {P = P} mems back more)
+          (run_for_add j j2 m (with_code (record u { frames = lf }) (prepend body cnil)) ∙ ap (run_for j2 m) back ∙ eq)
+
+    iter : (bound k : ℕ) → k ≤ bound → (u : State) → u.stack ≡ s.stack → Inv u → P u.mem
+        → IterRes m P BodyPost Exit Ret body fs lf u k
+    iter zero k kl u _ _ pu =
+        let kz : k ≡ zero = omega only kl in
+        it_stay (λ i li.
+          let iz : i ≡ zero = omega only (kz, li) in
+          subst (λ n. P (run_for n _ _).mem) (sym iz) pu)
+    iter (suc bound) k kl u stk inv pu =
+        elim (step_body u stk inv pu k lf cnil) [
+          | stay mems ↦ it_stay mems
+          | done_normal j jl t mems eq fr bpost ↦
+              it_normal j jl t mems (eq ∙ ap (λ f. with_code (record t { frames = f }) cnil) fr) bpost
+          | done_exit j jpos jl (suc d) t c g mems eq ex ↦ it_exit j jpos jl d t c g mems eq ex
+          | done_return j jl t c g mems eq ret ↦ it_return j jl t c g mems eq ret
+          | done_trap j jl t tr mems eq ↦ it_trap j jl t tr mems eq
+          | done_exit j jpos jl zero t _ _ mems eq inv_t ↦
+              let pt : P t.mem = subst P (ap (λ x. x.mem) eq) (mems j omega) in
+              let next_u : State = record t { stack = s.stack } in
+              let back : run_for j m (with_code (record u { frames = lf }) (prepend body cnil))
+                  ≡ with_code (record next_u { frames = lf }) (prepend body cnil) =
+                eq ∙ ap (λ cd. with_code (record next_u { frames = lf }) cd) (sym (prepend_nil body)) in
+              shift_iter jl mems back
+                (iter bound (k - j) (omega only (kl, jpos)) next_u refl (inv_restack t inv_t) pt)
+        ]
+
+    from_iter : (fuel' : ℕ)
+        → ((k : ℕ) → ((i : ℕ) → i ≤ k → P (run_for i m (with_code (record s { frames = lf }) (prepend body cnil))).mem)
+          → (i : ℕ) → i ≤ suc k → P (run_for i m start).mem)
+        → IterRes m P BodyPost Exit Ret body fs lf s fuel'
+        → StepResult m P Post Exit Ret [ loop (code_of body) ] s fs rest (suc fuel')
+    from_iter fuel' lift (it_stay mems) = stay (lift fuel' mems)
+    from_iter _ lift (it_exit j _ jl d t c g mems eq ex) =
+        done_exit (suc j) omega (omega only jl) d t c g (lift j mems) (ap (run_for j m) entered ∙ eq) ex
+    from_iter _ lift (it_return j jl t c g mems eq ret) =
+        done_return (suc j) (omega only jl) t c g (lift j mems) (ap (run_for j m) entered ∙ eq) ret
+    from_iter _ lift (it_trap j jl t trp mems eq) =
+        done_trap (suc j) (omega only jl) t trp (lift j mems) (ap (run_for j m) entered ∙ eq)
+    from_iter fuel' lift (it_normal j jl t mems eq bpost) =
+        let pt : P t.mem = subst P (ap (λ x. x.mem) eq) (mems j omega) in
+        let at_end : run_for (suc j) m start ≡ with_code (record t { frames = lf }) cnil =
+          ap (run_for j m) entered ∙ eq in
+        let cmp : (j ≡ fuel') ⊎ (suc j ≤ fuel') = omega in elim cmp [
+          | inl eq_f ↦ stay (subst (λ k. (i : ℕ) → i ≤ suc k → P (run_for i m start).mem) eq_f (lift j mems))
+          | inr lt_f ↦
+              let at_after : run_for (suc (suc j)) m start
+                  ≡ with_code (record t { stack = s.stack; frames = fs }) rest =
+                run_for_suc (suc j) m start ∙ ap (step m) at_end in
+              done_normal (suc (suc j)) (omega only lt_f) (record t { stack = s.stack; frames = fs })
+                (mem_snoc {m = m} {P = P} {start = start} (lift j mems)
+                  (subst P (sym (ap (λ x. x.mem) at_after)) pt))
+                at_after refl (restack t fs bpost)
+        ]
+
+-- `call`: invokes `f` at `idx` in `m.funcs`. `f`'s body keeps `P` at every step (even if `f`
+-- loops), and restores the caller's locals, stack (with `take (length f.results)`) and frames on
+-- return or normal fallthrough.
+pub keeps_call : {m : Module} {P : Memory → Type 0}
+    {CalleePost CalleeRet Post : State → Type 0} {Exit : ℕ → State → Type 0} {Ret : State → Type 0}
+    {s : State} (idx : ℕ) (f : Func) (fbody : List Instr) (args below : List Val)
+    → get_elem? m.funcs idx ≡ some f
+    → f.body ≡ code_of fbody
+    → pop_args (length f.params) s.stack [] ≡ some (args, below)
+    → Keeps m P CalleePost (λ _ _. ⊥) CalleeRet fbody
+        (record s { locals = args ++ zeroes f.locals; stack = [] })
+    → ((t : State) (fs : List Frame) → CalleePost t
+        → Post (record t { locals = s.locals; stack = take (length f.results) t.stack ++ below; frames = fs }))
+    → ((t : State) (fs : List Frame) → CalleeRet t
+        → Post (record t { locals = s.locals; stack = take (length f.results) t.stack ++ below; frames = fs }))
+    → Keeps m P Post Exit Ret [ call idx ] s
+keeps_call {m} {P} {s = s} idx f fbody args below found_f body_eq popped callee post_n post_r
+    p zero fs rest =
+    stay (λ i li. let z : i ≡ zero = omega only li in subst (λ n. P (run_for n _ _).mem) (sym z) p)
+keeps_call {m} {P} {CalleePost = CalleePost} {CalleeRet = CalleeRet} {Post = Post} {Exit = Exit} {Ret = Ret}
+    {s = s} idx f fbody args below found_f body_eq popped callee post_n post_r
+    p (suc fuel) fs rest =
+    go (callee p fuel ff cnil)
+  where
+    start : State
+    start = with_code (record s { frames = fs }) (ccons (call idx) rest)
+    callee_s : State
+    callee_s = record s { locals = args ++ zeroes f.locals; stack = [] }
+    ff : List Frame
+    ff = frame_function (length f.results) s.locals below rest ∷ fs
+    entered : step m start ≡ with_code (record callee_s { frames = ff }) (prepend fbody cnil)
+    entered = rw (found_f, popped, body_eq, sym (prepend_nil fbody)) refl
+    mem_lift : (k : ℕ)
+        → ((i : ℕ) → i ≤ k → P (run_for i m (with_code (record callee_s { frames = ff }) (prepend fbody cnil))).mem)
+        → (i : ℕ) → i ≤ suc k → P (run_for i m start).mem
+    mem_lift _ _ zero _ = p
+    mem_lift _ mems (suc i') li =
+        subst P (sym (ap (λ x. x.mem) (ap (run_for i' m) entered))) (mems i' (omega only li))
+    go : StepResult m P CalleePost (λ _ _. ⊥) CalleeRet fbody callee_s ff cnil fuel
+        → StepResult m P Post Exit Ret [ call idx ] s fs rest (suc fuel)
+    go (stay mems) = stay (mem_lift fuel mems)
+    go (done_trap j jl t trp mems eq) =
+        done_trap (suc j) (omega only jl) t trp (mem_lift j mems) (ap (run_for j m) entered ∙ eq)
+    go (done_exit _ _ _ _ _ _ _ _ _ impossible) = absurd impossible
+    go (done_return j jl t c g mems eq cret) =
+        done_normal (suc j) (omega only jl)
+          (record t { locals = s.locals; stack = take (length f.results) t.stack ++ below; frames = fs })
+          (mem_lift j mems) (ap (run_for j m) entered ∙ eq) refl (post_r t fs cret)
+    go (done_normal j jl t mems eq fr cpost) =
+        let pt : P t.mem = subst P (ap (λ x. x.mem) eq) (mems j omega) in
+        let at_end : run_for (suc j) m start ≡ with_code (record t { frames = ff }) cnil =
+          ap (run_for j m) entered ∙ eq ∙ ap (λ fr'. with_code (record t { frames = fr' }) cnil) fr in
+        let cmp : (j ≡ fuel) ⊎ (suc j ≤ fuel) = omega in elim cmp [
+          | inl eq_f ↦ stay (subst (λ k. (i : ℕ) → i ≤ suc k → P (run_for i m start).mem) eq_f (mem_lift j mems))
+          | inr lt_f ↦
+              let at_after : run_for (suc (suc j)) m start
+                  ≡ with_code (record t {
+                      locals = s.locals; stack = take (length f.results) t.stack ++ below; frames = fs
+                    }) rest =
+                run_for_suc (suc j) m start ∙ ap (step m) at_end in
+              done_normal (suc (suc j)) (omega only lt_f)
+                (record t { locals = s.locals; stack = take (length f.results) t.stack ++ below; frames = fs })
+                (mem_snoc {m = m} {P = P} {start = start} (mem_lift j mems)
+                  (subst P (sym (ap (λ x. x.mem) at_after)) pt))
+                at_after refl (post_n t fs cpost)
+        ]
+
+-- ## Part 3: Adequacy (turning `Keeps` into an invariant over all steps of a run)
+
+-- A `Keeps` proof on code run with empty frames and empty tail guarantees `P` at every step `t`,
+-- including after returning or trapping.
+pub keeps_all_steps : {m : Module} {P : Memory → Type 0}
+    {Post : State → Type 0} {Exit : ℕ → State → Type 0} {Ret : State → Type 0}
+    {code : List Instr} {s : State}
+    → Keeps m P Post Exit Ret code s → P s.mem
+    → (t : ℕ) → P (run_for t m (with_code (record s { frames = [] }) (code_of code))).mem
+keeps_all_steps {m} {P} {Post = Post} {Exit = Exit} {Ret = Ret} {code = code} {s} k p t =
+    subst P
+      (ap (λ cd. (run_for t m (with_code (record s { frames = [] }) cd)).mem) (prepend_nil code))
+      (from_res (k p t [] cnil))
+  where
+    start : State
+    start = with_code (record s { frames = [] }) (prepend code cnil)
+
+    from_res : StepResult m P Post Exit Ret code s [] cnil t → P (run_for t m start).mem
+    from_res (stay mems) = mems t omega
+    from_res (done_trap j jl u tr mems eq) =
+        let pu : P u.mem = subst P (ap (λ x. x.mem) eq) (mems j omega) in
+        let d = t - j in
+        let sum_eq : j + d ≡ t = omega only jl in
+        let moved : run_for t m start ≡ run_for d m (trap_state u tr) =
+          ap (λ n. run_for n m start) (sym sum_eq) ∙ run_for_add j d m start ∙ ap (run_for d m) eq in
+        subst P (sym (ap (λ x. x.mem) moved ∙ halted_run_mem m u (trapped tr) d)) pu
+    from_res (done_return j jl u c g mems eq _) =
+        let pu : P u.mem = subst P (ap (λ x. x.mem) eq) (mems j omega) in
+        let d = t - j in
+        let sum_eq : j + d ≡ t = omega only jl in
+        let moved : run_for t m start ≡ run_for d m (halt_returned (record u { code = c; frames = g; outcome = none })) =
+          ap (λ n. run_for n m start) (sym sum_eq) ∙ run_for_add j d m start ∙ ap (run_for d m) eq in
+        subst P (sym (ap (λ x. x.mem) moved ∙ halted_run_mem m (record u { code = cnil; frames = []; outcome = none }) returned d)) pu
+    from_res (done_exit j _ jl dx u c g mems eq _) =
+        let pu : P u.mem = subst P (ap (λ x. x.mem) eq) (mems j omega) in
+        let d = t - j in
+        let sum_eq : j + d ≡ t = omega only jl in
+        let trapped_eq : do_branch (record u { code = c; frames = g; outcome = none }) dx []
+            ≡ trap_state (record u { code = c; frames = g; outcome = none }) trap_call_stack =
+          elim dx [ zero ↦ refl | suc _ ↦ refl ] in
+        let moved : run_for t m start
+            ≡ run_for d m (trap_state (record u { code = c; frames = g; outcome = none }) trap_call_stack) =
+          ap (λ n. run_for n m start) (sym sum_eq) ∙ run_for_add j d m start
+            ∙ ap (run_for d m) (eq ∙ trapped_eq) in
+        subst P (sym (ap (λ x. x.mem) moved ∙ halted_run_mem m (record u { code = c; frames = g; outcome = none }) (trapped trap_call_stack) d)) pu
+    from_res (done_normal j jl u mems eq fr _) =
+        let pu : P u.mem = subst P (ap (λ x. x.mem) eq) (mems j omega) in
+        let cmp : (j ≡ t) ⊎ (suc j ≤ t) = omega in elim cmp [
+          | inl eq_t ↦ subst (λ n. P (run_for n m start).mem) eq_t (mems j omega)
+          | inr lt_t ↦
+              let d = t - suc j in
+              let sum_eq : suc j + d ≡ t = omega only lt_t in
+              let at_halt : run_for (suc j) m start ≡ halt_returned u =
+                run_for_suc j m start
+                  ∙ ap (step m) (eq ∙ ap (λ f. with_code (record u { frames = f }) cnil) fr) in
+              let moved : run_for t m start ≡ run_for d m (halt_returned u) =
+                ap (λ n. run_for n m start) (sym sum_eq) ∙ run_for_add (suc j) d m start
+                  ∙ ap (run_for d m) at_halt in
+              subst P (sym (ap (λ x. x.mem) moved ∙ halted_run_mem m (record u { code = cnil; frames = [] }) returned d)) pu
+        ]
+
+-- `keeps_adequacy`: for a module whose start function has body `code_of code`, a `Keeps` proof
+-- from `starting m` proves `P` holds on linear memory at every time of every `Run m`.
+pub keeps_adequacy : {m : Module} {P : Memory → Type 0}
+    {Post : State → Type 0} {Exit : ℕ → State → Type 0} {Ret : State → Type 0}
+    {code : List Instr} (f : Func)
+    → get_elem? m.funcs m.start ≡ some f
+    → f.body ≡ code_of code
+    → Keeps m P Post Exit Ret code (starting m)
+    → P m.memory
+    → (r : Run m) (t : ℕ) → P (r.state t).mem
+keeps_adequacy {m} {P} {code = code} f found_f body_eq k pm r t =
+    let start_eq : starting m ≡ with_code (record (starting m) { frames = [] }) (code_of code) =
+      rw (found_f, body_eq) refl in
+    let mem0 : (starting m).mem ≡ m.memory = rw found_f refl in
+    subst P
+      (sym (ap (λ x. x.mem) (run_eq_run_for m r t ∙ ap (run_for t m) start_eq)))
+      (keeps_all_steps k (subst P (sym mem0) pm) t)
