@@ -25,6 +25,7 @@ from Rattle.mir.types use
     ty-Format as MirFormat, ty-Ty as MirTy
 from Rattle.mir.specs.Meaning use binary_op_of, int_ty_of, operand_of, rvalue_of, ty_of, unary_op_of
 use RattleWasm.Lowerings as lw
+use RattleWasm.IntOps as io
 use Rattle.wasm64_backend.crate.proofs.Ties as ties
 from RattleDenotation.Context use Context, gives, has_type
 from RattleDenotation.Denotation use finish_with, normally, run_statement
@@ -1091,6 +1092,38 @@ wrapping_arith_assign_runs m s tmp x op t code target left right target_info a b
           (record s { stack = value_val result ∷ below }) =
     λ below. rw plain
       (lw.wrapping_arith_lowering m (record s { stack = value_val (int (int_ty_of t) b) ∷ value_val (int (int_ty_of t) a) ∷ below })
+        (binary_op_of op) code (int_ty_of t) a b result below w picks gives refl) in
+  binary_assign_runs m s tmp x op (MirTy.Int t) tail target left right target_info (ties.int_scalar t) (int (int_ty_of t) a) (int (int_ty_of t) b) result
+    matched fit tf tk ls rs shape runs suited (plain ∙ sym (int_plain t)) assigns
+
+-- MIR's `&`, `|` and `^` on integers, one i64 operation on both operands.
+pub bit_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tmp x : ℕ) (op : BinaryOp) (t : IntTy) (code : BinOp)
+    (target : ℕ) (left right : Operand) (target_info : LocalInfo) (a b : ℤ) (result : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → leb (width (int_ty_of t)) 64 ≡ true
+    → io.bit_op (binary_op_of op) ≡ some code
+    → binary_value (binary_op_of op) (int (int_ty_of t) a) (int (int_ty_of t) b) ≡ some result
+    → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar (ties.int_scalar t)
+    → Supplies locals values left (int (int_ty_of t) a) → Supplies locals values right (int (int_ty_of t) b)
+    → suits (home_of target_info (ties.int_scalar t)) result ≡ true
+    → value_format result ≡ none
+    → AssignsScalar frame locals tmp x target (ties.int_scalar t)
+        (Rvalue-variants.Binary op (MirTy.Int t) left right) old new
+    → (code : List Instr) × Emits old new code × (u : State) × Executes m code s u
+      × Matches homes frame (update values target result) memory u
+bit_assign_runs m s tmp x op t code target left right target_info a b result
+    matched fit w picks gives tf tk ls rs suited plain assigns =
+  let tail = i64_binop code ∷ lw.canonical (int_ty_of t) in
+  let shape : (pieces : List Piece) → BinaryPick op (MirTy.Int t) tmp pieces → pieces ≡ on_both tail =
+    λ pieces pick. some-injective _ _ (sym (pick_scalar {ty = MirTy.Int t} (ties.int_scalar t) (int_scalar_of t w) pick)
+      ∙ ties.bit_tie op t code tmp (tmp_at tmp 1) (tmp_at tmp 2) picks) in
+  let runs : (below : List Val)
+      → Executes m tail (record s { stack = value_val (int (int_ty_of t) b) ∷ value_val (int (int_ty_of t) a) ∷ below })
+          (record s { stack = value_val result ∷ below }) =
+    λ below. rw plain
+      (io.bit_lowering m (record s { stack = value_val (int (int_ty_of t) b) ∷ value_val (int (int_ty_of t) a) ∷ below })
         (binary_op_of op) code (int_ty_of t) a b result below w picks gives refl) in
   binary_assign_runs m s tmp x op (MirTy.Int t) tail target left right target_info (ties.int_scalar t) (int (int_ty_of t) a) (int (int_ty_of t) b) result
     matched fit tf tk ls rs shape runs suited (plain ∙ sym (int_plain t)) assigns

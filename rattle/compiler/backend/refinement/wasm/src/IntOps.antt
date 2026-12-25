@@ -1,0 +1,146 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Simulation for the wasm64 backend's integer bit operations, shifts, rotates, negation, absolute
+-- values, minimum and maximum, bit counts and bit swaps: on the i64s of MIR's operands, the code
+-- each one emits computes the i64 of MIR's result.
+
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use modulo, negsuc, pos, ℤ
+from RattleLanguage.Operators use binary_value, unary_value, wrap
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl
+from RattleLanguage.Syntax use BinaryOp, IntTy, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, bit_and as mir_and, bit_or as mir_or, bit_xor as mir_xor, not as mir_not
+from RattleLanguage.Value use Value, from_bits, int, to_bits, width
+from RattleWasm.Execution use Executes, exec_const, executes_cons
+from RattleWasm.Lowerings use canonical, stacked_operation
+from RattleWasm.Machine use State, eval_i64, overflows
+from RattleWasm.Matching use word_of
+from RattleWasm.Pointers use modulo_mod_dvd, modulo_narrow
+from RattleWasm.Syntax use BinOp, Module, b_and, b_or, b_xor, Instr, const, i64_binop
+from RattleWasm.Values use Val, i64_and, i64_or, i64_xor, two64, vi64
+from native.Bits use bit_and-two-pow-sub-one, bit_not, bit_not_of_lt, digit_laws, eq_of_test_bit-eq, two-pow-pos
+from native.Bool use leb, ltb
+from native.Nat use mod-mod
+from std.Bool use cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Bit operations
+
+-- The i64 operation `emit_plain` emits for MIR's `&`, `|` and `^` on integers.
+abbrev pub bit_op : BinaryOp → Option BinOp
+bit_op mir_and = some b_and
+bit_op mir_or = some b_or
+bit_op mir_xor = some b_xor
+bit_op _ = none
+
+-- The low `w` bits of a bit operation on two i64s are the operation on their low `w` bits.
+low_and : (w x y : ℕ) → w ≤ 64 → bit_and x y % two64 % 2 ^ w ≡ bit_and (x % 2 ^ w) (y % 2 ^ w)
+low_and w x y short = eq_of_test_bit-eq _ _ λ i. simp digit_laws (grind_qf (short))
+
+low_or : (w x y : ℕ) → w ≤ 64 → bit_or x y % two64 % 2 ^ w ≡ bit_or (x % 2 ^ w) (y % 2 ^ w)
+low_or w x y short = eq_of_test_bit-eq _ _ λ i. simp digit_laws (grind_qf (short))
+
+low_xor : (w x y : ℕ) → w ≤ 64 → bit_xor x y % two64 % 2 ^ w ≡ bit_xor (x % 2 ^ w) (y % 2 ^ w)
+low_xor w x y short = eq_of_test_bit-eq _ _ λ i. simp digit_laws (grind_qf (short))
+
+-- MIR's `&`, `|` and `^` on two integers of one type of at most 64 bits are the i64 operation on
+-- their i64s, wrapped to the type.
+bit_parts : (op : BinaryOp) (code : BinOp) (ty : IntTy) (x y : ℤ) (v : Value)
+    → leb (width ty) 64 ≡ true
+    → bit_op op ≡ some code
+    → binary_value op (int ty x) (int ty y) ≡ some v
+    → (z : ℤ) × (eval_i64 code (word_of (int ty x)) (word_of (int ty y)) ≡ some (vi64 (modulo z two64)))
+      × (overflows 64 code (word_of (int ty x)) (word_of (int ty y)) ≡ false)
+      × (int ty (wrap ty z) ≡ v)
+bit_parts mir_and code ty x y v w picks gives =
+    let low : bit_and (modulo x two64) (modulo y two64) % two64 % 2 ^ width ty
+        ≡ bit_and (to_bits ty x) (to_bits ty y) =
+      low_and (width ty) _ _ (grind_qf (w)) ∙ rw (modulo_narrow ty x w, modulo_narrow ty y w) refl in
+    ( pos (i64_and (modulo x two64) (modulo y two64))
+    , rw (sym (some-injective _ _ picks)) (ap (λ n. some (vi64 n)) (sym (mod-mod _ two64)))
+    , rw (sym (some-injective _ _ picks)) refl
+    , ap (λ n. int ty (from_bits ty n)) low ∙ some-injective _ _ (rw (eqb_IntTy_refl ty) refl ∙ gives) )
+bit_parts mir_or code ty x y v w picks gives =
+    let low : bit_or (modulo x two64) (modulo y two64) % two64 % 2 ^ width ty
+        ≡ bit_or (to_bits ty x) (to_bits ty y) =
+      low_or (width ty) _ _ (grind_qf (w)) ∙ rw (modulo_narrow ty x w, modulo_narrow ty y w) refl in
+    ( pos (i64_or (modulo x two64) (modulo y two64))
+    , rw (sym (some-injective _ _ picks)) (ap (λ n. some (vi64 n)) (sym (mod-mod _ two64)))
+    , rw (sym (some-injective _ _ picks)) refl
+    , ap (λ n. int ty (from_bits ty n)) low ∙ some-injective _ _ (rw (eqb_IntTy_refl ty) refl ∙ gives) )
+bit_parts mir_xor code ty x y v w picks gives =
+    let low : bit_xor (modulo x two64) (modulo y two64) % two64 % 2 ^ width ty
+        ≡ bit_xor (to_bits ty x) (to_bits ty y) =
+      low_xor (width ty) _ _ (grind_qf (w)) ∙ rw (modulo_narrow ty x w, modulo_narrow ty y w) refl in
+    ( pos (i64_xor (modulo x two64) (modulo y two64))
+    , rw (sym (some-injective _ _ picks)) (ap (λ n. some (vi64 n)) (sym (mod-mod _ two64)))
+    , rw (sym (some-injective _ _ picks)) refl
+    , ap (λ n. int ty (from_bits ty n)) low ∙ some-injective _ _ (rw (eqb_IntTy_refl ty) refl ∙ gives) )
+bit_parts op code ty x y v w picks gives = absurd (none-ne-some code picks)
+
+-- MIR's `&`, `|` and `^` on integers of at most 64 bits, run on the two operands' i64s on the
+-- stack as `emit_plain` pushes them: the i64 operation and the canonical code push the i64 of
+-- MIR's value.
+pub bit_lowering : (m : Module) (s : State) (op : BinaryOp) (code : BinOp) (ty : IntTy)
+    (x y : ℤ) (v : Value) (below : List Val)
+    → leb (width ty) 64 ≡ true
+    → bit_op op ≡ some code
+    → binary_value op (int ty x) (int ty y) ≡ some v
+    → s.stack ≡ vi64 (word_of (int ty y)) ∷ vi64 (word_of (int ty x)) ∷ below
+    → Executes m (i64_binop code ∷ canonical ty) s (record s { stack = vi64 (word_of v) ∷ below })
+bit_lowering m s op code ty x y v below w picks gives top =
+    let parts = bit_parts op code ty x y v w picks gives in
+    stacked_operation m s code ty x y parts.0 v below w top parts.1 parts.2 parts.3
+
+-- ## Not
+
+-- `i64.xor` with all ones, on the low `w` bits, flips them.
+low_not : (w n : ℕ) → w ≤ 64 → bit_xor n 0xffff_ffff_ffff_ffff % two64 % 2 ^ w ≡ bit_not w n
+low_not w n short =
+    let ones : 0xffff_ffff_ffff_ffff ≡ 2 ^ 64 - 1 = refl in
+    rw ones (eq_of_test_bit-eq _ _ λ i. simp digit_laws (grind_qf (short)))
+
+-- The all-ones i64 is the i64 of -1, in any type.
+abbrev all_ones : ℤ
+all_ones = negsuc 0
+
+-- MIR's `!` on an integer of at most 64 bits, run on the operand's i64 on the stack: `i64.xor`
+-- with all ones and the canonical code push the i64 of MIR's value.
+pub not_lowering : (m : Module) (s : State) (ty : IntTy) (x : ℤ) (v : Value) (below : List Val)
+    → leb (width ty) 64 ≡ true
+    → unary_value mir_not (int ty x) ≡ some v
+    → s.stack ≡ vi64 (word_of (int ty x)) ∷ below
+    → Executes m (const (vi64 0xffff_ffff_ffff_ffff) ∷ i64_binop b_xor ∷ canonical ty) s
+        (record s { stack = vi64 (word_of v) ∷ below })
+not_lowering m s ty x v below w gives top =
+    let low : bit_xor (modulo x two64) 0xffff_ffff_ffff_ffff % two64 % 2 ^ width ty
+        ≡ 2 ^ width ty - 1 - to_bits ty x =
+      low_not (width ty) _ (grind_qf (w)) ∙ rw (modulo_narrow ty x w) refl in
+    executes_cons (exec_const m s (vi64 0xffff_ffff_ffff_ffff))
+      (stacked_operation m _ b_xor ty x all_ones (pos (i64_xor (modulo x two64) 0xffff_ffff_ffff_ffff)) v below w
+        (ap (λ st. vi64 0xffff_ffff_ffff_ffff ∷ st) top)
+        (ap (λ n. some (vi64 n)) (sym (mod-mod _ two64))) refl
+        (ap (λ n. int ty (from_bits ty n)) low ∙ some-injective _ _ gives))
+
+-- ## Shifts
+
+-- The amount mask `emit_shift` applies below 64 bits: `& (width - 1)`, as wrapping takes the amount
+-- mod the width. At 64 bits, `i64.shl` and `i64.shr` take the amount mod 64 themselves.
+abbrev pub amount_mask : IntTy → List Instr
+amount_mask ty = cond (ltb (width ty) 64) [ const (vi64 (width ty - 1)), i64_binop b_and ] []
+
+-- The masked amount is MIR's wrapping amount.
+amount_word : (ty : IntTy) (b : ℤ) → leb (width ty) 64 ≡ true
+    → i64_and (word_of (int ty b)) (width ty - 1) ≡ modulo b (width ty)
+amount_word i8 b w = grind_qf (bit_and-two-pow-sub-one 3 (modulo b two64), modulo_mod_dvd b 8 (2 ^ 61) (omega) (omega))
+amount_word i16 b w = grind_qf (bit_and-two-pow-sub-one 4 (modulo b two64), modulo_mod_dvd b 16 (2 ^ 60) (omega) (omega))
+amount_word i32 b w = grind_qf (bit_and-two-pow-sub-one 5 (modulo b two64), modulo_mod_dvd b 32 (2 ^ 59) (omega) (omega))
+amount_word i64 b w = grind_qf (bit_and-two-pow-sub-one 6 (modulo b two64), modulo_mod_dvd b 64 (2 ^ 58) (omega) (omega))
+amount_word u8 b w = grind_qf (bit_and-two-pow-sub-one 3 (modulo b two64), modulo_mod_dvd b 8 (2 ^ 61) (omega) (omega))
+amount_word u16 b w = grind_qf (bit_and-two-pow-sub-one 4 (modulo b two64), modulo_mod_dvd b 16 (2 ^ 60) (omega) (omega))
+amount_word u32 b w = grind_qf (bit_and-two-pow-sub-one 5 (modulo b two64), modulo_mod_dvd b 32 (2 ^ 59) (omega) (omega))
+amount_word u64 b w = grind_qf (bit_and-two-pow-sub-one 6 (modulo b two64), modulo_mod_dvd b 64 (2 ^ 58) (omega) (omega))
+amount_word i128 b w = absurd (false≢true w)
+amount_word u128 b w = absurd (false≢true w)
