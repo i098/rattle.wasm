@@ -7,7 +7,7 @@ mod Wide ⦃this_target : ThisTarget⦄ where
 use Rattle.wasm64_backend.crate.needs as goal
 from Rattle.wasm64_backend.specs use
     Emits, EmitsPieces, PushesOperand, wide_high, wide_low, appends_then, by_bytes, by_op, emits_append, emits_cons, emits_if, emits_if_else, emits_if_i32, emits_loop, emits_nil, emits_of_adds_all, frame_address,
-    not_half, signed_scalar, wide_neg_code, wide_swap_code, wide_zeros_code, widen_code, reverse_code, trap_code,
+    not_half, scalar_of, signed_scalar, wide_neg_code, wide_swap_code, wide_zeros_code, widen_code, reverse_code, trap_code,
     wide_compare_code, wide_less_code, store_half_at, mul_overflows_code, wide_add_sub_pieces, wide_shift_code,
     is_strict_mode, piece_code, piece_halves, piece_operand, piece_store, extra_at, option_operands,
     add_shifted_high_code, sub_sign_term_code, widening_mul_head_code, widening_mul_pieces, mul_addend_code,
@@ -16,12 +16,13 @@ from Rattle.wasm64_backend.specs use
     wide_add_sub_128_code, wide_mul_wrapping_code, wide_mul_saturating_code, wide_binary_code,
     wide_128_overflowing_pieces, narrow_wide_op, narrow_wide_pieces, out_of_range, scalar_bits,
     is_overflowing_sub, is_widening_mul, tmp_at, Adds, Appends, CopiesResult, AddsAll
-from Rattle.mir.types use operator-Mode as Mode, operator-WideOp as WideOp, rvalue-Operand as Operand
+from Rattle.mir.types use operator-Mode as Mode, operator-WideOp as WideOp, rvalue-Operand as Operand, ty-Ty as MirTy
 from RattleWasm.Syntax use
     Instr, b_add, b_and, b_div_s, b_div_u, b_eq, b_ge_u, b_lt_s, b_lt_u, b_mul, b_ne, b_or, b_rem_u, b_shl, b_shr_s, b_shr_u, b_sub, b_xor,
     cnil, code_of, const, drop, i32_binop, i32_eqz, i32_wrap_i64, i64_binop, i64_clz, i64_ctz, i64_eqz, i64_extend_i32_u, i64_popcnt,
     if_else, if_i32, local_get, local_set, local_tee, load_i64, loop, br_if, select, store_i64, global_set
 from std.Option use Option, none, some
+from RattleLemmas.Options use IfSome
 from Rattle.core.specs.Traits.Iterator use YieldsFirst
 from RattleWasm.Values use vi32, vi64
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
@@ -344,6 +345,12 @@ codegen-wide-impl-Codegen-a-emit_wide_compare-returns-clause-out known =
           (known.borrow-load_halves-2.new.out, rw (f1, l1) at lh2,
             (known.args.self.new.out, tail.2, refl))))
 
+-- `wide_signed` named a 128-bit integer, so the count's type has no scalar.
+wide_none : {ty : MirTy} (o : Option Bool) → IfSome o (λ _. scalar_of ty ≡ none)
+    → elim o [ some _ ↦ true | none ↦ false ] ≡ true → scalar_of ty ≡ none
+wide_none (some _) none_is _ = none_is
+wide_none none _ never = absurd (true≢false (sym never))
+
 pub codegen-wide-impl-Codegen-a-load_shift_amount-returns-clause-out {𝓁}
     : goal.codegen-wide-impl-Codegen-a-load_shift_amount-returns-clause-out-goal {𝓁}
 codegen-wide-impl-Codegen-a-load_shift_amount-returns-clause-out known =
@@ -355,7 +362,14 @@ codegen-wide-impl-Codegen-a-load_shift_amount-returns-clause-out known =
           let l_e = ap (λ it. it.locals) way.extra-high.ensures.same in
           let lh = rw way.in_ok-load_halves.is at way.load_halves.ensures.out in
           let h = rw (f_e, l_e, way.extra-high.ensures.value) at lh in
-          inr (rw strict (way.borrow-load_halves.new.out, rw way.extra-high.ensures.out at h,
+          inr (elim known.match-operand.branch [
+              | inl c ↦ rw c.in-Copy.is tt
+              | inr rest ↦ elim rest [
+                  | inl c ↦ rw c.in-Constant.is
+                      (wide_none {ty = c.in-Constant.field-0} c.wide_signed.result c.wide_signed.ensures.value
+                        (sym c.is_some-wide.ensures.value ∙ sym c.wide-is ∙ way.if-wide.is))
+                  | inr c ↦ rw c.in-WideConstant.is tt ] ],
+            rw strict (way.borrow-load_halves.new.out, rw way.extra-high.ensures.out at h,
             (known.args.self.new.out,
               emits_cons way.local_get.ensures.out
                 (emits_cons way.i64_const.ensures.out
