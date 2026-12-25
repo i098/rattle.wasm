@@ -32,7 +32,7 @@ from RattleDenotation.Denotation use finish_with, normally, run_statement
 from RattleDenotation.Expressions use Locals, gives_in, read, scalar_value, update
 from RattleIeee.Float use Format, binary32, binary64
 from RattleLanguage.Syntax use Mode, Ty, any_nan, assign, rotate_left, rotate_right, saturating, shl, shr, strict, wrapping
-from RattleLanguage.Value use Value, fits, from_bits, is_signed, width, aggregate, any_bytes, bool, float, int, maybe_nan, ptr, unit
+from RattleLanguage.Value use Value, fits, from_bits, to_bits, is_signed, width, aggregate, any_bytes, bool, float, int, maybe_nan, ptr, unit
 from RattleMemory.Memory use Memory as MirMemory
 from RattleTrees.Proofs.Tree use pure-bind
 from RattleTrees.Tree use pure
@@ -749,6 +749,84 @@ through_assign_runs {homes = homes} {frame = frame} {values = values} {memory = 
   join_assign m s target target_info target_scalar result run.0 run.2 matched fit tf tk suited is_format run.3
     (subst (λ o. AddsAll old mid1 (frame_address frame (offset_or_zero o))) tf address) run.1 run.4 store
 
+-- A lowering that pushes the left operand, runs `first` to set temporary `a` from it, pushes the
+-- right operand and runs `second` on it. When `first` sets `a` to some `spread` and `second` pushes
+-- MIR's result from any state where `a` holds `spread`, the pieces run to that push.
+pub split_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (a : ℕ) (first second : List Instr) (left right : Operand) (x y result : Value) (spread : Val)
+    → Matches homes frame values memory s → HomesFit locals homes values
+    → Supplies locals values left x → Supplies locals values right y
+    → eqb a frame ≡ false
+    → ((q : State) → q.stack ≡ value_val x ∷ s.stack → length q.locals ≡ length s.locals
+        → Executes m first q (record q { locals = set q.locals a spread; stack = s.stack }))
+    → ((q : State) → get_elem? q.locals a ≡ some spread → q.stack ≡ value_val y ∷ s.stack
+        → length q.locals ≡ length s.locals
+        → (after : List Val) × (get_elem? after frame ≡ get_elem? q.locals frame)
+          × Executes m second q (record q { locals = after; stack = value_val result ∷ s.stack }))
+    → ltb a (length s.locals) ≡ true
+    → EmitsPieces frame locals [ left, right ] old new [ piece_operand, piece_code first, piece_operand, piece_code second ]
+    → (rvalue : List Instr) × Emits old new rvalue × (after : List Val)
+      × (get_elem? after frame ≡ get_elem? s.locals frame)
+      × Executes m rvalue s (record s { locals = after; stack = value_val result ∷ s.stack })
+split_runs {homes = homes} {frame = frame} {values = values} {memory = memory} m s a first second left right
+    x y result spread matched fit ls rs a_apart spreads finishes a_in
+    (m1, pushes_left, (m2, emits_first, (m3, pushes_right, (m4, emits_second, ends)))) =
+  let left_run = operand_runs m s left x matched fit ls pushes_left in
+  let pushed = record s { stack = value_val x ∷ s.stack } in
+  let spread_run = spreads pushed refl refl in
+  let one = record s { locals = set s.locals a spread } in
+  let still : Matches homes frame values memory one =
+    matches_keep matched (get_elem?-set_other s.locals a frame spread a_apart) refl refl in
+  let right_run = operand_runs m one right y still fit rs pushes_right in
+  let at_a : get_elem? (record one { stack = value_val y ∷ s.stack }).locals a ≡ some spread =
+    get_elem?-set_same s.locals a spread a_in in
+  let body = finishes (record one { stack = value_val y ∷ s.stack }) at_a refl (length-set s.locals a spread) in
+  ( left_run.0 ++ (first ++ (right_run.0 ++ second))
+  , emits_append left_run.0 left_run.1 (emits_append first emits_first
+      (emits_append right_run.0 right_run.1 (subst (λ n. Emits m3 n second) (sym ends) emits_second)))
+  , body.0
+  , body.1 ∙ get_elem?-set_other s.locals a frame spread a_apart
+  , executes_append left_run.2 (executes_append spread_run (executes_append right_run.2 body.2)) )
+
+-- `target = left op right` for a lowering in the shape of `split_runs`.
+pub split_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tmp x : ℕ) (op : BinaryOp) (ty : MirTy) (first second : List Instr)
+    (target : ℕ) (left right : Operand) (target_info : LocalInfo)
+    (target_scalar : Scalar) (a b result : Value) (spread : Val)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar target_scalar
+    → Supplies locals values left a → Supplies locals values right b
+    → Temps s frame tmp
+    → ((pieces : List Piece) → BinaryPick op ty tmp pieces
+        → pieces ≡ [ piece_operand, piece_code first, piece_operand, piece_code second ])
+    → ((q : State) → (below : List Val) → q.stack ≡ value_val a ∷ below → length q.locals ≡ length s.locals
+        → Executes m first q (record q { locals = set q.locals tmp spread; stack = below }))
+    → ((q : State) → (below : List Val) → get_elem? q.locals tmp ≡ some spread → q.stack ≡ value_val b ∷ below
+        → length q.locals ≡ length s.locals
+        → (after : List Val) × (get_elem? after frame ≡ get_elem? q.locals frame)
+          × Executes m second q (record q { locals = after; stack = value_val result ∷ below }))
+    → suits (home_of target_info target_scalar) result ≡ true
+    → value_format result ≡ scalar_format target_scalar
+    → AssignsScalar frame locals tmp x target target_scalar
+        (Rvalue-variants.Binary op ty left right) old new
+    → (code : List Instr) × Emits old new code × (t : State) × Executes m code s t
+      × Matches homes frame (update values target result) memory t
+split_assign_runs {homes = homes} {frame = frame} {values = values} {memory = memory} {locals = locals}
+    {old = old} m s tmp x op ty first second target left right target_info target_scalar
+    a b result spread matched fit tf tk ls rs temps
+    picks spreads finishes suited is_format (mid1, mid2, address, (pieces, pick, emitted), store) =
+  let pushed = record s { stack = vi64 (matched.frame + target_info.offset) ∷ s.stack } in
+  let still : Matches homes frame values memory pushed = matches_keep matched refl refl refl in
+  let shaped = subst (λ p. EmitsPieces frame locals [ left, right ] mid1 mid2 p) (picks pieces pick) emitted in
+  let run = split_runs m pushed tmp first second left right a b result spread still fit ls rs temps.a_apart
+    (λ q top sized. spreads q pushed.stack top sized)
+    (λ q at top sized. finishes q pushed.stack at top sized)
+    temps.a_in shaped in
+  join_assign m s target target_info target_scalar result run.0 run.2 matched fit tf tk suited is_format run.3
+    (subst (λ o. AddsAll old mid1 (frame_address frame (offset_or_zero o))) tf address) run.1 run.4 store
+
 -- ## Integer lowerings through temporaries
 
 -- An integer scalar lives in an i64.
@@ -1320,6 +1398,90 @@ rotr_64_assign_runs m s tmp x t right_ty target left right target_info a b resul
   binary_assign_runs m s tmp x BinaryOp.RotateRight (MirTy.Int t) tail target left right target_info (ties.int_scalar t)
     (int (int_ty_of t) a) (int (int_ty_of right_ty) b) result
     matched fit tf tk ls rs shape runs suited (plain ∙ sym (int_plain t)) assigns
+
+-- MIR's left rotate on an integer narrower than 64 bits, by an integer of at most 64 bits.
+pub rotl_narrow_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tmp x : ℕ) (t : IntTy) (right_ty : IntTy)
+    (target : ℕ) (left right : Operand) (target_info : LocalInfo) (a b : ℤ) (result : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → ltb (width (int_ty_of t)) 64 ≡ true
+    → Temps s frame tmp
+    → binary_value rotate_left (int (int_ty_of t) a) (int (int_ty_of right_ty) b) ≡ some result
+    → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar (ties.int_scalar t)
+    → Supplies locals values left (int (int_ty_of t) a) → Supplies locals values right (int (int_ty_of right_ty) b)
+    → suits (home_of target_info (ties.int_scalar t)) result ≡ true
+    → value_format result ≡ none
+    → AssignsScalar frame locals tmp x target (ties.int_scalar t)
+        (Rvalue-variants.Binary BinaryOp.RotateLeft (MirTy.Int t) left right) old new
+    → (code : List Instr) × Emits old new code × (u : State) × Executes m code s u
+      × Matches homes frame (update values target result) memory u
+rotl_narrow_assign_runs m s tmp x t right_ty target left right target_info a b result
+    matched fit w temps gives tf tk ls rs suited plain assigns =
+  let ty = int_ty_of t in
+  let count = io.narrow_count ty in
+  let narrow : leb (width ty) 64 ≡ true = grind_qf (w) in
+  let pattern = io.copies (width ty) count 1 in
+  let first = io.narrow_spread ty pattern tmp in
+  let second = io.narrow_tail ty b_rotl tmp (tmp_at tmp 1) in
+  let spread = vi64 (io.copies (width ty) count (to_bits ty a)) in
+  let shape : (pieces : List Piece) → BinaryPick BinaryOp.RotateLeft (MirTy.Int t) tmp pieces
+      → pieces ≡ [ piece_operand, piece_code first, piece_operand, piece_code second ] =
+    λ pieces pick. some-injective _ _ (sym (pick_scalar {op = BinaryOp.RotateLeft} {ty = MirTy.Int t} {tmp = tmp} {pieces = pieces}
+      (ties.int_scalar t) (int_scalar_of t narrow) pick) ∙ ties.rotl_narrow_tie t tmp (tmp_at tmp 1) (tmp_at tmp 2) w) in
+  split_assign_runs m s tmp x BinaryOp.RotateLeft (MirTy.Int t) first second target left right target_info
+    (ties.int_scalar t) (int ty a) (int (int_ty_of right_ty) b) result spread matched fit tf tk ls rs temps shape
+    (λ q below top sized. io.narrow_spread_runs m q ty a pattern count tmp below w refl (io.narrow_whole ty w)
+        (rw sized temps.a_in) top)
+    (λ q below at top sized.
+      let b_in : ltb (tmp_at tmp 1) (length q.locals) ≡ true = rw sized temps.b_in in
+      ( set q.locals (tmp_at tmp 1) (vi64 (modulo b (width ty)))
+      , get_elem?-set_other q.locals (tmp_at tmp 1) _ (vi64 (modulo b (width ty))) temps.b_apart
+      , rw plain (io.rotl_narrow_lowering m q ty (int_ty_of right_ty) a b result count tmp (tmp_at tmp 1) below w
+          (io.narrow_whole ty w) (apart_1_0 tmp) b_in gives at top)))
+    suited (plain ∙ sym (int_plain t)) assigns
+
+-- MIR's right rotate on an integer narrower than 64 bits, by an integer of at most 64 bits.
+pub rotr_narrow_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tmp x : ℕ) (t : IntTy) (right_ty : IntTy)
+    (target : ℕ) (left right : Operand) (target_info : LocalInfo) (a b : ℤ) (result : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → ltb (width (int_ty_of t)) 64 ≡ true
+    → Temps s frame tmp
+    → binary_value rotate_right (int (int_ty_of t) a) (int (int_ty_of right_ty) b) ≡ some result
+    → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar (ties.int_scalar t)
+    → Supplies locals values left (int (int_ty_of t) a) → Supplies locals values right (int (int_ty_of right_ty) b)
+    → suits (home_of target_info (ties.int_scalar t)) result ≡ true
+    → value_format result ≡ none
+    → AssignsScalar frame locals tmp x target (ties.int_scalar t)
+        (Rvalue-variants.Binary BinaryOp.RotateRight (MirTy.Int t) left right) old new
+    → (code : List Instr) × Emits old new code × (u : State) × Executes m code s u
+      × Matches homes frame (update values target result) memory u
+rotr_narrow_assign_runs m s tmp x t right_ty target left right target_info a b result
+    matched fit w temps gives tf tk ls rs suited plain assigns =
+  let ty = int_ty_of t in
+  let count = io.narrow_count ty in
+  let narrow : leb (width ty) 64 ≡ true = grind_qf (w) in
+  let pattern = io.copies (width ty) count 1 in
+  let first = io.narrow_spread ty pattern tmp in
+  let second = io.narrow_tail ty b_rotr tmp (tmp_at tmp 1) in
+  let spread = vi64 (io.copies (width ty) count (to_bits ty a)) in
+  let shape : (pieces : List Piece) → BinaryPick BinaryOp.RotateRight (MirTy.Int t) tmp pieces
+      → pieces ≡ [ piece_operand, piece_code first, piece_operand, piece_code second ] =
+    λ pieces pick. some-injective _ _ (sym (pick_scalar {op = BinaryOp.RotateRight} {ty = MirTy.Int t} {tmp = tmp} {pieces = pieces}
+      (ties.int_scalar t) (int_scalar_of t narrow) pick) ∙ ties.rotr_narrow_tie t tmp (tmp_at tmp 1) (tmp_at tmp 2) w) in
+  split_assign_runs m s tmp x BinaryOp.RotateRight (MirTy.Int t) first second target left right target_info
+    (ties.int_scalar t) (int ty a) (int (int_ty_of right_ty) b) result spread matched fit tf tk ls rs temps shape
+    (λ q below top sized. io.narrow_spread_runs m q ty a pattern count tmp below w refl (io.narrow_whole ty w)
+        (rw sized temps.a_in) top)
+    (λ q below at top sized.
+      let b_in : ltb (tmp_at tmp 1) (length q.locals) ≡ true = rw sized temps.b_in in
+      ( set q.locals (tmp_at tmp 1) (vi64 (modulo b (width ty)))
+      , get_elem?-set_other q.locals (tmp_at tmp 1) _ (vi64 (modulo b (width ty))) temps.b_apart
+      , rw plain (io.rotr_narrow_lowering m q ty (int_ty_of right_ty) a b result count tmp (tmp_at tmp 1) below w
+          (io.narrow_whole ty w) (apart_1_0 tmp) b_in gives at top)))
+    suited (plain ∙ sym (int_plain t)) assigns
 
 -- An i32 boolean flag widened to an i64 is the boolean's i64.
 word_bool : (c : Bool) → cond c 1 0 ≡ word_of (bool c)
