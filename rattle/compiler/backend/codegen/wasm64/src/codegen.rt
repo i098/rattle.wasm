@@ -19,6 +19,7 @@ ghost { from native.List use get_elem?, length, take };
 ghost { from Rattle.layout.specs.Internal.Functions use IsCurrent };
 ghost { from RattleWasm.Values use sign_extend_low };
 ghost { from Rattle.wasm64_backend.types use abi-Scalar as AbiScalar };
+ghost { from Rattle.wasm64_backend.types use codegen-LocalInfo as LocalInfo };
 ghost { from Rattle.mir.specs.Bodies use arms_with, body_of, statement_of };
 ghost { from Rattle.mir.specs.Meaning use operand_of };
 ghost { use RattleLanguage.Syntax as Mir };
@@ -428,6 +429,7 @@ impl<'a> Codegen<'a> {
             IfOk result λ it. specs.FixedLocals it.frame_local.field-0 it.tmp_i64.field-0 it.tmp_f64.field-0
         }
         ensures aligned { IfOk result λ it. IsPowerOfTwo it.frame_align × specs.FitFrame it.frame_align it.locals }
+        ensures out { IfOk result λ it. it.out ≡ [] }
     {
         let mut local_types: Vec<Ty> = Vec::new();
         let parameters = function.parameters.clone();
@@ -1401,7 +1403,11 @@ impl<'a> Codegen<'a> {
             other => Err(Refusal::lacks_value(&other)),
         }
     }
-    fn finish(&mut self) -> Result<(), Refusal> {
+    fn finish(&mut self) -> Result<(), Refusal>
+        ensures done {
+            IfOk result λ _. (prefix : List ℕ) × (self.new.out ≡ prefix ++ self.old.out ++ [ 0x00, 0x0b ])
+        }
+    {
         let body = self.out.bytes().to_vec();
         self.out = Emit::new();
         self.frame_size = align_up(self.frame_high, self.frame_align)?;
@@ -1538,7 +1544,14 @@ pub fn compile_function_with_places<'a>(
     ids: &'a [(ItemId, u32)],
     places: Places<'a>,
     signature: &'a Signature,
-) -> Result<CompiledFunction, Refusal> {
+) -> Result<CompiledFunction, Refusal>
+    ensures body {
+        IfOk result λ compiled.
+            (prefix middle : List ℕ) × (frame : ℕ) × (locals : List LocalInfo) × (tmp x : ℕ) ×
+            (compiled.code ≡ prefix ++ middle ++ [ 0x00, 0x0b ])
+            × specs.EmitsBody frame locals tmp x function.now.body [] middle
+    }
+{
     let mut codegen = Codegen::new(function, layouts, signatures, ids, places, signature)?;
     let body = &function.body;
     codegen.emit_body(body.clone())?;
