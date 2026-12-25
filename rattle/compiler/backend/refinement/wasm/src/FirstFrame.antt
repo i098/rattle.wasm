@@ -23,7 +23,10 @@ from RattleMemory.Memory use
     static
 from RattleMemory.Proofs.Memory use IfDone, if_done-bind
 from RattleMemory.Result use Result, done, require, required, ◌>>=◌
+from RattleWasm.Allocator use MapRetCap, map_pages_returns_above
 from RattleWasm.Frames use ClearBelow, clear_append
+from RattleWasm.Machine use State
+from RattleWasm.Values use vi64
 from native.Bool use eqb, ltb
 from native.List use get_elem?
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
@@ -160,15 +163,19 @@ placed_first_clear program placement addresses low top placed above =
     first_clear program placement low top λ item.
       subst (λ n. top ≤ n) (sym (placed item.id)) (place_of_above addresses top item.id above)
 
--- A mapping of pages at or above the stack's top keeps `[low, top)` clear: the backend's page
--- allocator hands out pages past the data of statics and the tables.
-pub map_keeps_clear : (low top : ℕ) (target : Target) (size address : ℕ) (memory : MirMemory)
-    (p : Option Pointer) (after : MirMemory)
-    → top ≤ address
+-- A mapping of pages from `_map_pages` keeps `[low, top)` clear: the backend's page allocator
+-- hands out pages past the data of statics and the tables, and any non-zero address returned
+-- under `MapRetCap` is at or above `top` (`map_pages_returns_above`).
+pub map_keeps_clear : (low top head floor cap : ℕ) (target : Target) (size address : ℕ)
+    (t : State) (memory : MirMemory) (p : Option Pointer) (after : MirMemory)
+    → MapRetCap head top floor cap t
+    → t.stack ≡ [ vi64 address ]
+    → (address ≡ 0 → ⊥)
     → ClearBelow low top memory
     → perform_memory target (map_pages size) (some address) memory ≡ done (p, after)
     → ClearBelow low top after
-map_keeps_clear low top target size address memory p after above clear performed =
+map_keeps_clear low top head floor cap target size address t memory p after ret stk nz clear performed =
+    let above : top ≤ address = (map_pages_returns_above {t = t} ret stk nz).0 in
     let new = new_block pages (range address size) λ _. byte 0 no_provenance in
     let kept : IfDone (perform_memory target (map_pages size) (some address) memory)
         (λ result. ClearBelow low top result.1) =

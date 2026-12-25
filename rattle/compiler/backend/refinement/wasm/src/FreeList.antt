@@ -1,0 +1,1117 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Free-list invariant and memory preservation lemmas for the wasm64 page allocator (`_map_pages`,
+-- `_free_pages` and `_unmap_pages`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleWasm.Memory use
+    Memory, bytes_in, fill, grow, load_le, store_byte, store_le
+from RattleWasm.Proofs.Memory use
+    grow_keeps_bytes, load_le_same, load_le_store_apart, store_le_pages,
+    store_le_read_back
+from RattleWasm.Values use i64_add, i64_and, i64_sub, two64
+from native.Bits use bit_and-bit_not-two-pow-sub-one, bit_not, bit_not_of_lt, two-pow-le-two-pow, two-pow-pos
+from native.Bool use ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use false, not, ◌&&◌
+from std.List use List, append_assoc, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Constants shared with `codegen/wasm64/specs/Runtime.antt`
+
+abbrev pub page_size : ℕ
+page_size = 4096
+
+abbrev pub huge_align : ℕ
+huge_align = 0x20_0000
+
+abbrev pub page_mask : ℕ
+page_mask = 0xffff_ffff_ffff_f000
+
+-- ## Memory lemmas for `fill` and `grow`
+
+pub fill_pages : (mem : Memory) (dest value count : ℕ) → (fill mem dest value count).pages ≡ mem.pages
+fill_pages mem _ _ zero = refl
+fill_pages mem dest value (suc count) = fill_pages (store_byte mem dest value) (dest + 1) value count
+
+pub fill_outside : (mem : Memory) (dest value count addr : ℕ)
+    → (not (ltb addr dest) && ltb addr (dest + count)) ≡ false
+    → (fill mem dest value count).read addr ≡ mem.read addr
+fill_outside mem _ _ zero _ _ = refl
+fill_outside mem dest value (suc count) addr out =
+    let step : (store_byte mem dest value).read addr ≡ mem.read addr = grind_qf (out) in
+    fill_outside (store_byte mem dest value) (dest + 1) value count addr (grind_qf (out)) ∙ step
+
+pub load_le_fill_apart : (size : ℕ) (mem : Memory) (dest value count addr : ℕ)
+    → (addr + size ≤ dest) ⊎ (dest + count ≤ addr)
+    → load_le size (fill mem dest value count) addr ≡ load_le size mem addr
+load_le_fill_apart size mem dest value count addr apart =
+    load_le_same size mem (fill mem dest value count) addr λ i low high.
+      fill_outside mem dest value count i (grind_qf (apart, low, high))
+
+pub load_le_grow : (size : ℕ) (mem : Memory) (delta addr : ℕ)
+    → addr + size ≤ bytes_in mem
+    → load_le size (grow mem delta) addr ≡ load_le size mem addr
+load_le_grow size mem delta addr fits =
+    load_le_same size mem (grow mem delta) addr λ i low high.
+      grow_keeps_bytes mem delta i (omega (low, high, fits))
+
+pub load_le_store64_same : (mem : Memory) (addr value : ℕ)
+    → value < two64
+    → load_le 8 (store_le 8 value mem addr) addr ≡ value
+load_le_store64_same mem addr value fits =
+    store_le_read_back 8 value mem addr ∙ mod-eq_of_lt fits
+
+-- ## Bit-mask rounding and alignment
+
+-- Clearing the low `k` bits rounds `n` down to a multiple of `2 ^ k`.
+pub and_clear_low : (k n : ℕ) → k ≤ 64 → n < two64
+    → Prim.Native.Nat.bit_and n (two64 - 2 ^ k) ≡ n / 2 ^ k * 2 ^ k
+and_clear_low k n small fits =
+    let le : 2 ^ k ≤ two64 = two-pow-le-two-pow k 64 small in
+    let pos : 0 < 2 ^ k = two-pow-pos k in
+    let sub_lt : 2 ^ k - 1 < two64 = omega (le, pos) in
+    let mask_eq : bit_not 64 (2 ^ k - 1) ≡ two64 - 2 ^ k =
+      bit_not_of_lt 64 (2 ^ k - 1) sub_lt ∙ omega (le, pos) in
+    sym (ap (Prim.Native.Nat.bit_and n) mask_eq)
+      ∙ bit_and-bit_not-two-pow-sub-one 64 k n fits
+
+-- `round_up size` as `_free_pages` and `_map_pages` compute it.
+abbrev pub round_up_val : ℕ → ℕ
+round_up_val size = i64_and (i64_add size 4095) page_mask
+
+-- `align_up addr align` as `aligned` in `_map_pages` computes it.
+abbrev pub align_up_val : (addr align : ℕ) → ℕ
+align_up_val addr align = i64_and (i64_sub (i64_add addr align) 1) (i64_sub 0 align)
+
+pub round_up_eq : (size : ℕ) → size ≤ page_mask
+    → round_up_val size ≡ (size + 4095) / 4096 * 4096
+round_up_eq size small =
+    let sum_lt : size + 4095 < two64 = omega (small) in
+    let wrapped : i64_add size 4095 ≡ size + 4095 = mod-eq_of_lt sum_lt in
+    let cleared : Prim.Native.Nat.bit_and (size + 4095) page_mask ≡ (size + 4095) / 4096 * 4096 =
+      and_clear_low 12 (size + 4095) omega sum_lt in
+    let and_lt : (size + 4095) / 4096 * 4096 < two64 = omega (small) in
+    rw wrapped (ap (λ n. n % two64) cleared ∙ mod-eq_of_lt and_lt)
+
+pub round_up_bounds : (size : ℕ) → 0 < size → size ≤ page_mask
+    → (size ≤ round_up_val size)
+      × (4096 ≤ round_up_val size)
+      × (round_up_val size ≤ page_mask)
+      × (round_up_val size % 4096 ≡ 0)
+round_up_bounds size pos small =
+    let eq = round_up_eq size small in
+    rw eq (omega (pos, small), omega (pos, small), omega (small), omega)
+
+pub align_up_eq : (addr k : ℕ) → 12 ≤ k → k ≤ 21 → addr + 2 ^ k ≤ two64
+    → align_up_val addr (2 ^ k) ≡ (addr + 2 ^ k - 1) / 2 ^ k * 2 ^ k
+align_up_eq addr k lo hi fits =
+    let p_pos : 0 < 2 ^ k = two-pow-pos k in
+    let sum_fits : addr + 2 ^ k - 1 < two64 = omega (fits, p_pos) in
+    let add_sub : i64_sub (i64_add addr (2 ^ k)) 1 ≡ addr + 2 ^ k - 1 = grind (fits, p_pos) in
+    let mask : i64_sub 0 (2 ^ k) ≡ two64 - 2 ^ k = grind (hi, p_pos) in
+    let cleared : Prim.Native.Nat.bit_and (addr + 2 ^ k - 1) (two64 - 2 ^ k)
+        ≡ (addr + 2 ^ k - 1) / 2 ^ k * 2 ^ k =
+      and_clear_low k (addr + 2 ^ k - 1) (omega (hi)) sum_fits in
+    let res_lt : (addr + 2 ^ k - 1) / 2 ^ k * 2 ^ k < two64 = omega (sum_fits, p_pos) in
+    rw (add_sub, mask) (ap (λ n. n % two64) cleared ∙ mod-eq_of_lt res_lt)
+
+pub align_up_bounds_page : (addr : ℕ) → addr + 4096 ≤ two64
+    → (addr ≤ align_up_val addr 4096)
+      × (align_up_val addr 4096 % 4096 ≡ 0)
+      × (align_up_val addr 4096 < addr + 4096)
+align_up_bounds_page addr fits =
+    let eq = align_up_eq addr 12 omega omega fits in
+    rw eq (omega (fits), omega, omega (fits))
+
+pub align_up_bounds_huge : (addr : ℕ) → addr + huge_align ≤ two64
+    → (addr ≤ align_up_val addr huge_align)
+      × (align_up_val addr huge_align % 4096 ≡ 0)
+      × (align_up_val addr huge_align < addr + huge_align)
+align_up_bounds_huge addr fits =
+    let eq = align_up_eq addr 21 omega omega fits in
+    rw eq (omega (fits), omega, omega (fits))
+
+-- ## Free-list ranges and memory encoding
+
+-- Every range `(r, e)` in `rs` starts at or above `bound`, ends at or below `limit`, is page
+-- aligned, holds at least one 4096-byte page, and does not overlap any later range.
+abbrev pub RangesOk : (bound limit : ℕ) → List (ℕ × ℕ) → Type 0
+RangesOk _ _ [] = Unit {0}
+RangesOk bound limit ((r, e) ∷ rest) =
+    (bound ≤ r) × (r + page_size ≤ e) × (e ≤ limit)
+    × (r % page_size ≡ 0) × (e % page_size ≡ 0)
+    × RangesOk e limit rest
+
+-- The linked list in linear memory from word `prev` matches `rs`, ending with pointer `tail`.
+abbrev pub LinksChain : Memory → (prev : ℕ) → List (ℕ × ℕ) → (tail : ℕ) → Type 0
+LinksChain mem prev [] tail = load_le 8 mem prev ≡ tail
+LinksChain mem prev ((r, e) ∷ rest) tail =
+    (load_le 8 mem prev ≡ r)
+    × (load_le 8 mem (r + 8) ≡ e)
+    × LinksChain mem r rest tail
+
+-- The complete linked list in linear memory from `prev`, terminated by `0`.
+abbrev pub LinksOk : Memory → (prev : ℕ) → List (ℕ × ℕ) → Type 0
+LinksOk mem prev rs = LinksChain mem prev rs 0
+
+-- First range address, or `fallback` when the list is empty.
+abbrev pub head_or : List (ℕ × ℕ) → ℕ → ℕ
+head_or [] fallback = fallback
+head_or ((r, _) ∷ _) _ = r
+
+-- First range address, or `0` when the list is empty.
+abbrev pub head_of : List (ℕ × ℕ) → ℕ
+head_of rs = head_or rs 0
+
+-- Last node's address, or `prev` when `rs` is empty.
+abbrev pub last_node : (prev : ℕ) → List (ℕ × ℕ) → ℕ
+last_node prev [] = prev
+last_node _ ((r, _) ∷ rest) = last_node r rest
+
+-- A range `[start, end)` is disjoint from every range in `rs`.
+abbrev pub FreeDisjoint : List (ℕ × ℕ) → (start end : ℕ) → Type 0
+FreeDisjoint [] _ _ = Unit {0}
+FreeDisjoint ((r, e) ∷ rest) start end =
+    ((e ≤ start) ⊎ (end ≤ r)) × FreeDisjoint rest start end
+
+-- Free-list invariant: `floor` is a common lower bound at or above both `top` and `head + 16`,
+-- memory stays below `2 ^ 64 - 2 MiB` so alignment rounding in `search_code` never wraps, and the
+-- linked ranges in memory match `rs`.
+pub record FreeListAt (head top floor : ℕ) (mem : Memory) (rs : List (ℕ × ℕ)) : Type 0 where
+  pub top_le_floor : top ≤ floor
+  pub head_le_floor : head + 16 ≤ floor
+  pub head_aligned : head % 4 ≡ 0
+  pub floor_fits : floor ≤ bytes_in mem
+  pub headroom : bytes_in mem + huge_align ≤ two64
+  pub ranges : RangesOk floor (bytes_in mem) rs
+  pub links : LinksOk mem head rs
+
+-- Weakening `bound` downward or `limit` upward keeps `RangesOk`.
+pub ranges_widen : (b1 b2 l1 l2 : ℕ) (rs : List (ℕ × ℕ))
+    → b1 ≤ b2 → l1 ≤ l2 → RangesOk b2 l1 rs → RangesOk b1 l2 rs
+ranges_widen _ _ _ _ [] _ _ _ = tt
+ranges_widen b1 b2 l1 l2 ((r, e) ∷ rest) bl ll ok =
+    (omega (bl, ok.0), ok.1, omega (ll, ok.2), ok.3, ok.4,
+      ranges_widen e e l1 l2 rest omega ll ok.5)
+
+-- The end of the last range in `rs`, or `bound` when `rs` is empty.
+abbrev pub last_end : (bound : ℕ) → List (ℕ × ℕ) → ℕ
+last_end bound [] = bound
+last_end _ ((_, e) ∷ rest) = last_end e rest
+
+pub ranges_append : (bound limit : ℕ) (xs ys : List (ℕ × ℕ))
+    → RangesOk bound limit xs
+    → RangesOk (last_end bound xs) limit ys
+    → RangesOk bound limit (xs ++ ys)
+ranges_append bound limit [] ys _ ok_ys = ok_ys
+ranges_append bound limit ((r, e) ∷ xs) ys ok_xs ok_ys =
+    (ok_xs.0, ok_xs.1, ok_xs.2, ok_xs.3, ok_xs.4,
+      ranges_append e limit xs ys ok_xs.5 ok_ys)
+
+-- A range `[addr, addr + width)` that is disjoint from `[r, e)` is also disjoint from `[r, r + 8)`
+-- and `[r + 8, r + 16)` whenever `r + 16 ≤ e`.
+apart_left : {r e addr width : ℕ}
+    → (e ≤ addr) ⊎ (addr + width ≤ r) → r + 16 ≤ e
+    → (r + 8 ≤ addr) ⊎ (addr + width ≤ r)
+apart_left (inl le) wide = inl omega
+apart_left (inr le) _ = inr le
+
+apart_right : {r e addr width : ℕ}
+    → (e ≤ addr) ⊎ (addr + width ≤ r) → r + 16 ≤ e
+    → ((r + 8) + 8 ≤ addr) ⊎ (addr + width ≤ r + 8)
+apart_right (inl le) wide = inl omega
+apart_right (inr le) _ = inr omega
+
+-- Every range starting at or above `end` is disjoint from `[start, end)`.
+pub ranges_disjoint_below : (start end bound limit : ℕ) (rs : List (ℕ × ℕ))
+    → end ≤ bound → RangesOk bound limit rs → FreeDisjoint rs start end
+ranges_disjoint_below _ _ _ _ [] _ _ = tt
+ranges_disjoint_below start end bound limit ((r, e) ∷ rest) le ok =
+    (inr (omega (le, ok.0)),
+      ranges_disjoint_below start end e limit rest (omega (le, ok.0, ok.1)) ok.5)
+
+-- Growing memory preserves `LinksOk` for any list whose nodes stay inside the old memory.
+pub links_grow : (mem : Memory) (delta prev : ℕ) (rs : List (ℕ × ℕ))
+    → prev + 8 ≤ bytes_in mem
+    → RangesOk 0 (bytes_in mem) rs
+    → LinksOk mem prev rs
+    → LinksOk (grow mem delta) prev rs
+links_grow mem delta prev [] fits _ links = load_le_grow 8 mem delta prev fits ∙ links
+links_grow mem delta prev ((r, e) ∷ rest) fits ok links =
+    (load_le_grow 8 mem delta prev fits ∙ links.0,
+      load_le_grow 8 mem delta (r + 8) (omega (ok.1, ok.2)) ∙ links.1,
+      links_grow mem delta r rest (omega (ok.1, ok.2)) (ranges_widen 0 e _ _ rest omega omega ok.5) links.2)
+
+-- A store of `width` bytes outside `[prev, prev + 8)` and outside every range `[r, e)` in `rs`
+-- keeps `LinksOk`.
+pub links_store_apart : (width : ℕ) (mem : Memory) (prev addr value : ℕ) (rs : List (ℕ × ℕ))
+    → ((prev + 8 ≤ addr) ⊎ (addr + width ≤ prev))
+    → FreeDisjoint rs addr (addr + width)
+    → LinksOk mem prev rs
+    → RangesOk 0 (bytes_in mem) rs
+    → LinksOk (store_le width value mem addr) prev rs
+links_store_apart width mem prev addr value [] apart _ links _ =
+    load_le_store_apart 8 width value mem prev addr apart ∙ links
+links_store_apart width mem prev addr value ((r, e) ∷ rest) apart disj links ok =
+    (load_le_store_apart 8 width value mem prev addr apart ∙ links.0,
+      load_le_store_apart 8 width value mem (r + 8) addr (apart_right disj.0 (omega (ok.1))) ∙ links.1,
+      links_store_apart width mem r addr value rest (apart_left disj.0 (omega (ok.1))) disj.1 links.2
+        (ranges_widen 0 e _ _ rest omega omega ok.5))
+
+-- A `fill` outside `[prev, prev + 8)` and outside every range `[r, e)` in `rs` keeps `LinksOk`.
+pub links_fill_apart : (mem : Memory) (prev dest value count : ℕ) (rs : List (ℕ × ℕ))
+    → ((prev + 8 ≤ dest) ⊎ (dest + count ≤ prev))
+    → FreeDisjoint rs dest (dest + count)
+    → LinksOk mem prev rs
+    → RangesOk 0 (bytes_in mem) rs
+    → LinksOk (fill mem dest value count) prev rs
+links_fill_apart mem prev dest value count [] apart _ links _ =
+    load_le_fill_apart 8 mem dest value count prev apart ∙ links
+links_fill_apart mem prev dest value count ((r, e) ∷ rest) apart disj links ok =
+    (load_le_fill_apart 8 mem dest value count prev apart ∙ links.0,
+      load_le_fill_apart 8 mem dest value count (r + 8) (apart_right disj.0 (omega (ok.1))) ∙ links.1,
+      links_fill_apart mem r dest value count rest (apart_left disj.0 (omega (ok.1))) disj.1 links.2
+        (ranges_widen 0 e _ _ rest omega omega ok.5))
+
+-- Updating the lock word at `head + 8` keeps `FreeListAt`.
+pub free_list_store_lock : (head top floor value : ℕ) (mem : Memory) (rs : List (ℕ × ℕ))
+    → FreeListAt head top floor mem rs
+    → FreeListAt head top floor (store_le 4 value mem (head + 8)) rs
+free_list_store_lock head top floor value mem rs fl =
+    record {
+      top_le_floor = fl.top_le_floor;
+      head_le_floor = fl.head_le_floor;
+      head_aligned = fl.head_aligned;
+      floor_fits = rw (store_le_pages 4 value mem (head + 8)) fl.floor_fits;
+      headroom = rw (store_le_pages 4 value mem (head + 8)) fl.headroom;
+      ranges = rw (store_le_pages 4 value mem (head + 8)) fl.ranges;
+      links = links_store_apart 4 mem head (head + 8) value rs (inl omega)
+        (ranges_disjoint_below (head + 8) (head + 8 + 4) floor (bytes_in mem) rs
+          (omega (fl.head_le_floor)) fl.ranges)
+        fl.links (ranges_widen 0 floor _ _ rs omega omega fl.ranges);
+    }
+
+-- Growing memory while staying below `2 ^ 64 - 2 MiB` keeps `FreeListAt`.
+pub free_list_grow : (head top floor delta : ℕ) (mem : Memory) (rs : List (ℕ × ℕ))
+    → bytes_in (grow mem delta) + huge_align ≤ two64
+    → FreeListAt head top floor mem rs
+    → FreeListAt head top floor (grow mem delta) rs
+free_list_grow head top floor delta mem rs fits fl =
+    record {
+      top_le_floor = fl.top_le_floor;
+      head_le_floor = fl.head_le_floor;
+      head_aligned = fl.head_aligned;
+      floor_fits = omega (fl.floor_fits);
+      headroom = fits;
+      ranges = ranges_widen floor floor (bytes_in mem) (bytes_in (grow mem delta)) rs omega omega fl.ranges;
+      links = links_grow mem delta head rs (omega (fl.head_le_floor, fl.floor_fits))
+        (ranges_widen 0 floor _ _ rs omega omega fl.ranges) fl.links;
+    }
+
+-- ## Chain helpers for splitting, appending and mutating the free list
+
+pub last_end_ge : (bound limit : ℕ) (rs : List (ℕ × ℕ)) → RangesOk bound limit rs → bound ≤ last_end bound rs
+last_end_ge _ _ [] _ = omega
+last_end_ge bound limit ((r, e) ∷ rest) ok =
+    omega (ok.0, ok.1, last_end_ge e limit rest ok.5)
+
+pub prev_le_last_node : (prev bound limit : ℕ) (rs : List (ℕ × ℕ))
+    → prev ≤ bound → RangesOk bound limit rs → prev ≤ last_node prev rs
+prev_le_last_node _ _ _ [] _ _ = omega
+prev_le_last_node prev bound limit ((r, e) ∷ rest) le ok =
+    omega (le, ok.0, prev_le_last_node r e limit rest (omega (ok.1)) ok.5)
+
+pub links_chain_append : (mem : Memory) (prev : ℕ) (xs ys : List (ℕ × ℕ)) (tail : ℕ)
+    → LinksChain mem prev xs (head_or ys tail)
+    → LinksChain mem (last_node prev xs) ys tail
+    → LinksChain mem prev (xs ++ ys) tail
+links_chain_append _ _ [] _ _ _ links_ys = links_ys
+links_chain_append mem prev ((r, e) ∷ xs) ys tail links_xs links_ys =
+    (links_xs.0, links_xs.1, links_chain_append mem r xs ys tail links_xs.2 links_ys)
+
+pub links_chain_split : (mem : Memory) (prev : ℕ) (xs ys : List (ℕ × ℕ)) (tail : ℕ)
+    → LinksChain mem prev (xs ++ ys) tail
+    → LinksChain mem prev xs (head_or ys tail) × LinksChain mem (last_node prev xs) ys tail
+links_chain_split _ _ [] [] _ links = (links, links)
+links_chain_split _ _ [] ((_, _) ∷ _) _ links = (links.0, links)
+links_chain_split mem prev ((r, e) ∷ xs) ys tail links =
+    let split = links_chain_split mem r xs ys tail links.2 in
+    ((links.0, links.1, split.0), split.1)
+
+pub links_chain_store_above : (mem : Memory) (prev addr value : ℕ) (xs : List (ℕ × ℕ)) (tail bound limit : ℕ)
+    → prev + 8 ≤ addr → last_end bound xs ≤ addr → RangesOk bound limit xs
+    → LinksChain mem prev xs tail
+    → LinksChain (store_le 8 value mem addr) prev xs tail
+links_chain_store_above mem prev addr value [] tail _ _ apart _ _ links =
+    load_le_store_apart 8 8 value mem prev addr (inl apart) ∙ links
+links_chain_store_above mem prev addr value ((r, e) ∷ xs) tail bound limit apart end_le ok links =
+    let r_le : r + 16 ≤ addr = omega (ok.1, last_end_ge e limit xs ok.5, end_le) in
+    (load_le_store_apart 8 8 value mem prev addr (inl apart) ∙ links.0,
+      load_le_store_apart 8 8 value mem (r + 8) addr (inl omega) ∙ links.1,
+      links_chain_store_above mem r addr value xs tail e limit (omega (r_le)) end_le ok.5 links.2)
+
+pub links_chain_store_last : (mem : Memory) (prev value : ℕ) (xs : List (ℕ × ℕ)) (old_tail bound limit : ℕ)
+    → prev + 8 ≤ bound → value < two64 → RangesOk bound limit xs
+    → LinksChain mem prev xs old_tail
+    → LinksChain (store_le 8 value mem (last_node prev xs)) prev xs value
+links_chain_store_last mem prev value [] _ _ _ _ fits _ _ =
+    load_le_store64_same mem prev value fits
+links_chain_store_last mem prev value ((r, e) ∷ []) _ bound limit apart fits ok links =
+    (load_le_store_apart 8 8 value mem prev r (inl (omega (apart, ok.0))) ∙ links.0,
+      load_le_store_apart 8 8 value mem (r + 8) r (inr omega) ∙ links.1,
+      load_le_store64_same mem r value fits)
+links_chain_store_last mem prev value ((r, e) ∷ (r2, e2) ∷ rest) _ bound limit apart fits ok links =
+    let tail_ge : e ≤ last_node r2 rest =
+      omega (ok.5.0, prev_le_last_node r2 e2 limit rest (omega (ok.5.1)) ok.5.5) in
+    (load_le_store_apart 8 8 value mem prev (last_node r2 rest)
+        (inl (omega (apart, ok.0, ok.1, tail_ge))) ∙ links.0,
+      load_le_store_apart 8 8 value mem (r + 8) (last_node r2 rest)
+        (inl (omega (ok.1, tail_ge))) ∙ links.1,
+      links_chain_store_last mem r value ((r2, e2) ∷ rest) _ e limit
+        (omega (ok.1)) fits ok.5 links.2)
+
+-- A store at `addr` strictly before `prev` keeps `LinksChain` for `rs`.
+pub links_chain_store_below : (mem : Memory) (prev addr value : ℕ) (rs : List (ℕ × ℕ)) (tail bound limit : ℕ)
+    → addr + 8 ≤ prev → prev ≤ bound → RangesOk bound limit rs
+    → LinksChain mem prev rs tail
+    → LinksChain (store_le 8 value mem addr) prev rs tail
+links_chain_store_below mem prev addr value [] _ _ _ below _ _ links =
+    load_le_store_apart 8 8 value mem prev addr (inr below) ∙ links
+links_chain_store_below mem prev addr value ((r, e) ∷ rest) tail bound limit below le ok links =
+    (load_le_store_apart 8 8 value mem prev addr (inr below) ∙ links.0,
+      load_le_store_apart 8 8 value mem (r + 8) addr (inr (omega (below, le, ok.0))) ∙ links.1,
+      links_chain_store_below mem r addr value rest tail e limit
+        (omega (below, le, ok.0)) (omega (ok.1)) ok.5 links.2)
+
+-- ## Range splitting and mutation lemmas for `_map_pages` and `_free_pages`
+
+pub ranges_split : (bound limit : ℕ) (xs ys : List (ℕ × ℕ))
+    → RangesOk bound limit (xs ++ ys)
+    → RangesOk bound limit xs × RangesOk (last_end bound xs) limit ys
+ranges_split _ _ [] _ ok = (tt, ok)
+ranges_split bound limit ((r, e) ∷ xs) ys ok =
+    let split = ranges_split e limit xs ys ok.5 in
+    ((ok.0, ok.1, ok.2, ok.3, ok.4, split.0), split.1)
+
+pub last_node_add8_le : (prev bound limit : ℕ) (xs : List (ℕ × ℕ))
+    → prev + 8 ≤ bound → RangesOk bound limit xs → last_node prev xs + 8 ≤ last_end bound xs
+last_node_add8_le _ _ _ [] le _ = le
+last_node_add8_le _ _ limit ((r, e) ∷ rest) _ ok =
+    last_node_add8_le r e limit rest (omega (ok.1)) ok.5
+
+pub links_chain_last : (mem : Memory) (prev : ℕ) (xs : List (ℕ × ℕ)) (tail : ℕ)
+    → LinksChain mem prev xs tail → load_le 8 mem (last_node prev xs) ≡ tail
+links_chain_last _ _ [] _ links = links
+links_chain_last mem _ ((r, _) ∷ xs) tail links = links_chain_last mem r xs tail links.2
+
+pub links_chain_head : (mem : Memory) (prev : ℕ) (ys : List (ℕ × ℕ))
+    → LinksChain mem prev ys 0 → load_le 8 mem prev ≡ head_of ys
+links_chain_head _ _ [] links = links
+links_chain_head _ _ ((_, _) ∷ _) links = links.0
+
+pub head_or_le : (bound limit : ℕ) (rs : List (ℕ × ℕ)) → bound ≤ limit → RangesOk bound limit rs
+    → head_or rs limit ≤ limit
+head_or_le _ _ [] _ _ = omega
+head_or_le _ _ ((_, _) ∷ _) _ ok = omega (ok.1, ok.2)
+
+pub head_of_lt_limit : (bound limit : ℕ) (rs : List (ℕ × ℕ)) → RangesOk bound limit rs
+    → head_of rs ≤ limit
+head_of_lt_limit _ _ [] _ = omega
+head_of_lt_limit _ _ ((_, _) ∷ _) ok = omega (ok.1, ok.2)
+
+pub free_disjoint_append : (xs ys : List (ℕ × ℕ)) (start end : ℕ)
+    → FreeDisjoint xs start end → FreeDisjoint ys start end → FreeDisjoint (xs ++ ys) start end
+free_disjoint_append [] _ _ _ _ dy = dy
+free_disjoint_append ((_, _) ∷ xs) ys start end dx dy = (dx.0, free_disjoint_append xs ys start end dx.1 dy)
+
+pub ranges_disjoint_above : (start end bound limit : ℕ) (xs : List (ℕ × ℕ))
+    → last_end bound xs ≤ start → RangesOk bound limit xs → FreeDisjoint xs start end
+ranges_disjoint_above _ _ _ _ [] _ _ = tt
+ranges_disjoint_above start end bound limit ((r, e) ∷ xs) le ok =
+    (inl (omega (ok.1, last_end_ge e limit xs ok.5, le)),
+      ranges_disjoint_above start end e limit xs le ok.5)
+
+-- Zero-filling a gap between `xs` and `ys` keeps `FreeListAt` (used after all four `take_range` cases).
+pub free_list_fill_gap : (head top floor dest value count : ℕ) (mem : Memory) (xs ys : List (ℕ × ℕ))
+    → last_end floor xs ≤ dest → dest + count ≤ head_or ys (bytes_in mem)
+    → FreeListAt head top floor mem (xs ++ ys)
+    → FreeListAt head top floor (fill mem dest value count) (xs ++ ys)
+free_list_fill_gap head top floor dest value count mem xs ys lo hi fl =
+    let split = ranges_split floor (bytes_in mem) xs ys fl.ranges in
+    let dx = ranges_disjoint_above dest (dest + count) floor (bytes_in mem) xs lo split.0 in
+    let dy = disj_tail ys (last_end floor xs) (bytes_in mem) hi split.1 in
+    let fl_le : floor ≤ last_end floor xs = last_end_ge floor (bytes_in mem) xs split.0 in
+    record {
+      top_le_floor = fl.top_le_floor;
+      head_le_floor = fl.head_le_floor;
+      head_aligned = fl.head_aligned;
+      floor_fits = rw (fill_pages mem dest value count) fl.floor_fits;
+      headroom = rw (fill_pages mem dest value count) fl.headroom;
+      ranges = rw (fill_pages mem dest value count) fl.ranges;
+      links = links_fill_apart mem head dest value count (xs ++ ys)
+        (inl (omega (fl.head_le_floor, fl_le, lo)))
+        (free_disjoint_append xs ys dest (dest + count) dx dy)
+        fl.links (ranges_widen 0 floor _ _ (xs ++ ys) omega omega fl.ranges);
+    }
+  where
+    disj_tail : (zs : List (ℕ × ℕ)) (b l : ℕ) → dest + count ≤ head_or zs l
+        → RangesOk b l zs → FreeDisjoint zs dest (dest + count)
+    disj_tail [] _ _ _ _ = tt
+    disj_tail ((_, e) ∷ rest) _ l le ok =
+        (inr le, ranges_disjoint_below dest (dest + count) e l rest (omega (le, ok.1)) ok.5)
+
+-- Internal links of a list suffix, without the pointer from the node before it.
+abbrev pub LinksTail : Memory → List (ℕ × ℕ) → Type 0
+LinksTail _ [] = Unit {0}
+LinksTail mem ((r, e) ∷ rest) = (load_le 8 mem (r + 8) ≡ e) × LinksChain mem r rest 0
+
+pub links_tail_of_chain : (mem : Memory) (prev : ℕ) (ys : List (ℕ × ℕ))
+    → LinksChain mem prev ys 0 → LinksTail mem ys
+links_tail_of_chain _ _ [] _ = tt
+links_tail_of_chain _ _ ((_, _) ∷ _) links = (links.1, links.2)
+
+pub links_chain_of_tail : (mem : Memory) (prev : ℕ) (ys : List (ℕ × ℕ))
+    → load_le 8 mem prev ≡ head_of ys → LinksTail mem ys → LinksChain mem prev ys 0
+links_chain_of_tail _ _ [] eq _ = eq
+links_chain_of_tail _ _ ((_, _) ∷ _) eq tail = (eq, tail.0, tail.1)
+
+pub links_tail_store_below : (mem : Memory) (addr value : ℕ) (ys : List (ℕ × ℕ)) (bound limit : ℕ)
+    → addr + 8 ≤ bound → RangesOk bound limit ys → LinksTail mem ys
+    → LinksTail (store_le 8 value mem addr) ys
+links_tail_store_below _ _ _ [] _ _ _ _ _ = tt
+links_tail_store_below mem addr value ((r, e) ∷ rest) bound limit below ok tail =
+    (load_le_store_apart 8 8 value mem (r + 8) addr (inr (omega (below, ok.0))) ∙ tail.0,
+      links_chain_store_below mem r addr value rest 0 e limit
+        (omega (below, ok.0)) (omega (ok.1)) ok.5 tail.1)
+
+-- The master mutation helper: writing `head_of ys` into `prev = last_node head xs` (where
+-- `RangesOk floor (bytes_in mem) xs` and `RangesOk (last_end floor xs) (bytes_in mem) ys`, and
+-- `LinksTail mem ys` holds) connects `xs` directly to `ys`.
+pub free_list_link_last : (head top floor : ℕ) (mem : Memory) (xs ys : List (ℕ × ℕ))
+    → FreeListAt head top floor mem xs
+    → RangesOk (last_end floor xs) (bytes_in mem) ys
+    → LinksTail mem ys
+    → FreeListAt head top floor (store_le 8 (head_of ys) mem (last_node head xs)) (xs ++ ys)
+free_list_link_last head top floor mem xs ys fl ok_ys tail_ys =
+    let prev = last_node head xs in
+    let prev_le : prev + 8 ≤ last_end floor xs =
+      last_node_add8_le head floor (bytes_in mem) xs (omega (fl.head_le_floor)) fl.ranges in
+    let next_le : head_of ys ≤ bytes_in mem = head_of_lt_limit (last_end floor xs) (bytes_in mem) ys ok_ys in
+    let next_fits : head_of ys < two64 = omega (next_le, fl.headroom) in
+    let xs_new : LinksChain (store_le 8 (head_of ys) mem prev) head xs (head_of ys) =
+      links_chain_store_last mem head (head_of ys) xs 0 floor (bytes_in mem)
+        (omega (fl.head_le_floor)) next_fits fl.ranges fl.links in
+    let ys_tail : LinksTail (store_le 8 (head_of ys) mem prev) ys =
+      links_tail_store_below mem prev (head_of ys) ys (last_end floor xs) (bytes_in mem)
+        prev_le ok_ys tail_ys in
+    let ys_new : LinksChain (store_le 8 (head_of ys) mem prev) prev ys 0 =
+      links_chain_of_tail (store_le 8 (head_of ys) mem prev) prev ys
+        (load_le_store64_same mem prev (head_of ys) next_fits) ys_tail in
+    record {
+      top_le_floor = fl.top_le_floor;
+      head_le_floor = fl.head_le_floor;
+      head_aligned = fl.head_aligned;
+      floor_fits = rw (store_le_pages 8 (head_of ys) mem prev) fl.floor_fits;
+      headroom = rw (store_le_pages 8 (head_of ys) mem prev) fl.headroom;
+      ranges = rw (store_le_pages 8 (head_of ys) mem prev)
+        (ranges_append floor (bytes_in mem) xs ys fl.ranges ok_ys);
+      links = links_chain_append (store_le 8 (head_of ys) mem prev) head xs ys 0 xs_new ys_new;
+    }
+
+-- Writing a new node header `(n, ne)` at `n` pointing to `ys` (with `n + 16 ≤ ne`, disjoint from
+-- `head` and `xs` above `last_end floor xs`, and `ne ≤ head_or ys (bytes_in mem)`).
+pub free_list_write_node : (mem : Memory) (head floor n ne xs_tail : ℕ) (xs ys : List (ℕ × ℕ))
+    → head + 16 ≤ floor → last_end floor xs ≤ n → n + page_size ≤ ne
+    → ne ≤ bytes_in mem → bytes_in mem + huge_align ≤ two64
+    → RangesOk floor (bytes_in mem) xs → RangesOk ne (bytes_in mem) ys
+    → LinksChain mem head xs xs_tail → LinksTail mem ys
+    → let m1 = store_le 8 (head_of ys) mem n in
+      let m2 = store_le 8 ne m1 (n + 8) in
+      (LinksChain m2 head xs xs_tail) × (LinksTail m2 ((n, ne) ∷ ys))
+free_list_write_node mem head floor n ne xs_tail xs ys hle nlo nsz nhi hroom ok_xs ok_ys l_xs t_ys =
+    let m1 = store_le 8 (head_of ys) mem n in
+    let m2 = store_le 8 ne m1 (n + 8) in
+    let next_fits : head_of ys < two64 = omega (head_of_lt_limit ne (bytes_in mem) ys ok_ys, hroom) in
+    let end_fits : ne < two64 = omega (nhi, hroom) in
+    let f_le : floor ≤ last_end floor xs = last_end_ge floor (bytes_in mem) xs ok_xs in
+    let l_xs1 : LinksChain m1 head xs xs_tail =
+      links_chain_store_above mem head n (head_of ys) xs xs_tail floor (bytes_in mem)
+        (omega (hle, f_le, nlo)) nlo ok_xs l_xs in
+    let l_xs2 : LinksChain m2 head xs xs_tail =
+      links_chain_store_above m1 head (n + 8) ne xs xs_tail floor (bytes_in mem)
+        (omega (hle, f_le, nlo)) (omega (nlo)) (rw (store_le_pages 8 (head_of ys) mem n) ok_xs) l_xs1 in
+    let t_ys1 : LinksTail m1 ys =
+      links_tail_store_below mem n (head_of ys) ys ne (bytes_in mem) (omega (nsz)) ok_ys t_ys in
+    let t_ys2 : LinksTail m2 ys =
+      links_tail_store_below m1 (n + 8) ne ys ne (bytes_in mem) (omega (nsz))
+        (rw (store_le_pages 8 (head_of ys) mem n) ok_ys) t_ys1 in
+    let n_next : load_le 8 m2 n ≡ head_of ys =
+      load_le_store_apart 8 8 ne m1 n (n + 8) (inl omega)
+        ∙ load_le_store64_same mem n (head_of ys) next_fits in
+    let n_end : load_le 8 m2 (n + 8) ≡ ne =
+      load_le_store64_same m1 (n + 8) ne end_fits in
+    (l_xs2, (n_end, links_chain_of_tail m2 n ys n_next t_ys2))
+
+-- Helper: insert `(n, ne)` into `xs ++ ys` by writing `n -> head_of ys`, `n+8 -> ne`, `prev -> n`.
+pub free_list_splice_node : (head top floor n ne xs_tail : ℕ) (mem : Memory) (xs ys : List (ℕ × ℕ))
+    → top ≤ floor → head + 16 ≤ floor → head % 4 ≡ 0
+    → floor ≤ bytes_in mem → bytes_in mem + huge_align ≤ two64
+    → last_end floor xs ≤ n → n + page_size ≤ ne → ne ≤ bytes_in mem
+    → n % page_size ≡ 0 → ne % page_size ≡ 0
+    → RangesOk floor (bytes_in mem) xs → RangesOk ne (bytes_in mem) ys
+    → LinksChain mem head xs xs_tail → LinksTail mem ys
+    → let m1 = store_le 8 (head_of ys) mem n in
+      let m2 = store_le 8 ne m1 (n + 8) in
+      FreeListAt head top floor (store_le 8 n m2 (last_node head xs)) (xs ++ (n, ne) ∷ ys)
+free_list_splice_node head top floor n ne xs_tail mem xs ys tfl hfl hal ffits hroom nlo nsz nhi na ea ok_xs ok_ys l_xs t_ys =
+    let m1 = store_le 8 (head_of ys) mem n in
+    let m2 = store_le 8 ne m1 (n + 8) in
+    let m3 = store_le 8 n m2 (last_node head xs) in
+    let wr = free_list_write_node mem head floor n ne xs_tail xs ys hfl nlo nsz nhi hroom ok_xs ok_ys l_xs t_ys in
+    let p1 = store_le_pages 8 (head_of ys) mem n in
+    let p2 = store_le_pages 8 ne m1 (n + 8) ∙ p1 in
+    let p3 = store_le_pages 8 n m2 (last_node head xs) ∙ p2 in
+    let prev = last_node head xs in
+    let prev_le : prev + 8 ≤ last_end floor xs =
+      last_node_add8_le head floor (bytes_in mem) xs (omega (hfl)) ok_xs in
+    let n_fits : n < two64 = omega (nsz, nhi, hroom) in
+    let l_xs3 : LinksChain m3 head xs n =
+      links_chain_store_last m2 head n xs xs_tail floor (bytes_in mem)
+        (omega (hfl)) n_fits (rw p2 ok_xs) wr.0 in
+    let t_ny3 : LinksTail m3 ((n, ne) ∷ ys) =
+      links_tail_store_below m2 prev n ((n, ne) ∷ ys) (last_end floor xs) (bytes_in mem)
+        prev_le (rw p2 (nlo, nsz, nhi, na, ea, ok_ys)) wr.1 in
+    record {
+      top_le_floor = tfl;
+      head_le_floor = hfl;
+      head_aligned = hal;
+      floor_fits = rw p3 ffits;
+      headroom = rw p3 hroom;
+      ranges = rw p3 (ranges_append floor (bytes_in mem) xs ((n, ne) ∷ ys) ok_xs
+        (nlo, nsz, nhi, na, ea, ok_ys));
+      links = links_chain_append m3 head xs ((n, ne) ∷ ys) 0 l_xs3
+        (links_chain_of_tail m3 prev ((n, ne) ∷ ys)
+          (load_le_store64_same m2 prev n n_fits) t_ny3);
+    }
+
+-- `take_whole`: remove `(r, e)` by storing `head_of ys` into `prev = last_node head xs`.
+pub free_list_take_whole : (head top floor r e : ℕ) (mem : Memory) (xs ys : List (ℕ × ℕ))
+    → FreeListAt head top floor mem (xs ++ (r, e) ∷ ys)
+    → FreeListAt head top floor (store_le 8 (head_of ys) mem (last_node head xs)) (xs ++ ys)
+free_list_take_whole head top floor r e mem xs ys fl =
+    let split = ranges_split floor (bytes_in mem) xs ((r, e) ∷ ys) fl.ranges in
+    let lsplit = links_chain_split mem head xs ((r, e) ∷ ys) 0 fl.links in
+    let prev = last_node head xs in
+    let next_le : head_of ys ≤ bytes_in mem = head_of_lt_limit e (bytes_in mem) ys split.1.5 in
+    let next_fits : head_of ys < two64 = omega (next_le, fl.headroom) in
+    let l_xs_next : LinksChain (store_le 8 (head_of ys) mem prev) head xs (head_of ys) =
+      links_chain_store_last mem head (head_of ys) xs r floor (bytes_in mem)
+        (omega (fl.head_le_floor)) next_fits split.0 lsplit.0 in
+    let prev_le : prev + 8 ≤ e =
+      omega (last_node_add8_le head floor (bytes_in mem) xs (omega (fl.head_le_floor)) split.0,
+        split.1.0, split.1.1) in
+    let t_ys : LinksTail (store_le 8 (head_of ys) mem prev) ys =
+      links_tail_store_below mem prev (head_of ys) ys e (bytes_in mem) prev_le split.1.5
+        (links_tail_of_chain mem r ys lsplit.1.2) in
+    record {
+      top_le_floor = fl.top_le_floor;
+      head_le_floor = fl.head_le_floor;
+      head_aligned = fl.head_aligned;
+      floor_fits = rw (store_le_pages 8 (head_of ys) mem prev) fl.floor_fits;
+      headroom = rw (store_le_pages 8 (head_of ys) mem prev) fl.headroom;
+      ranges = rw (store_le_pages 8 (head_of ys) mem prev)
+        (ranges_append floor (bytes_in mem) xs ys split.0
+          (ranges_widen (last_end floor xs) e (bytes_in mem) (bytes_in mem) ys
+            (omega (split.1.0, split.1.1)) omega split.1.5));
+      links = links_chain_append (store_le 8 (head_of ys) mem prev) head xs ys 0 l_xs_next
+        (links_chain_of_tail (store_le 8 (head_of ys) mem prev) prev ys
+          (load_le_store64_same mem prev (head_of ys) next_fits) t_ys);
+    }
+
+-- `take_front`: shrink `(r, e)` to `(r + need, e)` when `r + need + 4096 ≤ e`.
+pub free_list_take_front_raw : (head top floor r e need : ℕ) (mem : Memory) (xs ys : List (ℕ × ℕ))
+    → r + need + page_size ≤ e → need % page_size ≡ 0
+    → FreeListAt head top floor mem (xs ++ (r, e) ∷ ys)
+    → let m1 = store_le 8 (head_of ys) mem (r + need) in
+      let m2 = store_le 8 e m1 (r + need + 8) in
+      let m3 = store_le 8 (r + need) m2 (last_node head xs) in
+      FreeListAt head top floor m3 (xs ++ (r + need, e) ∷ ys)
+free_list_take_front_raw head top floor r e need mem xs ys fits na fl =
+    let split = ranges_split floor (bytes_in mem) xs ((r, e) ∷ ys) fl.ranges in
+    let lsplit = links_chain_split mem head xs ((r, e) ∷ ys) 0 fl.links in
+    let ra : (r + need) % page_size ≡ 0 =
+      native.Nat.add-mod r need page_size ∙ rw (split.1.3, na) refl in
+    free_list_splice_node head top floor (r + need) e r mem xs ys
+      fl.top_le_floor fl.head_le_floor fl.head_aligned fl.floor_fits fl.headroom
+      (omega (split.1.0)) (omega (fits)) split.1.2 ra split.1.4 split.0 split.1.5
+      lsplit.0 (links_tail_of_chain mem r ys lsplit.1.2)
+
+pub free_list_take_front : (head top floor r e need : ℕ) (mem : Memory) (xs ys : List (ℕ × ℕ))
+    → r + need + page_size ≤ e → need % page_size ≡ 0
+    → FreeListAt head top floor mem (xs ++ (r, e) ∷ ys)
+    → let m1 = store_le 8 (head_of ys) mem (r + need) in
+      let m2 = store_le 8 e m1 (r + need + 8) in
+      let m3 = store_le 8 (r + need) m2 (last_node head xs) in
+      FreeListAt head top floor (fill m3 r 0 need) (xs ++ (r + need, e) ∷ ys)
+free_list_take_front head top floor r e need mem xs ys fits na fl =
+    let split = ranges_split floor (bytes_in mem) xs ((r, e) ∷ ys) fl.ranges in
+    let fl3 = free_list_take_front_raw head top floor r e need mem xs ys fits na fl in
+    let m1 = store_le 8 (head_of ys) mem (r + need) in
+    let m2 = store_le 8 e m1 (r + need + 8) in
+    let m3 = store_le 8 (r + need) m2 (last_node head xs) in
+    free_list_fill_gap head top floor r 0 need m3 xs ((r + need, e) ∷ ys)
+      split.1.0 omega fl3
+
+-- `take_middle` without a trailing split (`start + need ≡ e`).
+pub free_list_take_middle_end_raw : (head top floor r e start need : ℕ) (mem : Memory) (xs ys : List (ℕ × ℕ))
+    → r + page_size ≤ start → start + need ≡ e → start % page_size ≡ 0
+    → FreeListAt head top floor mem (xs ++ (r, e) ∷ ys)
+    → FreeListAt head top floor (store_le 8 start mem (r + 8)) (xs ++ (r, start) ∷ ys)
+free_list_take_middle_end_raw head top floor r e start need mem xs ys rlo end_eq sa fl =
+    let split = ranges_split floor (bytes_in mem) xs ((r, e) ∷ ys) fl.ranges in
+    let lsplit = links_chain_split mem head xs ((r, e) ∷ ys) 0 fl.links in
+    let m1 = store_le 8 start mem (r + 8) in
+    let p1 = store_le_pages 8 start mem (r + 8) in
+    let s_fits : start < two64 = omega (end_eq, split.1.2, fl.headroom) in
+    let f_le : floor ≤ last_end floor xs = last_end_ge floor (bytes_in mem) xs split.0 in
+    let l_xs1 : LinksChain m1 head xs r =
+      links_chain_store_above mem head (r + 8) start xs r floor (bytes_in mem)
+        (omega (fl.head_le_floor, f_le, split.1.0)) (omega (split.1.0)) split.0 lsplit.0 in
+    let r_next : load_le 8 m1 r ≡ head_of ys =
+      load_le_store_apart 8 8 start mem r (r + 8) (inl omega) ∙ links_chain_head mem r ys lsplit.1.2 in
+    let r_end : load_le 8 m1 (r + 8) ≡ start = load_le_store64_same mem (r + 8) start s_fits in
+    let t_ys1 : LinksTail m1 ys =
+      links_tail_store_below mem (r + 8) start ys e (bytes_in mem) (omega (rlo, end_eq)) split.1.5
+        (links_tail_of_chain mem r ys lsplit.1.2) in
+    record {
+      top_le_floor = fl.top_le_floor;
+      head_le_floor = fl.head_le_floor;
+      head_aligned = fl.head_aligned;
+      floor_fits = rw p1 fl.floor_fits;
+      headroom = rw p1 fl.headroom;
+      ranges = rw p1 (ranges_append floor (bytes_in mem) xs ((r, start) ∷ ys) split.0
+        (split.1.0, rlo, omega (end_eq, split.1.2), split.1.3, sa,
+          ranges_widen start e (bytes_in mem) (bytes_in mem) ys (omega (end_eq)) omega split.1.5));
+      links = links_chain_append m1 head xs ((r, start) ∷ ys) 0 l_xs1
+        (links_chain_last m1 head xs r l_xs1, r_end, links_chain_of_tail m1 r ys r_next t_ys1);
+    }
+
+pub free_list_take_middle_end : (head top floor r e start need : ℕ) (mem : Memory) (xs ys : List (ℕ × ℕ))
+    → r + page_size ≤ start → start + need ≡ e → start % page_size ≡ 0
+    → FreeListAt head top floor mem (xs ++ (r, e) ∷ ys)
+    → let m1 = store_le 8 start mem (r + 8) in
+      FreeListAt head top floor (fill m1 start 0 need) (xs ++ (r, start) ∷ ys)
+free_list_take_middle_end head top floor r e start need mem xs ys rlo end_eq sa fl =
+    let split = ranges_split floor (bytes_in mem) xs ((r, e) ∷ ys) fl.ranges in
+    let m1 = store_le 8 start mem (r + 8) in
+    let p1 = store_le_pages 8 start mem (r + 8) in
+    let fl1 = free_list_take_middle_end_raw head top floor r e start need mem xs ys rlo end_eq sa fl in
+    let last_eq : last_end floor (xs ++ [ (r, start) ]) ≡ start = last_end_snoc floor xs r start in
+    let assoc : xs ++ (r, start) ∷ ys ≡ (xs ++ [ (r, start) ]) ++ ys = sym (append_assoc xs [ (r, start) ] ys) in
+    let head_le : start + need ≤ head_or ys (bytes_in m1) =
+      rw (end_eq, p1) (head_or_bound_le e (bytes_in mem) ys split.1.2 split.1.5) in
+    rw assoc
+      (free_list_fill_gap head top floor start 0 need m1 (xs ++ [ (r, start) ]) ys
+        (omega (last_eq)) head_le (rw (← assoc) fl1))
+  where
+    last_end_snoc : (b : ℕ) (zs : List (ℕ × ℕ)) (a c : ℕ) → last_end b (zs ++ [ (a, c) ]) ≡ c
+    last_end_snoc _ [] _ _ = refl
+    last_end_snoc _ ((_, e') ∷ zs) a c = last_end_snoc e' zs a c
+    head_or_bound_le : (b l : ℕ) (zs : List (ℕ × ℕ)) → b ≤ l → RangesOk b l zs → b ≤ head_or zs l
+    head_or_bound_le _ _ [] le _ = le
+    head_or_bound_le _ _ ((_, _) ∷ _) _ ok = ok.0
+
+-- `take_middle` with a trailing split (`start + need + 4096 ≤ e`).
+pub free_list_take_middle_split_raw : (head top floor r e start need : ℕ) (mem : Memory) (xs ys : List (ℕ × ℕ))
+    → r + page_size ≤ start → start + need + page_size ≤ e
+    → start % page_size ≡ 0 → need % page_size ≡ 0
+    → FreeListAt head top floor mem (xs ++ (r, e) ∷ ys)
+    → let m1 = store_le 8 (head_of ys) mem (start + need) in
+      let m2 = store_le 8 e m1 (start + need + 8) in
+      let m3 = store_le 8 (start + need) m2 r in
+      let m4 = store_le 8 start m3 (r + 8) in
+      FreeListAt head top floor m4 (xs ++ (r, start) ∷ (start + need, e) ∷ ys)
+free_list_take_middle_split_raw head top floor r e start need mem xs ys rlo fits sa na fl =
+    let split = ranges_split floor (bytes_in mem) xs ((r, e) ∷ ys) fl.ranges in
+    let lsplit = links_chain_split mem head xs ((r, e) ∷ ys) 0 fl.links in
+    let sn_a : (start + need) % page_size ≡ 0 =
+      native.Nat.add-mod start need page_size ∙ rw (sa, na) refl in
+    let m1 = store_le 8 (head_of ys) mem (start + need) in
+    let m2 = store_le 8 e m1 (start + need + 8) in
+    let m3 = store_le 8 (start + need) m2 r in
+    let m4 = store_le 8 start m3 (r + 8) in
+    let p1 = store_le_pages 8 (head_of ys) mem (start + need) in
+    let p2 = store_le_pages 8 e m1 (start + need + 8) ∙ p1 in
+    let p3 = store_le_pages 8 (start + need) m2 r ∙ p2 in
+    let p4 = store_le_pages 8 start m3 (r + 8) ∙ p3 in
+    let f_le : floor ≤ last_end floor xs = last_end_ge floor (bytes_in mem) xs split.0 in
+    let wr = free_list_write_node mem head floor (start + need) e r xs ys
+      fl.head_le_floor (omega (split.1.0, rlo)) (omega (fits)) split.1.2 fl.headroom
+      split.0 split.1.5 lsplit.0 (links_tail_of_chain mem r ys lsplit.1.2) in
+    let sn_fits : start + need < two64 = omega (fits, split.1.2, fl.headroom) in
+    let s_fits : start < two64 = omega (fits, split.1.2, fl.headroom) in
+    let l_xs3 : LinksChain m3 head xs r =
+      links_chain_store_above m2 head r (start + need) xs r floor (bytes_in m2)
+        (omega (fl.head_le_floor, f_le, split.1.0)) split.1.0 (rw p2 split.0) wr.0 in
+    let l_xs4 : LinksChain m4 head xs r =
+      links_chain_store_above m3 head (r + 8) start xs r floor (bytes_in m3)
+        (omega (fl.head_le_floor, f_le, split.1.0)) (omega (split.1.0)) (rw p3 split.0) l_xs3 in
+    let t_tail3 : LinksTail m3 ((start + need, e) ∷ ys) =
+      links_tail_store_below m2 r (start + need) ((start + need, e) ∷ ys) (start + need) (bytes_in m2)
+        (omega (rlo)) (rw p2 (omega, omega (fits), split.1.2, sn_a, split.1.4, split.1.5)) wr.1 in
+    let t_tail4 : LinksTail m4 ((start + need, e) ∷ ys) =
+      links_tail_store_below m3 (r + 8) start ((start + need, e) ∷ ys) (start + need) (bytes_in m3)
+        (omega (rlo)) (rw p3 (omega, omega (fits), split.1.2, sn_a, split.1.4, split.1.5)) t_tail3 in
+    let r_next4 : load_le 8 m4 r ≡ start + need =
+      load_le_store_apart 8 8 start m3 r (r + 8) (inl omega) ∙ load_le_store64_same m2 r (start + need) sn_fits in
+    let r_end4 : load_le 8 m4 (r + 8) ≡ start = load_le_store64_same m3 (r + 8) start s_fits in
+    record {
+      top_le_floor = fl.top_le_floor;
+      head_le_floor = fl.head_le_floor;
+      head_aligned = fl.head_aligned;
+      floor_fits = rw p4 fl.floor_fits;
+      headroom = rw p4 fl.headroom;
+      ranges = rw p4 (ranges_append floor (bytes_in mem) xs ((r, start) ∷ (start + need, e) ∷ ys) split.0
+        (split.1.0, rlo, omega (fits, split.1.2), split.1.3, sa,
+          (omega, omega (fits), split.1.2, sn_a, split.1.4, split.1.5)));
+      links = links_chain_append m4 head xs ((r, start) ∷ (start + need, e) ∷ ys) 0 l_xs4
+        (links_chain_last m4 head xs r l_xs4, r_end4, links_chain_of_tail m4 r ((start + need, e) ∷ ys) r_next4 t_tail4);
+    }
+
+pub free_list_take_middle_split : (head top floor r e start need : ℕ) (mem : Memory) (xs ys : List (ℕ × ℕ))
+    → r + page_size ≤ start → start + need + page_size ≤ e
+    → start % page_size ≡ 0 → need % page_size ≡ 0
+    → FreeListAt head top floor mem (xs ++ (r, e) ∷ ys)
+    → let m1 = store_le 8 (head_of ys) mem (start + need) in
+      let m2 = store_le 8 e m1 (start + need + 8) in
+      let m3 = store_le 8 (start + need) m2 r in
+      let m4 = store_le 8 start m3 (r + 8) in
+      FreeListAt head top floor (fill m4 start 0 need) (xs ++ (r, start) ∷ (start + need, e) ∷ ys)
+free_list_take_middle_split head top floor r e start need mem xs ys rlo fits sa na fl =
+    let m1 = store_le 8 (head_of ys) mem (start + need) in
+    let m2 = store_le 8 e m1 (start + need + 8) in
+    let m3 = store_le 8 (start + need) m2 r in
+    let m4 = store_le 8 start m3 (r + 8) in
+    let fl4 = free_list_take_middle_split_raw head top floor r e start need mem xs ys rlo fits sa na fl in
+    let assoc : xs ++ (r, start) ∷ (start + need, e) ∷ ys
+        ≡ (xs ++ [ (r, start) ]) ++ (start + need, e) ∷ ys =
+      sym (append_assoc xs [ (r, start) ] ((start + need, e) ∷ ys)) in
+    let last_eq : last_end floor (xs ++ [ (r, start) ]) ≡ start = last_end_snoc floor xs r start in
+    rw assoc
+      (free_list_fill_gap head top floor start 0 need m4 (xs ++ [ (r, start) ]) ((start + need, e) ∷ ys)
+        (omega (last_eq)) omega (rw (← assoc) fl4))
+  where
+    last_end_snoc : (b : ℕ) (zs : List (ℕ × ℕ)) (a c : ℕ) → last_end b (zs ++ [ (a, c) ]) ≡ c
+    last_end_snoc _ [] _ _ = refl
+    last_end_snoc _ ((_, e') ∷ zs) a c = last_end_snoc e' zs a c
+
+-- `_free_pages` non-coalesce-left case: insert `(start, end)` between `xs` and `after`.
+pub free_list_insert : (head top floor start end : ℕ) (mem : Memory) (xs after : List (ℕ × ℕ))
+    → last_end floor xs ≤ start → start + page_size ≤ end → end ≤ head_or after (bytes_in mem)
+    → start % page_size ≡ 0 → end % page_size ≡ 0
+    → RangesOk floor (bytes_in mem) xs → RangesOk end (bytes_in mem) after
+    → LinksChain mem head xs (head_of after) → LinksTail mem after
+    → FreeListAt head top floor mem (xs ++ after)
+    → let m1 = store_le 8 (head_of after) mem start in
+      let m2 = store_le 8 end m1 (start + 8) in
+      FreeListAt head top floor (store_le 8 start m2 (last_node head xs)) (xs ++ (start, end) ∷ after)
+free_list_insert head top floor start end mem xs after lo sz hi sa ea ok_xs ok_after l_xs t_after fl =
+    let end_hi : end ≤ bytes_in mem =
+      head_or_bound_hi after (bytes_in mem) end hi ok_after in
+    free_list_splice_node head top floor start end (head_of after) mem xs after
+      fl.top_le_floor fl.head_le_floor fl.head_aligned fl.floor_fits fl.headroom
+      lo sz end_hi sa ea ok_xs ok_after l_xs t_after
+  where
+    head_or_bound_hi : (zs : List (ℕ × ℕ)) (l e : ℕ) → e ≤ head_or zs l → RangesOk e l zs → e ≤ l
+    head_or_bound_hi [] _ _ le _ = le
+    head_or_bound_hi ((_, _) ∷ _) _ _ le ok = omega (le, ok.1, ok.2)
+
+-- `_free_pages` coalesce-left case: extend last node `(p, pe)` of `prev` to `(p, end)` and link
+-- to `after`.
+pub free_list_extend_prev : (head top floor p pe end : ℕ) (mem : Memory) (xs after : List (ℕ × ℕ)) {old : List (ℕ × ℕ)}
+    → pe ≤ end → end ≤ bytes_in mem → end % page_size ≡ 0
+    → RangesOk floor (bytes_in mem) xs → RangesOk end (bytes_in mem) after
+    → floor ≤ p → p + page_size ≤ pe → p % page_size ≡ 0 → last_end floor xs ≤ p
+    → LinksChain mem head xs p → LinksTail mem after
+    → FreeListAt head top floor mem old
+    → let m_end = store_le 8 end mem (p + 8) in
+      FreeListAt head top floor (store_le 8 (head_of after) m_end p) (xs ++ (p, end) ∷ after)
+free_list_extend_prev head top floor p pe end mem xs after pe_le end_hi ea ok_xs ok_after p_lo p_sz pa x_le l_xs t_after fl =
+    let m1 = store_le 8 end mem (p + 8) in
+    let m2 = store_le 8 (head_of after) m1 p in
+    let p1 = store_le_pages 8 end mem (p + 8) in
+    let p2 = store_le_pages 8 (head_of after) m1 p ∙ p1 in
+    let end_fits : end < two64 = omega (end_hi, fl.headroom) in
+    let next_fits : head_of after < two64 = omega (head_of_lt_limit end (bytes_in mem) after ok_after, fl.headroom) in
+    let f_le : floor ≤ last_end floor xs = last_end_ge floor (bytes_in mem) xs ok_xs in
+    let l_xs1 : LinksChain m1 head xs p =
+      links_chain_store_above mem head (p + 8) end xs p floor (bytes_in mem)
+        (omega (fl.head_le_floor, f_le, x_le)) (omega (x_le)) ok_xs l_xs in
+    let l_xs2 : LinksChain m2 head xs p =
+      links_chain_store_above m1 head p (head_of after) xs p floor (bytes_in mem)
+        (omega (fl.head_le_floor, f_le, x_le)) x_le (rw p1 ok_xs) l_xs1 in
+    let t_after1 : LinksTail m1 after =
+      links_tail_store_below mem (p + 8) end after end (bytes_in mem) (omega (p_sz, pe_le)) ok_after t_after in
+    let t_after2 : LinksTail m2 after =
+      links_tail_store_below m1 p (head_of after) after end (bytes_in mem)
+        (omega (p_sz, pe_le)) (rw p1 ok_after) t_after1 in
+    let p_next2 : load_le 8 m2 p ≡ head_of after = load_le_store64_same m1 p (head_of after) next_fits in
+    let p_end2 : load_le 8 m2 (p + 8) ≡ end =
+      load_le_store_apart 8 8 (head_of after) m1 (p + 8) p (inr omega) ∙ load_le_store64_same mem (p + 8) end end_fits in
+    record {
+      top_le_floor = fl.top_le_floor;
+      head_le_floor = fl.head_le_floor;
+      head_aligned = fl.head_aligned;
+      floor_fits = rw p2 fl.floor_fits;
+      headroom = rw p2 fl.headroom;
+      ranges = rw p2 (ranges_append floor (bytes_in mem) xs ((p, end) ∷ after) ok_xs
+        (x_le, omega (p_sz, pe_le), end_hi, pa, ea, ok_after));
+      links = links_chain_append m2 head xs ((p, end) ∷ after) 0 l_xs2
+        (links_chain_last m2 head xs p l_xs2, p_end2, links_chain_of_tail m2 p after p_next2 t_after2);
+    }
+
+-- ## Step-level invariant allowing the two single-instruction transient overlaps
+
+abbrev pub RangesStepOk : (bound limit : ℕ) → List (ℕ × ℕ) → Type 0
+RangesStepOk _ _ [] = Unit {0}
+RangesStepOk bound limit ((r, e) ∷ rest) =
+    (bound ≤ r) × (r + page_size ≤ e) × (e ≤ limit)
+    × (r % page_size ≡ 0) × (e % page_size ≡ 0)
+    × RangesStepOk (r + 1) limit rest
+
+pub record FreeListStepAt (head top floor : ℕ) (mem : Memory) (rs : List (ℕ × ℕ)) : Type 0 where
+  pub top_le_floor : top ≤ floor
+  pub head_le_floor : head + 16 ≤ floor
+  pub head_aligned : head % 4 ≡ 0
+  pub floor_fits : floor ≤ bytes_in mem
+  pub headroom : bytes_in mem + huge_align ≤ two64
+  pub ranges : RangesStepOk floor (bytes_in mem) rs
+  pub links : LinksOk mem head rs
+
+pub ranges_step_widen : (b1 b2 l : ℕ) (zs : List (ℕ × ℕ)) → b1 ≤ b2 → RangesStepOk b2 l zs → RangesStepOk b1 l zs
+ranges_step_widen _ _ _ [] _ _ = tt
+ranges_step_widen _ _ _ ((_, _) ∷ _) le okz = (omega (le, okz.0), okz.1, okz.2, okz.3, okz.4, okz.5)
+
+pub ranges_to_step : (bound limit : ℕ) (rs : List (ℕ × ℕ))
+    → RangesOk bound limit rs → RangesStepOk bound limit rs
+ranges_to_step _ _ [] _ = tt
+ranges_to_step _ limit ((r, e) ∷ rest) ok =
+    (ok.0, ok.1, ok.2, ok.3, ok.4,
+      ranges_step_widen (r + 1) e limit rest (omega (ok.1)) (ranges_to_step e limit rest ok.5))
+
+pub free_list_to_step : {head top floor : ℕ} {mem : Memory} {rs : List (ℕ × ℕ)}
+    → FreeListAt head top floor mem rs → FreeListStepAt head top floor mem rs
+free_list_to_step fl = record {
+  top_le_floor = fl.top_le_floor;
+  head_le_floor = fl.head_le_floor;
+  head_aligned = fl.head_aligned;
+  floor_fits = fl.floor_fits;
+  headroom = fl.headroom;
+  ranges = ranges_to_step _ _ _ fl.ranges;
+  links = fl.links;
+}
+
+pub ranges_step_append : (bound limit : ℕ) (xs ys : List (ℕ × ℕ))
+    → RangesOk bound limit xs
+    → RangesStepOk (last_end bound xs) limit ys
+    → RangesStepOk bound limit (xs ++ ys)
+ranges_step_append _ _ [] _ _ ok_ys = ok_ys
+ranges_step_append _ limit ((r, e) ∷ xs) ys ok_xs ok_ys =
+    (ok_xs.0, ok_xs.1, ok_xs.2, ok_xs.3, ok_xs.4,
+      ranges_step_widen (r + 1) e limit (xs ++ ys) (omega (ok_xs.1))
+        (ranges_step_append e limit xs ys ok_xs.5 ok_ys))
+
+abbrev pub FreeListOk : (head top floor : ℕ) → Memory → Type 0
+FreeListOk head top floor mem = (rs : List (ℕ × ℕ)) × FreeListAt head top floor mem rs
+
+abbrev pub FreeListStepOk : (head top floor : ℕ) → Memory → Type 0
+FreeListStepOk head top floor mem = (rs : List (ℕ × ℕ)) × FreeListStepAt head top floor mem rs
+
+-- The `Keeps` memory invariant: whenever memory stays below `2 ^ 64 - 2 MiB`, every reachable
+-- free-list range starts at or above `floor` (hence `top`), is aligned, and fits in memory.
+abbrev pub AllocInv : (head top floor : ℕ) → Memory → Type 0
+AllocInv head top floor mem = (bytes_in mem + huge_align ≤ two64) → FreeListStepOk head top floor mem
+
+pub alloc_inv_of_ok : {head top floor : ℕ} {mem : Memory}
+    → FreeListOk head top floor mem → AllocInv head top floor mem
+alloc_inv_of_ok ok _ = (ok.0, free_list_to_step ok.1)
+
+pub alloc_inv_of_at : {head top floor : ℕ} {mem : Memory} {rs : List (ℕ × ℕ)}
+    → FreeListAt head top floor mem rs → AllocInv head top floor mem
+alloc_inv_of_at fl _ = (_, free_list_to_step fl)
+
+-- Transient state of `extend_prev` after storing `end` into `p + 8` and before storing `after` into `p`.
+pub free_list_step_extend_mid : {head top floor p pe end : ℕ} {mem : Memory}
+    {xs rest : List (ℕ × ℕ)}
+    → pe ≤ end → end ≤ bytes_in mem → end % page_size ≡ 0
+    → FreeListAt head top floor mem (xs ++ (p, pe) ∷ rest)
+    → FreeListStepOk head top floor (store_le 8 end mem (p + 8))
+free_list_step_extend_mid {head} {top} {floor} {p} {pe} {end} {mem} {xs} {rest}
+    pe_le end_hi ea fl =
+    let split = ranges_split floor (bytes_in mem) xs ((p, pe) ∷ rest) fl.ranges in
+    let lsplit = links_chain_split mem head xs ((p, pe) ∷ rest) 0 fl.links in
+    let m1 = store_le 8 end mem (p + 8) in
+    let p1 = store_le_pages 8 end mem (p + 8) in
+    let f_le : floor ≤ last_end floor xs = last_end_ge floor (bytes_in mem) xs split.0 in
+    let end_fits : end < two64 = omega (end_hi, fl.headroom) in
+    let l_xs1 : LinksChain m1 head xs p =
+      links_chain_store_above mem head (p + 8) end xs p floor (bytes_in mem)
+        (omega (fl.head_le_floor, f_le, split.1.0)) (omega (split.1.0)) split.0 lsplit.0 in
+    let p_next1 : load_le 8 m1 p ≡ head_of rest =
+      load_le_store_apart 8 8 end mem p (p + 8) (inl omega) ∙ links_chain_head mem p rest lsplit.1.2 in
+    let p_end1 : load_le 8 m1 (p + 8) ≡ end = load_le_store64_same mem (p + 8) end end_fits in
+    let t_rest1 : LinksTail m1 rest =
+      links_tail_store_below mem (p + 8) end rest pe (bytes_in mem) (omega (split.1.1)) split.1.5
+        (links_tail_of_chain mem p rest lsplit.1.2) in
+    let rest_step : RangesStepOk (p + 1) (bytes_in mem) rest =
+      ranges_step_widen (p + 1) pe (bytes_in mem) rest (omega (split.1.1))
+        (ranges_to_step pe (bytes_in mem) rest split.1.5) in
+    (xs ++ (p, end) ∷ rest, record {
+      top_le_floor = fl.top_le_floor;
+      head_le_floor = fl.head_le_floor;
+      head_aligned = fl.head_aligned;
+      floor_fits = rw p1 fl.floor_fits;
+      headroom = rw p1 fl.headroom;
+      ranges = rw p1 (ranges_step_append floor (bytes_in mem) xs ((p, end) ∷ rest) split.0
+        (split.1.0, omega (split.1.1, pe_le), end_hi, split.1.3, ea, rest_step));
+      links = links_chain_append m1 head xs ((p, end) ∷ rest) 0 l_xs1
+        (links_chain_last m1 head xs p l_xs1, p_end1, links_chain_of_tail m1 p rest p_next1 t_rest1);
+    })
+
+-- Transient state of `take_middle_split` after storing `start + need` into `r` and before storing
+-- `start` into `r + 8`.
+pub free_list_step_split_mid : {head top floor r e start need : ℕ} {mem : Memory}
+    {xs ys : List (ℕ × ℕ)}
+    → r + page_size ≤ start → start + need + page_size ≤ e
+    → start % page_size ≡ 0 → need % page_size ≡ 0
+    → FreeListAt head top floor mem (xs ++ (r, e) ∷ ys)
+    → let m1 = store_le 8 (head_of ys) mem (start + need) in
+      let m2 = store_le 8 e m1 (start + need + 8) in
+      FreeListStepOk head top floor (store_le 8 (start + need) m2 r)
+free_list_step_split_mid {head} {top} {floor} {r} {e} {start} {need} {mem} {xs} {ys}
+    rlo fits sa na fl =
+    let split = ranges_split floor (bytes_in mem) xs ((r, e) ∷ ys) fl.ranges in
+    let lsplit = links_chain_split mem head xs ((r, e) ∷ ys) 0 fl.links in
+    let sn_a : (start + need) % page_size ≡ 0 =
+      native.Nat.add-mod start need page_size ∙ rw (sa, na) refl in
+    let m1 = store_le 8 (head_of ys) mem (start + need) in
+    let m2 = store_le 8 e m1 (start + need + 8) in
+    let m3 = store_le 8 (start + need) m2 r in
+    let p1 = store_le_pages 8 (head_of ys) mem (start + need) in
+    let p2 = store_le_pages 8 e m1 (start + need + 8) ∙ p1 in
+    let p3 = store_le_pages 8 (start + need) m2 r ∙ p2 in
+    let f_le : floor ≤ last_end floor xs = last_end_ge floor (bytes_in mem) xs split.0 in
+    let wr = free_list_write_node mem head floor (start + need) e r xs ys
+      fl.head_le_floor (omega (split.1.0, rlo)) (omega (fits)) split.1.2 fl.headroom
+      split.0 split.1.5 lsplit.0 (links_tail_of_chain mem r ys lsplit.1.2) in
+    let sn_fits : start + need < two64 = omega (fits, split.1.2, fl.headroom) in
+    let l_xs3 : LinksChain m3 head xs r =
+      links_chain_store_above m2 head r (start + need) xs r floor (bytes_in m2)
+        (omega (fl.head_le_floor, f_le, split.1.0)) split.1.0 (rw p2 split.0) wr.0 in
+    let t_tail3 : LinksTail m3 ((start + need, e) ∷ ys) =
+      links_tail_store_below m2 r (start + need) ((start + need, e) ∷ ys) (start + need) (bytes_in m2)
+        (omega (rlo)) (rw p2 (omega, omega (fits), split.1.2, sn_a, split.1.4, split.1.5)) wr.1 in
+    let r_next3 : load_le 8 m3 r ≡ start + need = load_le_store64_same m2 r (start + need) sn_fits in
+    let r_end3 : load_le 8 m3 (r + 8) ≡ e =
+      load_le_store_apart 8 8 (start + need) m2 (r + 8) r (inr omega)
+        ∙ load_le_store_apart 8 8 e m1 (r + 8) (start + need + 8) (inl (omega (rlo)))
+        ∙ load_le_store_apart 8 8 (head_of ys) mem (r + 8) (start + need) (inl (omega (rlo)))
+        ∙ lsplit.1.1 in
+    (xs ++ (r, e) ∷ (start + need, e) ∷ ys, record {
+      top_le_floor = fl.top_le_floor;
+      head_le_floor = fl.head_le_floor;
+      head_aligned = fl.head_aligned;
+      floor_fits = rw p3 fl.floor_fits;
+      headroom = rw p3 fl.headroom;
+      ranges = rw p3 (ranges_step_append floor (bytes_in mem) xs ((r, e) ∷ (start + need, e) ∷ ys) split.0
+        (split.1.0, split.1.1, split.1.2, split.1.3, split.1.4,
+          (omega (rlo), omega (fits), split.1.2, sn_a, split.1.4,
+            ranges_step_widen (start + need + 1) e (bytes_in mem) ys (omega (fits))
+              (ranges_to_step e (bytes_in mem) ys split.1.5))));
+      links = links_chain_append m3 head xs ((r, e) ∷ (start + need, e) ∷ ys) 0 l_xs3
+        (links_chain_last m3 head xs r l_xs3, r_end3,
+          links_chain_of_tail m3 r ((start + need, e) ∷ ys) r_next3 t_tail3);
+    })
+
+-- Storing an 8-byte word into a gap strictly between `xs` and `ys` leaves `FreeListAt` intact.
+pub free_list_store_gap : (head top floor addr value : ℕ) (mem : Memory) (xs ys : List (ℕ × ℕ))
+    → last_end floor xs ≤ addr → addr + 8 ≤ head_or ys (bytes_in mem)
+    → FreeListAt head top floor mem (xs ++ ys)
+    → FreeListAt head top floor (store_le 8 value mem addr) (xs ++ ys)
+free_list_store_gap head top floor addr value mem xs ys lo hi fl =
+    let split = ranges_split floor (bytes_in mem) xs ys fl.ranges in
+    let dx = ranges_disjoint_above addr (addr + 8) floor (bytes_in mem) xs lo split.0 in
+    let dy = disj_tail ys (last_end floor xs) (bytes_in mem) hi split.1 in
+    let f_le : floor ≤ last_end floor xs = last_end_ge floor (bytes_in mem) xs split.0 in
+    record {
+      top_le_floor = fl.top_le_floor;
+      head_le_floor = fl.head_le_floor;
+      head_aligned = fl.head_aligned;
+      floor_fits = rw (store_le_pages 8 value mem addr) fl.floor_fits;
+      headroom = rw (store_le_pages 8 value mem addr) fl.headroom;
+      ranges = rw (store_le_pages 8 value mem addr) fl.ranges;
+      links = links_store_apart 8 mem head addr value (xs ++ ys)
+        (inl (omega (fl.head_le_floor, f_le, lo)))
+        (free_disjoint_append xs ys addr (addr + 8) dx dy)
+        fl.links (ranges_widen 0 floor _ _ (xs ++ ys) omega omega fl.ranges);
+    }
+  where
+    disj_tail : (zs : List (ℕ × ℕ)) (b l : ℕ) → addr + 8 ≤ head_or zs l
+        → RangesOk b l zs → FreeDisjoint zs addr (addr + 8)
+    disj_tail [] _ _ _ _ = tt
+    disj_tail ((_, e) ∷ rest) _ l le ok =
+        (inr le, ranges_disjoint_below addr (addr + 8) e l rest (omega (le, ok.1)) ok.5)
+
+-- Headroom predicate negated: once linear memory enters the top 2 MiB, every subsequent step stays
+-- there because wasm memory only grows, so `AllocInv` holds vacuously.
+abbrev pub BigMem : Memory → Type 0
+BigMem mem = two64 < bytes_in mem + huge_align
+
+pub big_mem_same_pages : {a b : Memory} → b.pages ≡ a.pages → BigMem a → BigMem b
+big_mem_same_pages {a} {b} same big =
+    subst (λ pg. two64 < pg * 65536 + huge_align) (sym same) big
+
+pub big_mem_grow : {mem : Memory} (delta : ℕ) → BigMem mem → BigMem (grow mem delta)
+big_mem_grow _ big = omega (big)
+
+pub alloc_inv_of_big : {head top floor : ℕ} {mem : Memory} → BigMem mem → AllocInv head top floor mem
+alloc_inv_of_big big hr = absurd (omega (big, hr))
+
+-- `AllocInv` is preserved whenever a same-page write preserves `FreeListStepOk` under headroom.
+pub alloc_inv_same_pages : {head top floor : ℕ} {old new : Memory}
+    → new.pages ≡ old.pages
+    → (bytes_in old + huge_align ≤ two64 → FreeListStepOk head top floor new)
+    → AllocInv head top floor new
+alloc_inv_same_pages {old = old} {new = new} same keep hr =
+    keep (subst (λ pg. pg * 65536 + huge_align ≤ two64) same hr)
+
+pub alloc_inv_grow : {head top floor delta : ℕ} {mem : Memory}
+    → AllocInv head top floor mem → AllocInv head top floor (grow mem delta)
+alloc_inv_grow {head} {top} {floor} {delta} {mem} inv new_hr =
+    let old_hr : bytes_in mem + huge_align ≤ two64 = omega (new_hr) in
+    let step = inv old_hr in
+    (step.0, record {
+      top_le_floor = step.1.top_le_floor;
+      head_le_floor = step.1.head_le_floor;
+      head_aligned = step.1.head_aligned;
+      floor_fits = omega (step.1.floor_fits);
+      headroom = new_hr;
+      ranges = step_grow_widen floor (bytes_in mem) (bytes_in (grow mem delta)) step.0 omega step.1.ranges;
+      links = links_grow_step mem delta head floor step.0 (omega (step.1.head_le_floor, step.1.floor_fits))
+        step.1.ranges step.1.links;
+    })
+  where
+    step_grow_widen : (b l1 l2 : ℕ) (zs : List (ℕ × ℕ)) → l1 ≤ l2 → RangesStepOk b l1 zs → RangesStepOk b l2 zs
+    step_grow_widen _ _ _ [] _ _ = tt
+    step_grow_widen _ l1 l2 ((r, e) ∷ rest) le ok =
+        (ok.0, ok.1, omega (le, ok.2), ok.3, ok.4, step_grow_widen (r + 1) l1 l2 rest le ok.5)
+    links_grow_step : (m : Memory) (d prev b : ℕ) (zs : List (ℕ × ℕ))
+        → prev + 8 ≤ bytes_in m → RangesStepOk b (bytes_in m) zs → LinksOk m prev zs → LinksOk (grow m d) prev zs
+    links_grow_step m d prev _ [] fits _ links = load_le_grow 8 m d prev fits ∙ links
+    links_grow_step m d prev _ ((r, e) ∷ rest) fits ok links =
+        (load_le_grow 8 m d prev fits ∙ links.0,
+          load_le_grow 8 m d (r + 8) (omega (ok.1, ok.2)) ∙ links.1,
+          links_grow_step m d r (r + 1) rest (omega (ok.1, ok.2)) ok.5 links.2)

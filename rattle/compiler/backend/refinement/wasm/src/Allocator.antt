@@ -1,0 +1,1867 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Unbounded run-invariant proofs for the wasm64 runtime allocator routines (`_free_pages`,
+-- `_unmap_pages` and `_map_pages`) built on `RattleWasm.Invariant`.
+--
+-- Whenever linear memory stays below `2 ^ 64 - cap` (where `cap = huge_align` for `_free_pages`
+-- and `_unmap_pages`, and `cap = huge_align + round_up_val size` for `_map_pages`), every step
+-- preserves `FreeListStepOk head top floor mem`, every routine entry and exit preserves strict
+-- `FreeListOk head top floor mem`, and `_map_pages` returns either `0` or an aligned non-zero
+-- address at or above `floor` (hence `top`). Once linear memory enters the top `cap` bytes,
+-- `BigMemCap cap` holds permanently because wasm memory only grows, so `AllocInvCap` holds
+-- vacuously.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleWasm.Execution use get_elem?-set_other, get_elem?-set_same, with_code
+from RattleWasm.FreeList use
+    FreeDisjoint, FreeListAt, FreeListOk, FreeListStepOk, LinksChain, LinksTail, RangesOk,
+    RangesStepOk, align_up_bounds_huge, align_up_bounds_page, align_up_val, fill_pages,
+    free_list_extend_prev, free_list_fill_gap, free_list_grow, free_list_splice_node,
+    free_list_step_extend_mid, free_list_step_split_mid, free_list_store_gap, free_list_store_lock,
+    free_list_take_front_raw, free_list_take_middle_end_raw, free_list_take_middle_split_raw,
+    free_list_take_whole, free_list_to_step, head_of, head_of_lt_limit, head_or, huge_align,
+    last_end, last_end_ge, last_node, last_node_add8_le, links_chain_append, links_chain_head,
+    links_chain_last, links_chain_of_tail, links_chain_split, links_chain_store_above,
+    links_tail_of_chain, links_tail_store_below, load_le_grow, page_mask, page_size,
+    ranges_disjoint_above, ranges_split, round_up_bounds,
+    round_up_eq, round_up_val
+from RattleWasm.Invariant use
+    AtMem, Keeps, RunInvariant, exec_ins_pure_mem, finish_mem_same, keeps_all_steps,
+    keeps_atomic_cmpxchg, keeps_atomic_store, keeps_block, keeps_br, keeps_br_if, keeps_call,
+    keeps_cons, keeps_const, keeps_i32_binop, keeps_i32_eqz, keeps_i64_binop, keeps_i64_eqz,
+    keeps_i64_extend_i32_u, keeps_if_else, keeps_load_i64, keeps_local_get, keeps_local_set,
+    keeps_local_tee, keeps_loop, keeps_memory_fill, keeps_memory_grow, keeps_memory_size,
+    keeps_nil, keeps_return, keeps_store_i64, keeps_then, keeps_unreachable, keeps_weaken,
+    run_for_keeps, stay
+from RattleWasm.Machine use
+    State, exec_ins, run_for, step
+from RattleWasm.Memory use
+    Memory, bytes_in, fill, grow, in_bounds, load_le, page_bytes, store_byte, store_le, write_bytes
+from RattleWasm.Proofs.Memory use copy_pages, load_le_store_apart, store_le_pages
+from RattleWasm.Syntax use
+    Code, Func, Instr, Module, Outcome, a_cmpxchg, a_rmw, a_store, args_get, args_sizes_get,
+    at_i32, atomic, b_add, b_and, b_eq, b_ge_u, b_gt_u, b_le_u, b_ne, b_shl, b_shr_u, b_sub, block,
+    br, br_if, call, ccons, clock_time_get, cnil, code_of, const, environ_get, environ_sizes_get,
+    fd_write, host, i32_binop, i32_eqz, i64_binop, i64_eqz, i64_extend_i32_u, if_else, load_i64,
+    local_get, local_set, local_tee, loop, memory_copy, memory_fill, memory_grow, memory_init,
+    memory_size, other_call, poll_oneoff, proc_exit, random_get, return, store_f, store_i32,
+    store_i64, thread_spawn, unreachable
+from RattleWasm.Values use
+    Val, i32_and, i32_eqz as i32_eqz_val, i64_add, i64_and, i64_eq,
+    i64_eqz as i64_eqz_val, i64_ge_u, i64_gt_u, i64_le_u, i64_ne, i64_shl, i64_shr_u, i64_sub,
+    t_i64, two64, vi32, vi64
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, length-set, set
+from native.Nat use add-mod, mod-eq_of_lt
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Runtime instruction lists (matching `codegen/wasm64/specs/Runtime.antt` at `free_idx = 0`)
+
+abbrev pub lock_word : ℕ → ℕ
+lock_word head = (head + 8) % two64
+
+abbrev pub lock_code : ℕ → List Instr
+lock_code head =
+    [ loop (code_of [ const (vi64 (lock_word head)), const (vi32 0), const (vi32 1),
+        atomic a_cmpxchg at_i32 0, i32_eqz, i32_eqz, br_if 0 ]) ]
+
+abbrev pub unlock_code : ℕ → List Instr
+unlock_code head = [ const (vi64 (lock_word head)), const (vi32 0), atomic a_store at_i32 0 ]
+
+abbrev pub when_locked : Bool → List Instr → List Instr
+when_locked locked code = cond locked code []
+
+abbrev pub round_up_code : List Instr
+round_up_code = [ const (vi64 4095), i64_binop b_add, const (vi64 page_mask), i64_binop b_and ]
+
+abbrev pub past : ℕ → List Instr
+past local = [ local_get local, local_get 1, i64_binop b_add ]
+
+abbrev pub take_whole : List Instr
+take_whole = [ local_get 2, local_get 3, load_i64 8 false 0, store_i64 8 0 ]
+
+abbrev pub take_front : List Instr
+take_front =
+    past 3 ++ [ local_get 3, load_i64 8 false 0, store_i64 8 0 ]
+      ++ past 3 ++ [ local_get 4, store_i64 8 8 ]
+      ++ local_get 2 ∷ past 3 ++ [ store_i64 8 0 ]
+
+abbrev pub take_middle : List Instr
+take_middle =
+    past 8 ++ [ local_get 4, i64_binop b_ne,
+      if_else (code_of (past 8 ++ [ local_get 3, load_i64 8 false 0, store_i64 8 0 ]
+        ++ past 8 ++ [ local_get 4, store_i64 8 8 ]
+        ++ local_get 3 ∷ past 8 ++ [ store_i64 8 0 ])) cnil,
+      local_get 3, local_get 8, store_i64 8 8 ]
+
+abbrev pub take_code : ℕ → Bool → List Instr
+take_code head locked =
+    [ local_get 8, local_get 3, i64_binop b_eq,
+      if_else (code_of [ local_get 4, local_get 3, i64_binop b_sub, local_get 1, i64_binop b_eq,
+          if_else (code_of take_whole) (code_of take_front) ])
+        (code_of take_middle),
+      local_get 8, const (vi32 0), local_get 1, memory_fill ]
+      ++ when_locked locked (unlock_code head) ++ [ local_get 8, return ]
+
+abbrev pub aligned : ℕ → List Instr
+aligned local =
+    [ local_get local, local_get 7, i64_binop b_add, const (vi64 1), i64_binop b_sub, const (vi64 0),
+      local_get 7, i64_binop b_sub, i64_binop b_and ]
+
+abbrev pub search_code : ℕ → Bool → List Instr
+search_code head locked =
+    [ local_get 2, load_i64 8 false 0, local_tee 3, i64_eqz, br_if 1,
+      local_get 3, load_i64 8 false 8, local_set 4 ]
+      ++ aligned 3 ++ [ local_tee 8, local_get 1, i64_binop b_add, local_get 4, i64_binop b_le_u,
+      if_else (code_of (take_code head locked)) cnil,
+      local_get 3, local_set 2, br 0 ]
+
+abbrev pub memory_end : List Instr
+memory_end = [ memory_size, const (vi64 16), i64_binop b_shl ]
+
+abbrev pub grow_code : ℕ → Bool → ℕ → List Instr
+grow_code head locked free_idx =
+    memory_end ++ local_set 5 ∷ aligned 5
+      ++ [ local_get 1, i64_binop b_add, local_get 5, i64_binop b_sub, local_set 6,
+      local_get 2, const (vi64 head), i64_binop b_ne, local_get 7, const (vi64 4096), i64_binop b_eq,
+      i32_binop b_and,
+      if_else (code_of [ local_get 2, load_i64 8 false 8, local_get 5, i64_binop b_eq,
+          if_else (code_of [ local_get 1, local_get 5, local_get 2, i64_binop b_sub, i64_binop b_sub,
+            local_set 6 ]) cnil ]) cnil,
+      local_get 6, const (vi64 16), i64_binop b_shr_u, local_get 6, const (vi64 0xffff), i64_binop b_and,
+      const (vi64 0), i64_binop b_ne, i64_extend_i32_u, i64_binop b_add, memory_grow,
+      const (vi64 0xffff_ffff_ffff_ffff), i64_binop b_eq,
+      if_else (code_of (when_locked locked (unlock_code head) ++ [ const (vi64 0), return ])) cnil,
+      local_get 5 ] ++ memory_end ++ [ local_get 5, i64_binop b_sub, call free_idx, br 0 ]
+
+abbrev pub map_pages_instrs : ℕ → Bool → ℕ → List Instr
+map_pages_instrs head locked free_idx =
+    [ local_get 0, i64_eqz, if_else (code_of [ const (vi64 0), return ]) cnil,
+      local_get 0, const (vi64 page_mask), i64_binop b_gt_u, if_else (code_of [ const (vi64 0), return ]) cnil,
+      local_get 0 ] ++ round_up_code
+      ++ [ local_set 1, const (vi64 4096), local_set 7, local_get 1, const (vi64 0x20_0000), i64_binop b_ge_u,
+      if_else (code_of [ const (vi64 0x20_0000), local_set 7 ]) cnil ]
+      ++ when_locked locked (lock_code head)
+      ++ [ loop (code_of (const (vi64 head) ∷ local_set 2 ∷ block (code_of [ loop (code_of (search_code head locked)) ])
+          ∷ grow_code head locked free_idx)),
+        unreachable ]
+
+abbrev pub free_pages_instrs : ℕ → List Instr
+free_pages_instrs head =
+    [ local_get 1, i64_eqz, if_else (code_of [ return ]) cnil,
+      local_get 0, local_get 1 ] ++ round_up_code ++ [ i64_binop b_add, local_set 2,
+      const (vi64 head), local_set 3,
+      block (code_of [ loop (code_of [
+        local_get 3, load_i64 8 false 0, local_tee 4, i64_eqz, br_if 1,
+        local_get 4, local_get 0, i64_binop b_ge_u, br_if 1,
+        local_get 4, local_set 3, br 0 ]) ]),
+      local_get 4, local_set 5,
+      local_get 4, local_get 2, i64_binop b_eq,
+      if_else (code_of [
+        local_get 4, load_i64 8 false 8, local_set 2,
+        local_get 4, load_i64 8 false 0, local_set 5 ]) cnil,
+      local_get 3, const (vi64 head), i64_binop b_ne,
+      if_else (code_of [
+        local_get 3, load_i64 8 false 8, local_get 0, i64_binop b_eq,
+        if_else (code_of [
+          local_get 3, local_get 2, store_i64 8 8,
+          local_get 3, local_get 5, store_i64 8 0,
+          return ]) cnil ]) cnil,
+      local_get 0, local_get 5, store_i64 8 0,
+      local_get 0, local_get 2, store_i64 8 8,
+      local_get 3, local_get 0, store_i64 8 0 ]
+
+abbrev pub free_pages_func : ℕ → Func
+free_pages_func head = record {
+  params = [ t_i64, t_i64 ];
+  results = [];
+  locals = [ t_i64, t_i64, t_i64, t_i64 ];
+  body = code_of (free_pages_instrs head);
+}
+
+abbrev pub unmap_wrapper_instrs : ℕ → ℕ → List Instr
+unmap_wrapper_instrs head free_idx =
+    lock_code head ++ [ local_get 0, local_get 1, call free_idx ] ++ unlock_code head
+
+-- ## Headroom-parameterized invariant and permanent `BigMemCap`
+
+-- Once linear memory enters the top `cap` bytes, every later step stays there because wasm memory
+-- only grows, so `AllocInvCap` holds vacuously.
+abbrev pub BigMemCap : (cap : ℕ) → Memory → Type 0
+BigMemCap cap mem = two64 < bytes_in mem + cap
+
+abbrev pub AllocInvCap : (head top floor cap : ℕ) → Memory → Type 0
+AllocInvCap head top floor cap mem =
+    (bytes_in mem + cap ≤ two64) → FreeListStepOk head top floor mem
+
+alloc_inv_cap_of_at : {head top floor cap : ℕ} {mem : Memory} {rs : List (ℕ × ℕ)}
+    → FreeListAt head top floor mem rs → AllocInvCap head top floor cap mem
+alloc_inv_cap_of_at fl _ = (_, free_list_to_step fl)
+
+alloc_inv_cap_of_big : {head top floor cap : ℕ} {mem : Memory}
+    → BigMemCap cap mem → AllocInvCap head top floor cap mem
+alloc_inv_cap_of_big big hr = absurd (omega (big, hr))
+
+alloc_inv_cap_grow : {head top floor cap delta : ℕ} {mem : Memory}
+    → huge_align ≤ cap
+    → AllocInvCap head top floor cap mem → AllocInvCap head top floor cap (grow mem delta)
+alloc_inv_cap_grow {head} {top} {floor} {cap} {delta} {mem} hle inv new_hr =
+    let step = inv (omega (new_hr)) in
+    (step.0, record {
+      top_le_floor = step.1.top_le_floor;
+      head_le_floor = step.1.head_le_floor;
+      head_aligned = step.1.head_aligned;
+      floor_fits = omega (step.1.floor_fits);
+      headroom = omega (hle, new_hr);
+      ranges = step_grow_widen floor (bytes_in mem) (bytes_in (grow mem delta)) step.0 omega step.1.ranges;
+      links = links_grow_step mem delta head floor step.0 (omega (step.1.head_le_floor, step.1.floor_fits))
+        step.1.ranges step.1.links;
+    })
+  where
+    step_grow_widen : (b l1 l2 : ℕ) (zs : List (ℕ × ℕ)) → l1 ≤ l2
+        → RangesStepOk b l1 zs → RangesStepOk b l2 zs
+    step_grow_widen _ _ _ [] _ _ = tt
+    step_grow_widen _ l1 l2 ((r, e) ∷ rest) le ok =
+        (ok.0, ok.1, omega (le, ok.2), ok.3, ok.4, step_grow_widen (r + 1) l1 l2 rest le ok.5)
+    links_grow_step : (m : Memory) (d prev b : ℕ) (zs : List (ℕ × ℕ))
+        → prev + 8 ≤ bytes_in m → RangesStepOk b (bytes_in m) zs
+        → LinksChain m prev zs 0 → LinksChain (grow m d) prev zs 0
+    links_grow_step m d prev _ [] fits _ links = load_le_grow 8 m d prev fits ∙ links
+    links_grow_step m d prev _ ((r, e) ∷ rest) fits ok links =
+        (load_le_grow 8 m d prev fits ∙ links.0,
+          load_le_grow 8 m d (r + 8) (omega (ok.1, ok.2)) ∙ links.1,
+          links_grow_step m d r (r + 1) rest (omega (ok.1, ok.2)) ok.5 links.2)
+
+write_bytes_pages : (mem : Memory) (addr : ℕ) (bytes : List ℕ)
+    → (write_bytes mem addr bytes).pages ≡ mem.pages
+write_bytes_pages _ _ [] = refl
+write_bytes_pages mem addr (_ ∷ rest) =
+    write_bytes_pages (store_byte mem addr _) (addr + 1) rest
+
+step_pages_mono_exec : (m : Module) (s : State) (ins : Instr)
+    → s.mem.pages ≤ (exec_ins m s ins).mem.pages
+step_pages_mono_exec m s (store_i32 w o) = grind (store_le_pages)
+step_pages_mono_exec m s (store_i64 w o) = grind (store_le_pages)
+step_pages_mono_exec m s (store_f f o) = grind (store_le_pages)
+step_pages_mono_exec m s memory_grow = grind_qf
+step_pages_mono_exec m s memory_fill = grind (fill_pages)
+step_pages_mono_exec m s memory_copy = grind (copy_pages)
+step_pages_mono_exec m s (memory_init seg) = grind (write_bytes_pages)
+step_pages_mono_exec m s (atomic a_store lane off) = grind (store_le_pages)
+step_pages_mono_exec m s (atomic (a_rmw op) lane off) = grind (store_le_pages)
+step_pages_mono_exec m s (atomic a_cmpxchg lane off) = grind (store_le_pages)
+step_pages_mono_exec m s (host fd_write) = grind (store_le_pages)
+step_pages_mono_exec m s (host proc_exit) = grind_qf
+step_pages_mono_exec m s (host args_sizes_get) = grind_qf
+step_pages_mono_exec m s (host args_get) = grind_qf
+step_pages_mono_exec m s (host environ_sizes_get) = grind_qf
+step_pages_mono_exec m s (host environ_get) = grind_qf
+step_pages_mono_exec m s (host clock_time_get) = grind_qf
+step_pages_mono_exec m s (host random_get) = grind_qf
+step_pages_mono_exec m s (host poll_oneoff) = grind_qf
+step_pages_mono_exec m s (host thread_spawn) = grind_qf
+step_pages_mono_exec m s (host (other_call _)) = grind_qf
+step_pages_mono_exec m s ins =
+    omega (ap (λ mem. mem.pages) (exec_ins_pure_mem m s ins refl))
+
+big_mem_cap_run_invariant : (m : Module) (cap : ℕ) → RunInvariant m (AtMem (BigMemCap cap))
+big_mem_cap_run_invariant m cap = record {
+  keeps = λ s big. by_out s s.outcome refl big;
+}
+  where
+    by_code : (s : State) (c : Code) → s.outcome ≡ none → s.code ≡ c
+        → BigMemCap cap s.mem → BigMemCap cap (step m s).mem
+    by_code s cnil out cd big =
+        simp (out, cd) (subst (λ pg. two64 < pg * 65536 + cap) (sym (ap (λ mem. mem.pages) (finish_mem_same s))) big)
+    by_code s (ccons ins rest) out cd big =
+        let mono : s.mem.pages ≤ (exec_ins m (record s { code = rest; outcome = none }) ins).mem.pages =
+          step_pages_mono_exec m (record s { code = rest; outcome = none }) ins in
+        simp (out, cd) (omega (big, mono))
+    by_out : (s : State) (o : Option Outcome) → s.outcome ≡ o → BigMemCap cap s.mem → BigMemCap cap (step m s).mem
+    by_out s (some _) out big = rw out big
+    by_out s none out big = by_code s s.code out refl big
+
+keeps_of_big_cap : {m : Module} {head top floor cap : ℕ}
+    {Post : State → Type 0} {Exit : ℕ → State → Type 0} {Ret : State → Type 0}
+    {code : List Instr} {s : State}
+    → BigMemCap cap s.mem
+    → Keeps m (AllocInvCap head top floor cap) Post Exit Ret code s
+keeps_of_big_cap {m} {cap = cap} big _ _ _ _ =
+    stay (λ i _. alloc_inv_cap_of_big (run_for_keeps (big_mem_cap_run_invariant m cap) i _ big))
+
+-- ## Small FreeList, list and state helpers
+
+abbrev Same : (mem : Memory) (locals stack : List Val) (t : State) → Type 0
+Same mem locals stack t = (t.mem ≡ mem) × (t.locals ≡ locals) × (t.stack ≡ stack)
+
+-- Storing an 8-byte word strictly inside the open range between `r + 16` and `e` keeps `FreeListAt`.
+free_list_store_in_range : {head top floor r e addr value : ℕ} {mem : Memory}
+    {xs ys : List (ℕ × ℕ)}
+    → r + 16 ≤ addr → addr + 8 ≤ e
+    → FreeListAt head top floor mem (xs ++ (r, e) ∷ ys)
+    → FreeListAt head top floor (store_le 8 value mem addr) (xs ++ (r, e) ∷ ys)
+free_list_store_in_range {head} {top} {floor} {r} {e} {addr} {value} {mem} {xs} {ys} lo hi fl =
+    let split = ranges_split floor (bytes_in mem) xs ((r, e) ∷ ys) fl.ranges in
+    let lsplit = links_chain_split mem head xs ((r, e) ∷ ys) 0 fl.links in
+    let m1 = store_le 8 value mem addr in
+    let p1 = store_le_pages 8 value mem addr in
+    let f_le : floor ≤ last_end floor xs = last_end_ge floor (bytes_in mem) xs split.0 in
+    let l_xs1 : LinksChain m1 head xs r =
+      links_chain_store_above mem head addr value xs r floor (bytes_in mem)
+        (omega (fl.head_le_floor, f_le, split.1.0)) (omega (split.1.0, lo)) split.0 lsplit.0 in
+    let t_ys1 : LinksTail m1 ys =
+      links_tail_store_below mem addr value ys e (bytes_in mem) hi split.1.5
+        (links_tail_of_chain mem r ys lsplit.1.2) in
+    let r_next1 : load_le 8 m1 r ≡ head_of ys =
+      load_le_store_apart 8 8 value mem r addr (inl (omega (lo)))
+        ∙ links_chain_head mem r ys lsplit.1.2 in
+    let r_end1 : load_le 8 m1 (r + 8) ≡ e =
+      load_le_store_apart 8 8 value mem (r + 8) addr (inl (omega (lo))) ∙ lsplit.1.1 in
+    record {
+      top_le_floor = fl.top_le_floor;
+      head_le_floor = fl.head_le_floor;
+      head_aligned = fl.head_aligned;
+      floor_fits = rw p1 fl.floor_fits;
+      headroom = rw p1 fl.headroom;
+      ranges = rw p1 fl.ranges;
+      links = links_chain_append m1 head xs ((r, e) ∷ ys) 0 l_xs1
+        (links_chain_last m1 head xs r l_xs1, r_end1, links_chain_of_tail m1 r ys r_next1 t_ys1);
+    }
+
+snoc_view : {A : Type 0} (xs : List A)
+    → (xs ≡ []) ⊎ ((init : List A) × (last : A) × (xs ≡ init ++ [ last ]))
+snoc_view [] = inl refl
+snoc_view (x ∷ xs) = elim (snoc_view xs) [
+  | inl empty ↦ inr ([], x, ap (λ ys. x ∷ ys) empty)
+  | inr split ↦ inr (x ∷ split.0, split.1, ap (λ ys. x ∷ ys) split.2)
+]
+
+last_node_snoc : (head : ℕ) (init : List (ℕ × ℕ)) (p pe : ℕ)
+    → last_node head (init ++ [ (p, pe) ]) ≡ p
+last_node_snoc _ [] _ _ = refl
+last_node_snoc _ ((r, _) ∷ init) p pe = last_node_snoc r init p pe
+
+last_end_snoc_val : (bound : ℕ) (init : List (ℕ × ℕ)) (p pe : ℕ)
+    → last_end bound (init ++ [ (p, pe) ]) ≡ pe
+last_end_snoc_val _ [] _ _ = refl
+last_end_snoc_val _ ((_, e) ∷ init) p pe = last_end_snoc_val e init p pe
+
+last_end_le_limit : (b l : ℕ) (zs : List (ℕ × ℕ)) → b ≤ l → RangesOk b l zs → last_end b zs ≤ l
+last_end_le_limit _ _ [] le _ = le
+last_end_le_limit _ l ((_, _) ∷ zs) _ ok = last_end_le_limit _ l zs ok.2 ok.5
+
+dec_headroom_cap : (cap : ℕ) (mem : Memory) → (bytes_in mem + cap ≤ two64) ⊎ BigMemCap cap mem
+dec_headroom_cap _ _ = omega
+
+eq_zero_dec : (n : ℕ) → (n ≡ 0) ⊎ (0 < n)
+eq_zero_dec zero = inl refl
+eq_zero_dec (suc _) = inr omega
+
+le_mask_dec : (n : ℕ) → (n ≤ page_mask) ⊎ (page_mask < n)
+le_mask_dec _ = omega
+
+append_nil : {A : Type 0} (xs : List A) → xs ++ [] ≡ xs
+append_nil [] = refl
+append_nil (x ∷ xs) = ap (λ ys. x ∷ ys) (append_nil xs)
+
+head_or_ge : (zs : List (ℕ × ℕ)) (b l : ℕ) → b ≤ l → RangesOk b l zs → b ≤ head_or zs l
+head_or_ge [] _ _ le _ = le
+head_or_ge ((_, _) ∷ _) _ _ _ ok = ok.0
+
+eq_bool_cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+eq_bool_cases true = inl refl
+eq_bool_cases false = inr refl
+
+plus0 : (a : ℕ) → a + 0 ≡ a
+plus0 _ = omega
+
+load_vi64_eq : {m0 m1 : Memory} {a v : ℕ}
+    → m0 ≡ m1 → load_le 8 m1 a ≡ v → v < two64
+    → [ vi64 (load_le 8 m0 (a + 0) % two64) ] ≡ [ vi64 v ]
+load_vi64_eq {m1 = m1} {a = a} meq leq lt =
+    let plus0 : a + 0 ≡ a = omega in
+    ap (λ x. [ vi64 (x % two64) ]) (ap (λ m. load_le 8 m (a + 0)) meq ∙ ap (load_le 8 m1) plus0 ∙ leq)
+      ∙ ap (λ x. [ vi64 x ]) (mod-eq_of_lt lt)
+
+-- ## Spin-lock and unlock (`lock_code`, `unlock_code`)
+
+pub lock_keeps : {m : Module} {head top floor cap : ℕ} {Exit : ℕ → State → Type 0}
+    {Ret : State → Type 0} {s : State} {rs : List (ℕ × ℕ)}
+    → FreeListAt head top floor s.mem rs
+    → Keeps m (AllocInvCap head top floor cap)
+        (λ t. FreeListAt head top floor t.mem rs × (t.mem.pages ≡ s.mem.pages) × (t.locals ≡ s.locals) × (t.stack ≡ s.stack))
+        Exit Ret (lock_code head) s
+lock_keeps {m = m} {head = head} {top} {floor} {cap} {Exit} {Ret} {s = s} {rs} fl0 =
+    let Inv : State → Type 0 =
+      λ u. FreeListAt head top floor u.mem rs × (u.mem.pages ≡ s.mem.pages) × (u.locals ≡ s.locals) in
+    keeps_loop {Inv = Inv}
+      {BodyPost = λ t. FreeListAt head top floor t.mem rs × (t.mem.pages ≡ s.mem.pages) × (t.locals ≡ s.locals)}
+      (fl0, refl, refl)
+      (λ u stk inv.
+        let fl = inv.0 in
+        let lw : lock_word head ≡ head + 8 = omega (fl.head_le_floor, fl.floor_fits, fl.headroom) in
+        let old = load_le 4 u.mem (head + 8) in
+        let hit : Bool = eqb old 0 in
+        let m1 = cond hit (store_le 4 1 u.mem (head + 8)) u.mem in
+        let ok1 : FreeListAt head top floor m1 rs =
+          elim (eq_bool_cases hit) [
+            | inl e ↦ rw e (free_list_store_lock head top floor 1 u.mem rs fl)
+            | inr e ↦ rw e fl
+          ] in
+        let pg1 : m1.pages ≡ s.mem.pages =
+          elim (eq_bool_cases hit) [
+            | inl e ↦ rw e (store_le_pages 4 1 u.mem (head + 8) ∙ inv.1)
+            | inr e ↦ rw e inv.1
+          ] in
+        let p_eq : lock_word head + 0 ≡ head + 8 = omega (lw) in
+        keeps_cons {Mid = Same u.mem u.locals (vi64 (lock_word head) ∷ u.stack)}
+          (keeps_const (vi64 (lock_word head)) λ _. (refl, refl, rw stk refl)) λ t1 h1.
+        keeps_cons {Mid = Same u.mem u.locals (vi32 0 ∷ vi64 (lock_word head) ∷ u.stack)}
+          (keeps_const (vi32 0) λ _. (h1.0, h1.1, ap (λ st. vi32 0 ∷ st) h1.2)) λ t2 h2.
+        keeps_cons {Mid = Same u.mem u.locals (vi32 1 ∷ vi32 0 ∷ vi64 (lock_word head) ∷ u.stack)}
+          (keeps_const (vi32 1) λ _. (h2.0, h2.1, ap (λ st. vi32 1 ∷ st) h2.2)) λ t3 h3.
+        keeps_cons {Mid = Same m1 u.locals (vi32 old ∷ u.stack)}
+          (keeps_atomic_cmpxchg at_i32 0 (lock_word head) 0 1 u.stack h3.2
+            (λ _ _ _. alloc_inv_cap_of_at (subst (λ mem. FreeListAt head top floor (store_le 4 1 mem (lock_word head + 0)) rs)
+              (sym h3.0) (subst (λ a. FreeListAt head top floor (store_le 4 1 u.mem a) rs)
+                (sym p_eq) (free_list_store_lock head top floor 1 u.mem rs fl))))
+            (λ _ _. (rw (h3.0, p_eq) refl, h3.1, rw (h3.0, p_eq) refl))) λ t4 h4.
+        keeps_cons {Mid = Same m1 u.locals (vi32 (i32_eqz_val old) ∷ u.stack)}
+          (keeps_i32_eqz old u.stack h4.2 λ _. (h4.0, h4.1, refl)) λ t5 h5.
+        keeps_cons {Mid = Same m1 u.locals (vi32 (i32_eqz_val (i32_eqz_val old)) ∷ u.stack)}
+          (keeps_i32_eqz (i32_eqz_val old) u.stack h5.2 λ _. (h5.0, h5.1, refl)) λ t6 h6.
+        keeps_br_if 0 (i32_eqz_val (i32_eqz_val old)) u.stack h6.2
+          (λ _ _. (rw h6.0 ok1, rw h6.0 pg1, h6.1 ∙ inv.2))
+          (λ _. (rw h6.0 ok1, rw h6.0 pg1, h6.1 ∙ inv.2)))
+      (λ _ _ bp. (bp.0, bp.1, bp.2, refl))
+      (λ _ iv. iv)
+
+pub unlock_keeps : {m : Module} {head top floor cap : ℕ} {Exit : ℕ → State → Type 0}
+    {Ret : State → Type 0} {s : State}
+    → FreeListOk head top floor s.mem
+    → Keeps m (AllocInvCap head top floor cap)
+        (λ t. FreeListOk head top floor t.mem × (t.mem.pages ≡ s.mem.pages) × (t.locals ≡ s.locals) × (t.stack ≡ s.stack))
+        Exit Ret (unlock_code head) s
+unlock_keeps {head = head} {top} {floor} {s = s} ok0 =
+    let fl = ok0.1 in
+    let lw : lock_word head ≡ head + 8 = omega (fl.head_le_floor, fl.floor_fits, fl.headroom) in
+    let p_eq : lock_word head + 0 ≡ head + 8 = omega (lw) in
+    let fl' = subst (λ a. FreeListAt head top floor (store_le 4 0 s.mem a) ok0.0) (sym p_eq)
+      (free_list_store_lock head top floor 0 s.mem ok0.0 fl) in
+    keeps_cons {Mid = Same s.mem s.locals (vi64 (lock_word head) ∷ s.stack)}
+      (keeps_const (vi64 (lock_word head)) λ _. (refl, refl, refl)) λ t1 h1.
+    keeps_cons {Mid = Same s.mem s.locals (vi32 0 ∷ vi64 (lock_word head) ∷ s.stack)}
+      (keeps_const (vi32 0) λ _. (h1.0, h1.1, ap (λ st. vi32 0 ∷ st) h1.2)) λ t2 h2.
+    keeps_atomic_store at_i32 0 (lock_word head) 0 s.stack h2.2
+      (λ _ _. alloc_inv_cap_of_at (subst (λ mem. FreeListAt head top floor (store_le 4 0 mem (lock_word head + 0)) ok0.0) (sym h2.0) fl'))
+      (λ _ _. ((ok0.0, subst (λ mem. FreeListAt head top floor (store_le 4 0 mem (lock_word head + 0)) ok0.0) (sym h2.0) fl'),
+        store_le_pages 4 0 t2.mem (lock_word head + 0) ∙ ap (λ mem. mem.pages) h2.0, h2.1, refl))
+
+-- ## Shared `round_up_code`, `aligned`, `memory_end` combinators
+
+round_up_keeps : {m : Module} {P : Memory → Type 0} {Exit : ℕ → State → Type 0}
+    {Ret : State → Type 0} {s : State} (n : ℕ) (below : List Val)
+    → s.stack ≡ vi64 n ∷ below
+    → Keeps m P (Same s.mem s.locals (vi64 (round_up_val n) ∷ below)) Exit Ret round_up_code s
+round_up_keeps {s = s} n below top =
+    keeps_cons {Mid = Same s.mem s.locals (vi64 4095 ∷ vi64 n ∷ below)}
+      (keeps_const (vi64 4095) λ _. (refl, refl, ap (λ st. vi64 4095 ∷ st) top)) λ _ h1.
+    keeps_cons {Mid = Same s.mem s.locals (vi64 (i64_add n 4095) ∷ below)}
+      (keeps_i64_binop b_add n 4095 (vi64 (i64_add n 4095)) below h1.2 refl refl λ _. (h1.0, h1.1, refl)) λ _ h2.
+    keeps_cons {Mid = Same s.mem s.locals (vi64 page_mask ∷ vi64 (i64_add n 4095) ∷ below)}
+      (keeps_const (vi64 page_mask) λ _. (h2.0, h2.1, ap (λ st. vi64 page_mask ∷ st) h2.2)) λ _ h3.
+    keeps_i64_binop b_and (i64_add n 4095) page_mask (vi64 (round_up_val n)) below h3.2 refl refl
+      λ _. (h3.0, h3.1, refl)
+
+aligned_keeps : {m : Module} {P : Memory → Type 0} {Exit : ℕ → State → Type 0}
+    {Ret : State → Type 0} {s : State} (loc addr align : ℕ) (below : List Val)
+    → s.stack ≡ below
+    → get_elem? s.locals loc ≡ some (vi64 addr)
+    → get_elem? s.locals 7 ≡ some (vi64 align)
+    → Keeps m P (Same s.mem s.locals (vi64 (align_up_val addr align) ∷ below)) Exit Ret (aligned loc) s
+aligned_keeps {s = s} loc addr align below stk la l7 =
+    keeps_cons {Mid = Same s.mem s.locals (vi64 addr ∷ below)}
+      (keeps_local_get loc (vi64 addr) la λ _. (refl, refl, ap (λ st. vi64 addr ∷ st) stk)) λ _ h1.
+    keeps_cons {Mid = Same s.mem s.locals (vi64 align ∷ vi64 addr ∷ below)}
+      (keeps_local_get 7 (vi64 align) (rw h1.1 l7) λ _. (h1.0, h1.1, ap (λ st. vi64 align ∷ st) h1.2)) λ _ h2.
+    keeps_cons {Mid = Same s.mem s.locals (vi64 (i64_add addr align) ∷ below)}
+      (keeps_i64_binop b_add addr align (vi64 (i64_add addr align)) below h2.2 refl refl λ _. (h2.0, h2.1, refl)) λ _ h3.
+    keeps_cons {Mid = Same s.mem s.locals (vi64 1 ∷ vi64 (i64_add addr align) ∷ below)}
+      (keeps_const (vi64 1) λ _. (h3.0, h3.1, ap (λ st. vi64 1 ∷ st) h3.2)) λ _ h4.
+    keeps_cons {Mid = Same s.mem s.locals (vi64 (i64_sub (i64_add addr align) 1) ∷ below)}
+      (keeps_i64_binop b_sub (i64_add addr align) 1 (vi64 (i64_sub (i64_add addr align) 1)) below h4.2 refl refl λ _. (h4.0, h4.1, refl)) λ _ h5.
+    keeps_cons {Mid = Same s.mem s.locals (vi64 0 ∷ vi64 (i64_sub (i64_add addr align) 1) ∷ below)}
+      (keeps_const (vi64 0) λ _. (h5.0, h5.1, ap (λ st. vi64 0 ∷ st) h5.2)) λ _ h6.
+    keeps_cons {Mid = Same s.mem s.locals (vi64 align ∷ vi64 0 ∷ vi64 (i64_sub (i64_add addr align) 1) ∷ below)}
+      (keeps_local_get 7 (vi64 align) (rw h6.1 l7) λ _. (h6.0, h6.1, ap (λ st. vi64 align ∷ st) h6.2)) λ _ h7.
+    keeps_cons {Mid = Same s.mem s.locals (vi64 (i64_sub 0 align) ∷ vi64 (i64_sub (i64_add addr align) 1) ∷ below)}
+      (keeps_i64_binop b_sub 0 align (vi64 (i64_sub 0 align)) _ h7.2 refl refl λ _. (h7.0, h7.1, refl)) λ _ h8.
+    keeps_i64_binop b_and (i64_sub (i64_add addr align) 1) (i64_sub 0 align) (vi64 (align_up_val addr align)) below h8.2 refl refl
+      λ _. (h8.0, h8.1, refl)
+
+memory_end_keeps : {m : Module} {P : Memory → Type 0} {Exit : ℕ → State → Type 0}
+    {Ret : State → Type 0} {s : State} (below : List Val)
+    → s.stack ≡ below
+    → Keeps m P (Same s.mem s.locals (vi64 (i64_shl s.mem.pages 16) ∷ below)) Exit Ret memory_end s
+memory_end_keeps {s = s} below stk =
+    keeps_cons {Mid = Same s.mem s.locals (vi64 s.mem.pages ∷ below)}
+      (keeps_memory_size λ _. (refl, refl, ap (λ st. vi64 s.mem.pages ∷ st) stk)) λ _ h1.
+    keeps_cons {Mid = Same s.mem s.locals (vi64 16 ∷ vi64 s.mem.pages ∷ below)}
+      (keeps_const (vi64 16) λ _. (h1.0, h1.1, ap (λ st. vi64 16 ∷ st) h1.2)) λ _ h2.
+    keeps_i64_binop b_shl s.mem.pages 16 (vi64 (i64_shl s.mem.pages 16)) below h2.2 refl refl
+      λ _. (h2.0, h2.1, refl)
+
+-- ## `_free_pages` run invariant
+
+abbrev pub FreePostCap : (head top floor cap : ℕ) → Memory → State → Type 0
+FreePostCap head top floor cap mem0 t =
+    (bytes_in t.mem + cap ≤ two64 → FreeListOk head top floor t.mem)
+    × (t.mem.pages ≡ mem0.pages)
+
+abbrev pub FreeValid : (floor : ℕ) (mem : Memory) (rs : List (ℕ × ℕ)) (start size : ℕ) → Type 0
+FreeValid floor mem rs start size =
+    (size ≡ 0)
+    ⊎ ((0 < size) × (size ≤ page_mask) × (floor ≤ start) × (start % page_size ≡ 0)
+        × (start + round_up_val size ≤ bytes_in mem)
+        × FreeDisjoint rs start (start + round_up_val size))
+
+free_valid_same_pages : {floor start size : ℕ} {a b : Memory} {rs : List (ℕ × ℕ)}
+    → b.pages ≡ a.pages → FreeValid floor a rs start size → FreeValid floor b rs start size
+free_valid_same_pages _ (inl z) = inl z
+free_valid_same_pages {start = start} {size = size} {a = a} {b = b} eq (inr v) =
+    inr (v.0, v.1, v.2, v.3,
+      subst (λ pg. start + round_up_val size ≤ pg * page_bytes) (sym eq) v.4, v.5)
+
+free_pages_keeps_nz : {m : Module} {head top floor cap start size : ℕ}
+    {Exit : ℕ → State → Type 0} {s : State}
+    → (rs : List (ℕ × ℕ)) → FreeListAt head top floor s.mem rs
+    → 0 < size → size ≤ page_mask → floor ≤ start → start % page_size ≡ 0
+    → start + round_up_val size ≤ bytes_in s.mem
+    → FreeDisjoint rs start (start + round_up_val size)
+    → s.stack ≡ [] → length s.locals ≡ 6
+    → get_elem? s.locals 0 ≡ some (vi64 start)
+    → get_elem? s.locals 1 ≡ some (vi64 size)
+    → Keeps m (AllocInvCap head top floor cap)
+        (FreePostCap head top floor cap s.mem) Exit (FreePostCap head top floor cap s.mem)
+        (free_pages_instrs head) s
+free_pages_keeps_nz {m} {head} {top} {floor} {cap} {start} {size} {Exit} {s}
+    rs fl sz_pos sz_le st_lo st_al end_le disj0 stk len l0 l1 =
+    let need = round_up_val size in
+    let nb = round_up_bounds size sz_pos sz_le in
+    let end0 = start + need in
+    let end0_eq : i64_add start need ≡ end0 = mod-eq_of_lt (omega (end_le, fl.headroom)) in
+    let end0_al : end0 % page_size ≡ 0 = add-mod start need page_size ∙ rw (st_al, nb.3) refl in
+    let sz_nz : eqb (i64_eqz_val size) 0 ≡ true = grind_qf (sz_pos) in
+    let l_base = set (set s.locals 2 (vi64 end0)) 3 (vi64 head) in
+    let len_b : length l_base ≡ 6 = rw (length-set _ _ _, length-set _ _ _) len in
+    let l0_b : get_elem? l_base 0 ≡ some (vi64 start) =
+      get_elem?-set_other _ 3 0 _ refl ∙ get_elem?-set_other _ 2 0 _ refl ∙ l0 in
+    let l2_b : get_elem? l_base 2 ≡ some (vi64 end0) =
+      get_elem?-set_other _ 3 2 _ refl ∙ get_elem?-set_same _ 2 _ (grind_qf (len)) in
+    let l3_b : get_elem? l_base 3 ≡ some (vi64 head) =
+      get_elem?-set_same _ 3 _ (rw (length-set _ _ _) (grind_qf (len))) in
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 size ]}
+      (keeps_local_get 1 (vi64 size) l1 λ _. (refl, refl, ap (λ st. vi64 size ∷ st) stk)) λ _ h1.
+    keeps_cons {Mid = Same s.mem s.locals [ vi32 (i64_eqz_val size) ]}
+      (keeps_i64_eqz size [] h1.2 λ _. (h1.0, h1.1, refl)) λ _ h2.
+    keeps_cons {Mid = Same s.mem s.locals []}
+      (keeps_if_else {then_list = [ return ]} (i64_eqz_val size) [] h2.2
+        (λ bad. absurd (false≢true (sym bad ∙ sz_nz)))
+        (λ _. keeps_nil λ _. (h2.0, h2.1, refl))
+        (λ _ _ bp. bp)) λ _ h3.
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 start ]}
+      (keeps_local_get 0 (vi64 start) (rw h3.1 l0) λ _. (h3.0, h3.1, ap (λ st. vi64 start ∷ st) h3.2)) λ _ h4.
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 size, vi64 start ]}
+      (keeps_local_get 1 (vi64 size) (rw h4.1 l1) λ _. (h4.0, h4.1, ap (λ st. vi64 size ∷ st) h4.2)) λ _ h5.
+    keeps_then {Mid = Same s.mem s.locals [ vi64 need, vi64 start ]}
+      (keeps_weaken (λ _ r. (r.0 ∙ h5.0, r.1 ∙ h5.1, r.2)) (λ _ _ e. e) (λ _ r. r)
+        (round_up_keeps size [ vi64 start ] h5.2)) λ _ h6.
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 end0 ]}
+      (keeps_i64_binop b_add start need (vi64 end0) [] h6.2 (ap (λ v. some (vi64 v)) end0_eq) refl
+        λ _. (h6.0, h6.1, refl)) λ _ h7.
+    keeps_cons {Mid = Same s.mem (set s.locals 2 (vi64 end0)) []}
+      (keeps_local_set 2 (vi64 end0) [] h7.2 (rw h7.1 (grind_qf (len)))
+        λ _. (h7.0, ap (λ ls. set ls 2 (vi64 end0)) h7.1, refl)) λ _ h8.
+    keeps_cons {Mid = Same s.mem (set s.locals 2 (vi64 end0)) [ vi64 head ]}
+      (keeps_const (vi64 head) λ _. (h8.0, h8.1, ap (λ st. vi64 head ∷ st) h8.2)) λ _ h9.
+    keeps_cons {Mid = Same s.mem l_base []}
+      (keeps_local_set 3 (vi64 head) [] h9.2 (rw (h9.1, length-set _ _ _) (grind_qf (len)))
+        λ _. (h9.0, ap (λ ls. set ls 3 (vi64 head)) h9.1, refl)) λ _ h10.
+    let SearchInv : State → Type 0 = λ u.
+      (u.mem ≡ s.mem) × (length u.locals ≡ 6)
+      × (get_elem? u.locals 0 ≡ some (vi64 start))
+      × (get_elem? u.locals 2 ≡ some (vi64 end0))
+      × (seen : List (ℕ × ℕ)) × (rest : List (ℕ × ℕ))
+      × (rs ≡ seen ++ rest)
+      × (last_end floor seen ≤ start)
+      × FreeDisjoint rest start end0
+      × (get_elem? u.locals 3 ≡ some (vi64 (last_node head seen))) in
+    let SearchDone : State → Type 0 = λ u.
+      (u.mem ≡ s.mem) × (length u.locals ≡ 6)
+      × (get_elem? u.locals 0 ≡ some (vi64 start))
+      × (get_elem? u.locals 2 ≡ some (vi64 end0))
+      × (seen : List (ℕ × ℕ)) × (rest : List (ℕ × ℕ))
+      × (rs ≡ seen ++ rest)
+      × (last_end floor seen ≤ start)
+      × (end0 ≤ head_or rest (bytes_in s.mem))
+      × (get_elem? u.locals 3 ≡ some (vi64 (last_node head seen)))
+      × (get_elem? u.locals 4 ≡ some (vi64 (head_of rest))) in
+    keeps_cons {Mid = λ u. (u.stack ≡ []) × SearchDone u}
+      (keeps_block {BodyPost = SearchDone}
+        (keeps_loop {Inv = SearchInv} {BodyPost = λ _. ⊥}
+          (h10.0, rw h10.1 len_b, rw h10.1 l0_b, rw h10.1 l2_b,
+            [], rs, refl, st_lo, disj0, rw h10.1 l3_b)
+          (λ u u_stk iv.
+            let seen = iv.4 in
+            let rest = iv.5 in
+            let rs_eq = iv.6 in
+            let lo_s = iv.7 in
+            let disj_r = iv.8 in
+            let l3_u = iv.9 in
+            let fl_u : FreeListAt head top floor u.mem (seen ++ rest) =
+              rw (iv.0, ← rs_eq) fl in
+            let split = ranges_split floor (bytes_in u.mem) seen rest fl_u.ranges in
+            let lsplit = links_chain_split u.mem head seen rest 0 fl_u.links in
+            let p_le : last_node head seen + 8 ≤ bytes_in u.mem =
+              omega (last_node_add8_le head floor (bytes_in u.mem) seen (omega (fl_u.head_le_floor)) split.0,
+                last_end_le_limit floor (bytes_in u.mem) seen fl_u.floor_fits split.0) in
+            let p_next : load_le 8 u.mem (last_node head seen) ≡ head_of rest =
+              links_chain_last u.mem head seen (head_of rest) lsplit.0 in
+            let l4_lt : ltb 4 (length u.locals) ≡ true = grind_qf (iv.1) in
+            let nxt_lt : head_of rest < two64 =
+              omega (head_of_lt_limit (last_end floor seen) (bytes_in u.mem) rest split.1, fl_u.headroom) in
+            let ls1 = set u.locals 4 (vi64 (head_of rest)) in
+            let len1 : length ls1 ≡ 6 = rw (length-set _ _ _) iv.1 in
+            let l0_1 : get_elem? ls1 0 ≡ some (vi64 start) = get_elem?-set_other _ 4 0 _ refl ∙ iv.2 in
+            let l2_1 : get_elem? ls1 2 ≡ some (vi64 end0) = get_elem?-set_other _ 4 2 _ refl ∙ iv.3 in
+            let l3_1 : get_elem? ls1 3 ≡ some (vi64 (last_node head seen)) = get_elem?-set_other _ 4 3 _ refl ∙ l3_u in
+            let l4_1 : get_elem? ls1 4 ≡ some (vi64 (head_of rest)) = get_elem?-set_same _ 4 _ l4_lt in
+            keeps_cons {Mid = Same u.mem u.locals [ vi64 (last_node head seen) ]}
+              (keeps_local_get 3 (vi64 (last_node head seen)) l3_u λ _. (refl, refl, ap (λ st. vi64 (last_node head seen) ∷ st) (u_stk ∙ h10.2))) λ _ s1.
+            keeps_cons {Mid = Same u.mem u.locals [ vi64 (head_of rest) ]}
+              (keeps_load_i64 8 false 0 (last_node head seen) [] s1.2 (grind_qf (s1.0, p_le))
+                λ _. (s1.0, s1.1, load_vi64_eq s1.0 p_next nxt_lt)) λ _ s2.
+            keeps_cons {Mid = Same u.mem ls1 [ vi64 (head_of rest) ]}
+              (keeps_local_tee 4 (vi64 (head_of rest)) [] s2.2 (rw s2.1 l4_lt)
+                λ _. (s2.0, ap (λ ls. set ls 4 (vi64 (head_of rest))) s2.1, s2.2)) λ _ s3.
+            keeps_cons {Mid = Same u.mem ls1 [ vi32 (i64_eqz_val (head_of rest)) ]}
+              (keeps_i64_eqz (head_of rest) [] s3.2 λ _. (s3.0, s3.1, refl)) λ t_s4 s4.
+            elim rest as (λ r0. (rest ≡ r0) → Keeps m (AllocInvCap head top floor cap) (λ _. ⊥)
+                (RattleWasm.Invariant.ShiftExit (RattleWasm.Invariant.ShiftExit Exit SearchDone) SearchInv)
+                (FreePostCap head top floor cap s.mem)
+                [ br_if 1, local_get 4, local_get 0, i64_binop b_ge_u, br_if 1, local_get 4, local_set 3, br 0 ] t_s4) [
+              | [] ↦ λ req.
+                  keeps_cons {Mid = λ _. ⊥}
+                    (keeps_br_if 1 1 [] (rw req at s4.2)
+                      (λ bad. absurd (false≢true bad))
+                      (λ _. (s4.0 ∙ iv.0, rw s4.1 len1, rw s4.1 l0_1, rw s4.1 l2_1,
+                        seen, [], rs_eq ∙ ap (λ zs. seen ++ zs) req, lo_s, end_le, rw s4.1 l3_1, rw s4.1 (subst (λ r0. get_elem? (set u.locals 4 (vi64 (head_of rest))) 4 ≡ some (vi64 (head_of r0))) req l4_1))))
+                    (λ _ imp. absurd imp)
+              | (r, e) ∷ tail ↦ λ req.
+                  let sp_c : RangesOk (last_end floor seen) (bytes_in u.mem) ((r, e) ∷ tail) = subst (λ r0. RangesOk (last_end floor seen) (bytes_in u.mem) r0) req split.1 in
+                  let dj_c : FreeDisjoint ((r, e) ∷ tail) start end0 = subst (λ r0. FreeDisjoint r0 start end0) req disj_r in
+                  let r_nz : eqb (i64_eqz_val r) 0 ≡ true = grind_qf (fl_u.head_le_floor, last_end_ge floor (bytes_in u.mem) seen split.0, sp_c.0) in
+                  keeps_cons {Mid = Same u.mem ls1 []}
+                    (keeps_br_if 1 (i64_eqz_val r) [] (rw req at s4.2)
+                      (λ _ _. (s4.0, s4.1, refl))
+                      (λ bad. absurd (false≢true (sym bad ∙ r_nz)))) λ _ s5.
+                  keeps_cons {Mid = Same u.mem ls1 [ vi64 r ]}
+                    (keeps_local_get 4 (vi64 r) (rw s5.1 (subst (λ r0. get_elem? (set u.locals 4 (vi64 (head_of rest))) 4 ≡ some (vi64 (head_of r0))) req l4_1)) λ _. (s5.0, s5.1, ap (λ st. vi64 r ∷ st) s5.2)) λ _ s6.
+                  keeps_cons {Mid = Same u.mem ls1 [ vi64 start, vi64 r ]}
+                    (keeps_local_get 0 (vi64 start) (rw s6.1 l0_1) λ _. (s6.0, s6.1, ap (λ st. vi64 start ∷ st) s6.2)) λ _ s7.
+                  keeps_cons {Mid = Same u.mem ls1 [ vi32 (i64_ge_u r start) ]}
+                    (keeps_i64_binop b_ge_u r start (vi32 (i64_ge_u r start)) [] s7.2 refl refl λ _. (s7.0, s7.1, refl)) λ _ s8.
+                  elim dj_c.0 [
+                    | inl e_le_s ↦
+                        let lt_f : eqb (i64_ge_u r start) 0 ≡ true = grind_qf (sp_c.1, e_le_s) in
+                        let l3_lt : ltb 3 (length ls1) ≡ true = grind_qf (len1) in
+                        keeps_cons {Mid = Same u.mem ls1 []}
+                          (keeps_br_if 1 (i64_ge_u r start) [] s8.2
+                            (λ _ _. (s8.0, s8.1, refl))
+                            (λ bad. absurd (false≢true (sym bad ∙ lt_f)))) λ _ s9.
+                        keeps_cons {Mid = Same u.mem ls1 [ vi64 r ]}
+                          (keeps_local_get 4 (vi64 r) (rw s9.1 (subst (λ r0. get_elem? (set u.locals 4 (vi64 (head_of rest))) 4 ≡ some (vi64 (head_of r0))) req l4_1)) λ _. (s9.0, s9.1, ap (λ st. vi64 r ∷ st) s9.2)) λ _ s10.
+                        keeps_cons {Mid = Same u.mem (set ls1 3 (vi64 r)) []}
+                          (keeps_local_set 3 (vi64 r) [] s10.2 (rw s10.1 l3_lt)
+                            λ _. (s10.0, ap (λ ls. set ls 3 (vi64 r)) s10.1, refl)) λ _ s11.
+                        keeps_br 0
+                          (s11.0 ∙ iv.0, rw (s11.1, length-set _ _ _) len1,
+                            rw s11.1 (get_elem?-set_other _ 3 0 _ refl ∙ l0_1),
+                            rw s11.1 (get_elem?-set_other _ 3 2 _ refl ∙ l2_1),
+                            seen ++ [ (r, e) ], tail,
+                            rs_eq ∙ ap (λ zs. seen ++ zs) req ∙ sym (append_assoc seen [ (r, e) ] tail),
+                            rw (last_end_snoc_val floor seen r e) e_le_s,
+                            dj_c.1,
+                            rw (s11.1, last_node_snoc head seen r e) (get_elem?-set_same _ 3 _ l3_lt))
+                    | inr end_le_r ↦
+                        let ge_t : eqb (i64_ge_u r start) 0 ≡ false = grind_qf (nb.1, end_le_r) in
+                        keeps_cons {Mid = λ _. ⊥}
+                          (keeps_br_if 1 (i64_ge_u r start) [] s8.2
+                            (λ bad. absurd (false≢true (sym ge_t ∙ bad)))
+                            (λ _. (s8.0 ∙ iv.0, rw s8.1 len1, rw s8.1 l0_1, rw s8.1 l2_1,
+                              seen, (r, e) ∷ tail, rs_eq ∙ ap (λ zs. seen ++ zs) req, lo_s, end_le_r, rw s8.1 l3_1, rw s8.1 (subst (λ r0. get_elem? (set u.locals 4 (vi64 (head_of rest))) 4 ≡ some (vi64 (head_of r0))) req l4_1))))
+                          (λ _ imp. absurd imp)
+                  ]
+            ] refl)
+          (λ _ _ imp. absurd imp)
+          (λ _ iv. iv))
+        (λ _ _ sd. (h10.2, sd)))
+      λ u sd_p.
+        let sd_stk = sd_p.0 in
+        let sd = sd_p.1 in
+        let seen = sd.4 in
+        let rest = sd.5 in
+        let rs_eq = sd.6 in
+        let lo_s = sd.7 in
+        let hi_r = sd.8 in
+        let l3_u = sd.9 in
+        let l4_u = sd.10 in
+        let fl_u : FreeListAt head top floor s.mem (seen ++ rest) = rw (← rs_eq) fl in
+        let split = ranges_split floor (bytes_in s.mem) seen rest fl_u.ranges in
+        let lsplit = links_chain_split s.mem head seen rest 0 fl_u.links in
+        let l5_lt : ltb 5 (length u.locals) ≡ true = grind_qf (sd.1) in
+        let ls1 = set u.locals 5 (vi64 (head_of rest)) in
+        let l0_1 = get_elem?-set_other _ 5 0 _ refl ∙ sd.2 in
+        let l2_1 = get_elem?-set_other _ 5 2 _ refl ∙ sd.3 in
+        let l3_1 = get_elem?-set_other _ 5 3 _ refl ∙ l3_u in
+        let l4_1 = get_elem?-set_other _ 5 4 _ refl ∙ l4_u in
+        let l5_1 = get_elem?-set_same _ 5 _ l5_lt in
+        let len1 : length ls1 ≡ 6 = rw (length-set _ _ _) sd.1 in
+        let AfterRight : State → Type 0 = λ v.
+          (v.mem ≡ s.mem) × (v.stack ≡ []) × (length v.locals ≡ 6)
+          × (get_elem? v.locals 0 ≡ some (vi64 start))
+          × (get_elem? v.locals 3 ≡ some (vi64 (last_node head seen)))
+          × (end_fin : ℕ) × (after : List (ℕ × ℕ)) × (prev_tail : ℕ)
+          × (end0 ≤ end_fin) × (end_fin ≤ bytes_in s.mem) × (end_fin % page_size ≡ 0)
+          × (end_fin ≤ head_or after (bytes_in s.mem))
+          × RangesOk end_fin (bytes_in s.mem) after
+          × LinksChain s.mem head seen prev_tail
+          × LinksTail s.mem after
+          × (get_elem? v.locals 2 ≡ some (vi64 end_fin))
+          × (get_elem? v.locals 5 ≡ some (vi64 (head_of after))) in
+        keeps_cons {Mid = Same s.mem u.locals [ vi64 (head_of rest) ]}
+          (keeps_local_get 4 (vi64 (head_of rest)) l4_u λ _. (sd.0, refl, ap (λ st. vi64 (head_of rest) ∷ st) sd_stk)) λ _ r1.
+        keeps_cons {Mid = Same s.mem ls1 []}
+          (keeps_local_set 5 (vi64 (head_of rest)) [] r1.2 (rw r1.1 l5_lt)
+            λ _. (r1.0, ap (λ ls. set ls 5 (vi64 (head_of rest))) r1.1, refl)) λ _ r2.
+        keeps_cons {Mid = Same s.mem ls1 [ vi64 (head_of rest) ]}
+          (keeps_local_get 4 (vi64 (head_of rest)) (rw r2.1 l4_1) λ _. (r2.0, r2.1, ap (λ st. vi64 _ ∷ st) r2.2)) λ _ r3.
+        keeps_cons {Mid = Same s.mem ls1 [ vi64 end0, vi64 (head_of rest) ]}
+          (keeps_local_get 2 (vi64 end0) (rw r3.1 l2_1) λ _. (r3.0, r3.1, ap (λ st. vi64 _ ∷ st) r3.2)) λ _ r4.
+        keeps_cons {Mid = Same s.mem ls1 [ vi32 (i64_eq (head_of rest) end0) ]}
+          (keeps_i64_binop b_eq (head_of rest) end0 (vi32 (i64_eq (head_of rest) end0)) [] r4.2 refl refl λ _. (r4.0, r4.1, refl)) λ t_r5 r5.
+        keeps_cons {Mid = AfterRight}
+          (keeps_if_else {then_list = [ local_get 4, load_i64 8 false 8, local_set 2, local_get 4, load_i64 8 false 0, local_set 5 ]} (i64_eq (head_of rest) end0) [] r5.2
+            (λ hit.
+              elim rest as (λ r0. (rest ≡ r0) → (eqb (i64_eq (head_of r0) end0) 0 ≡ false) →
+                  Keeps m (AllocInvCap head top floor cap) (λ x. AfterRight (record x { stack = [] }))
+                    (RattleWasm.Invariant.ShiftExit Exit (λ x. AfterRight (record x { stack = [] }))) (FreePostCap head top floor cap s.mem)
+                    [ local_get 4, load_i64 8 false 8, local_set 2,
+                      local_get 4, load_i64 8 false 0, local_set 5 ] (record t_r5 { stack = [] })) [
+                | [] ↦ λ _ h0. absurd (false≢true (sym h0 ∙ grind_qf (nb.1)))
+                | (r, e) ∷ tail ↦ λ req h0.
+                    let sp_c : RangesOk (last_end floor seen) (bytes_in s.mem) ((r, e) ∷ tail) =
+                      subst (λ r0. RangesOk (last_end floor seen) (bytes_in s.mem) r0) req split.1 in
+                    let lsp_c : LinksChain s.mem (last_node head seen) ((r, e) ∷ tail) 0 =
+                      subst (λ r0. LinksChain s.mem (last_node head seen) r0 0) req lsplit.1 in
+                    let r_eq_end : r ≡ end0 = grind_qf (h0) in
+                    let r_le : r + 8 ≤ bytes_in s.mem = omega (sp_c.1, sp_c.2) in
+                    let e_fits : e < two64 = omega (sp_c.2, fl_u.headroom) in
+                    let nxt_fits : head_of tail < two64 =
+                      omega (head_of_lt_limit e (bytes_in s.mem) tail sp_c.5, fl_u.headroom) in
+                    let l_r2 = set ls1 2 (vi64 e) in
+                    let l4_c : get_elem? ls1 4 ≡ some (vi64 r) =
+                      subst (λ r0. get_elem? (set u.locals 5 (vi64 (head_of rest))) 4 ≡ some (vi64 (head_of r0))) req l4_1 in
+                    keeps_cons {Mid = Same s.mem ls1 [ vi64 r ]}
+                      (keeps_local_get 4 (vi64 r) (rw r5.1 l4_c) λ _. (r5.0, r5.1, refl)) λ _ c1.
+                    keeps_cons {Mid = Same s.mem ls1 [ vi64 e ]}
+                      (keeps_load_i64 8 false 8 r [] c1.2 (grind_qf (c1.0, r_le))
+                        λ _. (c1.0, c1.1, ap (λ x. [ vi64 (x % two64) ]) (ap (λ m0. load_le 8 m0 (r + 8)) c1.0 ∙ lsp_c.1) ∙ ap (λ x. [ vi64 x ]) (mod-eq_of_lt e_fits))) λ _ c2.
+                    keeps_cons {Mid = Same s.mem l_r2 []}
+                      (keeps_local_set 2 (vi64 e) [] c2.2 (rw c2.1 (grind_qf (len1)))
+                        λ _. (c2.0, ap (λ ls. set ls 2 (vi64 e)) c2.1, refl)) λ _ c3.
+                    keeps_cons {Mid = Same s.mem l_r2 [ vi64 r ]}
+                      (keeps_local_get 4 (vi64 r) (rw c3.1 (get_elem?-set_other _ 2 4 _ refl ∙ l4_c)) λ _. (c3.0, c3.1, ap (λ st. vi64 r ∷ st) c3.2)) λ _ c4.
+                    keeps_cons {Mid = Same s.mem l_r2 [ vi64 (head_of tail) ]}
+                      (keeps_load_i64 8 false 0 r [] c4.2 (grind_qf (c4.0, r_le))
+                        λ _. (c4.0, c4.1, load_vi64_eq c4.0 (links_chain_head s.mem r tail lsp_c.2) nxt_fits)) λ _ c5.
+                    keeps_local_set 5 (vi64 (head_of tail)) [] c5.2 (rw (c5.1, length-set _ _ _) (grind_qf (len1)))
+                      λ _. (c5.0, refl, rw (c5.1, length-set _ _ _, length-set _ _ _) len1,
+                        rw c5.1 (get_elem?-set_other _ 5 0 _ refl ∙ get_elem?-set_other _ 2 0 _ refl ∙ l0_1),
+                        rw c5.1 (get_elem?-set_other _ 5 3 _ refl ∙ get_elem?-set_other _ 2 3 _ refl ∙ l3_1),
+                        e, tail, r, omega (r_eq_end, sp_c.1), sp_c.2, sp_c.4,
+                        head_or_ge tail e (bytes_in s.mem) sp_c.2 sp_c.5,
+                        sp_c.5, rw req at lsplit.0, links_tail_of_chain s.mem r tail lsp_c.2,
+                        rw c5.1 (get_elem?-set_other _ 5 2 _ refl ∙ get_elem?-set_same _ 2 _ (grind_qf (len1))),
+                        rw c5.1 (get_elem?-set_same _ 5 _ (rw (length-set _ _ _) (grind_qf (len1)))))
+              ] refl hit)
+            (λ _. keeps_nil λ _.
+              (r5.0, refl, rw r5.1 len1, rw r5.1 l0_1, rw r5.1 l3_1,
+                end0, rest, head_of rest, omega, end_le, end0_al, hi_r,
+                elim rest as (λ r0. (end0 ≤ head_or r0 (bytes_in s.mem)) → RangesOk (last_end floor seen) (bytes_in s.mem) r0 → RangesOk end0 (bytes_in s.mem) r0)
+                  [ [] ↦ λ _ _. tt | (_, _) ∷ _ ↦ λ hi0 sp0. (hi0, sp0.1, sp0.2, sp0.3, sp0.4, sp0.5) ] hi_r split.1,
+                lsplit.0,
+                elim rest as (λ r0. LinksChain s.mem (last_node head seen) r0 0 → LinksTail s.mem r0)
+                  [ [] ↦ λ _. tt | (r, _) ∷ _ ↦ λ lc. (lc.1, lc.2) ] lsplit.1,
+                rw r5.1 l2_1, rw r5.1 l5_1))
+            (λ _ _ bp. bp))
+        λ v ar.
+          let v_mem = ar.0 in
+          let v_stk = ar.1 in
+          let l0_v = ar.3 in
+          let l3_v = ar.4 in
+          let end_fin = ar.5 in
+          let after = ar.6 in
+          let prev_tail = ar.7 in
+          let end0_le = ar.8 in
+          let end_hi = ar.9 in
+          let end_al = ar.10 in
+          let ok_after = ar.12 in
+          let l_seen = ar.13 in
+          let t_after = ar.14 in
+          let l2_v = ar.15 in
+          let l5_v = ar.16 in
+          let tail_insert : (w : State) → Same s.mem v.locals [] w
+              → Keeps m (AllocInvCap head top floor cap)
+                  (FreePostCap head top floor cap s.mem) Exit (FreePostCap head top floor cap s.mem)
+                  [ local_get 0, local_get 5, store_i64 8 0,
+                    local_get 0, local_get 2, store_i64 8 8,
+                    local_get 3, local_get 0, store_i64 8 0 ] w =
+            λ w sw.
+              let fl_gap1 = free_list_store_gap head top floor start (head_of after) s.mem seen rest
+                lo_s (omega (nb.1, hi_r)) fl_u in
+              let m1 = store_le 8 (head_of after) s.mem start in
+              let p1 = store_le_pages 8 (head_of after) s.mem start in
+              let fl_gap2 = free_list_store_gap head top floor (start + 8) end_fin m1 seen rest
+                (omega (lo_s)) (rw p1 (omega (nb.1, hi_r))) fl_gap1 in
+              let m2 = store_le 8 end_fin m1 (start + 8) in
+              let p2 = store_le_pages 8 end_fin m1 (start + 8) ∙ p1 in
+              let fl_out = free_list_splice_node head top floor start end_fin prev_tail s.mem seen after
+                fl_u.top_le_floor fl_u.head_le_floor fl_u.head_aligned fl_u.floor_fits fl_u.headroom
+                lo_s (omega (nb.1, end0_le)) end_hi st_al end_al split.0 ok_after l_seen t_after in
+              let p3 = store_le_pages 8 start m2 (last_node head seen) ∙ p2 in
+              keeps_cons {Mid = Same s.mem v.locals [ vi64 start ]}
+                (keeps_local_get 0 (vi64 start) (rw sw.1 l0_v) λ _. (sw.0, sw.1, ap (λ st. vi64 _ ∷ st) sw.2)) λ _ i1.
+              keeps_cons {Mid = Same s.mem v.locals [ vi64 (head_of after), vi64 start ]}
+                (keeps_local_get 5 (vi64 (head_of after)) (rw i1.1 l5_v) λ _. (i1.0, i1.1, ap (λ st. vi64 _ ∷ st) i1.2)) λ t_i2 i2.
+              keeps_cons {Mid = Same m1 v.locals []}
+                (keeps_store_i64 8 0 start (head_of after) [] i2.2
+                  (λ _ _. subst (λ a. AllocInvCap head top floor cap (store_le 8 (head_of after) t_i2.mem a)) (sym (plus0 _)) (rw i2.0 (alloc_inv_cap_of_at fl_gap1)))
+                  (λ _ _. (rw (i2.0, plus0 start) refl, i2.1, refl))) λ _ i3.
+              keeps_cons {Mid = Same m1 v.locals [ vi64 start ]}
+                (keeps_local_get 0 (vi64 start) (rw i3.1 l0_v) λ _. (i3.0, i3.1, ap (λ st. vi64 _ ∷ st) i3.2)) λ _ i4.
+              keeps_cons {Mid = Same m1 v.locals [ vi64 end_fin, vi64 start ]}
+                (keeps_local_get 2 (vi64 end_fin) (rw i4.1 l2_v) λ _. (i4.0, i4.1, ap (λ st. vi64 _ ∷ st) i4.2)) λ _ i5.
+              keeps_cons {Mid = Same m2 v.locals []}
+                (keeps_store_i64 8 8 start end_fin [] i5.2
+                  (λ _ _. rw i5.0 (alloc_inv_cap_of_at fl_gap2))
+                  (λ _ _. (rw i5.0 refl, i5.1, refl))) λ _ i6.
+              keeps_cons {Mid = Same m2 v.locals [ vi64 (last_node head seen) ]}
+                (keeps_local_get 3 (vi64 (last_node head seen)) (rw i6.1 l3_v) λ _. (i6.0, i6.1, ap (λ st. vi64 _ ∷ st) i6.2)) λ _ i7.
+              keeps_cons {Mid = Same m2 v.locals [ vi64 start, vi64 (last_node head seen) ]}
+                (keeps_local_get 0 (vi64 start) (rw i7.1 l0_v) λ _. (i7.0, i7.1, ap (λ st. vi64 _ ∷ st) i7.2)) λ t_i8 i8.
+              keeps_store_i64 8 0 (last_node head seen) start [] i8.2
+                (λ _ _. subst (λ a. AllocInvCap head top floor cap (store_le 8 start t_i8.mem a)) (sym (plus0 _)) (rw i8.0 (alloc_inv_cap_of_at fl_out)))
+                (λ _ _. (λ _. rw (i8.0, plus0 (last_node head seen)) (_, fl_out), rw i8.0 p3)) in
+          keeps_cons {Mid = Same s.mem v.locals [ vi64 (last_node head seen) ]}
+            (keeps_local_get 3 (vi64 (last_node head seen)) l3_v λ _. (v_mem, refl, ap (λ st. vi64 _ ∷ st) v_stk)) λ _ q1.
+          keeps_cons {Mid = Same s.mem v.locals [ vi64 head, vi64 (last_node head seen) ]}
+            (keeps_const (vi64 head) λ _. (q1.0, q1.1, ap (λ st. vi64 _ ∷ st) q1.2)) λ _ q2.
+          keeps_cons {Mid = Same s.mem v.locals [ vi32 (i64_ne (last_node head seen) head) ]}
+            (keeps_i64_binop b_ne (last_node head seen) head (vi32 (i64_ne (last_node head seen) head)) [] q2.2 refl refl λ _. (q2.0, q2.1, refl)) λ _ q3.
+          keeps_then {Mid = Same s.mem v.locals []}
+            (keeps_if_else (i64_ne (last_node head seen) head) [] q3.2
+              (λ nz.
+                elim (snoc_view seen) [
+                  | inl empty ↦
+                      let bad_eq : i64_ne (last_node head seen) head ≡ 0 = rw empty grind_qf in
+                      absurd (false≢true (sym nz ∙ rw bad_eq (grind_qf)))
+                  | inr view ↦
+                      let xs = view.0 in
+                      let p = view.1.0 in
+                      let pe = view.1.1 in
+                      let seen_eq = view.2 in
+                      let last_p : last_node head seen ≡ p = ap (last_node head) seen_eq ∙ last_node_snoc head xs p pe in
+                      let end_pe : last_end floor seen ≡ pe = ap (last_end floor) seen_eq ∙ last_end_snoc_val floor xs p pe in
+                      let r_xs = ranges_split floor (bytes_in s.mem) xs [ (p, pe) ] (rw seen_eq at split.0) in
+                      let l_xs_all = links_chain_split s.mem head xs [ (p, pe) ] prev_tail (rw seen_eq at l_seen) in
+                      let p8_fits : in_bounds s.mem (p + 8) 8 ≡ true = grind_qf (r_xs.1.1, r_xs.1.2) in
+                      let pe_fits : pe < two64 = omega (r_xs.1.2, fl_u.headroom) in
+                      let pe_le_s : pe ≤ start = rw end_pe at lo_s in
+                      let fl_snoc : FreeListAt head top floor s.mem (xs ++ (p, pe) ∷ rest) =
+                        rw (← (ap (λ zs. zs ++ rest) seen_eq ∙ append_assoc xs [ (p, pe) ] rest)) fl_u in
+                      let m1 = store_le 8 end_fin s.mem (p + 8) in
+                      let p1 = store_le_pages 8 end_fin s.mem (p + 8) in
+                      let fl_mid = free_list_step_extend_mid (omega (pe_le_s, nb.1, end0_le))
+                        end_hi end_al fl_snoc in
+                      let fl_ext = free_list_extend_prev head top floor p pe end_fin s.mem xs after
+                        (omega (pe_le_s, nb.1, end0_le)) end_hi end_al r_xs.0 ok_after
+                        (omega (last_end_ge floor (bytes_in s.mem) xs r_xs.0, r_xs.1.0)) r_xs.1.1 r_xs.1.3
+                        r_xs.1.0
+                        l_xs_all.0 t_after fl_snoc in
+                      let p2 = store_le_pages 8 (head_of after) m1 p ∙ p1 in
+                      keeps_cons {Mid = Same s.mem v.locals [ vi64 p ]}
+                        (keeps_local_get 3 (vi64 (last_node head seen)) (rw q3.1 l3_v) λ _. (q3.0, q3.1, rw last_p refl)) λ _ a1.
+                      keeps_cons {Mid = Same s.mem v.locals [ vi64 pe ]}
+                        (keeps_load_i64 8 false 8 p [] a1.2 (grind_qf (a1.0, p8_fits))
+                          λ _. (a1.0, a1.1, rw (a1.0, l_xs_all.1.1, mod-eq_of_lt pe_fits) refl)) λ _ a2.
+                      keeps_cons {Mid = Same s.mem v.locals [ vi64 start, vi64 pe ]}
+                        (keeps_local_get 0 (vi64 start) (rw a2.1 l0_v) λ _. (a2.0, a2.1, ap (λ st. vi64 _ ∷ st) a2.2)) λ _ a3.
+                      keeps_cons {Mid = Same s.mem v.locals [ vi32 (i64_eq pe start) ]}
+                        (keeps_i64_binop b_eq pe start (vi32 (i64_eq pe start)) [] a3.2 refl refl λ _. (a3.0, a3.1, refl)) λ _ a4.
+                      keeps_if_else (i64_eq pe start) [] a4.2
+                        (λ _.
+                          keeps_cons {Mid = Same s.mem v.locals [ vi64 p ]}
+                            (keeps_local_get 3 (vi64 (last_node head seen)) (rw a4.1 l3_v) λ _. (a4.0, a4.1, rw last_p refl)) λ _ b1.
+                          keeps_cons {Mid = Same s.mem v.locals [ vi64 end_fin, vi64 p ]}
+                            (keeps_local_get 2 (vi64 end_fin) (rw b1.1 l2_v) λ _. (b1.0, b1.1, ap (λ st. vi64 _ ∷ st) b1.2)) λ _ b2.
+                          keeps_cons {Mid = Same m1 v.locals []}
+                            (keeps_store_i64 8 8 p end_fin [] b2.2
+                              (λ _ _ _. rw b2.0 fl_mid)
+                              (λ _ _. (rw b2.0 refl, b2.1, refl))) λ _ b3.
+                          keeps_cons {Mid = Same m1 v.locals [ vi64 p ]}
+                            (keeps_local_get 3 (vi64 (last_node head seen)) (rw b3.1 l3_v) λ _. (b3.0, b3.1, rw (last_p, b3.2) refl)) λ _ b4.
+                          keeps_cons {Mid = Same m1 v.locals [ vi64 (head_of after), vi64 p ]}
+                            (keeps_local_get 5 (vi64 (head_of after)) (rw b4.1 l5_v) λ _. (b4.0, b4.1, ap (λ st. vi64 _ ∷ st) b4.2)) λ t_b5 b5.
+                          keeps_cons {Mid = Same (store_le 8 (head_of after) m1 p) v.locals []}
+                            (keeps_store_i64 8 0 p (head_of after) [] b5.2
+                              (λ _ _. subst (λ a. AllocInvCap head top floor cap (store_le 8 (head_of after) t_b5.mem a)) (sym (plus0 _)) (rw b5.0 (alloc_inv_cap_of_at fl_ext)))
+                              (λ _ _. (rw (b5.0, plus0 p) refl, b5.1, refl))) λ _ b6.
+                          keeps_return (λ _. rw b6.0 (_, fl_ext), rw b6.0 p2))
+                        (λ _. keeps_nil λ _. (a4.0, a4.1, refl))
+                        (λ _ _ bp. bp)
+                ])
+              (λ _. keeps_nil λ _. (q3.0, q3.1, refl))
+              (λ _ _ bp. bp))
+          λ w sw. tail_insert w sw
+
+pub free_pages_keeps : {m : Module} {head top floor cap start size : ℕ}
+    {Exit : ℕ → State → Type 0} {s : State}
+    → (bytes_in s.mem + cap ≤ two64 → (rs : List (ℕ × ℕ)) × FreeListAt head top floor s.mem rs
+        × FreeValid floor s.mem rs start size)
+    → s.stack ≡ []
+    → length s.locals ≡ 6
+    → get_elem? s.locals 0 ≡ some (vi64 start)
+    → get_elem? s.locals 1 ≡ some (vi64 size)
+    → Keeps m (AllocInvCap head top floor cap)
+        (FreePostCap head top floor cap s.mem) Exit (FreePostCap head top floor cap s.mem)
+        (free_pages_instrs head) s
+free_pages_keeps {head = head} {size = size} {s = s} pre stk len l0 l1 =
+    elim (dec_headroom_cap _ s.mem) [
+      | inr big ↦ keeps_of_big_cap big
+      | inl hr ↦
+          let info = pre hr in
+          let rs = info.0 in
+          let fl = info.1 in
+          elim info.2 [
+            | inl z ↦
+                let z_true : eqb (i64_eqz_val size) 0 ≡ false = rw z refl in
+                keeps_cons {Mid = Same s.mem s.locals [ vi64 size ]}
+                  (keeps_local_get 1 (vi64 size) l1 λ _. (refl, refl, ap (λ st. vi64 _ ∷ st) stk)) λ _ h1.
+                keeps_cons {Mid = Same s.mem s.locals [ vi32 (i64_eqz_val size) ]}
+                  (keeps_i64_eqz size [] h1.2 λ _. (h1.0, h1.1, refl)) λ _ h2.
+                keeps_cons {Mid = λ _. ⊥}
+                  (keeps_if_else {else_list = []} (i64_eqz_val size) [] h2.2
+                    (λ _. keeps_return ((λ _. rw h2.0 (rs, fl)), rw h2.0 refl))
+                    (λ bad. absurd (false≢true (sym z_true ∙ bad)))
+                    (λ _ _ x. absurd x))
+                  λ _ impossible. absurd impossible
+            | inr v ↦
+                free_pages_keeps_nz rs fl v.0 v.1 v.2 v.3 v.4 v.5
+                  stk len l0 l1
+          ]
+    ]
+
+-- ## `_unmap_pages` wrapper run proof
+
+pub unmap_wrapper_keeps : {m : Module} {head top floor cap free_idx start size : ℕ}
+    {Exit : ℕ → State → Type 0} {Ret : State → Type 0} {s : State}
+    → get_elem? m.funcs free_idx ≡ some (free_pages_func head)
+    → (bytes_in s.mem + cap ≤ two64 → (rs : List (ℕ × ℕ)) × FreeListAt head top floor s.mem rs
+        × FreeValid floor s.mem rs start size)
+    → s.stack ≡ []
+    → length s.locals ≡ 2
+    → get_elem? s.locals 0 ≡ some (vi64 start)
+    → get_elem? s.locals 1 ≡ some (vi64 size)
+    → Keeps m (AllocInvCap head top floor cap)
+        (FreePostCap head top floor cap s.mem) Exit Ret
+        (unmap_wrapper_instrs head free_idx) s
+unmap_wrapper_keeps {head = head} {top} {floor} {cap} {free_idx = free_idx} {start = start} {size = size} {s = s}
+    found_f pre stk len l0 l1 =
+    elim (dec_headroom_cap cap s.mem) [
+      | inr big ↦ keeps_of_big_cap big
+      | inl hr ↦
+          let info = pre hr in
+          keeps_then (lock_keeps info.1) λ t1 p1.
+          keeps_cons {Mid = Same t1.mem t1.locals [ vi64 start ]}
+            (keeps_local_get 0 (vi64 start) (rw p1.2 l0) λ _. (refl, refl, ap (λ st. vi64 _ ∷ st) (p1.3 ∙ stk))) λ _ g1.
+          keeps_cons {Mid = Same t1.mem t1.locals [ vi64 size, vi64 start ]}
+            (keeps_local_get 1 (vi64 size) (rw (g1.1, p1.2) l1) λ _. (g1.0, g1.1, ap (λ st. vi64 _ ∷ st) g1.2)) λ _ g2.
+          keeps_cons {Mid = FreePostCap head top floor cap s.mem}
+            (keeps_call free_idx (free_pages_func head) (free_pages_instrs head)
+              [ vi64 start, vi64 size ] [] found_f refl (rw g2.2 refl)
+              (free_pages_keeps (λ _. rw g2.0 (info.0, p1.0, free_valid_same_pages {a = s.mem} {b = t1.mem} p1.1 info.2)) refl refl refl refl)
+              (λ _ _ fp. (fp.0, fp.1 ∙ ap (λ mem. mem.pages) g2.0 ∙ p1.1))
+              (λ _ _ fp. (fp.0, fp.1 ∙ ap (λ mem. mem.pages) g2.0 ∙ p1.1)))
+          λ t2 p2.
+            let hr2 : bytes_in t2.mem + cap ≤ two64 =
+              subst (λ pg. pg * 65536 + cap ≤ two64) (sym p2.1) hr in
+            keeps_weaken (λ _ u. ((λ _. u.0), u.1 ∙ p2.1)) (λ _ _ e. e) (λ _ r. r)
+              (unlock_keeps (p2.0 hr2))
+    ]
+
+-- ## `_map_pages` run invariant and return-address theorem
+
+abbrev pub MapRetCap : (head top floor cap : ℕ) → State → Type 0
+MapRetCap head top floor cap t =
+    (bytes_in t.mem + cap ≤ two64 → FreeListOk head top floor t.mem)
+    × (addr : ℕ) × (t.stack ≡ [ vi64 addr ])
+    × ((addr ≡ 0) ⊎ ((top ≤ addr) × (floor ≤ addr) × (0 < addr) × (addr % page_size ≡ 0)))
+
+take_range_keeps : {m : Module} {head top floor cap need start r e : ℕ} {locked : Bool}
+    {Exit : ℕ → State → Type 0} {s : State} {xs ys : List (ℕ × ℕ)}
+    → FreeListAt head top floor s.mem (xs ++ (r, e) ∷ ys)
+    → r ≤ start → start + need ≤ e → 4096 ≤ need → need ≤ page_mask
+    → start % page_size ≡ 0 → need % page_size ≡ 0
+    → s.stack ≡ []
+    → get_elem? s.locals 1 ≡ some (vi64 need)
+    → get_elem? s.locals 2 ≡ some (vi64 (last_node head xs))
+    → get_elem? s.locals 3 ≡ some (vi64 r)
+    → get_elem? s.locals 4 ≡ some (vi64 e)
+    → get_elem? s.locals 8 ≡ some (vi64 start)
+    → Keeps m (AllocInvCap head top floor cap) (λ _. ⊥) Exit (MapRetCap head top floor cap)
+        (take_code head locked) s
+take_range_keeps {m = m} {head = head} {top} {floor} {cap} {need = need} {start} {r} {e} {locked}
+    {Exit = Exit} {s = s} {xs} {ys} fl r_le fit n_lo n_hi st_al n_al stk l1 l2 l3 l4 l8 =
+    let split = ranges_split floor (bytes_in s.mem) xs ((r, e) ∷ ys) fl.ranges in
+    let lsplit = links_chain_split s.mem head xs ((r, e) ∷ ys) 0 fl.links in
+    let f_le_r : floor ≤ r = omega (last_end_ge floor (bytes_in s.mem) xs split.0, split.1.0) in
+    let r_fits : in_bounds s.mem (r + 0) 8 ≡ true = grind_qf (split.1.1, split.1.2) in
+    let finish_take : (u : State) → FreeListOk head top floor u.mem
+        → (u.mem.pages ≡ s.mem.pages) → u.stack ≡ [] → u.locals ≡ s.locals
+        → Keeps m (AllocInvCap head top floor cap) (λ _. ⊥) Exit (MapRetCap head top floor cap)
+            (when_locked locked (unlock_code head) ++ [ local_get 8, return ]) u =
+      λ u ok_u _ ustk ul.
+        let do_ret : (v : State) → FreeListOk head top floor v.mem → v.locals ≡ s.locals → v.stack ≡ []
+            → Keeps m (AllocInvCap head top floor cap) (λ _. ⊥) Exit (MapRetCap head top floor cap)
+                [ local_get 8, return ] v =
+          λ v ok_v vl vstk.
+            keeps_cons {Mid = Same v.mem v.locals [ vi64 start ]}
+              (keeps_local_get 8 (vi64 start) (rw vl l8) λ _. (refl, refl, ap (λ st. vi64 _ ∷ st) vstk)) λ _ fr.
+            keeps_return ((λ _. rw fr.0 ok_v), start, fr.2,
+              inr (omega (fl.top_le_floor, f_le_r, r_le), omega (f_le_r, r_le),
+                omega (fl.head_le_floor, f_le_r, r_le), st_al)) in
+        elim locked as (λ lk. Keeps m (AllocInvCap head top floor cap) (λ _. ⊥) Exit (MapRetCap head top floor cap)
+            (when_locked lk (unlock_code head) ++ [ local_get 8, return ]) u) [
+          | false ↦ do_ret u ok_u ul ustk
+          | true ↦
+              keeps_then (unlock_keeps ok_u) λ v pv.
+              do_ret v pv.0 (pv.2 ∙ ul) (pv.3 ∙ ustk)
+        ] in
+    let TakeDone : State → Type 0 = λ u.
+      (l1 : List (ℕ × ℕ)) × (l2 : List (ℕ × ℕ)) × FreeListAt head top floor u.mem (l1 ++ l2)
+      × (u.mem.pages ≡ s.mem.pages) × (last_end floor l1 ≤ start) × (start + need ≤ head_or l2 (bytes_in s.mem))
+      × (u.stack ≡ []) × (u.locals ≡ s.locals) in
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 start ]}
+      (keeps_local_get 8 (vi64 start) l8 λ _. (refl, refl, ap (λ st. vi64 _ ∷ st) stk)) λ _ t1.
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 r, vi64 start ]}
+      (keeps_local_get 3 (vi64 r) (rw t1.1 l3) λ _. (t1.0, t1.1, ap (λ st. vi64 _ ∷ st) t1.2)) λ _ t2.
+    keeps_cons {Mid = Same s.mem s.locals [ vi32 (i64_eq start r) ]}
+      (keeps_i64_binop b_eq start r (vi32 (i64_eq start r)) [] t2.2 refl refl λ _. (t2.0, t2.1, refl)) λ _ t3.
+    keeps_then {Mid = TakeDone}
+      (keeps_if_else {BranchPost = TakeDone} (i64_eq start r) [] t3.2
+        (λ hit.
+          let st_r : start ≡ r = grind_qf (hit) in
+          let e_sub : i64_sub e r ≡ e - r = omega (split.1.1, split.1.2, fl.headroom) in
+          keeps_cons {Mid = Same s.mem s.locals [ vi64 e ]}
+            (keeps_local_get 4 (vi64 e) (rw t3.1 l4) λ _. (t3.0, t3.1, refl)) λ _ f1.
+          keeps_cons {Mid = Same s.mem s.locals [ vi64 r, vi64 e ]}
+            (keeps_local_get 3 (vi64 r) (rw f1.1 l3) λ _. (f1.0, f1.1, ap (λ st. vi64 _ ∷ st) f1.2)) λ _ f2.
+          keeps_cons {Mid = Same s.mem s.locals [ vi64 (e - r) ]}
+            (keeps_i64_binop b_sub e r (vi64 (e - r)) [] f2.2 (ap (λ v. some (vi64 v)) e_sub) refl λ _. (f2.0, f2.1, refl)) λ _ f3.
+          keeps_cons {Mid = Same s.mem s.locals [ vi64 need, vi64 (e - r) ]}
+            (keeps_local_get 1 (vi64 need) (rw f3.1 l1) λ _. (f3.0, f3.1, ap (λ st. vi64 _ ∷ st) f3.2)) λ _ f4.
+          keeps_cons {Mid = Same s.mem s.locals [ vi32 (i64_eq (e - r) need) ]}
+            (keeps_i64_binop b_eq (e - r) need (vi32 (i64_eq (e - r) need)) [] f4.2 refl refl λ _. (f4.0, f4.1, refl)) λ _ f5.
+          keeps_if_else {BranchPost = TakeDone} (i64_eq (e - r) need) [] f5.2
+            (λ exact.
+              let sub_eq_n : e - r ≡ need = grind_qf (exact) in
+              let eq_end : e ≡ r + need = omega (sub_eq_n, st_r, fit) in
+              let fl_w = free_list_take_whole head top floor r e s.mem xs ys fl in
+              let next_lt : head_of ys < two64 = omega (head_of_lt_limit e (bytes_in s.mem) ys split.1.5, fl.headroom) in
+              keeps_cons {Mid = Same s.mem s.locals [ vi64 (last_node head xs) ]}
+                (keeps_local_get 2 (vi64 (last_node head xs)) (rw f5.1 l2) λ _. (f5.0, f5.1, refl)) λ _ w1.
+              keeps_cons {Mid = Same s.mem s.locals [ vi64 r, vi64 (last_node head xs) ]}
+                (keeps_local_get 3 (vi64 r) (rw w1.1 l3) λ _. (w1.0, w1.1, ap (λ st. vi64 _ ∷ st) w1.2)) λ _ w2.
+              keeps_cons {Mid = Same s.mem s.locals [ vi64 (head_of ys), vi64 (last_node head xs) ]}
+                (keeps_load_i64 8 false 0 r [ vi64 (last_node head xs) ] w2.2 (grind_qf (w2.0, r_fits))
+                  λ _. (w2.0, w2.1, ap (λ x. x ++ [ vi64 (last_node head xs) ]) (load_vi64_eq w2.0 (links_chain_head s.mem r ys lsplit.1.2) next_lt))) λ t_w3 w3.
+              keeps_store_i64 8 0 (last_node head xs) (head_of ys) [] w3.2
+                (λ _ _. subst (λ a. AllocInvCap head top floor cap (store_le 8 (head_of ys) t_w3.mem a)) (sym (plus0 _)) (rw w3.0 (alloc_inv_cap_of_at fl_w)))
+                (λ _ _. (xs, ys, rw (w3.0, plus0 (last_node head xs)) fl_w, rw w3.0 (store_le_pages 8 (head_of ys) s.mem (last_node head xs)),
+                  rw st_r (omega (split.1.0)), rw (st_r, ← eq_end) (head_or_ge ys e (bytes_in s.mem) split.1.2 split.1.5), refl, w3.1)))
+            (λ not_exact.
+              let sub_ne_n : (e - r ≡ need) → ⊥ = λ q. false≢true (rw q (grind_qf) ∙ not_exact) in
+              let rem_ge : r + need + page_size ≤ e =
+                omega (sub_ne_n, st_r, fit, split.1.4, split.1.3, n_al) in
+              let rn_eq : i64_add r need ≡ r + need = mod-eq_of_lt (omega (rem_ge, split.1.2, fl.headroom)) in
+              let m1 = store_le 8 (head_of ys) s.mem (r + need) in
+              let m2 = store_le 8 e m1 (r + need + 8) in
+              let fl_m1 = free_list_store_in_range (omega (n_lo)) (omega (rem_ge)) fl in
+              let fl_m2 = free_list_store_in_range (omega (n_lo)) (omega (rem_ge)) fl_m1 in
+              let fl_f = free_list_take_front_raw head top floor r e need s.mem xs ys (omega (rem_ge)) n_al fl in
+              let p1 = store_le_pages 8 (head_of ys) s.mem (r + need) in
+              let p2 = store_le_pages 8 e m1 (r + need + 8) ∙ p1 in
+              let p3 = store_le_pages 8 (r + need) m2 (last_node head xs) ∙ p2 in
+              let next_lt : head_of ys < two64 = omega (head_of_lt_limit e (bytes_in s.mem) ys split.1.5, fl.headroom) in
+              keeps_cons {Mid = Same s.mem s.locals [ vi64 r ]}
+                (keeps_local_get 3 (vi64 r) (rw f5.1 l3) λ _. (f5.0, f5.1, refl)) λ _ g1.
+              keeps_cons {Mid = Same s.mem s.locals [ vi64 need, vi64 r ]}
+                (keeps_local_get 1 (vi64 need) (rw g1.1 l1) λ _. (g1.0, g1.1, ap (λ st. vi64 _ ∷ st) g1.2)) λ _ g2.
+              keeps_cons {Mid = Same s.mem s.locals [ vi64 (r + need) ]}
+                (keeps_i64_binop b_add r need (vi64 (r + need)) [] g2.2 (ap (λ v. some (vi64 v)) rn_eq) refl λ _. (g2.0, g2.1, refl)) λ _ g3.
+              keeps_cons {Mid = Same s.mem s.locals [ vi64 r, vi64 (r + need) ]}
+                (keeps_local_get 3 (vi64 r) (rw g3.1 l3) λ _. (g3.0, g3.1, ap (λ st. vi64 _ ∷ st) g3.2)) λ _ g4.
+              keeps_cons {Mid = Same s.mem s.locals [ vi64 (head_of ys), vi64 (r + need) ]}
+                (keeps_load_i64 8 false 0 r [ vi64 (r + need) ] g4.2 (grind_qf (g4.0, r_fits))
+                  λ _. (g4.0, g4.1, ap (λ x. x ++ [ vi64 (r + need) ]) (load_vi64_eq g4.0 (links_chain_head s.mem r ys lsplit.1.2) next_lt))) λ t_g5 g5.
+              keeps_cons {Mid = Same m1 s.locals []}
+                (keeps_store_i64 8 0 (r + need) (head_of ys) [] g5.2
+                  (λ _ _. subst (λ a. AllocInvCap head top floor cap (store_le 8 (head_of ys) t_g5.mem a)) (sym (plus0 _)) (rw g5.0 (alloc_inv_cap_of_at fl_m1))) (λ _ _. (rw (g5.0, plus0 (r + need)) refl, g5.1, refl))) λ _ g6.
+              keeps_cons {Mid = Same m1 s.locals [ vi64 r ]}
+                (keeps_local_get 3 (vi64 r) (rw g6.1 l3) λ _. (g6.0, g6.1, ap (λ st. vi64 _ ∷ st) g6.2)) λ _ g7.
+              keeps_cons {Mid = Same m1 s.locals [ vi64 need, vi64 r ]}
+                (keeps_local_get 1 (vi64 need) (rw g7.1 l1) λ _. (g7.0, g7.1, ap (λ st. vi64 _ ∷ st) g7.2)) λ _ g8.
+              keeps_cons {Mid = Same m1 s.locals [ vi64 (r + need) ]}
+                (keeps_i64_binop b_add r need (vi64 (r + need)) [] g8.2 (ap (λ v. some (vi64 v)) rn_eq) refl λ _. (g8.0, g8.1, refl)) λ _ g9.
+              keeps_cons {Mid = Same m1 s.locals [ vi64 e, vi64 (r + need) ]}
+                (keeps_local_get 4 (vi64 e) (rw g9.1 l4) λ _. (g9.0, g9.1, ap (λ st. vi64 _ ∷ st) g9.2)) λ _ g10.
+              keeps_cons {Mid = Same m2 s.locals []}
+                (keeps_store_i64 8 8 (r + need) e [] g10.2
+                  (λ _ _. rw g10.0 (alloc_inv_cap_of_at fl_m2)) (λ _ _. (rw g10.0 refl, g10.1, refl))) λ _ g11.
+              keeps_cons {Mid = Same m2 s.locals [ vi64 (last_node head xs) ]}
+                (keeps_local_get 2 (vi64 (last_node head xs)) (rw g11.1 l2) λ _. (g11.0, g11.1, ap (λ st. vi64 _ ∷ st) g11.2)) λ _ g12.
+              keeps_cons {Mid = Same m2 s.locals [ vi64 r, vi64 (last_node head xs) ]}
+                (keeps_local_get 3 (vi64 r) (rw g12.1 l3) λ _. (g12.0, g12.1, ap (λ st. vi64 _ ∷ st) g12.2)) λ _ g13.
+              keeps_cons {Mid = Same m2 s.locals [ vi64 need, vi64 r, vi64 (last_node head xs) ]}
+                (keeps_local_get 1 (vi64 need) (rw g13.1 l1) λ _. (g13.0, g13.1, ap (λ st. vi64 _ ∷ st) g13.2)) λ _ g14.
+              keeps_cons {Mid = Same m2 s.locals [ vi64 (r + need), vi64 (last_node head xs) ]}
+                (keeps_i64_binop b_add r need (vi64 (r + need)) [ vi64 (last_node head xs) ] g14.2 (ap (λ v. some (vi64 v)) rn_eq) refl λ _. (g14.0, g14.1, refl)) λ t_g15 g15.
+              keeps_store_i64 8 0 (last_node head xs) (r + need) [] g15.2
+                (λ _ _. subst (λ a. AllocInvCap head top floor cap (store_le 8 (r + need) t_g15.mem a)) (sym (plus0 _)) (rw g15.0 (alloc_inv_cap_of_at fl_f)))
+                (λ _ _. (xs, (r + need, e) ∷ ys, rw (g15.0, plus0 (last_node head xs)) fl_f, rw g15.0 p3,
+                  rw st_r (omega (split.1.0)), rw st_r omega, refl, g15.1)))
+            (λ _ _ bp. (bp.0, bp.1, bp.2, bp.3, bp.4, bp.5, refl, bp.7)))
+        (λ miss.
+          let s_ne_r : (start ≡ r) → ⊥ = λ q. false≢true (rw q (grind_qf) ∙ miss) in
+          let r_lt_s : r + page_size ≤ start = omega (s_ne_r, r_le, split.1.3, st_al) in
+          let sn_eq : i64_add start need ≡ start + need = mod-eq_of_lt (omega (fit, split.1.2, fl.headroom)) in
+          let MidRes : State → Type 0 = λ u.
+            (u.stack ≡ []) × (u.locals ≡ s.locals)
+            × (((u.mem ≡ store_le 8 (start + need) (store_le 8 e (store_le 8 (head_of ys) s.mem (start + need)) (start + need + 8)) r)
+                  × (start + need + page_size ≤ e))
+              ⊎ ((u.mem ≡ s.mem) × (start + need ≡ e))) in
+          keeps_cons {Mid = Same s.mem s.locals [ vi64 start ]}
+            (keeps_local_get 8 (vi64 start) (rw t3.1 l8) λ _. (t3.0, t3.1, refl)) λ _ d1.
+          keeps_cons {Mid = Same s.mem s.locals [ vi64 need, vi64 start ]}
+            (keeps_local_get 1 (vi64 need) (rw d1.1 l1) λ _. (d1.0, d1.1, ap (λ st. vi64 _ ∷ st) d1.2)) λ _ d2.
+          keeps_cons {Mid = Same s.mem s.locals [ vi64 (start + need) ]}
+            (keeps_i64_binop b_add start need (vi64 (start + need)) [] d2.2 (ap (λ v. some (vi64 v)) sn_eq) refl λ _. (d2.0, d2.1, refl)) λ _ d3.
+          keeps_cons {Mid = Same s.mem s.locals [ vi64 e, vi64 (start + need) ]}
+            (keeps_local_get 4 (vi64 e) (rw d3.1 l4) λ _. (d3.0, d3.1, ap (λ st. vi64 _ ∷ st) d3.2)) λ _ d4.
+          keeps_cons {Mid = Same s.mem s.locals [ vi32 (i64_ne (start + need) e) ]}
+            (keeps_i64_binop b_ne (start + need) e (vi32 (i64_ne (start + need) e)) [] d4.2 refl refl λ _. (d4.0, d4.1, refl)) λ _ d5.
+          keeps_then {Mid = MidRes}
+            (keeps_if_else {BranchPost = MidRes} (i64_ne (start + need) e) [] d5.2
+              (λ split_flag.
+                let sn_ne_e : (start + need ≡ e) → ⊥ = λ q. false≢true (sym split_flag ∙ rw q (grind_qf)) in
+                let tail_ge : start + need + page_size ≤ e =
+                  omega (sn_ne_e, fit, split.1.4, st_al, n_al) in
+                let m1 = store_le 8 (head_of ys) s.mem (start + need) in
+                let m2 = store_le 8 e m1 (start + need + 8) in
+                let fl_m1 = free_list_store_in_range (omega (r_lt_s, n_lo)) (omega (tail_ge)) fl in
+                let fl_m2 = free_list_store_in_range (omega (r_lt_s, n_lo)) (omega (tail_ge)) fl_m1 in
+                let fl_mid = free_list_step_split_mid r_lt_s tail_ge st_al n_al fl in
+                let next_lt : head_of ys < two64 = omega (head_of_lt_limit e (bytes_in s.mem) ys split.1.5, fl.headroom) in
+                keeps_cons {Mid = Same s.mem s.locals [ vi64 start ]}
+                  (keeps_local_get 8 (vi64 start) (rw d5.1 l8) λ _. (d5.0, d5.1, refl)) λ _ x1.
+                keeps_cons {Mid = Same s.mem s.locals [ vi64 need, vi64 start ]}
+                  (keeps_local_get 1 (vi64 need) (rw x1.1 l1) λ _. (x1.0, x1.1, ap (λ st. vi64 _ ∷ st) x1.2)) λ _ x2.
+                keeps_cons {Mid = Same s.mem s.locals [ vi64 (start + need) ]}
+                  (keeps_i64_binop b_add start need (vi64 (start + need)) [] x2.2 (ap (λ v. some (vi64 v)) sn_eq) refl λ _. (x2.0, x2.1, refl)) λ _ x3.
+                keeps_cons {Mid = Same s.mem s.locals [ vi64 r, vi64 (start + need) ]}
+                  (keeps_local_get 3 (vi64 r) (rw x3.1 l3) λ _. (x3.0, x3.1, ap (λ st. vi64 _ ∷ st) x3.2)) λ _ x4.
+                keeps_cons {Mid = Same s.mem s.locals [ vi64 (head_of ys), vi64 (start + need) ]}
+                  (keeps_load_i64 8 false 0 r [ vi64 (start + need) ] x4.2 (grind_qf (x4.0, r_fits))
+                    λ _. (x4.0, x4.1, ap (λ x. x ++ [ vi64 (start + need) ]) (load_vi64_eq x4.0 (links_chain_head s.mem r ys lsplit.1.2) next_lt))) λ t_x5 x5.
+                keeps_cons {Mid = Same m1 s.locals []}
+                  (keeps_store_i64 8 0 (start + need) (head_of ys) [] x5.2
+                    (λ _ _. subst (λ a. AllocInvCap head top floor cap (store_le 8 (head_of ys) t_x5.mem a)) (sym (plus0 _)) (rw x5.0 (alloc_inv_cap_of_at fl_m1))) (λ _ _. (rw (x5.0, plus0 (start + need)) refl, x5.1, refl))) λ _ x6.
+                keeps_cons {Mid = Same m1 s.locals [ vi64 start ]}
+                  (keeps_local_get 8 (vi64 start) (rw x6.1 l8) λ _. (x6.0, x6.1, ap (λ st. vi64 _ ∷ st) x6.2)) λ _ x7.
+                keeps_cons {Mid = Same m1 s.locals [ vi64 need, vi64 start ]}
+                  (keeps_local_get 1 (vi64 need) (rw x7.1 l1) λ _. (x7.0, x7.1, ap (λ st. vi64 _ ∷ st) x7.2)) λ _ x8.
+                keeps_cons {Mid = Same m1 s.locals [ vi64 (start + need) ]}
+                  (keeps_i64_binop b_add start need (vi64 (start + need)) [] x8.2 (ap (λ v. some (vi64 v)) sn_eq) refl λ _. (x8.0, x8.1, refl)) λ _ x9.
+                keeps_cons {Mid = Same m1 s.locals [ vi64 e, vi64 (start + need) ]}
+                  (keeps_local_get 4 (vi64 e) (rw x9.1 l4) λ _. (x9.0, x9.1, ap (λ st. vi64 _ ∷ st) x9.2)) λ _ x10.
+                keeps_cons {Mid = Same m2 s.locals []}
+                  (keeps_store_i64 8 8 (start + need) e [] x10.2
+                    (λ _ _. rw x10.0 (alloc_inv_cap_of_at fl_m2)) (λ _ _. (rw x10.0 refl, x10.1, refl))) λ _ x11.
+                keeps_cons {Mid = Same m2 s.locals [ vi64 r ]}
+                  (keeps_local_get 3 (vi64 r) (rw x11.1 l3) λ _. (x11.0, x11.1, ap (λ st. vi64 _ ∷ st) x11.2)) λ _ x12.
+                keeps_cons {Mid = Same m2 s.locals [ vi64 start, vi64 r ]}
+                  (keeps_local_get 8 (vi64 start) (rw x12.1 l8) λ _. (x12.0, x12.1, ap (λ st. vi64 _ ∷ st) x12.2)) λ _ x13.
+                keeps_cons {Mid = Same m2 s.locals [ vi64 need, vi64 start, vi64 r ]}
+                  (keeps_local_get 1 (vi64 need) (rw x13.1 l1) λ _. (x13.0, x13.1, ap (λ st. vi64 _ ∷ st) x13.2)) λ _ x14.
+                keeps_cons {Mid = Same m2 s.locals [ vi64 (start + need), vi64 r ]}
+                  (keeps_i64_binop b_add start need (vi64 (start + need)) [ vi64 r ] x14.2 (ap (λ v. some (vi64 v)) sn_eq) refl λ _. (x14.0, x14.1, refl)) λ _ x15.
+                keeps_store_i64 8 0 r (start + need) [] x15.2 (λ _ _ _. rw x15.0 (subst (λ a. FreeListStepOk head top floor (store_le 8 (start + need) m2 a)) (sym (plus0 r)) fl_mid))
+                  (λ _ _. (refl, x15.1, inl (rw (x15.0, plus0 r) refl, tail_ge))))
+              (λ at_end.
+                let eq_end : start + need ≡ e = grind_qf (at_end) in
+                keeps_nil λ _. (refl, d5.1, inr (d5.0, eq_end)))
+              (λ _ _ bp. (refl, bp.1, bp.2)))
+          λ u md.
+            keeps_cons {Mid = Same u.mem s.locals [ vi64 r ]}
+              (keeps_local_get 3 (vi64 r) (rw md.1 l3) λ _. (refl, md.1, ap (λ st. vi64 _ ∷ st) md.0)) λ _ y1.
+            keeps_cons {Mid = Same u.mem s.locals [ vi64 start, vi64 r ]}
+              (keeps_local_get 8 (vi64 start) (rw y1.1 l8) λ _. (y1.0, y1.1, ap (λ st. vi64 _ ∷ st) y1.2)) λ _ y2.
+            elim md.2 [
+              | inl sp ↦
+                  let tail_ge = sp.1 in
+                  let m1 = store_le 8 (head_of ys) s.mem (start + need) in
+                  let m2 = store_le 8 e m1 (start + need + 8) in
+                  let m3 = store_le 8 (start + need) m2 r in
+                  let fl_sp = free_list_take_middle_split_raw head top floor r e start need s.mem xs ys
+                    r_lt_s tail_ge st_al n_al fl in
+                  let p4 = store_le_pages 8 start m3 (r + 8) ∙ store_le_pages 8 (start + need) m2 r
+                    ∙ store_le_pages 8 e m1 (start + need + 8) ∙ store_le_pages 8 (head_of ys) s.mem (start + need) in
+                  keeps_store_i64 8 8 r start [] y2.2
+                    (λ _ _. rw (y2.0 ∙ sp.0) (alloc_inv_cap_of_at fl_sp))
+                    (λ _ _. (xs ++ [ (r, start) ], (start + need, e) ∷ ys, rw (y2.0 ∙ sp.0, append_assoc xs [ (r, start) ] ((start + need, e) ∷ ys)) fl_sp, rw (y2.0 ∙ sp.0) p4,
+                      rw (last_end_snoc_val floor xs r start) omega, omega, refl, y2.1))
+              | inr en ↦
+                  let fl_e = free_list_take_middle_end_raw head top floor r e start need s.mem xs ys
+                    r_lt_s (omega (n_lo, en.1)) st_al fl in
+                  keeps_store_i64 8 8 r start [] y2.2
+                    (λ _ _. rw (y2.0 ∙ en.0) (alloc_inv_cap_of_at fl_e))
+                    (λ _ _. (xs ++ [ (r, start) ], ys, rw (y2.0 ∙ en.0, append_assoc xs [ (r, start) ] ys) fl_e, rw (y2.0 ∙ en.0) (store_le_pages 8 start s.mem (r + 8)),
+                      rw (last_end_snoc_val floor xs r start) omega, rw en.1 (head_or_ge ys e (bytes_in s.mem) split.1.2 split.1.5), refl, y2.1))
+            ])
+        (λ _ _ bp. (bp.0, bp.1, bp.2, bp.3, bp.4, bp.5, refl, bp.7)))
+    λ u out.
+      let l1' = out.0 in
+      let l2' = out.1 in
+      let fl_u = out.2 in
+      let pg_u = out.3 in
+      let lo_u = out.4 in
+      let hi_u = out.5 in
+      let u_stk = out.6 in
+      let u_l = out.7 in
+      let rs' = l1' ++ l2' in
+      let fill_ok = free_list_fill_gap head top floor start 0 need u.mem l1' l2' lo_u (rw pg_u hi_u) fl_u in
+      keeps_cons {Mid = Same u.mem s.locals [ vi64 start ]}
+        (keeps_local_get 8 (vi64 start) (rw u_l l8) λ _. (refl, u_l, ap (λ st. vi64 _ ∷ st) u_stk)) λ _ z1.
+      keeps_cons {Mid = Same u.mem s.locals [ vi32 0, vi64 start ]}
+        (keeps_const (vi32 0) λ _. (z1.0, z1.1, ap (λ st. vi32 0 ∷ st) z1.2)) λ _ z2.
+      keeps_cons {Mid = Same u.mem s.locals [ vi64 need, vi32 0, vi64 start ]}
+        (keeps_local_get 1 (vi64 need) (rw z2.1 l1) λ _. (z2.0, z2.1, ap (λ st. vi64 _ ∷ st) z2.2)) λ _ z3.
+      keeps_cons {Mid = Same (fill u.mem start 0 need) s.locals []}
+        (keeps_memory_fill start 0 need [] z3.2
+          (λ _ _. rw z3.0 (alloc_inv_cap_of_at fill_ok))
+          (λ _ _. (rw z3.0 refl, z3.1, refl))) λ _ z4.
+      finish_take _ (rs', rw z4.0 fill_ok) (rw z4.0 (fill_pages u.mem start 0 need ∙ pg_u)) z4.2 z4.1
+
+-- Whole `_map_pages` run proof under headroom `cap = huge_align + round_up_val size`: keeps
+-- `AllocInvCap` at every single step (unbounded lock spin, unbounded free-list walk, unbounded
+-- retry-after-grow loop), and returns `MapRetCap`.
+pub map_pages_keeps : {m : Module} {head top floor free_idx size : ℕ} {locked : Bool}
+    {Exit : ℕ → State → Type 0} {s : State}
+    → get_elem? m.funcs free_idx ≡ some (free_pages_func head)
+    → (bytes_in s.mem + (huge_align + round_up_val size) ≤ two64 → FreeListOk head top floor s.mem)
+    → s.stack ≡ []
+    → length s.locals ≡ 9
+    → get_elem? s.locals 0 ≡ some (vi64 size)
+    → Keeps m (AllocInvCap head top floor (huge_align + round_up_val size))
+        (λ _. ⊥) Exit (MapRetCap head top floor (huge_align + round_up_val size))
+        (map_pages_instrs head locked free_idx) s
+map_pages_keeps {m} {head} {top} {floor} {free_idx} {size} {locked} {Exit} {s} found_f pre stk len l0 =
+    let cap = huge_align + round_up_val size in
+    elim (dec_headroom_cap cap s.mem) [
+      | inr big ↦ keeps_of_big_cap big
+      | inl hr ↦
+          let ok0 = pre hr in
+          elim (eq_zero_dec size) [
+            | inl z ↦
+                let z_flag : eqb (i64_eqz_val size) 0 ≡ false = rw z refl in
+                keeps_cons {Mid = Same s.mem s.locals [ vi64 size ]}
+                  (keeps_local_get 0 (vi64 size) l0 λ _. (refl, refl, ap (λ st. vi64 _ ∷ st) stk)) λ _ h1.
+                keeps_cons {Mid = Same s.mem s.locals [ vi32 (i64_eqz_val size) ]}
+                  (keeps_i64_eqz size [] h1.2 λ _. (h1.0, h1.1, refl)) λ _ h2.
+                keeps_cons {Mid = λ _. ⊥}
+                  (keeps_if_else {else_list = []} (i64_eqz_val size) [] h2.2
+                    (λ _. keeps_cons {Mid = Same s.mem s.locals [ vi64 0 ]}
+                        (keeps_const (vi64 0) λ _. (h2.0, h2.1, ap (λ st. vi64 0 ∷ st) refl)) λ _ h3.
+                      keeps_return ((λ _. rw h3.0 ok0), 0, h3.2, inl refl))
+                    (λ bad. absurd (false≢true (sym z_flag ∙ bad)))
+                    (λ _ _ x. absurd x))
+                  λ _ impossible. absurd impossible
+            | inr sz_pos ↦
+                let sz_nz : eqb (i64_eqz_val size) 0 ≡ true = grind_qf (sz_pos) in
+                keeps_cons {Mid = Same s.mem s.locals [ vi64 size ]}
+                  (keeps_local_get 0 (vi64 size) l0 λ _. (refl, refl, ap (λ st. vi64 _ ∷ st) stk)) λ _ h1.
+                keeps_cons {Mid = Same s.mem s.locals [ vi32 (i64_eqz_val size) ]}
+                  (keeps_i64_eqz size [] h1.2 λ _. (h1.0, h1.1, refl)) λ _ h2.
+                keeps_cons {Mid = Same s.mem s.locals []}
+                  (keeps_if_else {then_list = [ const (vi64 0), return ]} (i64_eqz_val size) [] h2.2
+                    (λ bad. absurd (false≢true (sym bad ∙ sz_nz)))
+                    (λ _. keeps_nil λ _. (h2.0, h2.1, refl))
+                    (λ _ _ bp. bp)) λ _ h3.
+                elim (le_mask_dec size) [
+                  | inr gt_mask ↦
+                      let gt_flag : eqb (i64_gt_u size page_mask) 0 ≡ false = grind_qf (gt_mask) in
+                      keeps_cons {Mid = Same s.mem s.locals [ vi64 size ]}
+                        (keeps_local_get 0 (vi64 size) (rw h3.1 l0) λ _. (h3.0, h3.1, ap (λ st. vi64 _ ∷ st) h3.2)) λ _ m1.
+                      keeps_cons {Mid = Same s.mem s.locals [ vi64 page_mask, vi64 size ]}
+                        (keeps_const (vi64 page_mask) λ _. (m1.0, m1.1, ap (λ st. vi64 _ ∷ st) m1.2)) λ _ m2.
+                      keeps_cons {Mid = Same s.mem s.locals [ vi32 (i64_gt_u size page_mask) ]}
+                        (keeps_i64_binop b_gt_u size page_mask (vi32 (i64_gt_u size page_mask)) [] m2.2 refl refl λ _. (m2.0, m2.1, refl)) λ _ m3.
+                      keeps_cons {Mid = λ _. ⊥}
+                        (keeps_if_else {else_list = []} (i64_gt_u size page_mask) [] m3.2
+                          (λ _. keeps_cons {Mid = Same s.mem s.locals [ vi64 0 ]}
+                              (keeps_const (vi64 0) λ _. (m3.0, m3.1, refl)) λ _ m4.
+                            keeps_return ((λ _. rw m4.0 ok0), 0, m4.2, inl refl))
+                          (λ bad. absurd (false≢true (sym gt_flag ∙ bad)))
+                          (λ _ _ x. absurd x))
+                        λ _ impossible. absurd impossible
+                  | inl sz_le ↦
+                      let need = round_up_val size in
+                      let nb = round_up_bounds size sz_pos sz_le in
+                      let le_flag : eqb (i64_gt_u size page_mask) 0 ≡ true = grind_qf (sz_le) in
+                      let ls1 = set (set s.locals 1 (vi64 need)) 7 (vi64 4096) in
+                      let len1 : length ls1 ≡ 9 = rw (length-set _ _ _, length-set _ _ _) len in
+                      let l1_1 : get_elem? ls1 1 ≡ some (vi64 need) =
+                        get_elem?-set_other _ 7 1 _ refl ∙ get_elem?-set_same _ 1 _ (grind_qf (len)) in
+                      let l7_1 : get_elem? ls1 7 ≡ some (vi64 4096) =
+                        get_elem?-set_same _ 7 _ (rw (length-set _ _ _) (grind_qf (len))) in
+                      keeps_cons {Mid = Same s.mem s.locals [ vi64 size ]}
+                        (keeps_local_get 0 (vi64 size) (rw h3.1 l0) λ _. (h3.0, h3.1, ap (λ st. vi64 _ ∷ st) h3.2)) λ _ p1.
+                      keeps_cons {Mid = Same s.mem s.locals [ vi64 page_mask, vi64 size ]}
+                        (keeps_const (vi64 page_mask) λ _. (p1.0, p1.1, ap (λ st. vi64 _ ∷ st) p1.2)) λ _ p2.
+                      keeps_cons {Mid = Same s.mem s.locals [ vi32 (i64_gt_u size page_mask) ]}
+                        (keeps_i64_binop b_gt_u size page_mask (vi32 (i64_gt_u size page_mask)) [] p2.2 refl refl λ _. (p2.0, p2.1, refl)) λ _ p3.
+                      keeps_cons {Mid = Same s.mem s.locals []}
+                        (keeps_if_else {then_list = [ const (vi64 0), return ]} (i64_gt_u size page_mask) [] p3.2
+                          (λ bad. absurd (false≢true (sym bad ∙ le_flag)))
+                          (λ _. keeps_nil λ _. (p3.0, p3.1, refl))
+                          (λ _ _ bp. bp)) λ _ p4.
+                      keeps_cons {Mid = Same s.mem s.locals [ vi64 size ]}
+                        (keeps_local_get 0 (vi64 size) (rw p4.1 l0) λ _. (p4.0, p4.1, ap (λ st. vi64 _ ∷ st) p4.2)) λ _ p5.
+                      keeps_then {Mid = Same s.mem s.locals [ vi64 need ]}
+                        (keeps_weaken (λ _ r. (r.0 ∙ p5.0, r.1 ∙ p5.1, r.2)) (λ _ _ e. e) (λ _ r. r)
+                          (round_up_keeps size [] p5.2)) λ _ p6.
+                      keeps_cons {Mid = Same s.mem (set s.locals 1 (vi64 need)) []}
+                        (keeps_local_set 1 (vi64 need) [] p6.2 (rw p6.1 (grind_qf (len)))
+                          λ _. (p6.0, ap (λ ls. set ls 1 (vi64 need)) p6.1, refl)) λ _ p7.
+                      keeps_cons {Mid = Same s.mem (set s.locals 1 (vi64 need)) [ vi64 4096 ]}
+                        (keeps_const (vi64 4096) λ _. (p7.0, p7.1, ap (λ st. vi64 4096 ∷ st) p7.2)) λ _ p8.
+                      keeps_cons {Mid = Same s.mem ls1 []}
+                        (keeps_local_set 7 (vi64 4096) [] p8.2 (rw (p8.1, length-set _ _ _) (grind_qf (len)))
+                          λ _. (p8.0, ap (λ ls. set ls 7 (vi64 4096)) p8.1, refl)) λ _ p9.
+                      keeps_cons {Mid = Same s.mem ls1 [ vi64 need ]}
+                        (keeps_local_get 1 (vi64 need) (rw p9.1 l1_1) λ _. (p9.0, p9.1, ap (λ st. vi64 _ ∷ st) p9.2)) λ _ p10.
+                      keeps_cons {Mid = Same s.mem ls1 [ vi64 huge_align, vi64 need ]}
+                        (keeps_const (vi64 huge_align) λ _. (p10.0, p10.1, ap (λ st. vi64 _ ∷ st) p10.2)) λ _ p11.
+                      keeps_cons {Mid = Same s.mem ls1 [ vi32 (i64_ge_u need huge_align) ]}
+                        (keeps_i64_binop b_ge_u need huge_align (vi32 (i64_ge_u need huge_align)) [] p11.2 refl refl λ _. (p11.0, p11.1, refl)) λ _ p12.
+                      let AlignDone : State → Type 0 = λ u.
+                        (u.mem ≡ s.mem) × (u.stack ≡ []) × (length u.locals ≡ 9)
+                        × (get_elem? u.locals 1 ≡ some (vi64 need))
+                        × (align : ℕ) × (get_elem? u.locals 7 ≡ some (vi64 align))
+                        × ((align ≡ 4096) ⊎ (align ≡ huge_align)) in
+                      keeps_then {Mid = AlignDone}
+                        (keeps_if_else {BranchPost = AlignDone} (i64_ge_u need huge_align) [] p12.2
+                          (λ _.
+                            keeps_cons {Mid = Same s.mem ls1 [ vi64 huge_align ]}
+                              (keeps_const (vi64 huge_align) λ _. (p12.0, p12.1, refl)) λ _ a1.
+                            keeps_local_set 7 (vi64 huge_align) [] a1.2 (rw a1.1 (grind_qf (len1)))
+                              λ _. (a1.0, refl, rw (a1.1, length-set _ _ _) len1,
+                                rw a1.1 (get_elem?-set_other _ 7 1 _ refl ∙ l1_1),
+                                huge_align, rw a1.1 (get_elem?-set_same _ 7 _ (grind_qf (len1))), inr refl))
+                          (λ _. keeps_nil λ _. (p12.0, refl, rw p12.1 len1, rw p12.1 l1_1,
+                            4096, rw p12.1 l7_1, inl refl))
+                          (λ _ _ a. (a.0, refl, a.2, a.3, a.4, a.5, a.6)))
+                      λ u_al al.
+                        let align = al.4 in
+                        let al_is = al.6 in
+                        let after_lock : (lk : Bool) (u : State)
+                            → FreeListOk head top floor u.mem
+                            → length u.locals ≡ 9
+                            → get_elem? u.locals 1 ≡ some (vi64 need)
+                            → get_elem? u.locals 7 ≡ some (vi64 align)
+                            → u.stack ≡ []
+                            → Keeps m (AllocInvCap head top floor cap) (λ _. ⊥) Exit (MapRetCap head top floor cap)
+                                [ loop (code_of (const (vi64 head) ∷ local_set 2
+                                    ∷ block (code_of [ loop (code_of (search_code head lk)) ])
+                                    ∷ grow_code head lk free_idx)),
+                                  unreachable ] u =
+                          λ lk u_lk ok_lk len_lk l1_lk l7_lk stk_lk.
+                            let OuterInv : State → Type 0 = λ w.
+                              (bytes_in w.mem + cap ≤ two64 → FreeListOk head top floor w.mem)
+                              × (length w.locals ≡ 9)
+                              × (get_elem? w.locals 1 ≡ some (vi64 need))
+                              × (get_elem? w.locals 7 ≡ some (vi64 align)) in
+                            keeps_cons {Mid = λ _. ⊥}
+                              (keeps_loop {Inv = OuterInv} {BodyPost = λ _. ⊥}
+                                ((λ _. ok_lk), len_lk, l1_lk, l7_lk)
+                                (λ w w_stk oinv.
+                                  elim (dec_headroom_cap cap w.mem) [
+                                    | inr bigw ↦ keeps_of_big_cap bigw
+                                    | inl hrw ↦
+                                        let okw = oinv.0 hrw in
+                                        let rsw = okw.0 in
+                                        let flw = okw.1 in
+                                        let lw0 = set w.locals 2 (vi64 head) in
+                                        let lenw0 : length lw0 ≡ 9 = rw (length-set _ _ _) oinv.1 in
+                                        let l1_w0 : get_elem? lw0 1 ≡ some (vi64 need) = get_elem?-set_other _ 2 1 _ refl ∙ oinv.2 in
+                                        let l7_w0 : get_elem? lw0 7 ≡ some (vi64 align) = get_elem?-set_other _ 2 7 _ refl ∙ oinv.3 in
+                                        let l2_w0 : get_elem? lw0 2 ≡ some (vi64 head) = get_elem?-set_same _ 2 _ (grind_qf (oinv.1)) in
+                                        let WalkInv : State → Type 0 = λ v.
+                                          (v.mem ≡ w.mem) × (length v.locals ≡ 9)
+                                          × (get_elem? v.locals 1 ≡ some (vi64 need))
+                                          × (get_elem? v.locals 7 ≡ some (vi64 align))
+                                          × (seen : List (ℕ × ℕ)) × (rest : List (ℕ × ℕ))
+                                          × (rsw ≡ seen ++ rest)
+                                          × (get_elem? v.locals 2 ≡ some (vi64 (last_node head seen))) in
+                                        let WalkDone : State → Type 0 = λ v.
+                                          (v.mem ≡ w.mem) × (v.stack ≡ []) × (length v.locals ≡ 9)
+                                          × (get_elem? v.locals 1 ≡ some (vi64 need))
+                                          × (get_elem? v.locals 7 ≡ some (vi64 align))
+                                          × (get_elem? v.locals 2 ≡ some (vi64 (last_node head rsw))) in
+                                        keeps_cons {Mid = Same w.mem w.locals [ vi64 head ]}
+                                          (keeps_const (vi64 head) λ _. (refl, refl, ap (λ st. vi64 _ ∷ st) (w_stk ∙ stk_lk))) λ _ o1.
+                                        keeps_cons {Mid = Same w.mem lw0 []}
+                                          (keeps_local_set 2 (vi64 head) [] o1.2 (rw o1.1 (grind_qf (oinv.1)))
+                                            λ _. (o1.0, ap (λ ls. set ls 2 (vi64 head)) o1.1, refl)) λ _ o2.
+                                        keeps_cons {Mid = WalkDone}
+                                          (keeps_block {BodyPost = WalkDone}
+                                            (keeps_loop {Inv = WalkInv} {BodyPost = λ _. ⊥}
+                                              (o2.0, rw o2.1 lenw0, rw o2.1 l1_w0, rw o2.1 l7_w0,
+                                                [], rsw, refl, rw o2.1 l2_w0)
+                                              (λ v v_stk wiv.
+                                                let seen = wiv.4 in
+                                                let rest = wiv.5 in
+                                                let rsw_eq = wiv.6 in
+                                                let l2_v = wiv.7 in
+                                                let fl_v : FreeListAt head top floor v.mem (seen ++ rest) =
+                                                  rw (wiv.0, ← rsw_eq) flw in
+                                                let sp = ranges_split floor (bytes_in v.mem) seen rest fl_v.ranges in
+                                                let lsp = links_chain_split v.mem head seen rest 0 fl_v.links in
+                                                let p_le : last_node head seen + 8 ≤ bytes_in v.mem =
+                                                  omega (last_node_add8_le head floor (bytes_in v.mem) seen (omega (fl_v.head_le_floor)) sp.0,
+                                                    last_end_le_limit floor (bytes_in v.mem) seen fl_v.floor_fits sp.0) in
+                                                let nxt_lt : head_of rest < two64 =
+                                                  omega (head_of_lt_limit (last_end floor seen) (bytes_in v.mem) rest sp.1, fl_v.headroom) in
+                                                let l3_lt : ltb 3 (length v.locals) ≡ true = grind_qf (wiv.1) in
+                                                let lv1 = set v.locals 3 (vi64 (head_of rest)) in
+                                                let lenv1 : length lv1 ≡ 9 = rw (length-set _ _ _) wiv.1 in
+                                                let l1_v1 = get_elem?-set_other _ 3 1 _ refl ∙ wiv.2 in
+                                                let l2_v1 = get_elem?-set_other _ 3 2 _ refl ∙ l2_v in
+                                                let l3_v1 = get_elem?-set_same _ 3 _ l3_lt in
+                                                let l7_v1 = get_elem?-set_other _ 3 7 _ refl ∙ wiv.3 in
+                                                keeps_cons {Mid = Same v.mem v.locals [ vi64 (last_node head seen) ]}
+                                                  (keeps_local_get 2 (vi64 (last_node head seen)) l2_v λ _. (refl, refl, ap (λ st. vi64 (last_node head seen) ∷ st) (v_stk ∙ o2.2))) λ _ s1.
+                                                keeps_cons {Mid = Same v.mem v.locals [ vi64 (head_of rest) ]}
+                                                  (keeps_load_i64 8 false 0 (last_node head seen) [] s1.2 (grind_qf (s1.0, p_le))
+                                                    λ _. (s1.0, s1.1, load_vi64_eq s1.0 (links_chain_last v.mem head seen (head_of rest) lsp.0) nxt_lt)) λ _ s2.
+                                                keeps_cons {Mid = Same v.mem lv1 [ vi64 (head_of rest) ]}
+                                                  (keeps_local_tee 3 (vi64 (head_of rest)) [] s2.2 (rw s2.1 l3_lt)
+                                                    λ _. (s2.0, ap (λ ls. set ls 3 (vi64 (head_of rest))) s2.1, s2.2)) λ _ s3.
+                                                keeps_cons {Mid = Same v.mem lv1 [ vi32 (i64_eqz_val (head_of rest)) ]}
+                                                  (keeps_i64_eqz (head_of rest) [] s3.2 λ _. (s3.0, s3.1, refl)) λ t_s4 s4.
+                                                elim rest as (λ r0. (rest ≡ r0) → Keeps m (AllocInvCap head top floor cap) (λ _. ⊥)
+                                                    (RattleWasm.Invariant.ShiftExit (RattleWasm.Invariant.ShiftExit (RattleWasm.Invariant.ShiftExit Exit OuterInv) WalkDone) WalkInv)
+                                                    (MapRetCap head top floor cap)
+                                                    (br_if 1 ∷ local_get 3 ∷ load_i64 8 false 8 ∷ local_set 4 ∷ aligned 3
+                                                      ++ [ local_tee 8, local_get 1, i64_binop b_add, local_get 4, i64_binop b_le_u,
+                                                        if_else (code_of (take_code head lk)) cnil,
+                                                        local_get 3, local_set 2, br 0 ]) t_s4) [
+                                                  | [] ↦ λ req.
+                                                      keeps_cons {Mid = λ _. ⊥}
+                                                        (keeps_br_if 1 1 [] (rw req at s4.2) (λ bad. absurd (false≢true bad))
+                                                          (λ _. (s4.0 ∙ wiv.0, refl, rw s4.1 lenv1, rw s4.1 l1_v1, rw s4.1 l7_v1,
+                                                            rw (s4.1, rsw_eq ∙ ap (λ zs. seen ++ zs) req ∙ append_nil seen) l2_v1)))
+                                                        (λ _ imp. absurd imp)
+                                                  | (r, e) ∷ tail ↦ λ req.
+                                                      let sp_c : RangesOk (last_end floor seen) (bytes_in v.mem) ((r, e) ∷ tail) = subst (λ r0. RangesOk (last_end floor seen) (bytes_in v.mem) r0) req sp.1 in
+                                                      let lsp_c : LinksChain v.mem (last_node head seen) ((r, e) ∷ tail) 0 = subst (λ r0. LinksChain v.mem (last_node head seen) r0 0) req lsp.1 in
+                                                      let r_nz : eqb (i64_eqz_val r) 0 ≡ true = grind_qf (fl_v.head_le_floor, last_end_ge floor (bytes_in v.mem) seen sp.0, sp_c.0) in
+                                                      let r_le : r + 8 ≤ bytes_in v.mem = omega (sp_c.1, sp_c.2) in
+                                                      let e_lt : e < two64 = omega (sp_c.2, fl_v.headroom) in
+                                                      let l4_lt : ltb 4 (length lv1) ≡ true = grind_qf (lenv1) in
+                                                      let lv2 = set lv1 4 (vi64 e) in
+                                                      let lenv2 : length lv2 ≡ 9 = rw (length-set _ _ _) lenv1 in
+                                                      let l1_v2 = get_elem?-set_other _ 4 1 _ refl ∙ l1_v1 in
+                                                      let l2_v2 = get_elem?-set_other lv1 4 2 (vi64 e) refl ∙ l2_v1 in
+                                                      let l3_v2 = get_elem?-set_other _ 4 3 _ refl ∙ l3_v1 in
+                                                      let l4_v2 = get_elem?-set_same _ 4 _ l4_lt in
+                                                      let l7_v2 = get_elem?-set_other _ 4 7 _ refl ∙ l7_v1 in
+                                                      let ab : (r ≤ align_up_val r align) × (align_up_val r align % 4096 ≡ 0) × (align_up_val r align < r + huge_align) = elim al_is [
+                                                        | inl a4 ↦ subst (λ al0. (r ≤ align_up_val r al0) × (align_up_val r al0 % 4096 ≡ 0) × (align_up_val r al0 < r + huge_align))
+                                                            (sym a4) (let q = align_up_bounds_page r (omega (sp_c.1, sp_c.2, fl_v.headroom)) in (q.0, q.1, omega (q.2)))
+                                                        | inr ah ↦ subst (λ al0. (r ≤ align_up_val r al0) × (align_up_val r al0 % 4096 ≡ 0) × (align_up_val r al0 < r + huge_align))
+                                                            (sym ah) (align_up_bounds_huge r (omega (sp_c.1, sp_c.2, fl_v.headroom)))
+                                                      ] in
+                                                      let start = align_up_val r align in
+                                                      let hrv : bytes_in v.mem + cap ≤ two64 = rw wiv.0 hrw in
+                                                      let sn_no_wrap : start + need < two64 =
+                                                        omega (ab.2, sp_c.1, sp_c.2, hrv) in
+                                                      let sn_eq : i64_add start need ≡ start + need = mod-eq_of_lt sn_no_wrap in
+                                                      let l8_lt : ltb 8 (length lv2) ≡ true = grind_qf (lenv2) in
+                                                      let lv3 = set lv2 8 (vi64 start) in
+                                                      let lenv3 : length lv3 ≡ 9 = rw (length-set _ _ _) lenv2 in
+                                                      let l1_v3 = get_elem?-set_other _ 8 1 _ refl ∙ l1_v2 in
+                                                      let l2_v3 = get_elem?-set_other lv2 8 2 (vi64 start) refl ∙ l2_v2 in
+                                                      let l3_v3 = get_elem?-set_other _ 8 3 _ refl ∙ l3_v2 in
+                                                      let l4_v3 = get_elem?-set_other _ 8 4 _ refl ∙ l4_v2 in
+                                                      let l7_v3 = get_elem?-set_other _ 8 7 _ refl ∙ l7_v2 in
+                                                      let l8_v3 = get_elem?-set_same _ 8 _ l8_lt in
+                                                      let l2_lt : ltb 2 (length lv3) ≡ true = grind_qf (lenv3) in
+                                                      keeps_cons {Mid = Same v.mem lv1 []}
+                                                        (keeps_br_if 1 (i64_eqz_val r) [] (rw req at s4.2) (λ _ _. (s4.0, s4.1, refl))
+                                                          (λ bad. absurd (false≢true (sym bad ∙ r_nz)))) λ _ s5.
+                                                      keeps_cons {Mid = Same v.mem lv1 [ vi64 r ]}
+                                                        (keeps_local_get 3 (vi64 r) (rw s5.1 (subst (λ r0. get_elem? (set v.locals 3 (vi64 (head_of rest))) 3 ≡ some (vi64 (head_of r0))) req l3_v1)) λ _. (s5.0, s5.1, ap (λ st. vi64 _ ∷ st) s5.2)) λ _ s6.
+                                                      keeps_cons {Mid = Same v.mem lv1 [ vi64 e ]}
+                                                        (keeps_load_i64 8 false 8 r [] s6.2 (grind_qf (s6.0, r_le))
+                                                          λ _. (s6.0, s6.1, ap (λ x. [ vi64 (x % two64) ]) (ap (λ m0. load_le 8 m0 (r + 8)) s6.0 ∙ lsp_c.1) ∙ ap (λ x. [ vi64 x ]) (mod-eq_of_lt e_lt))) λ _ s7.
+                                                      keeps_cons {Mid = Same v.mem lv2 []}
+                                                        (keeps_local_set 4 (vi64 e) [] s7.2 (rw s7.1 l4_lt)
+                                                          λ _. (s7.0, ap (λ ls. set ls 4 (vi64 e)) s7.1, refl)) λ _ s8.
+                                                      keeps_then {Mid = Same v.mem lv2 [ vi64 start ]}
+                                                        (keeps_weaken (λ _ q. (q.0 ∙ s8.0, q.1 ∙ s8.1, q.2)) (λ _ _ e. e) (λ _ q. q)
+                                                          (aligned_keeps 3 r align [] s8.2 (rw s8.1 (subst (λ r0. get_elem? (set (set v.locals 3 (vi64 (head_of rest))) 4 (vi64 e)) 3 ≡ some (vi64 (head_of r0))) req l3_v2)) (rw s8.1 l7_v2))) λ _ s9.
+                                                      keeps_cons {Mid = Same v.mem lv3 [ vi64 start ]}
+                                                        (keeps_local_tee 8 (vi64 start) [] s9.2 (rw s9.1 l8_lt)
+                                                          λ _. (s9.0, ap (λ ls. set ls 8 (vi64 start)) s9.1, s9.2)) λ _ s10.
+                                                      keeps_cons {Mid = Same v.mem lv3 [ vi64 need, vi64 start ]}
+                                                        (keeps_local_get 1 (vi64 need) (rw s10.1 l1_v3) λ _. (s10.0, s10.1, ap (λ st. vi64 _ ∷ st) s10.2)) λ _ s11.
+                                                      keeps_cons {Mid = Same v.mem lv3 [ vi64 (start + need) ]}
+                                                        (keeps_i64_binop b_add start need (vi64 (start + need)) [] s11.2 (ap (λ x. some (vi64 x)) sn_eq) refl λ _. (s11.0, s11.1, refl)) λ _ s12.
+                                                      keeps_cons {Mid = Same v.mem lv3 [ vi64 e, vi64 (start + need) ]}
+                                                        (keeps_local_get 4 (vi64 e) (rw s12.1 l4_v3) λ _. (s12.0, s12.1, ap (λ st. vi64 _ ∷ st) s12.2)) λ _ s13.
+                                                      keeps_cons {Mid = Same v.mem lv3 [ vi32 (i64_le_u (start + need) e) ]}
+                                                        (keeps_i64_binop b_le_u (start + need) e (vi32 (i64_le_u (start + need) e)) [] s13.2 refl refl λ _. (s13.0, s13.1, refl)) λ _ s14.
+                                                      keeps_cons {Mid = Same v.mem lv3 []}
+                                                        (keeps_if_else (i64_le_u (start + need) e) [] s14.2
+                                                          (λ fits_flag.
+                                                            let fit_e : start + need ≤ e = grind_qf (fits_flag) in
+                                                            keeps_weaken (λ _ x. absurd x) (λ _ _ ex. ex) (λ _ rt. rt)
+                                                              (take_range_keeps {locked = lk} {xs = seen} {ys = tail} (rw (s14.0, ← req) fl_v) ab.0 fit_e nb.1 nb.2 ab.1 nb.3 refl
+                                                                (rw s14.1 l1_v3) (rw s14.1 l2_v3) (rw s14.1 (subst (λ r0. get_elem? (set (set (set v.locals 3 (vi64 (head_of rest))) 4 (vi64 e)) 8 (vi64 start)) 3 ≡ some (vi64 (head_of r0))) req l3_v3))
+                                                                (rw s14.1 l4_v3) (rw s14.1 l8_v3)))
+                                                          (λ _. keeps_nil λ _. (s14.0, s14.1, refl))
+                                                          (λ _ _ bp. bp)) λ _ s15.
+                                                      keeps_cons {Mid = Same v.mem lv3 [ vi64 r ]}
+                                                        (keeps_local_get 3 (vi64 r) (rw s15.1 (subst (λ r0. get_elem? (set (set (set v.locals 3 (vi64 (head_of rest))) 4 (vi64 e)) 8 (vi64 start)) 3 ≡ some (vi64 (head_of r0))) req l3_v3)) λ _. (s15.0, s15.1, ap (λ st. vi64 _ ∷ st) s15.2)) λ _ s16.
+                                                      keeps_cons {Mid = Same v.mem (set lv3 2 (vi64 r)) []}
+                                                        (keeps_local_set 2 (vi64 r) [] s16.2 (rw s16.1 l2_lt)
+                                                          λ _. (s16.0, ap (λ ls. set ls 2 (vi64 r)) s16.1, refl)) λ _ s17.
+                                                      keeps_br 0
+                                                        (s17.0 ∙ wiv.0, rw (s17.1, length-set _ _ _) lenv3,
+                                                          rw s17.1 (get_elem?-set_other _ 2 1 _ refl ∙ l1_v3),
+                                                          rw s17.1 (get_elem?-set_other _ 2 7 _ refl ∙ l7_v3),
+                                                          seen ++ [ (r, e) ], tail,
+                                                          rsw_eq ∙ ap (λ zs. seen ++ zs) req ∙ sym (append_assoc seen [ (r, e) ] tail),
+                                                          rw (s17.1, last_node_snoc head seen r e) (get_elem?-set_same _ 2 _ l2_lt))
+                                                ] refl)
+                                              (λ _ _ imp. absurd imp)
+                                              (λ _ wiv. wiv))
+                                            (λ _ _ wd. (wd.0, o2.2, wd.2, wd.3, wd.4, wd.5)))
+                                        λ v wd.
+                                          let fl_w : FreeListAt head top floor w.mem rsw = flw in
+                                          let mem_end = bytes_in w.mem in
+                                          let shl_eq : i64_shl w.mem.pages 16 ≡ mem_end =
+                                            mod-eq_of_lt (omega (fl_w.headroom)) in
+                                          let l5_lt : ltb 5 (length v.locals) ≡ true = grind_qf (wd.2) in
+                                          let lg1 = set v.locals 5 (vi64 mem_end) in
+                                          let leng1 : length lg1 ≡ 9 = rw (length-set _ _ _) wd.2 in
+                                          let l1_g1 = get_elem?-set_other _ 5 1 _ refl ∙ wd.3 in
+                                          let l2_g1 = get_elem?-set_other _ 5 2 _ refl ∙ wd.5 in
+                                          let l5_g1 = get_elem?-set_same _ 5 _ l5_lt in
+                                          let l7_g1 = get_elem?-set_other _ 5 7 _ refl ∙ wd.4 in
+                                          let l6_lt : ltb 6 (length lg1) ≡ true = grind_qf (leng1) in
+                                          let a_end = align_up_val mem_end align in
+                                          let g0 = i64_sub (i64_add a_end need) mem_end in
+                                          let lg2 = set lg1 6 (vi64 g0) in
+                                          let leng2 : length lg2 ≡ 9 = rw (length-set _ _ _) leng1 in
+                                          let l1_g2 = get_elem?-set_other _ 6 1 _ refl ∙ l1_g1 in
+                                          let l2_g2 = get_elem?-set_other _ 6 2 _ refl ∙ l2_g1 in
+                                          let l5_g2 = get_elem?-set_other _ 6 5 _ refl ∙ l5_g1 in
+                                          let l7_g2 = get_elem?-set_other _ 6 7 _ refl ∙ l7_g1 in
+                                          let GrowG : State → Type 0 = λ vg.
+                                            (vg.mem ≡ w.mem) × (vg.stack ≡ [])
+                                            × (gf : ℕ) × (length vg.locals ≡ 9)
+                                            × (get_elem? vg.locals 1 ≡ some (vi64 need))
+                                            × (get_elem? vg.locals 5 ≡ some (vi64 mem_end))
+                                            × (get_elem? vg.locals 7 ≡ some (vi64 align))
+                                            × (get_elem? vg.locals 6 ≡ some (vi64 gf)) in
+                                          keeps_then {Mid = Same w.mem v.locals [ vi64 mem_end ]}
+                                            (keeps_weaken (λ _ q. (q.0 ∙ wd.0, q.1, q.2 ∙ ap (λ n. [ vi64 n ]) (ap (λ m0. i64_shl m0.pages 16) wd.0 ∙ shl_eq))) (λ _ _ e. e) (λ _ q. q)
+                                              (memory_end_keeps [] wd.1)) λ _ g1.
+                                          keeps_cons {Mid = Same w.mem lg1 []}
+                                            (keeps_local_set 5 (vi64 mem_end) [] g1.2 (rw g1.1 l5_lt)
+                                              λ _. (g1.0, ap (λ ls. set ls 5 (vi64 mem_end)) g1.1, refl)) λ _ g2.
+                                          keeps_then {Mid = Same w.mem lg1 [ vi64 a_end ]}
+                                            (keeps_weaken (λ _ q. (q.0 ∙ g2.0, q.1 ∙ g2.1, q.2)) (λ _ _ e. e) (λ _ q. q)
+                                              (aligned_keeps 5 mem_end align [] g2.2 (rw g2.1 l5_g1) (rw g2.1 l7_g1))) λ _ g3.
+                                          keeps_cons {Mid = Same w.mem lg1 [ vi64 need, vi64 a_end ]}
+                                            (keeps_local_get 1 (vi64 need) (rw g3.1 l1_g1) λ _. (g3.0, g3.1, ap (λ st. vi64 _ ∷ st) g3.2)) λ _ g4.
+                                          keeps_cons {Mid = Same w.mem lg1 [ vi64 (i64_add a_end need) ]}
+                                            (keeps_i64_binop b_add a_end need (vi64 (i64_add a_end need)) [] g4.2 refl refl λ _. (g4.0, g4.1, refl)) λ _ g5.
+                                          keeps_cons {Mid = Same w.mem lg1 [ vi64 mem_end, vi64 (i64_add a_end need) ]}
+                                            (keeps_local_get 5 (vi64 mem_end) (rw g5.1 l5_g1) λ _. (g5.0, g5.1, ap (λ st. vi64 _ ∷ st) g5.2)) λ _ g6.
+                                          keeps_cons {Mid = Same w.mem lg1 [ vi64 g0 ]}
+                                            (keeps_i64_binop b_sub (i64_add a_end need) mem_end (vi64 g0) [] g6.2 refl refl λ _. (g6.0, g6.1, refl)) λ _ g7.
+                                          keeps_cons {Mid = Same w.mem lg2 []}
+                                            (keeps_local_set 6 (vi64 g0) [] g7.2 (rw g7.1 l6_lt)
+                                              λ _. (g7.0, ap (λ ls. set ls 6 (vi64 g0)) g7.1, refl)) λ _ g8.
+                                          keeps_cons {Mid = Same w.mem lg2 [ vi64 (last_node head rsw) ]}
+                                            (keeps_local_get 2 (vi64 (last_node head rsw)) (rw g8.1 l2_g2) λ _. (g8.0, g8.1, ap (λ st. vi64 _ ∷ st) g8.2)) λ _ g9.
+                                          keeps_cons {Mid = Same w.mem lg2 [ vi64 head, vi64 (last_node head rsw) ]}
+                                            (keeps_const (vi64 head) λ _. (g9.0, g9.1, ap (λ st. vi64 _ ∷ st) g9.2)) λ _ g10.
+                                          keeps_cons {Mid = Same w.mem lg2 [ vi32 (i64_ne (last_node head rsw) head) ]}
+                                            (keeps_i64_binop b_ne (last_node head rsw) head (vi32 (i64_ne (last_node head rsw) head)) [] g10.2 refl refl λ _. (g10.0, g10.1, refl)) λ _ g11.
+                                          keeps_cons {Mid = Same w.mem lg2 [ vi64 align, vi32 (i64_ne (last_node head rsw) head) ]}
+                                            (keeps_local_get 7 (vi64 align) (rw g11.1 l7_g2) λ _. (g11.0, g11.1, ap (λ st. vi64 _ ∷ st) g11.2)) λ _ g12.
+                                          keeps_cons {Mid = Same w.mem lg2 [ vi64 4096, vi64 align, vi32 (i64_ne (last_node head rsw) head) ]}
+                                            (keeps_const (vi64 4096) λ _. (g12.0, g12.1, ap (λ st. vi64 _ ∷ st) g12.2)) λ _ g13.
+                                          keeps_cons {Mid = Same w.mem lg2 [ vi32 (i64_eq align 4096), vi32 (i64_ne (last_node head rsw) head) ]}
+                                            (keeps_i64_binop b_eq align 4096 (vi32 (i64_eq align 4096)) _ g13.2 refl refl λ _. (g13.0, g13.1, refl)) λ _ g14.
+                                          keeps_cons {Mid = Same w.mem lg2 [ vi32 (i32_and (i64_ne (last_node head rsw) head) (i64_eq align 4096)) ]}
+                                            (keeps_i32_binop b_and (i64_ne (last_node head rsw) head) (i64_eq align 4096)
+                                              (vi32 (i32_and (i64_ne (last_node head rsw) head) (i64_eq align 4096))) [] g14.2 refl refl λ _. (g14.0, g14.1, refl)) λ _ g15.
+                                          keeps_then {Mid = GrowG}
+                                            (keeps_if_else {BranchPost = GrowG} (i32_and (i64_ne (last_node head rsw) head) (i64_eq align 4096)) [] g15.2
+                                              (λ both.
+                                                elim (snoc_view rsw) [
+                                                  | inl empty ↦
+                                                      let bad_eq : i64_ne (last_node head rsw) head ≡ 0 = rw empty grind_qf in
+                                                      absurd (false≢true (sym both ∙ rw bad_eq (grind_qf)))
+                                                  | inr view ↦
+                                                      let r_last = ranges_split floor mem_end view.0 [ view.1 ] (rw view.2 at fl_w.ranges) in
+                                                      let p8_fits : in_bounds w.mem (view.1.0 + 8) 8 ≡ true = grind_qf (r_last.1.1, r_last.1.2) in
+                                                      let last_p : last_node head rsw ≡ view.1.0 =
+                                                        ap (last_node head) view.2 ∙ last_node_snoc head view.0 view.1.0 view.1.1 in
+                                                      let pe_v = load_le 8 w.mem (view.1.0 + 8) in
+                                                      let g1 = i64_sub need (i64_sub mem_end (last_node head rsw)) in
+                                                      keeps_cons {Mid = Same w.mem lg2 [ vi64 view.1.0 ]}
+                                                        (keeps_local_get 2 (vi64 (last_node head rsw)) (rw g15.1 l2_g2) λ _. (g15.0, g15.1, rw last_p refl)) λ _ k1.
+                                                      keeps_cons {Mid = Same w.mem lg2 [ vi64 (pe_v % two64) ]}
+                                                        (keeps_load_i64 8 false 8 view.1.0 [] k1.2 (grind_qf (k1.0, p8_fits)) λ _. (k1.0, k1.1, rw k1.0 refl)) λ _ k2.
+                                                      keeps_cons {Mid = Same w.mem lg2 [ vi64 mem_end, vi64 (pe_v % two64) ]}
+                                                        (keeps_local_get 5 (vi64 mem_end) (rw k2.1 l5_g2) λ _. (k2.0, k2.1, ap (λ st. vi64 _ ∷ st) k2.2)) λ _ k3.
+                                                      keeps_cons {Mid = Same w.mem lg2 [ vi32 (i64_eq (pe_v % two64) mem_end) ]}
+                                                        (keeps_i64_binop b_eq (pe_v % two64) mem_end (vi32 (i64_eq (pe_v % two64) mem_end)) [] k3.2 refl refl λ _. (k3.0, k3.1, refl)) λ _ k4.
+                                                      keeps_if_else {BranchPost = GrowG} (i64_eq (pe_v % two64) mem_end) [] k4.2
+                                                        (λ _.
+                                                          keeps_cons {Mid = Same w.mem lg2 [ vi64 need ]}
+                                                            (keeps_local_get 1 (vi64 need) (rw k4.1 l1_g2) λ _. (k4.0, k4.1, refl)) λ _ m1.
+                                                          keeps_cons {Mid = Same w.mem lg2 [ vi64 mem_end, vi64 need ]}
+                                                            (keeps_local_get 5 (vi64 mem_end) (rw m1.1 l5_g2) λ _. (m1.0, m1.1, ap (λ st. vi64 _ ∷ st) m1.2)) λ _ m2.
+                                                          keeps_cons {Mid = Same w.mem lg2 [ vi64 (last_node head rsw), vi64 mem_end, vi64 need ]}
+                                                            (keeps_local_get 2 (vi64 (last_node head rsw)) (rw m2.1 l2_g2) λ _. (m2.0, m2.1, ap (λ st. vi64 _ ∷ st) m2.2)) λ _ m3.
+                                                          keeps_cons {Mid = Same w.mem lg2 [ vi64 (i64_sub mem_end (last_node head rsw)), vi64 need ]}
+                                                            (keeps_i64_binop b_sub mem_end (last_node head rsw) (vi64 (i64_sub mem_end (last_node head rsw))) _ m3.2 refl refl λ _. (m3.0, m3.1, refl)) λ _ m4.
+                                                          keeps_cons {Mid = Same w.mem lg2 [ vi64 g1 ]}
+                                                            (keeps_i64_binop b_sub need (i64_sub mem_end (last_node head rsw)) (vi64 g1) [] m4.2 refl refl λ _. (m4.0, m4.1, refl)) λ _ m5.
+                                                          keeps_local_set 6 (vi64 g1) [] m5.2 (rw m5.1 (grind_qf (leng2)))
+                                                            λ _. (m5.0, refl, g1, rw (m5.1, length-set _ _ _) leng2,
+                                                              rw m5.1 (get_elem?-set_other _ 6 1 _ refl ∙ l1_g2),
+                                                              rw m5.1 (get_elem?-set_other _ 6 5 _ refl ∙ l5_g2),
+                                                              rw m5.1 (get_elem?-set_other _ 6 7 _ refl ∙ l7_g2),
+                                                              rw m5.1 (get_elem?-set_same _ 6 _ (grind_qf (leng2)))))
+                                                        (λ _. keeps_nil λ _. (k4.0, refl, g0, rw k4.1 leng2,
+                                                          rw k4.1 l1_g2, rw k4.1 l5_g2, rw k4.1 l7_g2,
+                                                          rw k4.1 (get_elem?-set_same _ 6 _ l6_lt)))
+                                                        (λ _ _ x. (x.0, refl, x.2, x.3, x.4, x.5, x.6, x.7))
+                                                ])
+                                              (λ _. keeps_nil λ _. (g15.0, refl, g0, rw g15.1 leng2,
+                                                rw g15.1 l1_g2, rw g15.1 l5_g2, rw g15.1 l7_g2,
+                                                rw g15.1 (get_elem?-set_same _ 6 _ l6_lt)))
+                                              (λ _ _ x. (x.0, refl, x.2, x.3, x.4, x.5, x.6, x.7)))
+                                          λ vg ginf.
+                                            let gf = ginf.2 in
+                                            let len_f = ginf.3 in
+                                            let l1_f = ginf.4 in
+                                            let l5_f = ginf.5 in
+                                            let l7_f = ginf.6 in
+                                            let l6_f = ginf.7 in
+                                            let pages_hi = i64_shr_u gf 16 in
+                                            let rem_low = i64_and gf 0xffff in
+                                            let rem_nz = i64_ne rem_low 0 in
+                                            let delta = i64_add pages_hi rem_nz in
+                                            let GrowRes : State → Type 0 = λ u.
+                                              (u.stack ≡ [ vi64 w.mem.pages ] × (u.mem ≡ grow w.mem delta) × (u.locals ≡ vg.locals))
+                                              ⊎ (u.stack ≡ [ vi64 (two64 - 1) ] × (u.mem ≡ w.mem) × (u.locals ≡ vg.locals)) in
+                                            keeps_cons {Mid = Same w.mem vg.locals [ vi64 gf ]}
+                                              (keeps_local_get 6 (vi64 gf) l6_f λ _. (ginf.0, refl, ap (λ st. vi64 gf ∷ st) ginf.1)) λ _ d1.
+                                            keeps_cons {Mid = Same w.mem vg.locals [ vi64 16, vi64 gf ]}
+                                              (keeps_const (vi64 16) λ _. (d1.0, d1.1, ap (λ st. vi64 _ ∷ st) d1.2)) λ _ d2.
+                                            keeps_cons {Mid = Same w.mem vg.locals [ vi64 pages_hi ]}
+                                              (keeps_i64_binop b_shr_u gf 16 (vi64 pages_hi) [] d2.2 refl refl λ _. (d2.0, d2.1, refl)) λ _ d3.
+                                            keeps_cons {Mid = Same w.mem vg.locals [ vi64 gf, vi64 pages_hi ]}
+                                              (keeps_local_get 6 (vi64 gf) (rw d3.1 l6_f) λ _. (d3.0, d3.1, ap (λ st. vi64 _ ∷ st) d3.2)) λ _ d4.
+                                            keeps_cons {Mid = Same w.mem vg.locals [ vi64 0xffff, vi64 gf, vi64 pages_hi ]}
+                                              (keeps_const (vi64 0xffff) λ _. (d4.0, d4.1, ap (λ st. vi64 _ ∷ st) d4.2)) λ _ d5.
+                                            keeps_cons {Mid = Same w.mem vg.locals [ vi64 rem_low, vi64 pages_hi ]}
+                                              (keeps_i64_binop b_and gf 0xffff (vi64 rem_low) _ d5.2 refl refl λ _. (d5.0, d5.1, refl)) λ _ d6.
+                                            keeps_cons {Mid = Same w.mem vg.locals [ vi64 0, vi64 rem_low, vi64 pages_hi ]}
+                                              (keeps_const (vi64 0) λ _. (d6.0, d6.1, ap (λ st. vi64 _ ∷ st) d6.2)) λ _ d7.
+                                            keeps_cons {Mid = Same w.mem vg.locals [ vi32 rem_nz, vi64 pages_hi ]}
+                                              (keeps_i64_binop b_ne rem_low 0 (vi32 rem_nz) _ d7.2 refl refl λ _. (d7.0, d7.1, refl)) λ _ d8.
+                                            keeps_cons {Mid = Same w.mem vg.locals [ vi64 rem_nz, vi64 pages_hi ]}
+                                              (keeps_i64_extend_i32_u rem_nz _ d8.2 λ _. (d8.0, d8.1, refl)) λ _ d9.
+                                            keeps_cons {Mid = Same w.mem vg.locals [ vi64 delta ]}
+                                              (keeps_i64_binop b_add pages_hi rem_nz (vi64 delta) [] d9.2 refl refl λ _. (d9.0, d9.1, refl)) λ _ d10.
+                                            keeps_cons {Mid = GrowRes}
+                                              (keeps_memory_grow delta [] d10.2
+                                                (λ _ inv. alloc_inv_cap_grow omega inv)
+                                                (λ _ _. inl (rw d10.0 refl, rw d10.0 refl, d10.1))
+                                                (λ _ _. inr (refl, d10.0, d10.1)))
+                                            λ vg2 grown.
+                                              elim grown [
+                                                | inr failed ↦
+                                                    keeps_cons {Mid = Same w.mem vg.locals [ vi64 0xffff_ffff_ffff_ffff, vi64 (two64 - 1) ]}
+                                                      (keeps_const (vi64 0xffff_ffff_ffff_ffff) λ _. (failed.1, failed.2, ap (λ st. vi64 _ ∷ st) failed.0)) λ _ e1.
+                                                    keeps_cons {Mid = Same w.mem vg.locals [ vi32 1 ]}
+                                                      (keeps_i64_binop b_eq (two64 - 1) 0xffff_ffff_ffff_ffff (vi32 1) [] e1.2 refl refl λ _. (e1.0, e1.1, refl)) λ _ e2.
+                                                    keeps_cons {Mid = λ _. ⊥}
+                                                      (keeps_if_else {else_list = []} 1 [] e2.2
+                                                        (λ _. keeps_weaken (λ _ x. x) (λ _ _ ex. ex) (λ _ rt. rt)
+                                                          (elim lk as (λ lk0. Keeps m (AllocInvCap head top floor cap) (λ _. ⊥) _ (MapRetCap head top floor cap) (when_locked lk0 (unlock_code head) ++ [ const (vi64 0), return ]) _) [
+                                                            | false ↦ keeps_cons {Mid = Same w.mem vg.locals [ vi64 0 ]}
+                                                                (keeps_const (vi64 0) λ _. (e2.0, e2.1, refl)) λ _ f0.
+                                                              keeps_return ((λ _. rw f0.0 (rsw, fl_w)), 0, f0.2, inl refl)
+                                                            | true ↦ keeps_then (unlock_keeps (rw e2.0 (rsw, fl_w))) λ _ pvu.
+                                                              keeps_cons {Mid = λ t. FreeListOk head top floor t.mem × (t.stack ≡ [ vi64 0 ])}
+                                                                (keeps_const (vi64 0) λ _. (pvu.0, ap (λ st. vi64 0 ∷ st) pvu.3)) λ _ f0.
+                                                              keeps_return ((λ _. f0.0), 0, f0.1, inl refl)
+                                                          ]))
+                                                        (λ bad. absurd (false≢true bad))
+                                                        (λ _ _ x. absurd x))
+                                                      λ _ imp. absurd imp
+                                                | inl ok_g ↦
+                                                    let p_lt : eqb w.mem.pages 0xffff_ffff_ffff_ffff ≡ false =
+                                                      grind_qf (fl_w.headroom) in
+                                                    let new_mem = grow w.mem delta in
+                                                    keeps_cons {Mid = Same new_mem vg.locals [ vi64 0xffff_ffff_ffff_ffff, vi64 w.mem.pages ]}
+                                                      (keeps_const (vi64 0xffff_ffff_ffff_ffff) λ _. (ok_g.1, ok_g.2, ap (λ st. vi64 _ ∷ st) ok_g.0)) λ _ e1.
+                                                    keeps_cons {Mid = Same new_mem vg.locals [ vi32 (i64_eq w.mem.pages 0xffff_ffff_ffff_ffff) ]}
+                                                      (keeps_i64_binop b_eq w.mem.pages 0xffff_ffff_ffff_ffff
+                                                        (vi32 (i64_eq w.mem.pages 0xffff_ffff_ffff_ffff)) [] e1.2 refl refl λ _. (e1.0, e1.1, refl)) λ _ e2.
+                                                    keeps_cons {Mid = Same new_mem vg.locals []}
+                                                      (keeps_if_else (i64_eq w.mem.pages 0xffff_ffff_ffff_ffff) [] e2.2
+                                                        (λ bad. absurd (false≢true (sym bad ∙ rw p_lt refl)))
+                                                        (λ _. keeps_nil λ _. (e2.0, e2.1, refl))
+                                                        (λ _ _ bp. bp)) λ _ e3.
+                                                    elim (dec_headroom_cap cap new_mem) [
+                                                      | inr big_new ↦ keeps_of_big_cap (rw e3.0 big_new)
+                                                      | inl hr_new ↦
+                                                          let fl_new = free_list_grow head top floor delta w.mem rsw (omega (hr_new)) fl_w in
+                                                          let new_end = bytes_in new_mem in
+                                                          let new_shl : i64_shl new_mem.pages 16 ≡ new_end =
+                                                            mod-eq_of_lt (omega (hr_new)) in
+                                                          let span = delta * page_bytes in
+                                                          let sub_eq : i64_sub new_end mem_end ≡ span =
+                                                            grind (hr_new) in
+                                                          let span_valid : FreeValid floor new_mem rsw mem_end span =
+                                                            elim (eq_zero_dec delta) [
+                                                              | inl dz ↦ inl (rw dz refl)
+                                                              | inr dpos ↦
+                                                                  let mem_pg_pos : 1 ≤ w.mem.pages = omega (fl_w.head_le_floor, fl_w.floor_fits) in
+                                                                  let sp_le : span ≤ page_mask = omega (mem_pg_pos, hr_new) in
+                                                                  let sp_ru : round_up_val span ≡ span = round_up_eq span sp_le ∙ omega in
+                                                                  inr (omega (dpos), sp_le,
+                                                                    fl_w.floor_fits, omega,
+                                                                    rw (sp_ru, sym (native.Nat.add-mul w.mem.pages delta page_bytes)) omega,
+                                                                    ranges_disjoint_above mem_end (mem_end + round_up_val span) floor mem_end rsw
+                                                                      (last_end_le_limit floor mem_end rsw fl_w.floor_fits fl_w.ranges) fl_w.ranges)
+                                                            ] in
+                                                          keeps_cons {Mid = Same new_mem vg.locals [ vi64 mem_end ]}
+                                                            (keeps_local_get 5 (vi64 mem_end) (rw e3.1 l5_f) λ _. (e3.0, e3.1, ap (λ st. vi64 _ ∷ st) e3.2)) λ _ u1.
+                                                          keeps_then {Mid = Same new_mem vg.locals [ vi64 new_end, vi64 mem_end ]}
+                                                            (keeps_weaken (λ _ q. (q.0 ∙ u1.0, q.1 ∙ u1.1, q.2 ∙ ap (λ n. [ vi64 n, vi64 mem_end ]) (ap (λ m0. i64_shl m0.pages 16) u1.0 ∙ new_shl))) (λ _ _ e. e) (λ _ q. q)
+                                                              (memory_end_keeps [ vi64 mem_end ] u1.2)) λ _ u2.
+                                                          keeps_cons {Mid = Same new_mem vg.locals [ vi64 mem_end, vi64 new_end, vi64 mem_end ]}
+                                                            (keeps_local_get 5 (vi64 mem_end) (rw u2.1 l5_f)
+                                                              λ _. (u2.0, u2.1, ap (λ st. vi64 _ ∷ st) u2.2)) λ _ u3.
+                                                          keeps_cons {Mid = Same new_mem vg.locals [ vi64 span, vi64 mem_end ]}
+                                                            (keeps_i64_binop b_sub new_end mem_end (vi64 span) [ vi64 mem_end ] u3.2
+                                                              (ap (λ x. some (vi64 x)) sub_eq) refl λ _. (u3.0, u3.1, refl)) λ _ u4.
+                                                          keeps_cons {Mid = OuterInv}
+                                                            (keeps_call free_idx (free_pages_func head) (free_pages_instrs head)
+                                                              [ vi64 mem_end, vi64 span ] [] found_f refl (rw u4.2 refl)
+                                                              (free_pages_keeps (λ _. rw u4.0 (rsw, fl_new, span_valid)) refl refl refl refl)
+                                                              (λ _ _ fp. (fp.0, rw u4.1 len_f, rw u4.1 l1_f, rw u4.1 l7_f))
+                                                              (λ _ _ fp. (fp.0, rw u4.1 len_f, rw u4.1 l1_f, rw u4.1 l7_f)))
+                                                          λ _ pout. keeps_br 0 pout
+                                                    ]
+                                              ]
+                                    ])
+                                (λ _ _ imp. absurd imp)
+                                (λ _ oinv. oinv)) λ _ _.
+                              keeps_unreachable in
+                        elim locked as (λ lk. Keeps m (AllocInvCap head top floor cap) (λ _. ⊥) Exit (MapRetCap head top floor cap)
+                            (when_locked lk (lock_code head)
+                              ++ [ loop (code_of (const (vi64 head) ∷ local_set 2
+                                    ∷ block (code_of [ loop (code_of (search_code head lk)) ])
+                                    ∷ grow_code head lk free_idx)),
+                                  unreachable ]) u_al) [
+                          | false ↦ after_lock false u_al (rw al.0 ok0) al.2 al.3 al.5 al.1
+                          | true ↦
+                              keeps_then (lock_keeps (rw al.0 ok0.1)) λ u_lk plk.
+                              after_lock true u_lk (ok0.0, plk.0) (rw plk.2 al.2) (rw plk.2 al.3)
+                                (rw plk.2 al.5) (plk.3 ∙ al.1)
+                        ]
+                ]
+          ]
+    ]
+
+-- ## Clean top-level corollaries
+
+-- Every step of running `_map_pages` from a state satisfying `FreeListOk` (under headroom
+-- `huge_align + round_up_val size`) preserves `AllocInvCap`.
+pub map_pages_keeps_all_steps : {m : Module} {head top floor free_idx size : ℕ} {locked : Bool}
+    {s : State}
+    → get_elem? m.funcs free_idx ≡ some (free_pages_func head)
+    → (bytes_in s.mem + (huge_align + round_up_val size) ≤ two64 → FreeListOk head top floor s.mem)
+    → s.stack ≡ []
+    → length s.locals ≡ 9
+    → get_elem? s.locals 0 ≡ some (vi64 size)
+    → (t : ℕ)
+    → AllocInvCap head top floor (huge_align + round_up_val size)
+        (run_for t m (with_code (record s { frames = [] }) (code_of (map_pages_instrs head locked free_idx)))).mem
+map_pages_keeps_all_steps {s = s} found_f pre stk len l0 t =
+    keeps_all_steps {Exit = λ _ _. ⊥} {s = s} (map_pages_keeps found_f pre stk len l0)
+      (λ hr. let ok = pre hr in (ok.0, free_list_to_step ok.1)) t
+
+-- When `_map_pages` returns a non-zero address `addr`, `top ≤ addr`, `floor ≤ addr`, and
+-- `addr % page_size ≡ 0`.
+pub map_pages_returns_above : {head top floor cap addr : ℕ} {t : State}
+    → MapRetCap head top floor cap t
+    → t.stack ≡ [ vi64 addr ]
+    → (addr ≡ 0 → ⊥)
+    → (top ≤ addr) × (floor ≤ addr) × (addr % page_size ≡ 0)
+map_pages_returns_above {addr = addr} ret stk nz =
+    let eq : ret.1 ≡ addr = grind_qf (ret.2, stk) in
+    elim ret.3 [
+      | inl z ↦ absurd (nz (sym eq ∙ z))
+      | inr ok ↦ (rw (← eq) ok.0, rw (← eq) ok.1, rw (← eq) ok.3)
+    ]

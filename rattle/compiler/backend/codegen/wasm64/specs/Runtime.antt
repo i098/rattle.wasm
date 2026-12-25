@@ -130,3 +130,47 @@ map_pages_instrs head locked =
 abbrev pub IsMapPages : ℕ → Bool → List ℕ → Type 0
 IsMapPages head locked bytes =
     (inner : List ℕ) × EncodesCode inner (code_of (map_pages_instrs head locked)) × (bytes ≡ inner ++ [ 0x0b ])
+
+-- The whole body of `_free_pages` before its `end`: locals 0 `start`, 1 `size`, 2 `end`, 3 `prev`,
+-- 4 `next`, 5 `after`. It returns immediately on size 0, finds the last range before `start`, joins
+-- adjacent ranges after and before it, or inserts a new range node.
+abbrev pub free_pages_instrs : ℕ → List Instr
+free_pages_instrs head =
+    [ local_get 1, i64_eqz, if_else (code_of [ return ]) cnil,
+      local_get 0, local_get 1 ] ++ round_up_code ++ [ i64_binop b_add, local_set 2,
+      const (vi64 head), local_set 3,
+      block (code_of [ loop (code_of [
+        local_get 3, load_i64 8 false 0, local_tee 4, i64_eqz, br_if 1,
+        local_get 4, local_get 0, i64_binop b_ge_u, br_if 1,
+        local_get 4, local_set 3, br 0 ]) ]),
+      local_get 4, local_set 5,
+      local_get 4, local_get 2, i64_binop b_eq,
+      if_else (code_of [
+        local_get 4, load_i64 8 false 8, local_set 2,
+        local_get 4, load_i64 8 false 0, local_set 5 ]) cnil,
+      local_get 3, const (vi64 head), i64_binop b_ne,
+      if_else (code_of [
+        local_get 3, load_i64 8 false 8, local_get 0, i64_binop b_eq,
+        if_else (code_of [
+          local_get 3, local_get 2, store_i64 8 8,
+          local_get 3, local_get 5, store_i64 8 0,
+          return ]) cnil ]) cnil,
+      local_get 0, local_get 5, store_i64 8 0,
+      local_get 0, local_get 2, store_i64 8 8,
+      local_get 3, local_get 0, store_i64 8 0 ]
+
+-- `free_pages_code`'s bytes: the body's instructions, then the `end` that closes the function.
+abbrev pub IsFreePages : ℕ → List ℕ → Type 0
+IsFreePages head bytes =
+    (inner : List ℕ) × EncodesCode inner (code_of (free_pages_instrs head)) × (bytes ≡ inner ++ [ 0x0b ])
+
+-- The whole body of the locking `_unmap_pages` wrapper before its `end`: takes the lock, calls
+-- `_free_pages` (placeholder index 0), and releases the lock.
+abbrev pub unmap_wrapper_instrs : ℕ → List Instr
+unmap_wrapper_instrs head =
+    lock_code head ++ [ local_get 0, local_get 1, call 0 ] ++ unlock_code head
+
+-- `unmap_wrapper_code`'s bytes: the body's instructions, then the `end` that closes the function.
+abbrev pub IsUnmapWrapper : ℕ → List ℕ → Type 0
+IsUnmapWrapper head bytes =
+    (inner : List ℕ) × EncodesCode inner (code_of (unmap_wrapper_instrs head)) × (bytes ≡ inner ++ [ 0x0b ])

@@ -81,20 +81,23 @@ library to the front end's logic.
   into `dest`.
   For a bulk or vector statement, and every other rvalue and target, it states only `Grows`: the
   code it emits starts with the code before it.
-- `map_pages_code` in `src/runtime.rt` states `IsMapPages head locked`: the code of
-  `_map_pages` is the `EncodesCode` of `specs/Runtime.antt`'s `map_pages_instrs head locked`,
-  then `end`. Each step of the routine (`lock_if`, `round_up`, `search_step`, `take_range`,
-  `grow_memory`, `unlock_if`) adds its named part of that list. The contract states which
-  instructions the routine has, not what they do at run time: that each address it gives is at
-  or above the stack's top is not proved yet, so `map_keeps_clear` keeps that as a premise.
+- `map_pages_code`, `free_pages_code` and `unmap_wrapper_code` in `src/runtime.rt` state
+  `IsMapPages head locked`, `IsFreePages head` and `IsUnmapWrapper head`: each routine's code is
+  the `EncodesCode` of `specs/Runtime.antt`'s instruction list, then `end`. Each step of
+  `_map_pages` (`lock_if`, `round_up`, `search_step`, `take_range`, `grow_memory`, `unlock_if`)
+  adds its named part of that list. `proofs/Ties.antt` equates those three instruction lists with
+  the ones `RattleWasm.Allocator` proves keep every free-list range at or above `top` (under the
+  `huge_align + round_up_val size` headroom bound), so `map_keeps_clear` derives `top ≤ address`
+  from `MapRetCap` instead of taking it as a premise.
 - Each lowering that `emit_statement` reaches, and `emit_body`, states that its output only grows
   (`grows`), and that it keeps the frame pointer's local, the locals' list and the first
   temporaries (`keeps`), so a statement's operands are read from the homes that the statement
   before it left.
 - `proofs/` holds the loop invariants of the LEB128 and section writers and their proofs;
   `proofs/Sections.antt` proves the import, export and code writers and the assembler.
-  `proofs/Ties.antt` proves the instruction lists of `RattleWasm.Lowerings`, `FloatSimulation`
-  and `WideSimulation` equal to the code the specs say the arith, float and wide lowerings emit.
+  `proofs/Ties.antt` proves the instruction lists of `RattleWasm.Lowerings`, `FloatSimulation`,
+  `WideSimulation` and `Allocator` equal to the code the specs say the arith, float, wide and
+  runtime allocator lowerings emit.
   `proofs/Runtime.antt` proves the runtime's contracts.
 
 ## Module

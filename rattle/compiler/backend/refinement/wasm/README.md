@@ -208,12 +208,12 @@ and the x86-64 and Linux layers.
   gives the callee's `WideMatches` for a 128-bit argument.
 - `FirstFrame`: the first frame. When the placement puts each static at or above the stack's
   top, as the backend does with its data above the 8 MiB stack, no block of MIR's first memory
-  has a byte below that top (`first_clear`), and a mapping of pages at or above it keeps the
-  range clear (`map_keeps_clear`). The runtime's `_map_pages` has a contract on the code it
-  emits, but no proof yet that the addresses it gives are at or above the top, so the mapping's
-  address stays a premise. `placed_first_clear` gives `first_clear` for a placement
-  read from a list of addresses at or above the top (`place_of`), which `data::place` gives
-  from its base (its `above` contract).
+  has a byte below that top (`first_clear`), and a mapping of pages from `_map_pages` keeps the
+  range clear (`map_keeps_clear`). `map_keeps_clear` no longer takes `top ≤ address` directly: it
+  takes `MapRetCap` from `RattleWasm.Allocator` with a non-zero return value and derives
+  `top ≤ address` through `map_pages_returns_above`. `placed_first_clear` gives `first_clear` for
+  a placement read from a list of addresses at or above the top (`place_of`), which `data::place`
+  gives from its base (its `above` contract).
 - `BodyWrites`: a body's writes. `RunsWithin` is a `RunsUnder` run with its `FrameWrites`, beside
   `ExitsWithin` and `ReturnsWithin`. Each
   join of `Bodies` carries the writes of its parts (`within_then`, `within_block`,
@@ -288,6 +288,16 @@ and the x86-64 and Linux layers.
   (`walk_and_link_keeps`), a module combining the spin lock, `call`, `memory.grow`, `memory.fill`,
   atomic unlock and `return` (`alloc_demo_keeps_below`), and a `RunInvariant` example
   (`nop_keeps_below`).
+- `FreeList`: sorted, non-overlapping, page-aligned free-list invariants (`FreeListAt`,
+  `FreeListOk`, `FreeListStepOk`, `AllocInv`) and single-operation preservation lemmas for
+  `_free_pages` (insertion, right/left coalescing) and `_map_pages` (take-whole, take-front,
+  take-middle-split, take-middle-end, raw pre-fill variants, `memory.fill` and `memory.grow`).
+- `Allocator`: unbounded `RattleWasm.Invariant` run proofs for `_free_pages` (`free_pages_keeps`),
+  `_unmap_pages` (`unmap_wrapper_keeps`) and `_map_pages` (`map_pages_keeps`,
+  `map_pages_keeps_all_steps`, `map_pages_returns_above`). Parameterized by headroom `cap`
+  (`AllocInvCap` / `BigMemCap`), with `cap = huge_align + round_up_val size` for `_map_pages`:
+  `runtime.rt` does not guard `align_up` in the top 2 MiB of `u64` or `start + need` for huge
+  `size` near `page_mask`, so those two wraparound paths remain outside the headroom bound.
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
