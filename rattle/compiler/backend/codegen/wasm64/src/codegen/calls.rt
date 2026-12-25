@@ -7,8 +7,8 @@
 use super::*;
 
 impl<'a> Codegen<'a> {
-    ghost { from RattleLemmas.Results use OnOk };
-    ghost { from RattleWasm.Syntax use b_add, const, global_get, global_set, i64_binop, load_i64, local_set };
+    ghost { from RattleLemmas.Results use IfOk, OnOk };
+    ghost { from RattleWasm.Syntax use b_add, const, global_get, global_set, i64_binop, load_i64, local_get, local_set };
     ghost { from std.List use List, ◌++◌ };
     ghost { from RattleWasm.Values use vi64 };
     ghost { from std.Bool use false };
@@ -64,7 +64,13 @@ impl<'a> Codegen<'a> {
     /// The table lives in pages from the runtime, since it depends on the outer witness's
     /// table and outlives this call.
     pub(super) fn emit_bundle_table(&mut self, args: &[u32]) -> Result<(), Refusal>
-        ensures out { specs.Grows self.old.out self.new.out }
+        ensures out {
+            OnOk result ((size slot count : ℕ) × (a b c d : List ℕ) × specs.Adds self.old.out a (const (vi64 size))
+              × specs.Appends a b (0x10 ∷ uleb 0) × specs.Adds b c (local_set (specs.extra_at self.old.tmp_f64.field-0 slot))
+              × specs.BundleParts self.old.tmp_f64.field-0 (specs.extra_at self.old.tmp_f64.field-0 slot) count c d
+              × specs.Adds d self.new.out (local_get (specs.extra_at self.old.tmp_f64.field-0 slot)))
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
     {
         let needed = (args.len() as u64)
@@ -111,7 +117,8 @@ impl<'a> Codegen<'a> {
 
     /// Pushes the table address of a term, including one opened by a `WithWitness` scope.
     pub(super) fn emit_term_table(&mut self, index: u32) -> Result<(), Refusal>
-        ensures out { specs.Grows self.old.out self.new.out }
+        ensures out { OnOk result (specs.PushesTermTable self.old.tmp_f64.field-0 self.old.out self.new.out) }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
     {
         if index < self.outer_term_count()? {
@@ -154,7 +161,8 @@ impl<'a> Codegen<'a> {
     /// 0, which no table pointer is, as each table that a program has comes from a `TablePointer`
     /// or is a part of one.
     pub(super) fn emit_table_arg(&mut self, arg: GenericArg) -> Result<(), Refusal>
-        ensures out { specs.Grows self.old.out self.new.out }
+        ensures out { OnOk result (specs.PushesTableArg self.old.frame_local.field-0 self.old.locals self.old.tmp_f64.field-0 arg self.old.out self.new.out) }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
     {
         match arg {
@@ -189,7 +197,10 @@ impl<'a> Codegen<'a> {
 
     /// Pushes the slot of a witness's method, which lies below the witness's table.
     pub(super) fn emit_method_slot(&mut self, witness: GenericArg, index: u32) -> Result<(), Refusal>
-        ensures out { specs.Grows self.old.out self.new.out }
+        ensures out {
+            OnOk result (specs.PushesMethodSlot self.old.frame_local.field-0 self.old.locals self.old.tmp_f64.field-0 witness index self.old.out self.new.out)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
     {
         if let GenericArg::Known(term) = witness {
@@ -546,7 +557,11 @@ impl<'a> Codegen<'a> {
         witness: GenericArg,
         index: u32,
     ) -> Result<(), Refusal>
-        ensures out { specs.Grows self.old.out self.new.out }
+        ensures out {
+            OnOk result (specs.ReadsConstant self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0 self.old.tmp_f64.field-0 dest witness index
+              self.old.out self.new.out)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
     {
         let info = self.local_info(dest)?;
@@ -586,7 +601,11 @@ impl<'a> Codegen<'a> {
         function_ref: FunctionRef<'_>,
         arguments: mir::List<'_, Operand>,
     ) -> Result<(), Refusal>
-        ensures out { specs.Grows self.old.out self.new.out }
+        ensures out {
+            OnOk result (specs.EmitsCall self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0 self.old.tmp_f64.field-0 dest function_ref arguments
+              self.old.out self.new.out)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
     {
         let target: ItemId = match function_ref {
@@ -658,7 +677,11 @@ impl<'a> Codegen<'a> {
         slot: Slot,
         arguments: mir::List<'_, Operand>,
     ) -> Result<(), Refusal>
-        ensures out { specs.Grows self.old.out self.new.out }
+        ensures out {
+            OnOk result (specs.CallsIndirect self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0
+              self.old.tmp_f64.field-0 dest arguments slot self.old.out self.new.out)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
     {
         let mut params: Vec<ValType> = Vec::new();
@@ -717,7 +740,11 @@ impl<'a> Codegen<'a> {
     /// Pushes an argument, and gives the bytes of stack it took, which `free_stack` gives back after
     /// the call.
     pub(super) fn emit_argument(&mut self, argument: Operand, passing: Passing) -> Result<u64, Refusal>
-        ensures out { specs.Grows self.old.out self.new.out }
+        ensures out {
+            IfOk result λ taken. specs.PassesArgument self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0 argument passing taken
+              self.old.out self.new.out
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
     {
         match passing {
@@ -779,7 +806,8 @@ impl<'a> Codegen<'a> {
 
     /// The address that a callee writes its result to, when its result is passed by address.
     pub(super) fn emit_result_address(&mut self, dest: Local) -> Result<(), Refusal>
-        ensures out { specs.Grows self.old.out self.new.out }
+        ensures out { OnOk result (specs.PushesResultAddress self.old.frame_local.field-0 self.old.locals dest self.old.out self.new.out) }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
     {
         let dest_info = self.local_info(dest)?;
@@ -793,7 +821,11 @@ impl<'a> Codegen<'a> {
 
     /// Stores a call's result, which is on the value stack, into `dest`.
     pub(super) fn store_result(&mut self, dest: Local, passing: Passing) -> Result<(), Refusal>
-        ensures out { specs.Grows self.old.out self.new.out }
+        ensures out {
+            OnOk result (specs.StoresResult self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0 self.old.tmp_f64.field-0 dest passing
+              self.old.out self.new.out)
+        }
+        ensures grows { specs.Grows self.old.out self.new.out }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64)) }
     {
         match passing {
@@ -813,7 +845,10 @@ impl<'a> Codegen<'a> {
                 let ValueKind::Scalar(dest_scalar) = dest_info.kind else {
                     return Err(Refusal::IllTyped);
                 };
-                let temporary = self.scalar_tmp(Scalar::Float(format));
+                let temporary = match format {
+                    Format::Binary32 => AnyLocal::F32(self.tmp_f32),
+                    Format::Binary64 => AnyLocal::F64(self.tmp_f64),
+                };
                 self.local_set(temporary);
                 self.local_address(dest);
                 self.local_get(temporary);
