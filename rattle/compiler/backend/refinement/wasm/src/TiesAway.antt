@@ -4,7 +4,8 @@
 -- Rounding to a whole number with ties away from zero. Wasm has no instruction for it, so the
 -- backend computes `trunc(x) + copysign(|x - trunc(x)| >= 0.5 ? 1 : 0, x)` in f64, and an f32 by
 -- way of f64. This module proves that the code gives the pattern of `to_whole ties_away` for
--- every input pattern, NaNs and infinities included.
+-- every input pattern, NaNs and infinities included, and that the whole statement, strict or
+-- `any_nan`, stores MIR's value.
 --
 -- The proof works on values: add, subtract and compare see only the value of a finite float, and
 -- `round` only the value of its fraction. Each result on the way is exact in the format, so it
@@ -45,6 +46,29 @@ from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from RattleDenotation.Expressions use Locals, update
+from RattleLanguage.Operators use unary_value
+from RattleLanguage.Syntax use Local, any_nan, strict
+from RattleLanguage.Syntax use to_whole as op_to_whole
+from RattleLanguage.Value use Value, float, maybe_nan
+from RattleMemory.Memory use Memory as MirMemory
+from RattleWasm.Execution use get_elem?-set_other
+from RattleWasm.FloatOps use
+    NanMatches, Operand, any_nan_kept, any_nan_result, float_bytes-pos, load_operand, maybe,
+    nan_matches_keep, nan_matches_store, nan_suits, nan_width, operand_float, operand_reads,
+    operand_value, plain, store_nan_local, to_whole-canonicalize, to_whole-tidy
+from RattleWasm.FloatSimulation use float_home, load_float_local, store_float_local
+from RattleWasm.Machine use vfloat
+from RattleWasm.Encoding use float_bytes
+from RattleWasm.Matching use Home, Homes, Matches, matches_keep, matches_store, suits
+from RattleWasm.Memory use store_le
+from RattleWasm.Simulation use address_code, push_address
+from RattleWasm.Syntax use load_f, store_f
+from RattleWasm.Values use vi64
+from std.Logic use ◌⊎◌
+from std.Option use Option, some-injective
+-- `some` and `none` name variables in the proofs above, so the constructors take other names here.
+from std.Option use none as nothing, some as just
 
 -- `emit_round_ties_away` with scratch local `x`, as the backend's specs write it.
 abbrev pub ties_away_code : (x : ℕ) → List Instr
@@ -717,3 +741,175 @@ ties_away_runs32 m s x c below on_top inside =
       (executes_append (ties_away_runs m promoted_state x wide below refl inside)
         (executes_to (ap (λ v. with_code (record done { stack = vf32 v ∷ below }) cnil) (ties_away_value32 c))
           (exec_f32_demote_f64 m _ _ below refl)))
+
+-- ## Statements
+
+-- `emit_to_whole`'s code for ties away from zero after the operand, as `to_whole_code` writes it:
+-- an f64 rounds in place, and an f32 is promoted first and demoted after.
+abbrev pub ties_away_whole : Format → ℕ → List Instr
+ties_away_whole binary32 x = f64_promote_f32 ∷ (ties_away_code x ++ [ f32_demote_f64 ])
+ties_away_whole binary64 x = ties_away_code x
+
+-- Either format's code pushes the pattern of `to_whole ties_away`, and leaves its scratch local
+-- `x` set.
+pub ties_away_whole_runs : (m : Module) (s : State) (f : Format) (x c : ℕ) (below : List Val)
+    → s.stack ≡ vfloat f c ∷ below
+    → ltb x (length s.locals) ≡ true
+    → (v : Val)
+      × Executes m (ties_away_whole f x) s
+          (record s { locals = set s.locals x v;
+            stack = vfloat f (to_bits f (to_whole ties_away f (of_bits f c))) ∷ below })
+ties_away_whole_runs m s binary32 x c below on_top inside =
+    (vf64 (f64_promote_bits c), ties_away_runs32 m s x c below on_top inside)
+ties_away_whole_runs m s binary64 x c below on_top inside =
+    (vf64 c, ties_away_runs m s x c below on_top inside)
+
+-- MIR's strict rounding of a `float` has a value only when the rounded float is no NaN, and the
+-- value is that float's pattern.
+pub strict_ties_away_value : (f : Format) (a : ℕ) (v : Value)
+    → unary_value (op_to_whole strict ties_away) (float f a) ≡ just v
+    → v ≡ float f (to_bits f (to_whole ties_away f (of_bits f a)))
+strict_ties_away_value binary32 a v gives = grind_qf (gives)
+strict_ties_away_value binary64 a v gives = grind_qf (gives)
+
+-- The statement `target = source.round()` on two `float` locals, as `emit_to_whole` lowers MIR's
+-- strict rounding with ties away from zero, with scratch f64 local `x`: when MIR gives a value,
+-- the code runs to a state that matches the MIR state where `target` holds it.
+pub strict_ties_away_assign : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (f : Format)
+    (target source : Local) (home source_home : Home) (a x : ℕ) (result : Value)
+    → (matched : Matches homes frame_local locals memory s)
+    → homes target ≡ just home
+    → homes source ≡ just source_home → locals source ≡ just (float f a)
+    → ltb x (length s.locals) ≡ true → eqb x frame_local ≡ false
+    → unary_value (op_to_whole strict ties_away) (float f a) ≡ just result
+    → suits home result ≡ true
+    → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ (((address_code frame_local source_home.offset ++ [ load_f f 0 ]) ++ ties_away_whole f x)
+              ++ [ store_f f 0 ]))
+          s t
+      × Matches homes frame_local (update locals target result) memory t
+unfolding matches_keep
+strict_ties_away_assign {homes} {frame_local} {locals} {memory} m s f target source home source_home
+    a x result matched at sa has inside distinct gives suited =
+  let is_result = strict_ties_away_value f a result gives in
+  let bits : ℕ = to_bits f (to_whole ties_away f (of_bits f a)) in
+  let fits : suits home (float f bits) ≡ true = subst (λ v. suits home v ≡ true) is_result suited in
+  let lives = matched.lives target home at in
+  let pushed = record s { stack = vi64 (matched.frame + home.offset) ∷ s.stack } in
+  let still : Matches homes frame_local locals memory pushed = matches_keep matched refl refl refl in
+  let loaded = record pushed { stack = vfloat f a ∷ pushed.stack } in
+  let rounds = ties_away_whole_runs m loaded f x a pushed.stack refl inside in
+  let s1 = record s { locals = set s.locals x rounds.0 } in
+  let kept : Matches homes frame_local locals memory s1 =
+    matches_keep matched (get_elem?-set_other s.locals x frame_local rounds.0 distinct) refl refl in
+  ( record s1 { mem = store_le home.width bits s.mem (matched.frame + home.offset) }
+  , executes_append
+      (push_address m s frame_local matched.frame home.offset matched.frame_is
+        (grind_qf (lives.0, lives.2)))
+      (executes_append
+        (executes_append (load_float_local m pushed source source_home f a still sa has) rounds.1)
+        (store_float_local m s1 target home f bits kept at (float_home home f bits fits).0))
+  , subst (λ v. Matches homes frame_local (update locals target v) memory
+        (record s1 { mem = store_le home.width bits s.mem (matched.frame + home.offset) }))
+      (sym is_result) (matches_store target home (float f bits) kept at fits) )
+
+-- MIR's `any_nan` rounding of an operand.
+ties_away_mir : (f : Format) (a : Operand)
+    → unary_value (op_to_whole any_nan ties_away) (operand_value f a)
+      ≡ just (any_nan_result f (to_whole ties_away f (operand_float f a)))
+ties_away_mir binary32 (plain _) = refl
+ties_away_mir binary32 (maybe (just _)) = refl
+ties_away_mir binary32 (maybe nothing) = refl
+ties_away_mir binary64 (plain _) = refl
+ties_away_mir binary64 (maybe (just _)) = refl
+ties_away_mir binary64 (maybe nothing) = refl
+
+-- The statement `target = source.round()` with MIR's `any_nan` rounding with ties away from zero,
+-- on an operand local, a `float` or a `maybe_nan`, as `emit_to_whole` lowers it with scratch f64
+-- local `x`: the code runs to a state that matches the MIR state where `target` holds MIR's result.
+pub any_nan_ties_away_assign : {homes nans : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (f : Format)
+    (target source : Local) (home source_home : Home) (a : Operand) (x : ℕ) (result : Value)
+    → (w : NanMatches homes nans frame_local locals memory s)
+    → nans target ≡ just home
+    → (homes source ≡ just source_home) ⊎ (nans source ≡ just source_home)
+    → locals source ≡ just (operand_value f a)
+    → ltb x (length s.locals) ≡ true → eqb x frame_local ≡ false
+    → unary_value (op_to_whole any_nan ties_away) (operand_value f a) ≡ just result
+    → nan_suits home result ≡ true
+    → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ (((address_code frame_local source_home.offset ++ [ load_f f 0 ]) ++ ties_away_whole f x)
+              ++ [ store_f f 0 ]))
+          s t
+      × NanMatches homes nans frame_local (update locals target result) memory t
+any_nan_ties_away_assign {homes} {nans} {frame_local} {locals} {memory} m s f target source home
+    source_home a x result w at sa ha inside apart gives suited =
+  let pushed = record s { stack = vi64 (w.matched.frame + home.offset) ∷ s.stack } in
+  let still : NanMatches homes nans frame_local locals memory pushed = nan_matches_keep w refl refl refl in
+  let first = load_operand m pushed source source_home f a still sa ha in
+  let r : Float = to_whole ties_away f (of_bits f first.0) in
+  let same : to_whole ties_away f (operand_float f a) ≡ r =
+    sym (to_whole-canonicalize ties_away f (operand_float f a))
+    ∙ ap (to_whole ties_away f) (sym (operand_reads f a first.0 first.2))
+    ∙ to_whole-canonicalize ties_away f (of_bits f first.0) in
+  let is_result : result ≡ any_nan_result f r =
+    sym (some-injective _ _ (sym (ties_away_mir f a) ∙ gives)) ∙ ap (any_nan_result f) same in
+  let fits : nan_suits home (any_nan_result f r) ≡ true =
+    subst (λ v. nan_suits home v ≡ true) is_result suited in
+  let lives = w.lives target home at in
+  let wide : home.width ≡ float_bytes f = nan_width home f _ fits in
+  let some_bytes : 0 < float_bytes f = float_bytes-pos f in
+  let loaded = record pushed { stack = vfloat f first.0 ∷ pushed.stack } in
+  let rounds = ties_away_whole_runs m loaded f x first.0 pushed.stack refl inside in
+  let s1 = record s { locals = set s.locals x rounds.0 } in
+  let kept : NanMatches homes nans frame_local locals memory s1 =
+    nan_matches_keep w (get_elem?-set_other s.locals x frame_local rounds.0 apart) refl refl in
+  let done = record s1 { mem = store_le home.width (to_bits f r) s.mem (w.matched.frame + home.offset) } in
+  ( done
+  , executes_append
+      (push_address m s frame_local w.matched.frame home.offset w.matched.frame_is
+        (omega only (lives.1, some_bytes, wide)))
+      (executes_append (executes_append first.1 rounds.1)
+        (store_nan_local m s1 target home f (to_bits f r) kept at wide))
+  , subst (λ v. NanMatches homes nans frame_local (update locals target v) memory done)
+      (sym is_result)
+      (nan_matches_store target home (any_nan_result f r) (to_bits f r) kept at fits
+        (any_nan_kept f r home (to_whole-tidy ties_away f (of_bits f first.0)) fits)) )
+
+-- On a `maybe_nan` operand the type is a `maybe_nan` already, so a strict rounding gives what
+-- `any_nan` gives, and `emit_to_whole` emits the same code for both.
+pub strict_ties_away_same : (f : Format) (n : Option ℕ)
+    → unary_value (op_to_whole strict ties_away) (maybe_nan f n)
+      ≡ unary_value (op_to_whole any_nan ties_away) (maybe_nan f n)
+strict_ties_away_same binary32 n = refl
+strict_ties_away_same binary64 n = refl
+
+-- The statement `target = source.round()` with MIR's strict rounding with ties away from zero on
+-- a `maybe_nan` local: the code runs to a state that matches the MIR state where `target` holds
+-- MIR's result.
+pub strict_nan_ties_away_assign : {homes nans : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (f : Format)
+    (target source : Local) (home source_home : Home) (n : Option ℕ) (x : ℕ) (result : Value)
+    → (w : NanMatches homes nans frame_local locals memory s)
+    → nans target ≡ just home
+    → nans source ≡ just source_home
+    → locals source ≡ just (maybe_nan f n)
+    → ltb x (length s.locals) ≡ true → eqb x frame_local ≡ false
+    → unary_value (op_to_whole strict ties_away) (maybe_nan f n) ≡ just result
+    → nan_suits home result ≡ true
+    → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ (((address_code frame_local source_home.offset ++ [ load_f f 0 ]) ++ ties_away_whole f x)
+              ++ [ store_f f 0 ]))
+          s t
+      × NanMatches homes nans frame_local (update locals target result) memory t
+strict_nan_ties_away_assign m s f target source home source_home n x result w at sa ha inside apart
+    gives suited =
+  any_nan_ties_away_assign m s f target source home source_home (maybe n) x result w at (inr sa) ha
+    inside apart (sym (strict_ties_away_same f n) ∙ gives) suited

@@ -155,7 +155,11 @@ and the x86-64 and Linux layers.
   ties_away` for every input pattern, NaNs and infinities included. The value lemmas under it:
   add, subtract and compare see only the value of a finite float (`add_same`, `sub_value`,
   `le_value`), `round` sees only the value of its fraction (`round_same`), and a value that the
-  format holds exactly reads back from its pattern (`reread`).
+  format holds exactly reads back from its pattern (`reread`). The whole statement, as
+  `to_whole_code` writes it (`ties_away_whole`): MIR's strict rounding of a `float`
+  (`strict_ties_away_assign`), its `any_nan` rounding of a `float` or a `maybe_nan`
+  (`any_nan_ties_away_assign`), and its strict rounding of a `maybe_nan`, which gives what
+  `any_nan` gives (`strict_nan_ties_away_assign`), each store MIR's value and leave a matching state.
 - `WideMore`: more 128-bit lowerings on `WideMatches` homes. A 128-bit constant's four
   instructions store its 16 bytes; the whole bitwise statement; the six comparisons, signed and
   unsigned; strict add and subtract, which do not trap where MIR defines the result, and
@@ -426,9 +430,7 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `min`, `max`, bitwise operations, shifts and rotates of `IntOps`, `Counts` and `Swaps` each have
   a statement run too.
 - Floats: `min` and `max` have no lowering (the backend refuses them), and no lemma relates
-  `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero
-  has its code's run (`TiesAway`), but no lemma yet relates it to MIR's strict or `any_nan`
-  statement. The backend refuses a
+  `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. The backend refuses a
   cast to or from a 128-bit integer and a saturating cast between integers or to a float or
   `bool`, so these have no code to prove.
 - 128-bit integers: the backend refuses casts between 128-bit integers and floats, saturating
