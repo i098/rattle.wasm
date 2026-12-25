@@ -92,8 +92,10 @@ and the x86-64 and Linux layers.
   instruction steps; `wrap32-mod-256` and `start_status_of_word` show the exit status is the
   returned word modulo 256. `wrote_event_matches_row`, `proc_exit_event_matches_row` and
   `fd_write_step` tie the `fd_write` and `proc_exit` events to their `wasi_calls` rows and
-  requests; `prep_host_records_no_event` and `map_refused_not_shown` show the runtime's
-  argument-prep WASI calls and MIR's allocator refusals add no shown event.
+  requests; `map_refused_not_shown` shows MIR's allocator refusals add no shown event, and
+  `RuntimeOps`' `host_args_sizes_get_step`, `host_args_get_step`, `host_environ_sizes_get_step`
+  and `host_environ_get_step` show the runtime's argument-prep WASI calls pop their two i32
+  parameters, push ENOSYS and leave the state otherwise unchanged.
   `matched_events_exited`, `mir_explains_at_exit` and `mir_explains_unchanged` build
   `MirExplains` for an exit or non-exit snapshot from those facts.
 - `Execution`: `Executes m instrs s t`, which says that running `instrs` from `s` reaches `t`
@@ -340,6 +342,29 @@ and the x86-64 and Linux layers.
   refuses a size above `map_limit` (4 MiB below `2 ^ 64`), and before each walk its `room_code`
   returns 0 unless the memory, 2 MiB and `need` fit below `2 ^ 64` (`room_keeps`), so neither
   the aligned start nor `start + need` wraps.
+- `Startup`: `_start`'s data-segment prefix. `data_prefix_instrs address count` is
+  `[ const (vi64 address), const (vi32 0), const (vi32 count), memory_init 0, data_drop 0 ]`;
+  `start_data_executes` runs it from a state whose segment 0 has `count` bytes and whose memory
+  has room, and `start_with_data_calls_main` joins that run to `Proofs/RuntimeCalls`'
+  `start_tail_runs` so a module whose `_start` is the data prefix followed by
+  `call main; i32.wrap_i64; call proc_exit` exits with `main`'s returned word modulo 256.
+  `start_with_prefix_calls_main` takes any extra prefix run that keeps the stack and frame list
+  empty between the data prefix and the call-main tail, giving the hook for argument preparation,
+  and `start_with_size_queries_calls_main` uses it for the two WASI size queries
+  `prep_arguments` emits first (`args_sizes_get` at `bounds + 48` and `environ_sizes_get` at
+  `bounds + 56`, through `RuntimeOps.exec_prep_size_queries`).
+- `RuntimeOps`: how the runtime's page routines and `_start`'s argument preparation meet MIR's
+  memory operations. `map_pages_performed` shows `perform_memory wasm64 (map_pages size) (some
+  address) memory` adds one zeroed `pages_block address size` and returns a pointer into it when
+  `allocate`'s alignment, bounds and clearance tests hold; `map_pages_allocates` derives those
+  tests from `Allocator.map_pages_returns_above` for a non-zero return; `map_pages_refused` shows
+  the `none` choice leaves memory alone. `unmap_pages_performed` runs `perform_memory wasm64
+  (unmap_pages pointer size) tt memory` to a holes update when `access` finds a live pages block
+  and the range starts and ends on pages; `free_valid_hole_aligned` extracts that alignment from
+  `Allocator.FreeValid`. `exec_prep_size_queries` runs the two WASI size-query instruction
+  sequences, `exec_args_get`, `exec_environ_get` and `exec_prep_host_gets` run the runtime's two
+  host pointer calls on its i64 pointer and buffer locals with `host_get_instrs`, and
+  `exec_store_bound_zero` and `exec_store_bound_pair` run the `store_bound` writes.
 - `RunsAs`: the lift from a simulation (`Simulation`) of the compiled function's wasm run to
   `RunsAs`. A clean step advances thread 0 while it is awake and passes over no pending write.
   `Simulation` is time-indexed: at every wasm time it gives a related MIR state, the segment of
@@ -512,8 +537,10 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `fd_write` event (`Proofs/SystemCalls`' `fd_write_matches_its_event` and `Proofs/RuntimeCalls`'
   `fd_write_step`), but neither says which bytes were written: that needs the raw calls to take
   pointers. `start_calls_main` assumes `_start`'s body is the runtime's `call main; i32.wrap_i64;
-  call proc_exit` tail; `_start`'s optional data segment and argument preparation prefix are not
-  covered by that lemma.
+  call proc_exit` tail; `start_with_data_calls_main` covers the data-segment prefix before that
+  tail, but the whole argument-preparation sequence (`prep_arguments`, including `widen_pointers`'
+  loop and the `_map_pages` call's branch to the runtime routine) is not joined into one run, and
+  the runtime routines' `Keeps` proofs are not yet lifted into `RunsAs.Simulation`.
 - `//compiler/backend/codegen/wasm64:wasm64_backend_test` proves the backend's own contracts:
   no overflow, no lossy cast and no out-of-bounds index, for every input. No Rattle proof crate
   mounts this library yet, so no `theorem_test` proves `RunsAs` or `IsCompiledFrom` for wasm.
