@@ -121,7 +121,11 @@ and the x86-64 and Linux layers.
   `binary32` and `binary64` push or store MIR's value. `NanMatches` gives a home to a value that
   may be a NaN (`maybe_nan`): a known value lives as its bits, an unknown one as any NaN pattern.
   On such homes, `any_nan` add, subtract, multiply, divide, square root and the four roundings to
-  a whole number simulate MIR.
+  a whole number simulate MIR, and so do their strict forms on `maybe_nan` operands. A cast within
+  one float format emits no code and keeps the pattern, which is MIR's value. The rounding casts
+  to `maybe_nan` from an integer, from a float of the same format and from a float or `maybe_nan`
+  of the other format store MIR's value. The NaN check of a strict rounding cast to a `float`
+  traps on a NaN's pattern and passes any other.
 - `WideMore`: more 128-bit lowerings on `WideMatches` homes. A 128-bit constant's four
   instructions store its 16 bytes; the whole bitwise statement; the six comparisons, signed and
   unsigned; strict add and subtract, which do not trap where MIR defines the result, and
@@ -272,11 +276,10 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   constant's scalar and bits. Other binary and unary lowerings, constant operands and 128-bit
   compares into a scalar have no statement run yet.
 - Floats: `min` and `max` have no lowering (the backend refuses them), and no lemma relates
-  `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero, a
-  strict rounding cast from a `maybe_nan` value to a float with its trap on NaN, and rounding
-  casts to `maybe_nan` have no lemma. A cast within one float format emits no code and has no
-  lemma. `NanMatches` covers only `any_nan` operations: strict float lowerings on `maybe_nan`
-  operands and `any_nan` rounding with ties away from zero have no lemma. The backend refuses a
+  `fb_min` or `fb_max` to MIR's `minimum` or `maximum`. Rounding with ties away from zero,
+  strict or `any_nan`, has no lemma. A strict rounding cast from a `maybe_nan` value to a float
+  has no whole-statement lemma: after its NaN check passes, the code that `emit_scalar_rounding_cast`
+  emits leaves no value for the store that follows. The backend refuses a
   cast to or from a 128-bit integer and a saturating cast between integers or to a float or
   `bool`, so these have no code to prove.
 - 128-bit integers: the backend refuses casts between 128-bit integers and floats, saturating
