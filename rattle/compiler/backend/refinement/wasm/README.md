@@ -402,8 +402,13 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `vi64 (cond holds 1 0)` (`operand_runs_bool_under`); a switch subject's store bytes decode to
   its masked push and `local.set tmp` (`decode_stores_switched`), and its mask and `local.set`
   tail run to `tmp` for bits that fit the mask (`mask_runs_switched`,
-  `stores_switched_tail_runs`). No lemma yet joins these to `Induction`'s leaf, condition and
-  switch-subject premises for a whole `emit_statement`. `EmitsStatement` gives exact code for a
+  `stores_switched_tail_runs`). `proofs/Join` joins a body's or statement's `BodyBytes` or
+  `StatementBytes` shape to `BodyWrites.WithinBody` and `WithinStatement` (and arms and keys): from
+  the bytes and the `Coded` decoder of each open part (a leaf's settling run, a return's
+  caller-result run, a condition's push and a subject's store) it gives the `Induction` premises
+  with their memory write bounds, so `body_ends_within` takes the joined body without a separate
+  leaf premise. The leaf and return decoders still take each statement's run as a premise.
+  `EmitsStatement` gives exact code for a
   scalar assignment, a store, a return, an exit, an abort, an unreachable statement, a block, a
   loop, a `Cond`, a switch and a statement with storage or a witness, and only that the code grows
   for a call, a constant read, a bulk or vector statement and the assignment of another rvalue or

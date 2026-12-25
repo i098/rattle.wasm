@@ -1,0 +1,166 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Join the bytes of `BodyShape` to Induction's statement premises with write bounds.
+--
+-- `within_statement`, `within_body`, `within_arms` and `within_keys` mirror
+-- `RattleWasm.Shapes.lowers_*`, but produce `BodyWrites.Within*`: every leaf, condition push,
+-- switch subject and return run carries its memory write bound, so `body_ends_within` receives
+-- them without reopening the `StatementBytes` shape.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Join ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from std.List use List, [], ◌++◌, ◌∷◌, append_assoc
+from std.Bool use Bool, false, true
+from std.Option use Option, none, some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from native.List use length
+from native.Bool use leb
+from RattleLanguage.Syntax use Arms, Body, Operand, Statement, Ty, skip, ◌⨾◌
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Value
+from RattleDenotation.Expressions use Locals
+from RattleWasm.Shapes use
+    ArmsBytes, BodyBytes, Coded, KeysBytes, StatementBytes, bytes_arm, bytes_block, bytes_cond,
+    bytes_exit, bytes_leaf, bytes_loop, bytes_keys_none, bytes_keys_skip, bytes_keys_test,
+    bytes_otherwise, bytes_seq, bytes_skip, bytes_switch, encodes_append, encodes_one
+from RattleWasm.Bodies use key_test, loop_code
+from RattleWasm.Encoding use const_bytes, empty_type, end_code, uleb
+from RattleWasm.Values use vi64
+from RattleWasm.Induction use
+    PushesCondition, Settles, run_reserved, wasm_depth
+from RattleWasm.BodyWrites use
+    ReturnsAsIn, SettlesIn, StoresSubjectIn, WithinArms, WithinBody, WithinKeys, WithinStatement,
+    within_arm, within_block_stmt, within_cond_stmt, within_exit_stmt, within_keys_none,
+    within_keys_skip, within_keys_test, within_leaf, within_loop_stmt, within_otherwise,
+    within_return_stmt, within_seq, within_skip, within_switch_stmt
+from RattleWasm.Memory use Memory
+from RattleWasm.Machine use State
+from RattleDenotation.Context use Context
+from RattleWasm.Syntax use Instr, Module, b_ne, block, br, cnil, code_of, const, i64_binop, if_else, loop
+
+-- The structural join: from the shape's bytes, the code, its encoding and `WithinStatement`.
+mod _ (Writes : Memory → Memory → Type 0)
+    (writes_same : (mem : Memory) → Writes mem mem)
+    (writes_then : (a b c : Memory) → Writes a b → Writes b c → Writes a c)
+    (m : Module) (context : Context) (types : List Ty) (Holds : Locals → State → Type 0) (count : ℕ)
+    (Gives : Value → State → Type 0)
+    (Leaf : List Bool → Statement → List ℕ → Type 0) (Pushes : Operand → List ℕ → Type 0)
+    (Stores : Operand → (scratch mask : ℕ) → List ℕ → Type 0)
+    (leaf : (control : List Bool) (statement : Statement) (bytes : List ℕ) → Leaf control statement bytes
+        → Coded bytes (λ code. (locals : Locals) (s : State) → Holds locals s
+            → SettlesIn Writes writes_same writes_then m context types Holds count Gives code
+                (run_reserved m context types Holds count Gives statement locals) s))
+    (returns : (control : List Bool) (source : Operand) (bytes : List ℕ)
+        → Leaf control (Mir.return source) bytes
+        → Coded bytes (λ code. ReturnsAsIn Writes writes_same writes_then
+            m context types Holds count Gives source code))
+    (pushes : (condition : Operand) (bytes : List ℕ) → Pushes condition bytes
+        → Coded bytes (PushesCondition m context types Holds count Gives condition))
+    (stores : (subject : Operand) (scratch mask : ℕ) (bytes : List ℕ) → Stores subject scratch mask bytes
+        → Coded bytes (λ code.
+            StoresSubjectIn Writes writes_same writes_then m context types Holds count Gives
+              subject code scratch mask))
+    where
+  -- `bytes_leaf` covers every leaf including `return`; a return carries its caller-result premise,
+  -- every other leaf its settling premise.
+  leaf_statement : (control : List Bool) (statement : Statement) (bytes : List ℕ)
+      → Leaf control statement bytes
+      → Coded bytes (λ code. WithinStatement Writes writes_same writes_then
+          m context types Holds count Gives control statement code)
+  leaf_statement control (Mir.return source) bytes l =
+      let c = returns control source bytes l in (c.0, c.1, within_return_stmt c.2)
+  leaf_statement control statement bytes l =
+      let c = leaf control statement bytes l in (c.0, c.1, within_leaf c.2)
+
+  mutual
+    pub within_statement : {control : List Bool} {statement : Statement} {bytes : List ℕ}
+        → StatementBytes Leaf Pushes Stores control statement bytes
+        → Coded bytes (λ code. WithinStatement Writes writes_same writes_then
+            m context types Holds count Gives control statement code)
+    within_statement {control} {statement} {bytes} (bytes_leaf l) =
+        leaf_statement control statement bytes l
+    within_statement (bytes_block {inner = inner} b) =
+        let c = within_body b in
+        ([ block (code_of c.0) ], encodes_one {instr = block (code_of c.0)} (inner, c.1, refl),
+          within_block_stmt c.2)
+    within_statement (bytes_loop {inner = inner} b) =
+        let c = within_body b in
+        ([ loop (loop_code c.0) ],
+          encodes_one {instr = loop (loop_code c.0)}
+            (inner ++ (0x0c ∷ uleb 0),
+              encodes_append c.0 {b = 0x0c ∷ uleb 0} c.1 (encodes_one {instr = br 0} refl), refl),
+          within_loop_stmt c.2)
+    within_statement {control} (bytes_cond {condition = condition} {push = push} {yes = ys} {no = ns} p t f) =
+        let pc = pushes condition push p in
+        let tc = within_body t in
+        let fc = within_body f in
+        (pc.0 ++ [ const (vi64 0), i64_binop b_ne, if_else (code_of tc.0) (code_of fc.0) ],
+          encodes_append pc.0 pc.1
+            (encodes_append [ const (vi64 0) ] {ys = [ i64_binop b_ne, if_else (code_of tc.0) (code_of fc.0) ]}
+              (encodes_one {instr = const (vi64 0)} refl)
+              (encodes_append [ i64_binop b_ne ] {a = [ 0x52 ]} {b = 0x04 ∷ empty_type ∷ ys ++ 0x05 ∷ ns ++ [ end_code ]}
+                {ys = [ if_else (code_of tc.0) (code_of fc.0) ]}
+                (encodes_one {instr = i64_binop b_ne} refl)
+                (encodes_one {instr = if_else (code_of tc.0) (code_of fc.0)} (ys, ns, tc.1, fc.1, inl refl)))),
+          within_cond_stmt pc.2 tc.2 fc.2)
+    within_statement (bytes_exit {control} depth) =
+        ([ br (wasm_depth control depth) ], encodes_one {instr = br (wasm_depth control depth)} refl,
+          within_exit_stmt depth)
+    within_statement {control} (bytes_switch {subject = subject} {push = push} {more = more} {scratch = scratch} {mask = mask} s a) =
+        let sc = stores subject scratch mask push s in
+        let ac = within_arms a in
+        (sc.0 ++ [ block (code_of ac.0) ],
+          encodes_append sc.0 {b = 0x02 ∷ empty_type ∷ more ++ [ end_code ]} sc.1
+            (encodes_one {instr = block (code_of ac.0)} (more, ac.1, refl)),
+          within_switch_stmt sc.2 ac.2)
+
+    pub within_body : {control : List Bool} {body : Body} {bytes : List ℕ}
+        → BodyBytes Leaf Pushes Stores control body bytes
+        → Coded bytes (λ code. WithinBody Writes writes_same writes_then
+            m context types Holds count Gives control body code)
+    within_body bytes_skip = ([], refl, within_skip)
+    within_body (bytes_seq first rest) =
+        let fc = within_statement first in
+        let rc = within_body rest in
+        (fc.0 ++ rc.0, encodes_append fc.0 fc.1 rc.1, within_seq fc.2 rc.2)
+
+    pub within_arms : {control : List Bool} {scratch mask : ℕ} {arms : Arms} {bytes : List ℕ}
+        → ArmsBytes Leaf Pushes Stores control scratch mask arms bytes
+        → Coded bytes (λ code. WithinArms Writes writes_same writes_then
+            m context types Holds count Gives control scratch mask arms code)
+    within_arms (bytes_arm keys rest) =
+        let kc = within_keys keys in
+        let rc = within_arms rest in
+        (kc.0 ++ rc.0, encodes_append kc.0 kc.1 rc.1, within_arm kc.2 rc.2)
+    within_arms (bytes_otherwise body) =
+        let c = within_body body in (c.0, c.1, within_otherwise c.2)
+
+    pub within_keys : {control : List Bool} {scratch mask : ℕ} {keys : List ℕ} {body : Body} {bytes : List ℕ}
+        → KeysBytes Leaf Pushes Stores control scratch mask keys body bytes
+        → Coded bytes (λ code. WithinKeys Writes writes_same writes_then
+            m context types Holds count Gives control scratch mask keys body code)
+    within_keys bytes_keys_none = ([], refl, within_keys_none)
+    within_keys (bytes_keys_skip big rest) =
+        let rc = within_keys rest in (rc.0, rc.1, within_keys_skip big rc.2)
+    within_keys {scratch = scratch} (bytes_keys_test {key = key} {yes = ys} small arm rest) =
+        let ac = within_body arm in
+        let rc = within_keys rest in
+        (key_test scratch key ac.0 ++ rc.0,
+          encodes_append (key_test scratch key ac.0)
+            {a = (0x20 ∷ uleb scratch) ++ (const_bytes (vi64 key) ++ (0x51 ∷ 0x04 ∷ empty_type ∷ (ys ++ (0x0c ∷ uleb 1)) ++ [ end_code ]))}
+            (0x20 ∷ uleb scratch,
+              const_bytes (vi64 key) ++ (0x51 ∷ 0x04 ∷ empty_type ∷ (ys ++ (0x0c ∷ uleb 1)) ++ [ end_code ]), refl,
+              (const_bytes (vi64 key), 0x51 ∷ 0x04 ∷ empty_type ∷ (ys ++ (0x0c ∷ uleb 1)) ++ [ end_code ], refl,
+                ([ 0x51 ], 0x04 ∷ empty_type ∷ (ys ++ (0x0c ∷ uleb 1)) ++ [ end_code ], refl,
+                  encodes_one {instr = if_else (code_of (ac.0 ++ [ br 1 ])) cnil}
+                    (ys ++ (0x0c ∷ uleb 1), [], encodes_append ac.0 {b = 0x0c ∷ uleb 1} ac.1 (encodes_one {instr = br 1} refl), refl,
+                      inr (refl, refl)),
+                  refl),
+                refl),
+              refl)
+            rc.1,
+          within_keys_test small ac.2 rc.2)
