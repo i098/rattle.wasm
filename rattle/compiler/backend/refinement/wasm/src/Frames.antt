@@ -28,7 +28,7 @@ from RattleWasm.Memory use Memory, bytes_in, copy, in_bounds, load_byte, load_le
 from RattleWasm.PointerValues use load_le_shift
 from RattleWasm.Pointers use Found, before_store, store_found, stored_block, written, written_has
 from RattleWasm.Proofs.Memory use copy_outside, copy_pages, copy_reads, store_le_outside, store_le_pages
-from RattleWasm.Simulation use address_code, push_address
+from RattleWasm.Simulation use address_code, push_address, push_address_steps
 from RattleWasm.Syntax use Module, const, local_get, memory_copy
 from RattleWasm.Values use two64, vi64
 from RattleWasm.WideSimulation use WideMatches, wide_matches_write, wide_suits, wide_word
@@ -642,7 +642,7 @@ blocks_within_free {low = low} {high = high} {base = base} {memory = memory} {af
 -- The prologue's copy of an argument passed by address: the backend pushes the parameter's home
 -- address, the address in the parameter's wasm local and the size, then `memory.copy` copies the
 -- caller's bytes into the callee's frame.
-pub copy_argument : (m : Module) (s : State) (frame_local param frame offset source size : ℕ)
+unfoldable pub copy_argument : (m : Module) (s : State) (frame_local param frame offset source size : ℕ)
     → get_elem? s.locals frame_local ≡ some (vi64 frame)
     → get_elem? s.locals param ≡ some (vi64 source)
     → frame + offset < two64
@@ -655,6 +655,17 @@ copy_argument m s frame_local param frame offset source size found_frame found_p
       (executes_cons (exec_local_get m pushed param (vi64 source) found_param)
         (executes_cons (exec_const m _ (vi64 size))
           (executes_to refl (exec_memory_copy m _ (frame + offset) source size s.stack refl fits))))
+
+pub copy_argument_steps : (m : Module) (s : State) (frame_local param frame offset source size : ℕ)
+    {found_frame : get_elem? s.locals frame_local ≡ some (vi64 frame)}
+    {found_param : get_elem? s.locals param ≡ some (vi64 source)}
+    {small : frame + offset < two64}
+    {fits : (in_bounds s.mem (frame + offset) size && in_bounds s.mem source size) ≡ true}
+    → (copy_argument m s frame_local param frame offset source size found_frame found_param small fits).steps
+        ≡ cond (eqb offset 0) 1 3 + 3
+unfolding copy_argument executes_append executes_cons executes_to exec_local_get exec_const exec_memory_copy
+copy_argument_steps m s frame_local param frame offset source size {found_frame} {found_param} {small} {fits} =
+    rw (push_address_steps m s frame_local frame offset found_frame small) refl
 
 -- The copy reads, at the parameter's home, the number the caller's bytes read as.
 pub argument_reads : (mem : Memory) (dest source size : ℕ)

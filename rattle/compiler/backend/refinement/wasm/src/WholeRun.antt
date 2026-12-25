@@ -1,0 +1,337 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whole function and call runs that `Induction`, `BodyWrites`, `Calls` and `Aggregates` leave as
+-- premises.
+--
+-- A function's prologue code is a run of straight-line instructions: the stack pointer is saved in
+-- `sp`, moved down by the frame size and aligned with the mask `!(2 ^ k - 1)` when the alignment
+-- is above 1, then both the frame pointer and global 0 are set to the rounded pointer. The code
+-- runs under any outer frames to exactly the state `aligned_prologue` gives, and the body that
+-- follows returns through the function frame with `ReturnsUnder`.
+--
+-- `call_argument_runs` puts `call_argument`'s copy run under any outer frames, so its facts join a
+-- whole callee prefix. `call_run` then runs the call instruction, the callee's prologue, one
+-- aggregate argument copy and the body that returns, ending in the caller state `ReturnsUnder`
+-- gives for its whole code. The epilogue after the body's returning statement is `tail`, which
+-- the returning body never runs.
+
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use bit_not, bit_and-bit_not-two-pow-sub-one
+from RattleWasm.Execution use
+    Executes, exec_const, exec_global_get, exec_global_set, exec_i64_binop, exec_local_get,
+    exec_local_tee, exec_memory_copy, executes_append, executes_cons, executes_to, prepend,
+    run_for_add, with_code
+from RattleWasm.Simulation use address_code, push_address, push_address_by
+from RattleWasm.Machine use Frame, State, frame_function, run_for, zeroes
+from RattleWasm.Syntax use
+    b_and, b_sub, call, ccons, cnil, Code, const, Func, global_get, global_set, i64_binop, Instr,
+    local_get, local_tee, memory_copy, Module
+from RattleWasm.Values use i64_and, i64_sub, Val, two64, vi64
+from RattleWasm.Calls use enter_call, reverse_onto
+from RattleWasm.Bodies use ReturnsUnder, RunsUnder, returns_then, runs_then
+from RattleWasm.Aggregates use
+    aggregate_argument, aggregate_matches_keep, AggregateHome, AggregateMatches, Aggregates, call_argument
+from RattleWasm.Frames use copy_argument, copy_argument_steps, FrameWrites
+from RattleWasm.Matching use Homes
+from RattleWasm.Memory use copy, in_bounds
+from RattleDenotation.Expressions use Locals, update
+from RattleLanguage.Syntax use Local
+from RattleLanguage.Value use Value
+from RattleMemory.Memory use Memory as MirMemory
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, set, take
+from std.Bool use cond, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Prologue code
+
+-- The plain prologue: save the stack pointer in `sp`, move it down by `size`, and make
+-- `pointer - size` both the frame pointer in `frame` and the new stack pointer.
+abbrev pub plain_prologue_code : (sp frame size : ℕ) → List Instr
+plain_prologue_code sp frame size =
+    [ global_get 0, local_tee sp, const (vi64 size), i64_binop b_sub, local_tee frame, global_set 0 ]
+
+-- The masked prologue: round `pointer - size` down to a multiple of `2 ^ k` before storing it in
+-- `frame` and global 0.
+abbrev pub aligned_prologue_code : (sp frame size k : ℕ) → List Instr
+aligned_prologue_code sp frame size k =
+    [ global_get 0, local_tee sp, const (vi64 size), i64_binop b_sub,
+      const (vi64 (bit_not 64 (2 ^ k - 1))), i64_binop b_and, local_tee frame, global_set 0 ]
+
+unfoldable pub plain_prologue_executes : (m : Module) (s : State) (sp_local frame_local pointer size : ℕ)
+    → get_elem? s.globals 0 ≡ some (vi64 pointer)
+    → size ≤ pointer
+    → pointer < two64
+    → ltb sp_local (length s.locals) ≡ true
+    → ltb frame_local (length s.locals) ≡ true
+    → s.stack ≡ []
+    → Executes m (plain_prologue_code sp_local frame_local size) s
+        (record s {
+          locals = set (set s.locals sp_local (vi64 pointer)) frame_local (vi64 (pointer - size));
+          globals = set s.globals 0 (vi64 (pointer - size)) })
+plain_prologue_executes m s sp frame pointer size found fits small sp_in frame_in empty =
+    let has_global : ltb 0 (length s.globals) ≡ true = grind_qf (found) in
+    let sub_same : i64_sub pointer size ≡ pointer - size = grind_qf (fits, small) in
+    let still : ltb frame (length (set s.locals sp (vi64 pointer))) ≡ true =
+      rw (native.List.length-set s.locals sp (vi64 pointer)) frame_in in
+    let s1 : State = record s { stack = vi64 pointer ∷ s.stack } in
+    let saved : State = record s1 { locals = set s.locals sp (vi64 pointer) } in
+    let s3 : State = record saved { stack = vi64 size ∷ vi64 pointer ∷ s.stack } in
+    let sub_raw : State = record saved { stack = vi64 (i64_sub pointer size) ∷ s.stack } in
+    let subbed : State = record saved { stack = vi64 (pointer - size) ∷ s.stack } in
+    let framed : State = record subbed { locals = set (set s.locals sp (vi64 pointer)) frame (vi64 (pointer - size)) } in
+    let stored : State =
+      record framed { globals = set s.globals 0 (vi64 (pointer - size)); stack = s.stack } in
+    let sub_same_state : with_code sub_raw cnil ≡ with_code subbed cnil = rw sub_same refl in
+    executes_cons (exec_global_get m s 0 (vi64 pointer) found)
+      (executes_cons (exec_local_tee m s1 sp (vi64 pointer) s.stack refl sp_in)
+        (executes_cons (exec_const m saved (vi64 size))
+          (executes_cons
+            (executes_to sub_same_state
+              (exec_i64_binop m s3 b_sub pointer size (vi64 (i64_sub pointer size)) s.stack refl refl refl))
+            (executes_cons (exec_local_tee m subbed frame (vi64 (pointer - size)) s.stack refl still)
+              (executes_to refl
+                (exec_global_set m framed 0 (vi64 (pointer - size)) s.stack refl has_global))))))
+
+unfoldable pub aligned_prologue_executes : (m : Module) (s : State) (sp_local frame_local pointer size k : ℕ)
+    → get_elem? s.globals 0 ≡ some (vi64 pointer)
+    → size ≤ pointer
+    → pointer < two64
+    → ltb sp_local (length s.locals) ≡ true
+    → ltb frame_local (length s.locals) ≡ true
+    → s.stack ≡ []
+    → Executes m (aligned_prologue_code sp_local frame_local size k) s
+        (record s {
+          locals = set (set s.locals sp_local (vi64 pointer)) frame_local
+            (vi64 ((pointer - size) / 2 ^ k * 2 ^ k));
+          globals = set s.globals 0 (vi64 ((pointer - size) / 2 ^ k * 2 ^ k)) })
+aligned_prologue_executes m s sp frame pointer size k found fits small sp_in frame_in empty =
+    let has_global : ltb 0 (length s.globals) ≡ true = grind_qf (found) in
+    let sub_same : i64_sub pointer size ≡ pointer - size = grind_qf (fits, small) in
+    let below : pointer - size < 2 ^ 64 = omega (small) in
+    let rounded : bit_and (pointer - size) (bit_not 64 (2 ^ k - 1)) ≡ (pointer - size) / 2 ^ k * 2 ^ k =
+      bit_and-bit_not-two-pow-sub-one 64 k (pointer - size) below in
+    let wrapped : ((pointer - size) / 2 ^ k * 2 ^ k) % two64 ≡ (pointer - size) / 2 ^ k * 2 ^ k =
+      native.Nat.mod-eq_of_lt (omega (native.Nat.div-mul-le_self (pointer - size) (2 ^ k), below)) in
+    let still : ltb frame (length (set s.locals sp (vi64 pointer))) ≡ true =
+      rw (native.List.length-set s.locals sp (vi64 pointer)) frame_in in
+    let s1 : State = record s { stack = vi64 pointer ∷ s.stack } in
+    let saved : State = record s1 { locals = set s.locals sp (vi64 pointer) } in
+    let s3 : State = record saved { stack = vi64 size ∷ vi64 pointer ∷ s.stack } in
+    let sub_raw : State = record saved { stack = vi64 (i64_sub pointer size) ∷ s.stack } in
+    let subbed : State = record saved { stack = vi64 (pointer - size) ∷ s.stack } in
+    let masked : State =
+      record subbed { stack = vi64 (bit_not 64 (2 ^ k - 1)) ∷ vi64 (pointer - size) ∷ s.stack } in
+    let and_raw : State =
+      record subbed { stack = vi64 (i64_and (pointer - size) (bit_not 64 (2 ^ k - 1))) ∷ s.stack } in
+    let aligned : State =
+      record subbed { stack = vi64 ((pointer - size) / 2 ^ k * 2 ^ k) ∷ s.stack } in
+    let framed : State =
+      record aligned { locals = set (set s.locals sp (vi64 pointer)) frame
+        (vi64 ((pointer - size) / 2 ^ k * 2 ^ k)) } in
+    let stored : State =
+      record framed { globals = set s.globals 0 (vi64 ((pointer - size) / 2 ^ k * 2 ^ k));
+        stack = s.stack } in
+    let sub_same_state : with_code sub_raw cnil ≡ with_code subbed cnil = rw sub_same refl in
+    let and_same_state : with_code and_raw cnil ≡ with_code aligned cnil = rw (rounded, wrapped) refl in
+    executes_cons (exec_global_get m s 0 (vi64 pointer) found)
+      (executes_cons (exec_local_tee m s1 sp (vi64 pointer) s.stack refl sp_in)
+        (executes_cons (exec_const m saved (vi64 size))
+          (executes_cons
+            (executes_to sub_same_state
+              (exec_i64_binop m s3 b_sub pointer size (vi64 (i64_sub pointer size)) s.stack refl refl refl))
+            (executes_cons (exec_const m subbed (vi64 (bit_not 64 (2 ^ k - 1))))
+              (executes_cons
+                (executes_to and_same_state
+                  (exec_i64_binop m masked b_and (pointer - size) (bit_not 64 (2 ^ k - 1))
+                    (vi64 (i64_and (pointer - size) (bit_not 64 (2 ^ k - 1)))) s.stack refl refl refl))
+                (executes_cons
+                  (exec_local_tee m aligned frame (vi64 ((pointer - size) / 2 ^ k * 2 ^ k)) s.stack refl still)
+                  (executes_to refl
+                    (exec_global_set m framed 0 (vi64 ((pointer - size) / 2 ^ k * 2 ^ k)) s.stack refl
+                      has_global))))))))
+
+-- The prologue runs under any outer frames, so `returns_then` can put it before a body's return.
+pub plain_prologue_runs : (m : Module) (s : State) (sp_local frame_local pointer size : ℕ)
+    → get_elem? s.globals 0 ≡ some (vi64 pointer)
+    → size ≤ pointer
+    → pointer < two64
+    → ltb sp_local (length s.locals) ≡ true
+    → ltb frame_local (length s.locals) ≡ true
+    → s.stack ≡ []
+    → RunsUnder m (plain_prologue_code sp_local frame_local size) s
+        (record s {
+          locals = set (set s.locals sp_local (vi64 pointer)) frame_local (vi64 (pointer - size));
+          globals = set s.globals 0 (vi64 (pointer - size)) }) []
+unfolding plain_prologue_executes  exec_global_get  exec_local_tee  exec_const  exec_i64_binop  exec_global_set  executes_to  executes_cons  executes_append
+plain_prologue_runs m s sp frame pointer size found fits small sp_in frame_in empty = record {
+  run = λ fs. plain_prologue_executes m (record s { frames = fs }) sp frame pointer size
+    found fits small sp_in frame_in empty;
+  counts = λ _ _. refl;
+}
+
+pub aligned_prologue_runs : (m : Module) (s : State) (sp_local frame_local pointer size k : ℕ)
+    → get_elem? s.globals 0 ≡ some (vi64 pointer)
+    → size ≤ pointer
+    → pointer < two64
+    → ltb sp_local (length s.locals) ≡ true
+    → ltb frame_local (length s.locals) ≡ true
+    → s.stack ≡ []
+    → RunsUnder m (aligned_prologue_code sp_local frame_local size k) s
+        (record s {
+          locals = set (set s.locals sp_local (vi64 pointer)) frame_local
+            (vi64 ((pointer - size) / 2 ^ k * 2 ^ k));
+          globals = set s.globals 0 (vi64 ((pointer - size) / 2 ^ k * 2 ^ k)) }) []
+unfolding aligned_prologue_executes  exec_global_get  exec_local_tee  exec_const  exec_i64_binop  exec_global_set  executes_to  executes_cons  executes_append
+aligned_prologue_runs m s sp frame pointer size k found fits small sp_in frame_in empty = record {
+  run = λ fs. aligned_prologue_executes m (record s { frames = fs }) sp frame pointer size k
+    found fits small sp_in frame_in empty;
+  counts = λ _ _. refl;
+}
+
+-- ## An argument copy under any frames
+
+-- `call_argument`'s copy run, lifted to `RunsUnder` so it composes with the rest of the callee's
+-- prologue under the function frame. Its premises and result are otherwise `call_argument`'s.
+pub call_argument_runs : {homes wide caller_homes caller_wide : Homes} {fixed caller_fixed : Aggregates}
+    {frame_local caller_frame_local : ℕ} {locals caller_locals : Locals} {memory caller_memory : MirMemory}
+    (m : Module) (c s : State) (low : ℕ) (source target : Local) (caller_home home : AggregateHome)
+    (value : Value) (param : ℕ)
+    → (caller : AggregateMatches caller_homes caller_wide caller_fixed caller_frame_local caller_locals
+        caller_memory c)
+    → caller_fixed source ≡ some caller_home → caller_locals source ≡ some value
+    → (am : AggregateMatches homes wide fixed frame_local locals memory s)
+    → fixed target ≡ some home → home.layout ≡ caller_home.layout → 0 < home.layout.size
+    → get_elem? s.locals param ≡ some (vi64 (caller.wided.matched.frame + caller_home.offset))
+    → FrameWrites low caller.wided.matched.frame c.mem s.mem
+    → let t = record s { mem = copy s.mem (am.wided.matched.frame + home.offset)
+          (caller.wided.matched.frame + caller_home.offset) home.layout.size } in
+      RunsUnder m (address_code frame_local home.offset
+          ++ [ local_get param, const (vi64 home.layout.size), memory_copy ]) s t []
+      × AggregateMatches homes wide fixed frame_local (update locals target value) memory t
+unfolding call_argument aggregate_argument copy_argument push_address push_address_by exec_local_get exec_i64_binop exec_const exec_memory_copy executes_to executes_cons executes_append
+call_argument_runs {homes = homes} {wide = wide} {fixed = fixed} {frame_local = frame_local}
+    {locals = locals} {memory = memory} m c s low source target caller_home home value param caller at has
+    am found same_layout positive found_param writes =
+  let frame : ℕ = caller.wided.matched.frame in
+  let address : ℕ = frame + caller_home.offset in
+  let code : List Instr =
+    address_code frame_local home.offset ++ [ local_get param, const (vi64 home.layout.size), memory_copy ] in
+  let t : State =
+    record s { mem = copy s.mem (am.wided.matched.frame + home.offset) address home.layout.size } in
+  let by_frame : (fs : List Frame) → Executes m code (record s { frames = fs }) (record t { frames = fs }) =
+    λ fs. (call_argument m c (record s { frames = fs }) low source target caller_home home value param caller
+      at has (aggregate_matches_keep am refl refl refl) found same_layout positive found_param writes).0 in
+  let matches : AggregateMatches homes wide fixed frame_local (update locals target value) memory t =
+    (call_argument m c s low source target caller_home home value param caller at has am found same_layout
+      positive found_param writes).1 in
+  let steps_same : (fs gs : List Frame)
+      → (call_argument m c (record s { frames = fs }) low source target caller_home home value param caller
+          at has (aggregate_matches_keep am refl refl refl) found same_layout positive found_param writes).0.steps
+        ≡ (call_argument m c (record s { frames = gs }) low source target caller_home home value param caller
+          at has (aggregate_matches_keep am refl refl refl) found same_layout positive found_param writes).0.steps =
+    λ fs gs.
+      let caller_lives = caller.lives source caller_home at in
+      let room : in_bounds s.mem address home.layout.size ≡ true =
+        subst (λ l. in_bounds s.mem address l.size ≡ true) (sym same_layout)
+          (rw (writes.pages) caller_lives.0) in
+      let kept_fs : AggregateMatches homes wide fixed frame_local locals memory
+            (record s { frames = fs }) =
+          aggregate_matches_keep am refl refl refl in
+      let lives_fs = kept_fs.lives target home found in
+      let small_fs : am.wided.matched.frame + home.offset < two64 = omega (lives_fs.1, positive) in
+      let fits_fs : (in_bounds s.mem (am.wided.matched.frame + home.offset) home.layout.size
+            && in_bounds s.mem address home.layout.size) ≡ true = grind_qf (lives_fs.0, room) in
+      let first : (call_argument m c (record s { frames = fs }) low source target caller_home home value param caller
+            at has (aggregate_matches_keep am refl refl refl) found same_layout positive found_param writes).0.steps
+          ≡ cond (eqb home.offset 0) 1 3 + 3 =
+        copy_argument_steps m (record s { frames = fs }) frame_local param am.wided.matched.frame
+          home.offset address home.layout.size
+          {found_frame = kept_fs.wided.matched.frame_is} {found_param = found_param}
+          {small = small_fs} {fits = fits_fs} in
+      let kept_gs : AggregateMatches homes wide fixed frame_local locals memory
+            (record s { frames = gs }) =
+          aggregate_matches_keep am refl refl refl in
+      let lives_gs = kept_gs.lives target home found in
+      let small_gs : am.wided.matched.frame + home.offset < two64 = omega (lives_gs.1, positive) in
+      let fits_gs : (in_bounds s.mem (am.wided.matched.frame + home.offset) home.layout.size
+            && in_bounds s.mem address home.layout.size) ≡ true = grind_qf (lives_gs.0, room) in
+      let second : (call_argument m c (record s { frames = gs }) low source target caller_home home value param caller
+            at has (aggregate_matches_keep am refl refl refl) found same_layout positive found_param writes).0.steps
+          ≡ cond (eqb home.offset 0) 1 3 + 3 =
+        copy_argument_steps m (record s { frames = gs }) frame_local param am.wided.matched.frame
+          home.offset address home.layout.size
+          {found_frame = kept_gs.wided.matched.frame_is} {found_param = found_param}
+          {small = small_gs} {fits = fits_gs} in
+      first ∙ sym second in
+  (record { run = by_frame; counts = steps_same }, matches)
+
+-- ## A whole call
+
+-- `call` followed by the callee's whole code up to a returning statement, then its return through
+-- the function frame. `callee` is the callee code up to and including that return; `tail` is what
+-- follows it in `f.body` and is never run because the return leaves the frame.
+pub call_then_returns : (m : Module) (s : State) (index : ℕ) (f : Func) (top below : List Val)
+    (rest tail : Code) (callee : List Instr) (t : State)
+    → get_elem? m.funcs index ≡ some f
+    → length top ≡ length f.params
+    → s.stack ≡ top ++ below
+    → f.body ≡ prepend callee tail
+    → ReturnsUnder m callee
+        (record s {
+          locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+          frames = frame_function (length f.results) s.locals below rest ∷ s.frames; outcome = none })
+        t (length f.results)
+    → (steps : ℕ) × run_for steps m (with_code s (ccons (call index) rest))
+        ≡ record t {
+          locals = s.locals; stack = take (length f.results) t.stack ++ below; code = rest;
+          frames = s.frames; outcome = none }
+call_then_returns m s index f top below rest tail callee t found count_args on_top same_code returns =
+  let entry : State =
+    record s {
+      locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+      frames = frame_function (length f.results) s.locals below rest ∷ s.frames; outcome = none } in
+  let final : State =
+    record t {
+      locals = s.locals; stack = take (length f.results) t.stack ++ below; code = rest;
+      frames = s.frames; outcome = none } in
+  let called = enter_call m s index f top below rest found count_args on_top in
+  let r = returns.leaves [] s.locals below rest s.frames tail refl in
+  let starting : State = with_code entry (prepend callee tail) in
+  let entry_same : starting ≡ entry = rw same_code refl in
+  let joined : run_for 1 m (with_code s (ccons (call index) rest)) ≡ starting =
+    called ∙ sym entry_same in
+  (1 + r.0,
+    run_for_add 1 r.0 m (with_code s (ccons (call index) rest))
+      ∙ ap (run_for r.0 m) joined
+      ∙ r.1)
+
+-- A whole call: `call index` with the caller's arguments on its stack, the callee's prologue
+-- (`pre`), an aggregate argument's copy (`copy`, with the callee's `AggregateMatches` after it) and
+-- the body code (`body`) up to its returning statement. The callee's whole code is `pre ++ copy ++
+-- body`, followed by `tail`; `f.body` is that code. The run ends in the caller state where the
+-- callee's return puts its result words and the caller's code and locals back.
+pub call_run : (m : Module) (s : State) (index : ℕ) (f : Func) (top below : List Val) (rest tail : Code)
+    (pre copy body : List Instr) (after_prologue after_copy t : State)
+    → get_elem? m.funcs index ≡ some f
+    → length top ≡ length f.params
+    → s.stack ≡ top ++ below
+    → f.body ≡ prepend (pre ++ copy ++ body) tail
+    → RunsUnder m pre
+        (record s {
+          locals = reverse_onto top [] ++ zeroes f.locals; stack = []; code = f.body;
+          frames = frame_function (length f.results) s.locals below rest ∷ s.frames; outcome = none })
+        after_prologue []
+    → RunsUnder m copy after_prologue after_copy []
+    → ReturnsUnder m body after_copy t (length f.results)
+    → (steps : ℕ) × run_for steps m (with_code s (ccons (call index) rest))
+        ≡ record t {
+          locals = s.locals; stack = take (length f.results) t.stack ++ below; code = rest;
+          frames = s.frames; outcome = none }
+call_run m s index f top below rest tail pre copy body after_prologue after_copy t found count_args
+    on_top same_code pre_run copy_run body_returns =
+  call_then_returns m s index f top below rest tail (pre ++ copy ++ body) t found count_args on_top
+    same_code (returns_then (runs_then pre_run copy_run) body_returns)
