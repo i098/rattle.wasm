@@ -1,0 +1,629 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The whole argument-preparation sequence `prep_arguments` that `_start` runs after its data
+-- prefix: the two WASI size queries, the four scratch loads, the pointer byte and total byte
+-- counts, the `_map_pages` call, the pointer and buffer addresses, the two WASI pointer writes,
+-- the two `widen_pointers` loops and the six bounds stores, joined into one run.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleWasm.Bodies use
+    ExitsUnder, RunsUnder, Turns, block_exits_here, branch_from, branch_past, exits_before, exits_now,
+    exits_before, exits_then, loop_exits, runs_then, turn_runs, turns_none, turns_then
+from RattleWasm.Control use enter_block, enter_loop, inner_frames, loop_again
+from RattleWasm.Execution use
+    Executes, exec_const, exec_i32_wrap_i64, exec_i64_binop, exec_i64_eqz, exec_local_get,
+    exec_local_set, exec_local_set_counted, exec_local_tee, exec_load_i64, exec_store_i64,
+    executes_append, executes_cons, executes_to, get_elem?-set_other, get_elem?-set_same,
+    loaded_i64, prepend, prepend_append, prepend_nil, run_for_add, with_code
+from RattleWasm.Machine use
+    Frame, State, do_branch, frame_block, frame_loop, run_for, step, valid_width
+from RattleWasm.Memory use Memory, in_bounds, load_le, page_bytes, store_le
+from RattleWasm.Proofs.Memory use load_le_store_apart, store_le_pages
+from RattleWasm.RuntimeOps use
+    exec_prep_host_gets, exec_prep_size_queries, host_get_instrs, size_query_instrs,
+    store_bound_instrs
+from RattleWasm.Syntax use
+    Code, HostCall, Instr, Module, args_get, args_sizes_get, b_add, b_mul, b_sub, block, br, br_if,
+    ccons, cnil, code_of, const, drop, environ_get, environ_sizes_get, host, i32_wrap_i64, i64_binop,
+    i64_eqz, local_get, local_set, local_tee, loop, load_i64, store_i64
+from RattleWasm.Values use
+    Val, i64_add, i64_eqz as i64_eqz_value, i64_mul, i64_sub, two64, vi32, vi64, wrap32,
+    wrap64
+from RattleWasm.WideArith use distinct
+from native.Bool use eqb, eqb-eq-false_iff, leb, ltb
+from native.List use get_elem?, length, length-set, set, set-set, set_comm
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A `br_if` whose flag is zero falls through, popping the flag.
+pub exec_br_if_zero : {m : Module} (s : State) (depth : ℕ) (below : List Val)
+    → s.stack ≡ vi32 0 ∷ below
+    → Executes m [ br_if depth ] s (record s { stack = below })
+exec_br_if_zero {m} s depth below top =
+    record { steps = 1; lands = λ rest. rw top refl }
+
+-- A taken `br_if` exits past `depth` open block and loop frames.
+pub br_if_exits : {m : Module} (depth : ℕ) (s : State) (flag : ℕ) (below : List Val)
+    → s.stack ≡ vi32 flag ∷ below
+    → eqb flag 0 ≡ false
+    → ExitsUnder m [ br_if depth ] s (record s { stack = below }) depth
+br_if_exits {m} depth s flag below top nonzero = record {
+  steps = 1;
+  moves = omega;
+  leaves = λ between target outer rest outside count.
+    let fs : List Frame = between ++ target ∷ outer in
+    let after : State = record s { stack = below; code = rest; frames = fs; outcome = none } in
+    let landed : run_for 1 m (with_code (record s { frames = fs }) (prepend [ br_if depth ] rest))
+        ≡ do_branch after depth fs = rw (top, nonzero) refl in
+    landed
+      ∙ ap (λ n. do_branch after n (between ++ target ∷ outer)) (sym count)
+      ∙ branch_past after between target outer outside
+      ∙ branch_from (record s { stack = below }) rest fs target outer
+}
+
+-- The body of `widen_pointers`' loop, which turns one 32-bit pointer into a 64-bit pointer from
+-- the end of the array back.
+abbrev pub widen_body : (pointers counter temp : ℕ) → List Instr
+widen_body pointers counter temp =
+    [ local_get counter, const (vi64 1), i64_binop b_sub, local_set counter,
+      local_get pointers, local_get counter, const (vi64 4), i64_binop b_mul, i64_binop b_add,
+      load_i64 4 false 0, local_set temp,
+      local_get pointers, local_get counter, const (vi64 8), i64_binop b_mul, i64_binop b_add,
+      local_get temp, store_i64 8 0 ]
+
+-- The loop's zero check: leave the loop through the block when the counter is zero.
+abbrev pub widen_check : (counter : ℕ) → List Instr
+widen_check counter = [ local_get counter, i64_eqz, br_if 1 ]
+
+-- The whole loop body of `widen_pointers`: the zero check and then one pointer widened.
+abbrev pub widen_loop_body : (pointers counter temp : ℕ) → List Instr
+widen_loop_body pointers counter temp =
+    widen_check counter ++ widen_body pointers counter temp
+
+-- The code `widen_pointers` emits: copy the count into the counter, then a block around the loop
+-- whose body widens one pointer and branches back.
+abbrev pub widen_instrs : (pointers count counter temp : ℕ) → List Instr
+widen_instrs pointers count counter temp =
+    [ local_get count, local_set counter,
+      block (code_of [ loop (code_of (widen_loop_body pointers counter temp ++ [ br 0 ])) ]) ]
+
+-- Counted versions of the load and store steps, so the pass's step count is a numeral.
+unfoldable pub exec_load_i64_counted : (m : Module) (s : State) (width : ℕ) (signed : Bool)
+    (offset address : ℕ) (below : List Val)
+    → s.stack ≡ vi64 address ∷ below
+    → (valid_width width && in_bounds s.mem (address + offset) width) ≡ true
+    → Executes m [ load_i64 width signed offset ] s
+        (record s {
+          stack = vi64 (loaded_i64 width signed (load_le width s.mem (address + offset))) ∷ below;
+        })
+exec_load_i64_counted m s width signed offset address below top fits =
+    record { steps = 1; lands = λ rest. rw (top, fits) refl }
+
+unfoldable pub exec_store_i64_counted : (m : Module) (s : State) (width offset address value : ℕ)
+    (below : List Val)
+    → s.stack ≡ vi64 value ∷ vi64 address ∷ below
+    → (valid_width width && in_bounds s.mem (address + offset) width) ≡ true
+    → Executes m [ store_i64 width offset ] s
+        (record s { stack = below; mem = store_le width value s.mem (address + offset) })
+exec_store_i64_counted m s width offset address value below top fits =
+    record { steps = 1; lands = λ rest. rw (top, fits) refl }
+
+-- One pass of `widen_pointers` for a positive counter `k`: the loop body widens pointer `k - 1`
+-- from a 32-bit slot at `pointers + 4 * (k - 1)` to a 64-bit slot at `pointers + 8 * (k - 1)`,
+-- leaving the counter at `k - 1`, the stack unchanged, and the other locals alone.
+pub widen_pass_run :
+    (m : Module) (u : State) (pointers counter temp pv k tv : ℕ)
+    → distinct [ pointers, counter, temp ] ≡ true
+    → get_elem? u.locals pointers ≡ some (vi64 pv)
+    → get_elem? u.locals counter ≡ some (vi64 k)
+    → ltb counter (length u.locals) ≡ true
+    → ltb temp (length u.locals) ≡ true
+    → 0 < k
+    → k < two64
+    → pv + 8 * k < two64
+    → in_bounds u.mem pv (8 * k) ≡ true
+    → let km1 : ℕ = i64_sub k 1 in
+      let addr4 : ℕ = i64_add pv (i64_mul km1 4) in
+      let addr8 : ℕ = i64_add pv (i64_mul km1 8) in
+      let w : ℕ = loaded_i64 4 false (load_le 4 u.mem (addr4 + 0)) in
+      let l1 : List Val = set u.locals counter (vi64 km1) in
+      let l2 : List Val = set l1 temp (vi64 w) in
+      Executes m (widen_body pointers counter temp) u
+        (record u {
+          locals = l2;
+          stack = u.stack;
+          mem = store_le 8 w u.mem (addr8 + 0);
+        })
+widen_pass_run m u pointers counter temp pv k tv apart found_p found_c i_c i_t pos klt nw bound =
+    let km1 : ℕ = i64_sub k 1 in
+    let l1 : List Val = set u.locals counter (vi64 km1) in
+    let addr4 : ℕ = i64_add pv (i64_mul km1 4) in
+    let addr8 : ℕ = i64_add pv (i64_mul km1 8) in
+    let w : ℕ = loaded_i64 4 false (load_le 4 u.mem (addr4 + 0)) in
+    let l2 : List Val = set l1 temp (vi64 w) in
+    let cp_tc : eqb temp counter ≡ false = grind_qf only (apart) in
+    let cp_tp : eqb counter pointers ≡ false = grind_qf only (apart) in
+    let cp_pt : eqb temp pointers ≡ false = grind_qf only (apart) in
+    let len_l1 : length l1 ≡ length u.locals = length-set u.locals counter (vi64 km1) in
+    let i_t_l1 : ltb temp (length l1) ≡ true = rw len_l1 i_t in
+    let i_c_l1 : ltb counter (length l1) ≡ true = rw len_l1 i_c in
+    let found_p_l1 : get_elem? l1 pointers ≡ some (vi64 pv) =
+      get_elem?-set_other u.locals counter pointers _ cp_tp ∙ found_p in
+    let found_c_l1 : get_elem? l1 counter ≡ some (vi64 km1) =
+      get_elem?-set_same u.locals counter (vi64 km1) i_c in
+    let found_p_l2 : get_elem? l2 pointers ≡ some (vi64 pv) =
+      get_elem?-set_other l1 temp pointers _ cp_pt ∙ found_p_l1 in
+    let found_c_l2 : get_elem? l2 counter ≡ some (vi64 km1) =
+      get_elem?-set_other l1 temp counter _ cp_tc ∙ found_c_l1 in
+    let found_t_l2 : get_elem? l2 temp ≡ some (vi64 w) =
+      get_elem?-set_same l1 temp (vi64 w) i_t_l1 in
+    let s1 : State = record u { stack = vi64 k ∷ u.stack } in
+    let s2 : State = record s1 { stack = vi64 1 ∷ vi64 k ∷ u.stack } in
+    let s3 : State = record s2 { stack = vi64 km1 ∷ u.stack } in
+    let s4 : State = record s3 { locals = l1; stack = u.stack } in
+    let s5 : State = record s4 { stack = vi64 pv ∷ u.stack } in
+    let s6 : State = record s5 { stack = vi64 km1 ∷ vi64 pv ∷ u.stack } in
+    let s7 : State = record s6 { stack = vi64 4 ∷ vi64 km1 ∷ vi64 pv ∷ u.stack } in
+    let s8 : State = record s7 { stack = vi64 (i64_mul km1 4) ∷ vi64 pv ∷ u.stack } in
+    let s9 : State = record s8 { stack = vi64 addr4 ∷ u.stack } in
+    let s10 : State = record s9 { stack = vi64 w ∷ u.stack } in
+    let s11 : State = record s10 { locals = l2; stack = u.stack } in
+    let s12 : State = record s11 { stack = vi64 pv ∷ u.stack } in
+    let s13 : State = record s12 { stack = vi64 km1 ∷ vi64 pv ∷ u.stack } in
+    let s14 : State = record s13 { stack = vi64 8 ∷ vi64 km1 ∷ vi64 pv ∷ u.stack } in
+    let s15 : State = record s14 { stack = vi64 (i64_mul km1 8) ∷ vi64 pv ∷ u.stack } in
+    let s16 : State = record s15 { stack = vi64 addr8 ∷ u.stack } in
+    let s17 : State = record s16 { stack = vi64 w ∷ vi64 addr8 ∷ u.stack } in
+    let s18 : State = record s17 { stack = u.stack; mem = store_le 8 w u.mem (addr8 + 0) } in
+    let c1 : Executes m [ local_get counter ] u s1 =
+      exec_local_get m u counter (vi64 k) found_c in
+    let c2 : Executes m [ const (vi64 1) ] s1 s2 = exec_const m s1 (vi64 1) in
+    let c3 : Executes m [ i64_binop b_sub ] s2 s3 =
+      exec_i64_binop m s2 b_sub k 1 (vi64 km1) u.stack refl refl refl in
+    let c4 : Executes m [ local_set counter ] s3 s4 =
+      exec_local_set_counted m s3 counter (vi64 km1) u.stack refl i_c in
+    let c5 : Executes m [ local_get pointers ] s4 s5 =
+      exec_local_get m s4 pointers (vi64 pv) found_p_l1 in
+    let c6 : Executes m [ local_get counter ] s5 s6 =
+      exec_local_get m s5 counter (vi64 km1) found_c_l1 in
+    let c7 : Executes m [ const (vi64 4) ] s6 s7 = exec_const m s6 (vi64 4) in
+    let c8 : Executes m [ i64_binop b_mul ] s7 s8 =
+      exec_i64_binop m s7 b_mul km1 4 (vi64 (i64_mul km1 4)) (vi64 pv ∷ u.stack) refl refl refl in
+    let c9 : Executes m [ i64_binop b_add ] s8 s9 =
+      exec_i64_binop m s8 b_add pv (i64_mul km1 4) (vi64 addr4) u.stack refl refl refl in
+    let load_fits : (valid_width 4 && in_bounds u.mem (addr4 + 0) 4) ≡ true =
+      grind_qf only (bound, pos, klt, nw) in
+    let c10 : Executes m [ load_i64 4 false 0 ] s9 s10 =
+      exec_load_i64_counted m s9 4 false 0 addr4 u.stack refl load_fits in
+    let c11 : Executes m [ local_set temp ] s10 s11 =
+      exec_local_set_counted m s10 temp (vi64 w) u.stack refl i_t_l1 in
+    let c12 : Executes m [ local_get pointers ] s11 s12 =
+      exec_local_get m s11 pointers (vi64 pv) found_p_l2 in
+    let c13 : Executes m [ local_get counter ] s12 s13 =
+      exec_local_get m s12 counter (vi64 km1) found_c_l2 in
+    let c14 : Executes m [ const (vi64 8) ] s13 s14 = exec_const m s13 (vi64 8) in
+    let c15 : Executes m [ i64_binop b_mul ] s14 s15 =
+      exec_i64_binop m s14 b_mul km1 8 (vi64 (i64_mul km1 8)) (vi64 pv ∷ u.stack) refl refl refl in
+    let c16 : Executes m [ i64_binop b_add ] s15 s16 =
+      exec_i64_binop m s15 b_add pv (i64_mul km1 8) (vi64 addr8) u.stack refl refl refl in
+    let c17 : Executes m [ local_get temp ] s16 s17 =
+      exec_local_get m s16 temp (vi64 w) found_t_l2 in
+    let store_fits : (valid_width 8 && in_bounds u.mem (addr8 + 0) 8) ≡ true =
+      grind_qf only (bound, pos, klt, nw) in
+    let c18 : Executes m [ store_i64 8 0 ] s17 s18 =
+      exec_store_i64_counted m s17 8 0 addr8 w u.stack refl store_fits in
+    executes_cons c1 (executes_cons c2 (executes_cons c3 (executes_cons c4 (executes_cons c5
+      (executes_cons c6 (executes_cons c7 (executes_cons c8 (executes_cons c9 (executes_cons c10
+        (executes_cons c11 (executes_cons c12 (executes_cons c13 (executes_cons c14
+          (executes_cons c15 (executes_cons c16 (executes_cons c17 c18))))))))))))))))
+
+-- The locals of a `widen_pointers` loop state: the base locals with the counter and temp set.
+abbrev pub widen_locals : (l : List Val) (counter temp k tv : ℕ) → List Val
+widen_locals l counter temp k tv = set (set l counter (vi64 k)) temp (vi64 tv)
+
+pub widen_found_p : (l : List Val) (pointers counter temp k tv pv : ℕ)
+    → distinct [ pointers, counter, temp ] ≡ true
+    → get_elem? l pointers ≡ some (vi64 pv)
+    → get_elem? (widen_locals l counter temp k tv) pointers ≡ some (vi64 pv)
+widen_found_p l pointers counter temp k tv pv apart found =
+    let cp_tp : eqb counter pointers ≡ false = grind_qf only (apart) in
+    let cp_pt : eqb temp pointers ≡ false = grind_qf only (apart) in
+    get_elem?-set_other (set l counter (vi64 k)) temp pointers (vi64 tv) cp_pt
+      ∙ get_elem?-set_other l counter pointers (vi64 k) cp_tp
+      ∙ found
+
+pub widen_len : (l : List Val) (counter temp k tv : ℕ)
+    → length (widen_locals l counter temp k tv) ≡ length l
+widen_len l counter temp k tv =
+    length-set (set l counter (vi64 k)) temp (vi64 tv)
+      ∙ length-set l counter (vi64 k)
+
+pub widen_found_c : (l : List Val) (counter temp k tv : ℕ)
+    → eqb temp counter ≡ false
+    → ltb counter (length l) ≡ true
+    → get_elem? (widen_locals l counter temp k tv) counter ≡ some (vi64 k)
+widen_found_c l counter temp k tv cp_tc inside =
+    get_elem?-set_other (set l counter (vi64 k)) temp counter (vi64 tv) cp_tc
+      ∙ get_elem?-set_same l counter (vi64 k) inside
+
+pub widen_found_t : (l : List Val) (counter temp k tv : ℕ)
+    → ltb temp (length l) ≡ true
+    → get_elem? (widen_locals l counter temp k tv) temp ≡ some (vi64 tv)
+widen_found_t l counter temp k tv inside =
+    let len1 : length (set l counter (vi64 k)) ≡ length l =
+      length-set l counter (vi64 k) in
+    let here : ltb temp (length (set l counter (vi64 k))) ≡ true = rw len1 inside in
+    get_elem?-set_same (set l counter (vi64 k)) temp (vi64 tv) here
+
+pub widen_i_c : (l : List Val) (counter temp k tv : ℕ)
+    → ltb counter (length l) ≡ true
+    → ltb counter (length (widen_locals l counter temp k tv)) ≡ true
+widen_i_c l counter temp k tv inside = rw (widen_len l counter temp k tv) inside
+
+pub widen_i_t : (l : List Val) (counter temp k tv : ℕ)
+    → ltb temp (length l) ≡ true
+    → ltb temp (length (widen_locals l counter temp k tv)) ≡ true
+widen_i_t l counter temp k tv inside = rw (widen_len l counter temp k tv) inside
+
+-- Setting the counter after a temp write is the same as setting the counter directly.
+pub widen_set_counter : (l : List Val) (counter temp k tv j w : ℕ)
+    → temp ≢ counter
+    → set (set (widen_locals l counter temp k tv) counter (vi64 j)) temp (vi64 w)
+        ≡ set (set l counter (vi64 j)) temp (vi64 w)
+widen_set_counter l counter temp k tv j w ne =
+    let comm : set (set (set l counter (vi64 k)) temp (vi64 tv)) counter (vi64 j)
+        ≡ set (set (set l counter (vi64 k)) counter (vi64 j)) temp (vi64 tv) =
+      set_comm (set l counter (vi64 k)) temp counter (vi64 tv) (vi64 j) ne in
+    let same : set (set (set l counter (vi64 k)) counter (vi64 j)) temp (vi64 tv)
+        ≡ set (set l counter (vi64 j)) temp (vi64 tv) =
+      ap (λ r. set r temp (vi64 tv)) (set-set l counter (vi64 k) (vi64 j)) in
+    let swapped : set (set (set l counter (vi64 j)) temp (vi64 tv)) temp (vi64 w)
+        ≡ set (set l counter (vi64 j)) temp (vi64 w) =
+      set-set (set l counter (vi64 j)) temp (vi64 tv) (vi64 w) in
+    ap (λ r. set r temp (vi64 w)) (comm ∙ same) ∙ swapped
+
+-- The memory after widening a pointer array of `n` pointers at `p`: pointer `n - 1` is widened
+-- first, then pointer `n - 2`, down to pointer 0, so a 64-bit slot never overwrites a 32-bit
+-- pointer not yet read.
+abbrev pub widen_step : (p j : ℕ) (mem : Memory) → Memory
+widen_step p j mem = store_le 8 (wrap64 (load_le 4 mem (p + 4 * j))) mem (p + 8 * j)
+
+-- The state at a point of the widening loop: the base state with the counter, temp and memory
+-- set.
+abbrev pub widen_at : (base : State) (counter temp k tv : ℕ) (mem : Memory) → State
+widen_at base counter temp k tv mem =
+    record base { locals = widen_locals base.locals counter temp k tv; mem = mem }
+
+-- The scratch arithmetic the zero check and the bounds of the widened stores need.
+pub eqz_pos : (k : ℕ) → 0 < k → k < two64 → i64_eqz_value k ≡ 0
+eqz_pos k pos lt = grind_qf only (pos, lt)
+
+pub in_bounds_mono : (mem : Memory) (a s t : ℕ)
+    → s ≤ t → in_bounds mem a t ≡ true → in_bounds mem a s ≡ true
+in_bounds_mono mem a s t le bound = grind_qf only (le, bound)
+
+pub in_bounds_pages : (m1 m2 : Memory) (a s : ℕ)
+    → m2.pages ≡ m1.pages → in_bounds m1 a s ≡ true → in_bounds m2 a s ≡ true
+in_bounds_pages m1 m2 a s same bound =
+    ap (λ pg. leb (a + s) (pg * page_bytes)) same ∙ bound
+
+-- The memory after `n` widening passes from pointer `n - 1` down: the pass for `n - 1` is
+-- applied first, so a 64-bit slot never overwrites a 32-bit pointer not yet read.
+abbrev pub widen_after : (p n : ℕ) (mem : Memory) → Memory
+widen_after p zero mem = mem
+widen_after p (suc n) mem = widen_after p n (widen_step p n mem)
+
+pub widen_step_pages : (p j : ℕ) (mem : Memory) → (widen_step p j mem).pages ≡ mem.pages
+widen_step_pages p j mem = store_le_pages 8 (wrap64 (load_le 4 mem (p + 4 * j))) mem (p + 8 * j)
+
+pub widen_after_pages : (p n : ℕ) (mem : Memory) → (widen_after p n mem).pages ≡ mem.pages
+widen_after_pages p zero mem = refl
+widen_after_pages p (suc n) mem =
+    widen_after_pages p n (widen_step p n mem) ∙ widen_step_pages p n mem
+
+pub in_bounds_widen_step : (p j : ℕ) (mem : Memory) (a s : ℕ)
+    → in_bounds mem a s ≡ true → in_bounds (widen_step p j mem) a s ≡ true
+in_bounds_widen_step p j mem a s bound =
+    in_bounds_pages mem (widen_step p j mem) a s (widen_step_pages p j mem) bound
+
+pub in_bounds_widen_after : (p n : ℕ) (mem : Memory) (a s : ℕ)
+    → in_bounds mem a s ≡ true → in_bounds (widen_after p n mem) a s ≡ true
+in_bounds_widen_after p zero mem a s bound = bound
+in_bounds_widen_after p (suc n) mem a s bound =
+    in_bounds_widen_after p n (widen_step p n mem) a s
+      (in_bounds_widen_step p n mem a s bound)
+
+pub sub_one : (k : ℕ) → 0 < k → k < two64 → i64_sub k 1 ≡ k - 1
+sub_one k pos lt = grind_qf only (pos, lt)
+
+pub lt_of_nw : (pv k : ℕ) → pv + 8 * k < two64 → 0 < k → k < two64
+lt_of_nw pv k nw pos = grind_qf only (nw, pos)
+
+pub nw_pred : (pv k : ℕ) → pv + 8 * (suc k) < two64 → pv + 8 * k < two64
+nw_pred pv k nw = grind_qf only (nw)
+
+pub addr4_of_widen : (pv k : ℕ) → 0 < k → k < two64 → pv + 8 * k < two64
+    → i64_add pv (i64_mul (i64_sub k 1) 4) ≡ pv + 4 * (k - 1)
+addr4_of_widen pv k pos lt nw = grind_qf only (pos, lt, nw)
+
+pub addr8_of_widen : (pv k : ℕ) → 0 < k → k < two64 → pv + 8 * k < two64
+    → i64_add pv (i64_mul (i64_sub k 1) 8) ≡ pv + 8 * (k - 1)
+addr8_of_widen pv k pos lt nw = grind_qf only (pos, lt, nw)
+
+pub loaded_unsigned : (w raw : ℕ) → loaded_i64 w false raw ≡ wrap64 raw
+loaded_unsigned w raw = refl
+
+pub load_le_widen_step_far : (pv n : ℕ) (mem : Memory) → 0 < n
+    → load_le 4 (widen_step pv n mem) pv ≡ load_le 4 mem pv
+load_le_widen_step_far pv n mem pos =
+    load_le_store_apart 4 8 (wrap64 (load_le 4 mem (pv + 4 * n))) mem pv (pv + 8 * n)
+      (inl (grind_qf only (pos)))
+
+-- The final temp value after `n` passes: the temp of the last pass, or the old temp for no pass.
+abbrev pub widen_final_tv : (pv n : ℕ) (mem : Memory) (tv : ℕ) → ℕ
+widen_final_tv pv zero mem tv = tv
+widen_final_tv pv (suc n) mem tv = wrap64 (load_le 4 mem pv)
+
+
+pub plus0 : (n : ℕ) → n + 0 ≡ n
+plus0 n = omega
+
+pub widen_final_tv_step : (pv m : ℕ) (mem : Memory) (w tv : ℕ)
+    → widen_final_tv pv (suc m) (widen_step pv (suc m) mem) w
+        ≡ widen_final_tv pv (suc (suc m)) mem tv
+widen_final_tv_step pv m mem w tv =
+    ap (λ raw. wrap64 raw) (load_le_widen_step_far pv (suc m) mem (omega))
+
+pub widen_tv_step : (pv n : ℕ) (mem : Memory) (w tv : ℕ)
+    → w ≡ wrap64 (load_le 4 mem (pv + 4 * n))
+    → widen_final_tv pv n (widen_step pv n mem) w
+        ≡ widen_final_tv pv (suc n) mem tv
+widen_tv_step pv zero mem w tv weq =
+    weq ∙ ap (λ a. wrap64 (load_le 4 mem a)) (plus0 pv)
+widen_tv_step pv (suc n) mem w tv weq =
+    widen_final_tv_step pv n mem w tv
+-- The zero check runs to the same state when the counter is positive.
+pub widen_check_run : (m : Module) (u : State) (counter k : ℕ)
+    → get_elem? u.locals counter ≡ some (vi64 k)
+    → 0 < k → k < two64
+    → Executes m (widen_check counter) u u
+widen_check_run m u counter k found pos klt =
+    let e1 : Executes m [ local_get counter ] u
+        (record u { stack = vi64 k ∷ u.stack }) =
+      exec_local_get m u counter (vi64 k) found in
+    let s1 : State = record u { stack = vi64 k ∷ u.stack } in
+    let zero : i64_eqz_value k ≡ 0 = eqz_pos k pos klt in
+    let e2 : Executes m [ i64_eqz ] s1 (record s1 { stack = vi32 0 ∷ u.stack }) =
+      executes_to (rw zero refl)
+        (exec_i64_eqz m s1 k u.stack refl) in
+    let s2 : State = record s1 { stack = vi32 0 ∷ u.stack } in
+    let e3 : Executes m [ br_if 1 ] s2 u =
+      executes_to refl (exec_br_if_zero s2 1 u.stack refl) in
+    executes_cons e1 (executes_cons e2 e3)
+
+pub widen_check_runs : (m : Module) (u : State) (counter k : ℕ)
+    → get_elem? u.locals counter ≡ some (vi64 k)
+    → 0 < k → k < two64
+    → RunsUnder m (widen_check counter) u u []
+unfolding widen_check_run executes_cons executes_append executes_to exec_local_get exec_i64_eqz exec_br_if_zero
+widen_check_runs m u counter k found pos klt = record {
+  run = λ fs. widen_check_run m (record u { frames = fs }) counter k found pos klt;
+  counts = λ _ _. refl;
+}
+
+-- With a zero counter the zero check branches out past the loop to the enclosing block.
+pub widen_check_exit_zero : (m : Module) (u : State) (counter : ℕ)
+    → get_elem? u.locals counter ≡ some (vi64 0)
+    → ExitsUnder m (widen_check counter) u u 1
+unfolding executes_cons executes_append executes_to exec_local_get exec_i64_eqz
+widen_check_exit_zero m u counter found =
+    let s1 : State = record u { stack = vi64 0 ∷ u.stack } in
+    let one : i64_eqz_value 0 ≡ 1 = refl in
+    let s2 : State = record s1 { stack = vi32 1 ∷ u.stack } in
+    let pre : RunsUnder m (local_get counter ∷ i64_eqz ∷ []) u s2 [] = record {
+      run = λ fs.
+        executes_cons
+          (exec_local_get m (record u { frames = fs }) counter (vi64 0) found)
+          (executes_to (rw one refl)
+            (exec_i64_eqz m (record s1 { frames = fs }) 0
+              (record u { frames = fs }).stack refl));
+      counts = λ _ _. refl;
+    } in
+    let leave : ExitsUnder m [ br_if 1 ] s2 u 1 =
+      br_if_exits {m = m} 1 s2 1 u.stack refl refl in
+    exits_then pre leave
+
+-- With a zero counter the whole loop body exits past the loop after the zero check.
+pub widen_body_exit_zero : (m : Module) (u : State)
+    (pointers counter temp : ℕ)
+    → get_elem? u.locals counter ≡ some (vi64 0)
+    → ExitsUnder m (widen_loop_body pointers counter temp) u u 1
+widen_body_exit_zero m u pointers counter temp found =
+    exits_before (widen_check_exit_zero m u counter found)
+
+-- A positive pass of the whole loop body: the zero check falls through and one pointer widens.
+pub widen_pass_runs : (m : Module) (u : State) (pointers counter temp pv k tv : ℕ)
+    → distinct [ pointers, counter, temp ] ≡ true
+    → get_elem? u.locals pointers ≡ some (vi64 pv)
+    → get_elem? u.locals counter ≡ some (vi64 k)
+    → ltb counter (length u.locals) ≡ true
+    → ltb temp (length u.locals) ≡ true
+    → 0 < k → k < two64 → pv + 8 * k < two64
+    → in_bounds u.mem pv (8 * k) ≡ true
+    → let km1 : ℕ = i64_sub k 1 in
+      let addr4 : ℕ = i64_add pv (i64_mul km1 4) in
+      let addr8 : ℕ = i64_add pv (i64_mul km1 8) in
+      let w : ℕ = loaded_i64 4 false (load_le 4 u.mem (addr4 + 0)) in
+      let l2 : List Val = set (set u.locals counter (vi64 km1)) temp (vi64 w) in
+      RunsUnder m (widen_body pointers counter temp) u
+        (record u { locals = l2; stack = u.stack; mem = store_le 8 w u.mem (addr8 + 0) }) []
+unfolding widen_pass_run executes_cons executes_append executes_to exec_local_get exec_local_set_counted exec_const exec_i64_binop exec_load_i64_counted exec_store_i64_counted
+widen_pass_runs m u pointers counter temp pv k tv apart found_p found_c i_c i_t
+    pos klt nw bound = record {
+  run = λ fs.
+    widen_pass_run m (record u { frames = fs }) pointers counter temp pv k tv
+      apart found_p found_c i_c i_t pos klt nw bound;
+  counts = λ _ _. refl;
+}
+
+pub widen_pass_full_runs : (m : Module) (u : State) (pointers counter temp pv k tv : ℕ)
+    → distinct [ pointers, counter, temp ] ≡ true
+    → get_elem? u.locals pointers ≡ some (vi64 pv)
+    → get_elem? u.locals counter ≡ some (vi64 k)
+    → ltb counter (length u.locals) ≡ true
+    → ltb temp (length u.locals) ≡ true
+    → 0 < k → k < two64 → pv + 8 * k < two64
+    → in_bounds u.mem pv (8 * k) ≡ true
+    → let km1 : ℕ = i64_sub k 1 in
+      let addr4 : ℕ = i64_add pv (i64_mul km1 4) in
+      let addr8 : ℕ = i64_add pv (i64_mul km1 8) in
+      let w : ℕ = loaded_i64 4 false (load_le 4 u.mem (addr4 + 0)) in
+      let l2 : List Val = set (set u.locals counter (vi64 km1)) temp (vi64 w) in
+      RunsUnder m (widen_loop_body pointers counter temp) u
+        (record u { locals = l2; stack = u.stack; mem = store_le 8 w u.mem (addr8 + 0) }) []
+widen_pass_full_runs m u pointers counter temp pv k tv apart found_p found_c i_c i_t
+    pos klt nw bound =
+    runs_then (widen_check_runs m u counter k found_c pos klt)
+      (widen_pass_runs m u pointers counter temp pv k tv apart found_p found_c i_c i_t
+        pos klt nw bound)
+
+-- The state at the start of a widening pass loop with `n` counter left and temp `tv`.
+abbrev pub widen_loop_state : (base : State) (counter temp n tv : ℕ) → State
+widen_loop_state base counter temp n tv =
+    record base { locals = widen_locals base.locals counter temp n tv }
+
+-- The state where the widening loop ends after `n` passes.
+abbrev pub widen_done_state : (base : State) (counter temp pv n tv : ℕ) → State
+widen_done_state base counter temp pv n tv =
+    record base {
+      locals = widen_locals base.locals counter temp 0 (widen_final_tv pv n base.mem tv);
+      mem = widen_after pv n base.mem;
+    }
+
+pub turns_to : {m : Module} {body : List Instr} {entry : List Val} {s t t' : State}
+    → t ≡ t' → Turns m body entry s t → Turns m body entry s t'
+turns_to {m = m} {body} {entry} {s} same tr = subst (λ st. Turns m body entry s st) same tr
+
+pub zero_lt_suc : (n : ℕ) → 0 < suc n
+zero_lt_suc n = omega
+
+pub suc_sub_one_nat : (n : ℕ) → suc n - 1 ≡ n
+suc_sub_one_nat n = omega
+
+
+pub eight_le_suc : (n : ℕ) → 8 * n ≤ 8 * (suc n)
+eight_le_suc n = omega
+
+-- The widening loop runs all `n` positive passes and then leaves through the enclosing block on
+-- the zero check.
+pub widen_loop_to_zero :
+    (m : Module) (base : State) (pointers counter temp pv n tv : ℕ)
+    → distinct [ pointers, counter, temp ] ≡ true
+    → get_elem? base.locals pointers ≡ some (vi64 pv)
+    → eqb temp counter ≡ false
+    → ltb counter (length base.locals) ≡ true
+    → ltb temp (length base.locals) ≡ true
+    → pv + 8 * n < two64
+    → in_bounds base.mem pv (8 * n) ≡ true
+    → let u : State = widen_loop_state base counter temp n tv in
+      let done : State = widen_done_state base counter temp pv n tv in
+      (Turns m (widen_loop_body pointers counter temp) u.stack u done)
+        × ExitsUnder m (widen_loop_body pointers counter temp) done done 1
+widen_loop_to_zero m base pointers counter temp pv zero tv apart found_p cp_tc i_c i_t nw0 bound0 =
+    let u : State = widen_loop_state base counter temp 0 tv in
+    let done : State = widen_done_state base counter temp pv 0 tv in
+    let found0 : get_elem? done.locals counter ≡ some (vi64 0) =
+      widen_found_c base.locals counter temp 0 tv cp_tc i_c in
+    (turns_none {m = m} {body = widen_loop_body pointers counter temp} {entry = u.stack} u,
+      widen_body_exit_zero m done pointers counter temp found0)
+widen_loop_to_zero m base pointers counter temp pv (suc n0) tv apart found_p cp_tc i_c i_t nw bound =
+    let u : State = widen_loop_state base counter temp (suc n0) tv in
+    let pos : 0 < suc n0 = zero_lt_suc n0 in
+    let klt : suc n0 < two64 = lt_of_nw pv (suc n0) nw pos in
+    let km1 : ℕ = i64_sub (suc n0) 1 in
+    let addr4 : ℕ = i64_add pv (i64_mul km1 4) in
+    let addr8 : ℕ = i64_add pv (i64_mul km1 8) in
+    let w : ℕ = loaded_i64 4 false (load_le 4 base.mem (addr4 + 0)) in
+    let l2 : List Val = set (set base.locals counter (vi64 km1)) temp (vi64 w) in
+    let l2u : List Val = set (set (widen_locals base.locals counter temp (suc n0) tv)
+        counter (vi64 km1)) temp (vi64 w) in
+    let pass : RunsUnder m (widen_loop_body pointers counter temp) u
+        (record u { locals = l2u; stack = u.stack;
+          mem = store_le 8 w base.mem (addr8 + 0) }) [] =
+      widen_pass_full_runs m u pointers counter temp pv (suc n0) tv apart
+        (widen_found_p base.locals pointers counter temp (suc n0) tv pv apart found_p)
+        (widen_found_c base.locals counter temp (suc n0) tv cp_tc i_c)
+        (widen_i_c base.locals counter temp (suc n0) tv i_c)
+        (widen_i_t base.locals counter temp (suc n0) tv i_t)
+        pos klt nw bound in
+    let sn : suc n0 - 1 ≡ n0 = suc_sub_one_nat n0 in
+    let sub : km1 ≡ n0 = sub_one (suc n0) pos klt ∙ sn in
+    let h4' : addr4 ≡ pv + 4 * (suc n0 - 1) = addr4_of_widen pv (suc n0) pos klt nw in
+    let h4 : addr4 ≡ pv + 4 * n0 = h4' ∙ ap (λ x. pv + 4 * x) sn in
+    let h8' : addr8 ≡ pv + 8 * (suc n0 - 1) = addr8_of_widen pv (suc n0) pos klt nw in
+    let h8 : addr8 ≡ pv + 8 * n0 = h8' ∙ ap (λ x. pv + 8 * x) sn in
+    let ne : temp ≢ counter = (eqb-eq-false_iff temp counter).0 cp_tc in
+    let loaded_eq : loaded_i64 4 false (load_le 4 base.mem (addr4 + 0))
+        ≡ loaded_i64 4 false (load_le 4 base.mem (pv + 4 * n0)) =
+      grind_qf only (h4, plus0 addr4) in
+    let w_eq : w ≡ wrap64 (load_le 4 base.mem (pv + 4 * n0)) =
+      loaded_eq ∙ loaded_unsigned 4 (load_le 4 base.mem (pv + 4 * n0)) in
+    let l_eq : l2 ≡ widen_locals base.locals counter temp n0 w =
+      grind_qf only (sub, widen_set_counter base.locals counter temp (suc n0) tv km1 w ne) in
+    let l2u_eq : l2u ≡ widen_locals base.locals counter temp n0 w =
+      grind_qf only (sub, widen_set_counter base.locals counter temp (suc n0) tv km1 w ne) in
+    let mem_eq : store_le 8 w base.mem (addr8 + 0) ≡ widen_step pv n0 base.mem =
+      grind_qf only (w_eq, h8, plus0 addr8) in
+    let t1 : State = record u { locals = l2u; stack = u.stack;
+        mem = store_le 8 w base.mem (addr8 + 0) } in
+    let base' : State = record base { mem = widen_step pv n0 base.mem } in
+    let u' : State = widen_loop_state base' counter temp n0 w in
+    let t_eq : t1 ≡ u' = rw (l2u_eq, mem_eq) refl in
+    let pass' : RunsUnder m (widen_loop_body pointers counter temp) u u' [] =
+      subst (λ st. RunsUnder m (widen_loop_body pointers counter temp) u st []) t_eq pass in
+    let stack_eq : record u' { stack = u.stack } ≡ u' = refl in
+    let turn1 : Turns m (widen_loop_body pointers counter temp) u.stack u u' =
+      turns_to stack_eq
+        (turn_runs {m = m} {body = widen_loop_body pointers counter temp}
+          {s = u} {t = u'} u.stack pass') in
+    let le : 8 * n0 ≤ 8 * (suc n0) = eight_le_suc n0 in
+    let bound_pre : in_bounds base.mem pv (8 * n0) ≡ true =
+      in_bounds_mono base.mem pv (8 * n0) (8 * (suc n0)) le bound in
+    let bound0 : in_bounds base'.mem pv (8 * n0) ≡ true =
+      in_bounds_widen_step pv n0 base.mem pv (8 * n0) bound_pre in
+    let nw0 : pv + 8 * n0 < two64 = nw_pred pv n0 nw in
+    let rec : (Turns m (widen_loop_body pointers counter temp)
+          (widen_loop_state base' counter temp n0 w).stack
+          (widen_loop_state base' counter temp n0 w)
+          (widen_done_state base' counter temp pv n0 w))
+        × ExitsUnder m (widen_loop_body pointers counter temp)
+          (widen_done_state base' counter temp pv n0 w)
+          (widen_done_state base' counter temp pv n0 w) 1 =
+      widen_loop_to_zero m base' pointers counter temp pv n0 w apart found_p cp_tc
+        i_c i_t nw0 bound0 in
+    let tempo_eq : widen_final_tv pv n0 (widen_step pv n0 base.mem) w
+        ≡ widen_final_tv pv (suc n0) base.mem tv =
+      widen_tv_step pv n0 base.mem w tv w_eq in
+    let done' : State = widen_done_state base' counter temp pv n0 w in
+    let done : State = widen_done_state base counter temp pv (suc n0) tv in
+    let done_eq : done' ≡ done = rw tempo_eq refl in
+    let turns_rest : Turns m (widen_loop_body pointers counter temp) u'.stack u' done =
+      subst (λ st. Turns m (widen_loop_body pointers counter temp) u'.stack u' st)
+        done_eq rec.0 in
+    let exit_rest : ExitsUnder m (widen_loop_body pointers counter temp) done done 1 =
+      subst (λ st. ExitsUnder m (widen_loop_body pointers counter temp) st st 1)
+        done_eq rec.1 in
+    (turns_then turn1 turns_rest, exit_rest)
+
+-- Setting a local to the value already there leaves the locals alone.
+pub set_get_elem : (l : List Val) (i : ℕ) (v : Val)
+    → get_elem? l i ≡ some v → set l i v ≡ l
+set_get_elem [] i v h = absurd (none-ne-some v h)
+set_get_elem (x ∷ xs) zero v h = rw (some-injective x v h) refl
+set_get_elem (x ∷ xs) (suc i) v h =
+    ap (λ r. x ∷ r) (set_get_elem xs i v h)

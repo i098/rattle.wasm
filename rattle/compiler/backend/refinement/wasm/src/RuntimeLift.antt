@@ -1,0 +1,136 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lift the runtime routines' `Keeps` proofs from `Startup` and `RuntimeOps` (through the
+-- `Allocator` proofs they rest on) to the states `RunsAs.Simulation` relates at every wasm time.
+-- A module whose start function is a runtime routine keeps its memory invariant at every time
+-- `run_for t m (starting m)`, which is the wasm state `Simulation.related t` explains.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+from RattleBehavior.Behavior use HangingCalls, Source
+from RattleWasm.Allocator use
+    AllocInvCap, FreePostCap, FreeValid, free_pages_instrs, free_pages_func, free_pages_keeps, MapRetCap,
+    map_pages_instrs, map_pages_keeps, unmap_wrapper_instrs, unmap_wrapper_keeps
+from RattleWasm.Execution use with_code
+from RattleWasm.FreeList use FreeListAt, FreeListOk, huge_align
+from RattleWasm.Invariant use Keeps, keeps_all_steps
+from RattleWasm.Machine use State, run_for, starting
+from RattleWasm.Memory use Memory, bytes_in
+from RattleWasm.RunsAs use Related, Simulation
+from RattleWasm.Syntax use Func, Instr, Module, code_of, cnil
+from RattleWasm.Values use two64, vi64
+from native.List use get_elem?, length
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Any `Keeps` proof for a module whose start function is `code` gives its memory invariant at
+-- every time the simulation's related state `run_for t m (starting m)` is taken.
+pub keeps_at_simulation_time :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    {P : Memory → Type 0} {Post : State → Type 0} {Exit : ℕ → State → Type 0}
+    {Ret : State → Type 0} {code : List Instr}
+    (d : Simulation source m may_hang)
+    (f : Func)
+    → get_elem? m.funcs m.start ≡ some f
+    → f.body ≡ code_of code
+    → Keeps m P Post Exit Ret code (starting m)
+    → P (starting m).mem
+    → (t : ℕ) → P (run_for t m (starting m)).mem
+keeps_at_simulation_time {m = m} {P = P} {code = code} _ f found body keeps pm t =
+    let start_eq : starting m ≡
+        with_code (record (starting m) { frames = [] }) (code_of code) =
+      rw (found, body) refl in
+    subst P
+      (sym (ap (λ x. (run_for t m x).mem) start_eq))
+      (keeps_all_steps keeps pm t)
+
+-- When a module's start function is `_map_pages`, its `AllocInvCap` invariant holds at every
+-- simulation time of its wasm run.
+pub map_pages_at_simulation_time :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    (d : Simulation source m may_hang)
+    {head top floor free_idx size : ℕ} {locked : Bool}
+    (f : Func)
+    → get_elem? m.funcs m.start ≡ some f
+    → f.body ≡ code_of (map_pages_instrs head locked free_idx)
+    → get_elem? m.funcs free_idx ≡ some (free_pages_func head)
+    → (bytes_in (starting m).mem + huge_align ≤ two64 →
+        FreeListOk head top floor (starting m).mem)
+    → (starting m).stack ≡ []
+    → length (starting m).locals ≡ 9
+    → get_elem? (starting m).locals 0 ≡ some (vi64 size)
+    → AllocInvCap head top floor huge_align (starting m).mem
+    → (t : ℕ) → AllocInvCap head top floor huge_align (run_for t m (starting m)).mem
+map_pages_at_simulation_time {m} d {head} {top} {floor} {free_idx} {size} {locked}
+    f found body free_found pre stk len l0 ok0 t =
+    let keeps : Keeps m (AllocInvCap head top floor huge_align) (λ _. ⊥) (λ _ _. ⊥)
+        (MapRetCap head top floor huge_align)
+        (map_pages_instrs head locked free_idx) (starting m) =
+      map_pages_keeps {m = m} {head = head} {top = top} {floor = floor}
+        {free_idx = free_idx} {size = size} {locked = locked}
+        {Exit = λ _ _. ⊥} {s = starting m} free_found pre stk len l0 in
+    keeps_at_simulation_time {P = AllocInvCap head top floor huge_align} d
+      f found body keeps ok0 t
+
+-- When a module's start function is `_free_pages`, its `AllocInvCap` invariant holds at every
+-- simulation time of its wasm run.
+pub free_pages_at_simulation_time :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    (d : Simulation source m may_hang)
+    {head top floor cap start size : ℕ}
+    (f : Func)
+    → get_elem? m.funcs m.start ≡ some f
+    → f.body ≡ code_of (free_pages_instrs head)
+    → (bytes_in (starting m).mem + cap ≤ two64 →
+        (rs : List (ℕ × ℕ)) × FreeListAt head top floor (starting m).mem rs
+          × FreeValid floor (starting m).mem rs start size)
+    → (starting m).stack ≡ []
+    → length (starting m).locals ≡ 6
+    → get_elem? (starting m).locals 0 ≡ some (vi64 start)
+    → get_elem? (starting m).locals 1 ≡ some (vi64 size)
+    → AllocInvCap head top floor cap (starting m).mem
+    → (t : ℕ) → AllocInvCap head top floor cap (run_for t m (starting m)).mem
+free_pages_at_simulation_time {m} d {head} {top} {floor} {cap} {start} {size}
+    f found body pre stk len l0 l1 ok0 t =
+    let keeps : Keeps m (AllocInvCap head top floor cap)
+        (FreePostCap head top floor cap (starting m).mem) (λ _ _. ⊥)
+        (FreePostCap head top floor cap (starting m).mem)
+        (free_pages_instrs head) (starting m) =
+      free_pages_keeps {m = m} {head = head} {top = top} {floor = floor}
+        {cap = cap} {start = start} {size = size}
+        {Exit = λ _ _. ⊥} {s = starting m} pre stk len l0 l1 in
+    keeps_at_simulation_time {P = AllocInvCap head top floor cap} d
+      f found body keeps ok0 t
+
+-- When a module's start function is the `_unmap_pages` wrapper, its `AllocInvCap` invariant holds
+-- at every simulation time of its wasm run.
+pub unmap_wrapper_at_simulation_time :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    (d : Simulation source m may_hang)
+    {head top floor cap free_idx start size : ℕ}
+    (f : Func)
+    → get_elem? m.funcs m.start ≡ some f
+    → f.body ≡ code_of (unmap_wrapper_instrs head free_idx)
+    → get_elem? m.funcs free_idx ≡ some (free_pages_func head)
+    → (bytes_in (starting m).mem + cap ≤ two64 →
+        (rs : List (ℕ × ℕ)) × FreeListAt head top floor (starting m).mem rs
+          × FreeValid floor (starting m).mem rs start size)
+    → (starting m).stack ≡ []
+    → length (starting m).locals ≡ 2
+    → get_elem? (starting m).locals 0 ≡ some (vi64 start)
+    → get_elem? (starting m).locals 1 ≡ some (vi64 size)
+    → AllocInvCap head top floor cap (starting m).mem
+    → (t : ℕ) → AllocInvCap head top floor cap (run_for t m (starting m)).mem
+unmap_wrapper_at_simulation_time {m} d {head} {top} {floor} {cap} {free_idx} {start} {size}
+    f found body free_found pre stk len l0 l1 ok0 t =
+    let keeps : Keeps m (AllocInvCap head top floor cap)
+        (FreePostCap head top floor cap (starting m).mem) (λ _ _. ⊥) (λ _. ⊥)
+        (unmap_wrapper_instrs head free_idx) (starting m) =
+      unmap_wrapper_keeps {m = m} {head = head} {top = top} {floor = floor}
+        {cap = cap} {free_idx = free_idx} {start = start} {size = size}
+        {Exit = λ _ _. ⊥} {Ret = λ _. ⊥} {s = starting m}
+        free_found pre stk len l0 l1 in
+    keeps_at_simulation_time {P = AllocInvCap head top floor cap} d
+      f found body keeps ok0 t
