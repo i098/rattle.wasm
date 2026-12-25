@@ -35,8 +35,15 @@ from RattleLanguage.Syntax use skip
 from RattleGenerated.Prelude use ⊤
 from RattleWasm.Shapes use ArmsBytes, ArmsSoFar, BodyBytes, BodySoFar, KeysBytes, KeysSoFar, StatementBytes
 use RattleLanguage.Syntax as Mir
-from native.List use get_elem?, length, take
+from native.List use get_elem?, get_elem?-eq-none, length, length-take, take
 from RattleWasm.Induction use wasm_depth
+from native.Bits use bit_not
+from RattleLanguage.Proofs.Usable.Conditions use IsPowerOfTwo
+from RattleLanguage.Proofs.Usable.Numbers use one_is_power
+from Prim.Native.Nat use ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_front, at_take
+from native.Decide use dec_lt
+from std.Option use none-ne-some, some-injective
 from Rattle.mir.specs.Meaning use int_ty_of
 from RattleLanguage.Value use is_signed, width
 from RattleIeee.Float use Format, binary32, binary64
@@ -1216,6 +1223,68 @@ widen_code scalar low high =
 -- the frame pointer's first, the four `i64` temporaries from the next one, and `tmp_f64` 7 past the first.
 abbrev pub FixedLocals : (frame tmp tmp_f64 : ℕ) → Type 0
 FixedLocals frame tmp tmp_f64 = (frame < 0x1000_0000) × (tmp ≡ frame + 1) × (tmp_f64 ≡ frame + 7)
+
+-- Each local's alignment is a power of two no larger than the frame's alignment `align`, which
+-- `Codegen` keeps as its invariant: the prologue rounds the frame pointer down to a multiple of
+-- `align`, so each power of two up to it divides the frame pointer too.
+abbrev pub FitFrame : (align : ℕ) → List LocalInfo → Type 0
+FitFrame align locals =
+    (i : ℕ) (info : LocalInfo) → get_elem? locals i ≡ some info → IsPowerOfTwo info.align × (info.align ≤ align)
+
+pub fit_raise : {align higher : ℕ} {locals : List LocalInfo} → align ≤ higher → FitFrame align locals
+    → FitFrame higher locals
+fit_raise below fit i info found = ((fit i info found).0, omega only (below, (fit i info found).1))
+
+pub fit_push : {align : ℕ} {locals : List LocalInfo} (info : LocalInfo) → FitFrame align locals
+    → IsPowerOfTwo info.align → info.align ≤ align → FitFrame align (locals ++ [ info ])
+fit_push {align = align} {locals = locals} info fit power below i other found =
+    elim (dec_lt i (length locals)) [
+      | yes inside ↦ fit i other (sym (at_front locals [ info ] i inside) ∙ found)
+      | no past ↦
+          let first : get_elem? (locals ++ [ info ]) i ≡ get_elem? [ info ] (i - length locals) =
+            at_back locals [ info ] i (i - length locals) omega in
+          elim (dec_lt 0 (i - length locals)) [
+            | yes later ↦ absurd (none-ne-some other
+                (sym (get_elem?-eq-none [ info ] {n = i - length locals} omega) ∙ sym first ∙ found))
+            | no here ↦
+                let zero : i - length locals ≡ 0 = omega only (here) in
+                let same : info ≡ other =
+                  some-injective info other (sym (ap (get_elem? [ info ]) zero) ∙ sym first ∙ found) in
+                subst (λ (it : LocalInfo). IsPowerOfTwo it.align × (it.align ≤ align)) same (power, below)
+          ]
+    ]
+
+-- A local's alignment is its type's, or 1 where the type gives 0.
+pub nonzero_align : (raw align : ℕ) → IsPowerOfTwo raw → (align ≡ 1) ⊎ (align ≡ raw) → IsPowerOfTwo align
+nonzero_align raw align power way = elim way [
+  | inl is ↦ rw is one_is_power
+  | inr is ↦ rw is power ]
+
+-- Raising a frame's alignment to a local's keeps it a power of two, no smaller than either.
+pub scope_raise : (frame raised align : ℕ) → IsPowerOfTwo frame → IsPowerOfTwo align
+    → ((frame < align) × (raised ≡ align)) ⊎ ((align ≤ frame) × (raised ≡ frame))
+    → IsPowerOfTwo raised × (frame ≤ raised) × (align ≤ raised)
+scope_raise frame raised align power power_align way = elim way [
+  | inl (below, is) ↦ (rw is power_align, omega only (below, is), omega only (is))
+  | inr (above, is) ↦ (rw is power, omega only (is), omega only (above, is)) ]
+
+pub fit_take : {align : ℕ} {locals : List LocalInfo} (n : ℕ) → FitFrame align locals
+    → FitFrame align (take n locals)
+fit_take {locals = locals} n fit i info found =
+    elim (dec_lt i n) [
+      | yes inside ↦ fit i info (sym (at_take locals n i inside) ∙ found)
+      | no past ↦ absurd (none-ne-some info
+          (sym (get_elem?-eq-none (take n locals) {n = i} (omega (length-take n locals))) ∙ found))
+    ]
+
+-- `emit_prologue`'s head: save the stack pointer in `sp`, move it down by `size`, round it down to
+-- a multiple of `align` with the mask `!(align - 1)`, and make that both the frame pointer in
+-- `frame` and the new stack pointer. An alignment of at most 1 needs no mask.
+abbrev pub prologue_code : (sp frame size align : ℕ) → List Instr
+prologue_code sp frame size align =
+    [ global_get 0, local_tee sp, const (vi64 size), i64_binop b_sub ]
+      ++ cond (ltb 1 align) [ const (vi64 (bit_not 64 (align - 1))), i64_binop b_and ] []
+      ++ [ local_tee frame, global_set 0 ]
 
 -- An `i64` temporary `index` places past `tmp_f64 + 1`, as `extra` numbers it.
 abbrev pub extra_at : (tmp_f64 index : ℕ) → ℕ

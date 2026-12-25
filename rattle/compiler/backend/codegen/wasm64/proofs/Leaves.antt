@@ -27,6 +27,7 @@ from Rattle.wasm64_backend.types use codegen-LocalInfo as LocalInfo
 from RattleLemmas.Results use OnOk
 from RattleGenerated.Prelude use Ok, Err
 from Rattle.goal_lemmas.specs.Bridge use usual
+from Rattle.wasm64_backend.specs use fit_push, fit_raise, nonzero_align, scope_raise
 from Rattle.wasm64_backend.crate.proofs use grows-from-appends, grows-from-eq, grows-then-eq, ◌⨾◌
 
 
@@ -198,8 +199,10 @@ codegen-impl-Codegen-a-emit_switch-returns-clause-grows known =
       elim known.if-width-lt64.branch [
         | inl w ↦ w.i64_const.ensures.grows ⨾ w.op.ensures.grows ⨾ grows-from-eq (ap (λ it. it.out) w.self-is)
         | inr w ↦ grows-from-eq (ap (λ it. it.out) w.self-is) ] in
-    known.emit_operand_scalar.ensures.grows ⨾ masked ⨾ known.local_set.ensures.grows ⨾ known.op-2.ensures.grows
-      ⨾ known.op-3.ensures.grows ⨾ known.emit_arms.ensures.grows ⨾ known.op-4.ensures.grows
+    grows-then-eq _ _ _
+      (  known.emit_operand_scalar.ensures.grows ⨾ masked ⨾ known.local_set.ensures.grows ⨾ known.op-2.ensures.grows
+       ⨾ known.op-3.ensures.grows ⨾ known.emit_arms.ensures.grows ⨾ known.op-4.ensures.grows)
+      (ap (λ it. it.out) known.end-self)
 
 pub codegen-impl-Codegen-a-emit_switch-returns-in_err-emit_arms-clause-grows {𝓁}
     : goal.codegen-impl-Codegen-a-emit_switch-returns-in_err-emit_arms-clause-grows-goal {𝓁}
@@ -221,7 +224,16 @@ codegen-calls-impl-Codegen-a-emit_witness_scope-loop-vars-init known =
 pub codegen-calls-impl-Codegen-a-emit_witness_scope-loop-vars-preserved {𝓁}
     : goal.codegen-calls-impl-Codegen-a-emit_witness_scope-loop-vars-preserved-goal {𝓁}
 codegen-calls-impl-Codegen-a-emit_witness_scope-loop-vars-preserved known =
-    grind (take_of_length-le, take-append_of_le, length-append)
+    let old = known.loop-vars.invariant in
+    let raw = rw known.in-Ok-ty_info.is at known.ty_info.ensures.aligned in
+    let power = nonzero_align _ _ raw (elim known.if-align-eq0.branch [
+      | inl w ↦ inl w.align-is | inr w ↦ inr w.align-is ]) in
+    let raised = scope_raise _ _ _ old.6 power (elim known.if-align-frame_align.branch [
+      | inl w ↦ inl (w.if-align-frame_align.is, w.self-frame_align-is)
+      | inr w ↦ inr (w.if-align-frame_align.is, w.self-frame_align-is) ]) in
+    (grind (take_of_length-le, take-append_of_le, length-append), grind (take_of_length-le, take-append_of_le, length-append),
+      grind_qf, grind_qf, grind_qf, grind_qf, raised.0,
+      rw known.push.ensures.value (fit_push _ (fit_raise raised.1 old.7) power raised.2), omega (old.8, raised.1))
 
 -- The body ran with the enclosing locals and, after them, the scope's variables.
 pub codegen-calls-impl-Codegen-a-emit_witness_scope-returns-clause-out {𝓁}
@@ -247,7 +259,7 @@ pub codegen-calls-impl-Codegen-a-emit_with_witness-returns-clause-out {𝓁}
     : goal.codegen-calls-impl-Codegen-a-emit_with_witness-returns-clause-out-goal {𝓁}
 codegen-calls-impl-Codegen-a-emit_with_witness-returns-clause-out known =
     let pushed = rw known.in_ok-emit_operand_scalar.is at known.emit_operand_scalar.ensures.out in
-    let scope = known.emit_witness_scope.ensures.out in
+    let scope = rw (← ap (λ it. it.out) known.end-self) at known.emit_witness_scope.ensures.out in
     elim known.emit_witness_scope.result as (λ r. OnOk r ((vars : List LocalInfo) × EmitsBody
           known.borrow-local_set.new.frame_local.field-0 (known.borrow-local_set.new.locals ++ vars)
           known.borrow-local_set.new.tmp_i64.field-0 known.borrow-local_set.new.tmp_f64.field-0 known.args.body

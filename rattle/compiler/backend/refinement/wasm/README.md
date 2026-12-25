@@ -197,8 +197,9 @@ and the x86-64 and Linux layers.
   aligned, inside the address space, and inside a range that no block has a byte in.
   `slot_aligned` and `frame_slot` give a `FreeSlot` for the slot of `emit_with_storage`, from the
   frame pointer's alignment, the offset's alignment from `align_up` and a clear range of the
-  frame. `stack_slot` gives it for a slot in wasm64's stack below `stack_top` (8 MiB), from a
-  type's alignment that is a power of two no larger than the frame's `2 ^ k`. At a free slot, MIR's tests pass and the allocation is defined (`slot_allocates`), it
+  frame. `stack_slot` gives it for a slot in wasm64's stack below `stack_top` (8 MiB), past the
+  frame pointer that `aligned_prologue` makes, from a type's alignment that is a power of two no
+  larger than the frame's `2 ^ k`, as `emit_prologue`'s contract states for each local. At a free slot, MIR's tests pass and the allocation is defined (`slot_allocates`), it
   keeps the match (`matches_allocate`), and the space above the slot stays clear for a nested
   slot (`slot_clear_above`). The new block keeps the blocks clear below the frame
   (`allocate_keeps_clear`); a store through a pointer (`store_keeps_clear`) and a free
@@ -305,10 +306,11 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   memory and came from the caller's entry memory. `placed_first_clear` takes as premises that the
   placement is `place_of` the addresses that `data::place` gives, and that `compile_program`
   calls it with `STACK_SIZE` as its base; no lemma yet ties a mapping's address to the page
-  allocator. `stack_slot` takes the frame's clear range, the frame pointer's alignment to
-  `2 ^ k`, and the type's alignment as a power of two no larger than `2 ^ k` as premises: no
-  contract yet says that `Codegen::new` makes the frame's alignment at least each local's
-  (`max_align`) or that the prologue aligns the frame pointer to it. An aggregate argument
+  allocator. `stack_slot` takes the frame's clear range as a premise. `Codegen`'s invariant
+  keeps the frame's alignment a power of two no smaller than each local's alignment, from
+  `Codegen::new` and through each witness scope, and `emit_prologue` states that it emits the
+  masked prologue with that alignment; no contract yet bounds a `WithStorage` slot's alignment
+  by it, and no lemma yet joins the backend's emitted bytes to `aligned_prologue`'s run. An aggregate argument
   other than a 128-bit integer is copied by `copy_argument`, and `aggregate_argument` gives the
   callee's MIR local its value from that copy; no lemma yet ties a call's homes to the callee's
   `AggregateMatches`. `Bodies` joins the runs of a body's code for
