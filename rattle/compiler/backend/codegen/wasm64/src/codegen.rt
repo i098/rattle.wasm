@@ -117,7 +117,9 @@ pub struct CompiledFunction {
 }
 
 /// `value` rounded up to a multiple of `align`, or `TooLarge` if that passes the largest u64.
-fn align_up(value: u64, align: u64) -> Result<u64, Refusal> {
+fn align_up(value: u64, align: u64) -> Result<u64, Refusal>
+    ensures aligned { IfOk result λ it. 0 < align → it % align ≡ 0 }
+{
     if align <= 1 {
         Ok(value)
     } else {
@@ -268,6 +270,9 @@ struct Codegen<'a> {
     sp_local: I64Local,
     /// The frame offset past the storage of each enclosing `WithStorage`.
     storage_top: u64,
+    /// The largest alignment of a `WithStorage` type that `storage_extent` found, which the frame's
+    /// alignment covers. A slot that needs more is refused, as the frame would not align it.
+    storage_align: u64,
     tmp_i64: I64Local,
     tmp_f32: F32Local,
     tmp_f64: F64Local,
@@ -291,6 +296,7 @@ struct Codegen<'a> {
         record {
           frame_power : IsPowerOfTwo frame_align;
           locals_fit : specs.FitFrame frame_align locals;
+          storage_fit : storage_align ≤ frame_align;
         }
     },
 }
@@ -505,6 +511,7 @@ impl<'a> Codegen<'a> {
             frame_local,
             sp_local,
             storage_top: locals_end,
+            storage_align,
             tmp_i64,
             tmp_f32,
             tmp_f64,
@@ -1002,6 +1009,7 @@ impl<'a> Codegen<'a> {
 
     fn ty_info_active(&self, ty: Ty) -> Result<TyInfo, Refusal>
         ensures { IfOk result λ it. specs.KindOfTy ty it.kind }
+        ensures aligned { IfOk result λ it. IsPowerOfTwo it.align }
     {
         abi::ty_info(ty, self.active_layouts())
     }
@@ -1068,7 +1076,9 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn ty_size_align(&self, ty: Ty) -> Result<(u64, u64), Refusal> {
+    fn ty_size_align(&self, ty: Ty) -> Result<(u64, u64), Refusal>
+        ensures aligned { IfOk result λ it. IsPowerOfTwo it.1 }
+    {
         let info = self.ty_info_active(ty)?;
         let align = if info.align == 0 { 1 } else { info.align };
         Ok((info.size, align))

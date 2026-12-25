@@ -194,7 +194,8 @@ opened by that scope lowers when it is a part of the witness or a built-in bundl
 bundle witness's table is made at runtime from pages that `_map_pages` gives, because its parts
 depend on the outer witness's table and the table must outlive the call. Any other witness-opened
 term is refused. A local whose type names a witness-opened term gets its layout from the scope's
-types instead of the static layouts. The function prologue is deferred until the body is known,
+types instead of the static layouts. A `WithStorage` slot whose type the scope's types align more
+than the static layouts that sized the frame is refused, as the frame would not align it. The function prologue is deferred until the body is known,
 because witness-scope locals can grow the frame after code generation starts, and every recorded
 call site offset moves past the prologue.
 
