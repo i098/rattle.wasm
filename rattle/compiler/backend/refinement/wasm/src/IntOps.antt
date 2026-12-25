@@ -5,24 +5,26 @@
 -- values, minimum and maximum, bit counts and bit swaps: on the i64s of MIR's operands, the code
 -- each one emits computes the i64 of MIR's result.
 
-from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, ℕ, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleIntegers.Integer use floor_div, positive_part, modulo, negsuc, pos, ℤ, ◌*ℤ◌
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use floor_div, neg_ℤ, ◌-ℤ◌, positive_part, modulo, negsuc, pos, ℤ, ◌*ℤ◌
 from RattleIntegers.Proofs.Modulo use modulo-lt, modulo-mul
 from RattleLanguage.Operators use binary_value, unary_value, wrap
+from RattleLanguage.Proofs.Options use only_if_found
 from RattleLanguage.Proofs.Value use eqb_IntTy_refl, fits_iff
-from RattleLanguage.Syntax use BinaryOp, IntTy, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, bit_and as mir_and, bit_or as mir_or, bit_xor as mir_xor, not as mir_not, shl, shr, wrapping
+from RattleLanguage.Syntax use BinaryOp, IntTy, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, bit_and as mir_and, bit_or as mir_or, bit_xor as mir_xor, not as mir_not, neg, shl, shr, wrapping
 from RattleLanguage.Value use Value, fits, is_signed, max_value, from_bits, int, to_bits, width
-from RattleWasm.Execution use Executes, exec_const, exec_i64_binop, executes_append, executes_cons, executes_nil, executes_to
-from RattleWasm.Lowerings use canonical, canonical_lowering, stacked_operation
+from RattleWasm.Execution use Executes, exec_const, exec_if_skip, exec_local_get, exec_local_set, get_elem?-set_same, exec_i64_binop, executes_append, executes_cons, executes_nil, executes_to
+from RattleWasm.Lowerings use canonical, canonical_lowering, trap_code, stacked_operation
 from RattleWasm.Machine use State, eval_i64, overflows
 from RattleWasm.Matching use word_of
 from RattleWasm.WideArith use fill, fits_floor, sar, shr_s_sar
-from RattleWasm.Words use wrap_fits
+from RattleWasm.Words use sub_word, wrap_fits
 from RattleWasm.Pointers use modulo_mod_dvd, modulo_narrow
-from RattleWasm.Syntax use BinOp, Module, b_shl, b_shr_s, b_shr_u, cnil, b_and, b_or, b_xor, Instr, const, i64_binop
-from RattleWasm.Values use Val, i64_and, i64_or, i64_shl, i64_shr_u, i64_xor, shr_s_in, two64, vi64
+from RattleWasm.Syntax use BinOp, Module, b_shl, b_shr_s, b_shr_u, b_eq, b_ne, b_sub, local_get, local_set, cnil, b_and, b_or, b_xor, Instr, const, i64_binop
+from RattleWasm.Values use Val, vi32, i64_and, i64_or, i64_shl, i64_shr_u, i64_xor, shr_s_in, two64, vi64
 from native.Bits use bit_and-two-pow-sub-one, bit_not, test_bit, bit_not_of_lt, digit_laws, eq_of_test_bit-eq, two-pow-pos
-from native.Bool use leb, ltb
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, set
 from native.Nat use div-le_self, mod-lt, mod-eq_of_lt, mod-mod, mul-mod-mod
 from std.Bool use Bool, cond, false, false≢true, true
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -332,3 +334,105 @@ shr_lowering m s ty rty x y v below w fit gives top =
         by : (signed : Bool) → is_signed ty ≡ signed → overflows 64 (shr_of ty) a n ≡ false
         by true s = rw s refl
         by false s = rw s refl
+
+-- ## Negation
+
+-- The check `emit_neg_int` emits after it sets `a`: it pushes 1 where MIR's `-a` does not fit, for
+-- a signed minimum or an unsigned value other than 0.
+abbrev pub neg_check : IntTy → (a : ℕ) → List Instr
+neg_check ty a = cond (is_signed ty)
+    [ local_get a, const (vi64 (two64 - 2 ^ (width ty - 1))), i64_binop b_eq ]
+    [ local_get a, const (vi64 0), i64_binop b_ne ]
+
+abbrev pub neg_body : IntTy → (a : ℕ) → List Instr
+neg_body ty a = neg_check ty a ++ (trap_code ++ ([ const (vi64 0), local_get a, i64_binop b_sub ] ++ canonical ty))
+
+-- A signed value whose negation fits is not the minimum.
+neg_word_s : (ty : IntTy) (x : ℤ) → is_signed ty ≡ true → leb (width ty) 64 ≡ true
+    → fits ty x ≡ true → fits ty (neg_ℤ x) ≡ true → eqb (modulo x two64) (two64 - 2 ^ (width ty - 1)) ≡ false
+neg_word_s i8 (pos n) s w fx fn = grind_qf (fx, fn)
+neg_word_s i8 (negsuc n) s w fx fn = grind_qf (fx, fn)
+neg_word_s i16 (pos n) s w fx fn = grind_qf (fx, fn)
+neg_word_s i16 (negsuc n) s w fx fn = grind_qf (fx, fn)
+neg_word_s i32 (pos n) s w fx fn = grind_qf (fx, fn)
+neg_word_s i32 (negsuc n) s w fx fn = grind_qf (fx, fn)
+neg_word_s i64 (pos n) s w fx fn = grind_qf (fx, fn)
+neg_word_s i64 (negsuc n) s w fx fn = grind_qf (fx, fn)
+neg_word_s u8 x s w fx fn = absurd (false≢true s)
+neg_word_s u16 x s w fx fn = absurd (false≢true s)
+neg_word_s u32 x s w fx fn = absurd (false≢true s)
+neg_word_s u64 x s w fx fn = absurd (false≢true s)
+neg_word_s i128 x s w fx fn = absurd (false≢true w)
+neg_word_s u128 x s w fx fn = absurd (false≢true w)
+
+-- An unsigned value whose negation fits is 0.
+neg_word_u : (ty : IntTy) (x : ℤ) → is_signed ty ≡ false → leb (width ty) 64 ≡ true
+    → fits ty x ≡ true → fits ty (neg_ℤ x) ≡ true → eqb (modulo x two64) 0 ≡ true
+neg_word_u i8 x s w fx fn = absurd (false≢true (sym s))
+neg_word_u i16 x s w fx fn = absurd (false≢true (sym s))
+neg_word_u i32 x s w fx fn = absurd (false≢true (sym s))
+neg_word_u i64 x s w fx fn = absurd (false≢true (sym s))
+neg_word_u u8 (pos n) s w fx fn = grind_qf (fx, fn)
+neg_word_u u8 (negsuc n) s w fx fn = grind_qf (fx, fn)
+neg_word_u u16 (pos n) s w fx fn = grind_qf (fx, fn)
+neg_word_u u16 (negsuc n) s w fx fn = grind_qf (fx, fn)
+neg_word_u u32 (pos n) s w fx fn = grind_qf (fx, fn)
+neg_word_u u32 (negsuc n) s w fx fn = grind_qf (fx, fn)
+neg_word_u u64 (pos n) s w fx fn = grind_qf (fx, fn)
+neg_word_u u64 (negsuc n) s w fx fn = grind_qf (fx, fn)
+neg_word_u i128 x s w fx fn = absurd (false≢true w)
+neg_word_u u128 x s w fx fn = absurd (false≢true w)
+
+-- Where MIR's `-x` fits, the check pushes 0.
+neg_check_passes : (m : Module) (s : State) (ty : IntTy) (a : ℕ) (x : ℤ)
+    → leb (width ty) 64 ≡ true → fits ty x ≡ true → fits ty (neg_ℤ x) ≡ true
+    → get_elem? s.locals a ≡ some (vi64 (modulo x two64))
+    → Executes m (neg_check ty a) s (record s { stack = vi32 0 ∷ s.stack })
+neg_check_passes m s ty a x w fx fn at = by (is_signed ty) refl
+  where
+    by : (signed : Bool) → is_signed ty ≡ signed → Executes m (neg_check ty a) s (record s { stack = vi32 0 ∷ s.stack })
+    by true sign =
+      let lo = two64 - 2 ^ (width ty - 1) in
+      rw sign
+        (executes_cons (exec_local_get m s a (vi64 (modulo x two64)) at)
+          (executes_cons (exec_const m _ (vi64 lo))
+            (exec_i64_binop m _ b_eq (modulo x two64) lo (vi32 0) s.stack refl
+              (rw (neg_word_s ty x sign w fx fn) refl) refl)))
+    by false sign =
+      rw sign
+        (executes_cons (exec_local_get m s a (vi64 (modulo x two64)) at)
+          (executes_cons (exec_const m _ (vi64 0))
+            (exec_i64_binop m _ b_ne (modulo x two64) 0 (vi32 0) s.stack refl
+              (rw (neg_word_u ty x sign w fx fn) refl) refl)))
+
+zero_sub : (x : ℤ) → pos 0 -ℤ x ≡ neg_ℤ x
+zero_sub (pos zero) = refl
+zero_sub (pos (suc n)) = grind_qf
+zero_sub (negsuc n) = let e : 0 + suc n ≡ suc n = omega in ap pos e
+
+-- MIR's `-x` on an integer of at most 64 bits, from its i64 on the stack: where the result fits,
+-- `emit_neg_int`'s code sets `a`, passes the check and pushes the i64 of the result.
+pub neg_lowering : (m : Module) (s : State) (ty : IntTy) (a : ℕ) (x : ℤ) (v : Value) (below : List Val)
+    → leb (width ty) 64 ≡ true → fits ty x ≡ true
+    → unary_value neg (int ty x) ≡ some v
+    → s.stack ≡ vi64 (modulo x two64) ∷ below
+    → ltb a (length s.locals) ≡ true
+    → Executes m (local_set a ∷ neg_body ty a) s
+        (record s { locals = set s.locals a (vi64 (modulo x two64)); stack = vi64 (word_of v) ∷ below })
+neg_lowering m s ty a x v below w fx gives top inside =
+    let wx = modulo x two64 in
+    let defined = only_if_found (fits ty (neg_ℤ x)) (int ty (neg_ℤ x)) gives in
+    let set_state = record s { locals = set s.locals a (vi64 wx); stack = below } in
+    let at : get_elem? set_state.locals a ≡ some (vi64 wx) = get_elem?-set_same s.locals a (vi64 wx) inside in
+    let difference : eval_i64 b_sub 0 wx ≡ some (vi64 (modulo (neg_ℤ x) two64)) =
+      ap (λ u. some (vi64 u)) (sub_word (pos 0) x ∙ ap (λ z. modulo z two64) (zero_sub x)) in
+    let stays : int ty (wrap ty (neg_ℤ x)) ≡ v = ap (int ty) (wrap_fits ty (neg_ℤ x) defined.0) ∙ defined.1 in
+    executes_cons (exec_local_set m s a (vi64 wx) below top inside)
+      (executes_append (neg_check_passes m set_state ty a x w fx defined.0 at)
+        (executes_cons (exec_if_skip m _ _ below refl)
+          (executes_cons (exec_const m _ (vi64 0))
+            (executes_cons (exec_local_get m _ a (vi64 wx) at)
+              (executes_cons (exec_i64_binop m _ b_sub 0 wx _ below refl difference refl)
+                (executes_to
+                  (ap (λ u. record set_state { stack = vi64 (word_of u) ∷ below; code = cnil; outcome = none }) stays)
+                  (canonical_lowering m _ ty (neg_ℤ x) below w refl)))))))
