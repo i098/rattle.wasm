@@ -6,26 +6,51 @@
 -- build changes linear memory only inside `[low, high)` when each of its leaves does. With the
 -- caller's frame pointer as `high`, such a run keeps the caller's match.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
-from RattleDenotation.Expressions use Locals
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, as_bits, as_bool
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, and_then, exiting, normally, or_fault, returning, run_arms, run_body
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Operations use Call, Op
+from RattleLanguage.Options use bind, find, is_some
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Arms, Body, Operand, Statement, Ty, skip, ◌⨾◌
+from RattleLanguage.Value use BlockId, Value
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Proofs.Tree use again, bind_assoc, iterate_unfold, pure-bind
+from RattleTrees.Tree use Tree, iterate, pure, step, ◌>>=◌
 from RattleWasm.Bodies use
-    RunsUnder, block_exits, block_runs, cond_runs, key_misses, key_test, runs_nil, runs_then, switch_hits
+    ExitsUnder, Lasts, ReturnsUnder, RunsUnder, Turns, TurnsLast, block_exits, block_exits_here,
+    block_exits_past, block_lasts, block_returns, block_runs, body_last, cond_exits, cond_lasts,
+    cond_returns, cond_runs, exits_before, exits_now, exits_then, key_misses, key_test, key_tests,
+    keys_hit, keys_miss, lasts_before, lasts_then, loop_code, loop_exits, loop_lasts, loop_returns,
+    returns_before, returns_then, runs_nil, runs_then, switch_hit_exits, switch_hit_lasts,
+    switch_hit_returns, switch_hits, turn_exits, turn_exits_moves, turn_runs, turn_runs_moves,
+    turns_last_more, turns_none, turns_start, turns_then
 from RattleWasm.Control use inner_frames
 from RattleWasm.Frames use
-    ClearBelow, FrameWrites, callee_frame_keeps, frame_writes_copy, frame_writes_same, frame_writes_store,
-    frame_writes_then, frame_writes_widen
+    BlocksWithin, ClearBelow, FrameOrBlockWrites, FrameWrites, blocks_in_of_within,
+    callee_frame_keeps, callee_frame_keeps_blocks, frame_or_block_same, frame_or_block_then,
+    frame_writes_copy, frame_writes_same, frame_writes_store, frame_writes_then, frame_writes_widen
+from RattleWasm.Induction use
+    Ends, LowersArms, LowersBody, LowersStatement, PushesCondition, Reaches, Spins, exited, faulted,
+    faults_bind, finished, lasted, lowers_arm, lowers_block, lowers_cond, lowers_exit, lowers_leaf,
+    lowers_loop, lowers_otherwise, lowers_return, lowers_seq, lowers_skip, lowers_switch,
+    reaches_bind, reaches_fault, reaches_pure, reaches_step, returned, run_reserved, spins_after,
+    spins_bind, spins_step_of, spun, turn, wasm_depth
 from RattleWasm.Machine use Frame, State
-from RattleWasm.Matching use Homes, Matches
-from RattleMemory.Memory use Memory as MirMemory
-from RattleWasm.Memory use copy, store_le
-from RattleWasm.Syntax use Instr, Module, b_ne, block, br, code_of, const, i64_binop, if_else
+from RattleWasm.Matching use Encodes, Homes, Matches
+from RattleMemory.Memory use Block, Memory as MirMemory, has_address
+from RattleWasm.Memory use Memory, copy, load_byte, store_le
+from RattleWasm.Syntax use Instr, Module, b_ne, block, br, code_of, const, i64_binop, if_else, loop
 from RattleWasm.Values use Val, vi64
 from native.Bool use eqb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, true
-from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use some
-from std.Path use subst, sym, ◌≡◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- `code` takes `s` to `t` as `RunsUnder` says, and changes linear memory only in `[low, high)`.
 pub record RunsWithin (m : Module) (code : List Instr) (s t : State) (inner : List Frame) (low high : ℕ)
@@ -140,6 +165,18 @@ pub passes_within : (S : ℕ → State) {low high : ℕ}
 passes_within S {low} {high} each zero = frame_writes_same low high (S 0).mem
 passes_within S each (suc n) = frame_writes_then (passes_within S each n) (each n)
 
+-- `code` takes `s` to `t` as `ExitsUnder` says, and changes linear memory only in `[low, high)`.
+pub record ExitsWithin (m : Module) (code : List Instr) (s t : State) (depth low high : ℕ)
+    : Type 0 where
+  pub exits : ExitsUnder m code s t depth
+  pub writes : FrameWrites low high s.mem t.mem
+
+-- `code` takes `s` to `t` as `ReturnsUnder` says, and changes linear memory only in `[low, high)`.
+pub record ReturnsWithin (m : Module) (code : List Instr) (s t : State) (count low high : ℕ)
+    : Type 0 where
+  pub returns : ReturnsUnder m code s t count
+  pub writes : FrameWrites low high s.mem t.mem
+
 -- ## The callee keeps the caller's frame
 
 -- A callee whose run writes only in `[low, frame)`, below the caller's frame pointer, keeps the
@@ -156,3 +193,713 @@ pub callee_run_keeps : {homes : Homes} {frame_local : ℕ} {locals : Locals} {me
     → Matches homes frame_local locals memory t
 callee_run_keeps s t low matched same_frame pointer run clear =
     callee_frame_keeps s t low matched same_frame pointer run.writes clear
+
+-- A callee that writes only in `[low, frame)` or in live bytes of `memory` keeps the caller's match
+-- for `after` when `after`'s bytes match linear memory, every live byte of `after` lies in
+-- `memory` or `[low, frame)`, and `after` is clear of `[low, frame)`.
+pub callee_run_keeps_blocks : {homes : Homes} {frame_local : ℕ} {locals : Locals}
+    {memory after : MirMemory}
+    (s t : State) (low : ℕ)
+    → (matched : Matches homes frame_local locals memory s)
+    → get_elem? t.locals frame_local ≡ get_elem? s.locals frame_local
+    → get_elem? t.globals 0 ≡ some (vi64 matched.frame)
+    → FrameOrBlockWrites low matched.frame memory s.mem t.mem
+    → ((id : BlockId) (block : Block) (a : ℕ) → get_elem? after id ≡ some block → has_address block a ≡ true
+        → Encodes (block.contents a) (load_byte t.mem a))
+    → BlocksWithin low matched.frame memory after
+    → ClearBelow low matched.frame after
+    → Matches homes frame_local locals after t
+callee_run_keeps_blocks s t low matched same_frame pointer writes bytes within clear =
+    callee_frame_keeps_blocks s t low matched same_frame pointer writes bytes
+      (blocks_in_of_within within clear)
+
+-- ## Body induction with write bounds
+
+-- Induction over `WithinBody` mirrors `Induction.body_ends` for any reflexive, transitive write
+-- relation `Writes` on linear memory: `FrameWrites low high` gives `RunsWithin`, and
+-- `FrameOrBlockWrites low high base` covers callees that also store into caller blocks.
+mod _ (Writes : Memory → Memory → Type 0)
+    (writes_same : (mem : Memory) → Writes mem mem)
+    (writes_then : (a b c : Memory) → Writes a b → Writes b c → Writes a c)
+    (m : Module) (context : Context) (types : List Ty) (Holds : Locals → State → Type 0) (count : ℕ)
+    (Gives : Value → State → Type 0) where
+
+  pub record FinishesIn (code : List Instr) (tree : Tree (Op ⊕ Call) Flow) (s : State) : Type 0 where
+    pub after : Locals
+    pub state : State
+    pub runs : RunsUnder m code s state []
+    pub writes : Writes s.mem state.mem
+    pub holds : Holds after state
+    pub reaches : Reaches (some (normally after)) tree
+
+  abbrev pub SettlesIn : List Instr → Tree (Op ⊕ Call) Flow → State → Type 0
+  SettlesIn code tree s = Reaches none tree ⊎ FinishesIn code tree s
+
+  pub record ExitsIn (control : List Bool) (code : List Instr) (tree : Tree (Op ⊕ Call) Flow) (s : State)
+      : Type 0 where
+    pub after : Locals
+    pub state : State
+    pub depth : ℕ
+    pub exits : ExitsUnder m code s state (wasm_depth control depth)
+    pub writes : Writes s.mem state.mem
+    pub holds : Holds after state
+    pub reaches : Reaches (some (exiting depth after)) tree
+
+  pub record ReturnsIn (code : List Instr) (tree : Tree (Op ⊕ Call) Flow) (s : State) : Type 0 where
+    pub value : Value
+    pub state : State
+    pub returns : ReturnsUnder m code s state count
+    pub writes : Writes s.mem state.mem
+    pub gives : Gives value state
+    pub reaches : Reaches (some (returning value)) tree
+
+  pub data EndsIn (control : List Bool) (code : List Instr) (tree : Tree (Op ⊕ Call) Flow)
+      (s : State) (fuel : ℕ) : Type 0 where
+    faulted_in : Reaches none tree → EndsIn control code tree s fuel
+    finished_in : FinishesIn code tree s → EndsIn control code tree s fuel
+    exited_in : ExitsIn control code tree s → EndsIn control code tree s fuel
+    returned_in : ReturnsIn code tree s → EndsIn control code tree s fuel
+    lasted_in : Lasts m code s fuel → Spins fuel tree → EndsIn control code tree s fuel
+
+  -- Forgets the write bound to recover `Induction.Ends`.
+  pub to_ends : {control : List Bool} {code : List Instr} {tree : Tree (Op ⊕ Call) Flow}
+      {s : State} {fuel : ℕ}
+      → EndsIn control code tree s fuel
+      → Ends m context types Holds count Gives control code tree s fuel
+  to_ends (faulted_in faults) = faulted faults
+  to_ends (finished_in done) = finished record {
+    after = done.after; state = done.state; runs = done.runs; holds = done.holds;
+    reaches = done.reaches;
+  }
+  to_ends (exited_in e) = exited record {
+    after = e.after; state = e.state; depth = e.depth; exits = e.exits; holds = e.holds;
+    reaches = e.reaches;
+  }
+  to_ends (returned_in r) = returned record {
+    value = r.value; state = r.state; returns = r.returns; gives = r.gives; reaches = r.reaches;
+  }
+  to_ends (lasted_in l spins) = lasted l spins
+
+  abbrev pub StoresSubjectIn : Operand → List Instr → (scratch mask : ℕ) → Type 0
+  StoresSubjectIn subject push scratch mask =
+      (locals : Locals) (s : State) (bits : ℕ)
+      → Holds locals s
+      → bind (read context locals subject) as_bits ≡ some bits
+      → (t : State) × RunsUnder m push s t [] × Writes s.mem t.mem × Holds locals t
+        × (get_elem? t.locals scratch ≡ some (vi64 bits)) × (bits ≤ mask)
+
+  abbrev pub ReturnsAsIn : Operand → List Instr → Type 0
+  ReturnsAsIn source code =
+      (locals : Locals) (s : State) (value : Value)
+      → Holds locals s
+      → read context locals source ≡ some value
+      → (t : State) × ReturnsUnder m code s t count × Writes s.mem t.mem × Gives value t
+
+  mutual
+    pub data WithinStatement : List Bool → Statement → List Instr → Type 0 where
+      within_leaf : {control : List Bool} {statement : Statement} {code : List Instr}
+          → ((locals : Locals) (s : State)
+              → Holds locals s
+              → SettlesIn code (run_reserved m context types Holds count Gives statement locals) s)
+          → WithinStatement control statement code
+      within_block_stmt : {control : List Bool} {body : Body} {code : List Instr}
+          → WithinBody (true ∷ control) body code
+          → WithinStatement control (Mir.block body) [ block (code_of code) ]
+      within_loop_stmt : {control : List Bool} {body : Body} {code : List Instr}
+          → WithinBody (true ∷ control) body code
+          → WithinStatement control (Mir.loop body) [ loop (loop_code code) ]
+      within_cond_stmt : {control : List Bool} {condition : Operand} {on_true on_false : Body}
+          {push yes no : List Instr}
+          → PushesCondition m context types Holds count Gives condition push
+          → WithinBody (false ∷ control) on_true yes
+          → WithinBody (false ∷ control) on_false no
+          → WithinStatement control (Statement.cond condition on_true on_false)
+              (push ++ [ const (vi64 0), i64_binop b_ne, if_else (code_of yes) (code_of no) ])
+      within_exit_stmt : {control : List Bool} (depth : ℕ)
+          → WithinStatement control (Mir.exit depth) [ br (wasm_depth control depth) ]
+      within_return_stmt : {control : List Bool} {source : Operand} {code : List Instr}
+          → ReturnsAsIn source code → WithinStatement control (Mir.return source) code
+      within_switch_stmt : {control : List Bool} {subject : Operand} {arms : Arms}
+          {push more : List Instr} {scratch mask : ℕ}
+          → StoresSubjectIn subject push scratch mask
+          → WithinArms control scratch mask arms more
+          → WithinStatement control (Mir.switch subject arms) (push ++ [ block (code_of more) ])
+
+    pub data WithinBody : List Bool → Body → List Instr → Type 0 where
+      within_skip : {control : List Bool} → WithinBody control skip []
+      within_seq : {control : List Bool} {first : Statement} {rest : Body} {xs ys : List Instr}
+          → WithinStatement control first xs → WithinBody control rest ys
+          → WithinBody control (first ⨾ rest) (xs ++ ys)
+
+    pub data WithinArms : List Bool → (scratch mask : ℕ) → Arms → List Instr → Type 0 where
+      within_arm : {control : List Bool} {scratch mask : ℕ} {keys : List ℕ} {body : Body}
+          {rest : Arms} {yes more : List Instr}
+          → WithinBody (false ∷ false ∷ control) body yes
+          → WithinArms control scratch mask rest more
+          → WithinArms control scratch mask (Mir.arm keys body rest)
+              (key_tests scratch mask keys yes ++ more)
+      within_otherwise : {control : List Bool} {scratch mask : ℕ} {body : Body} {code : List Instr}
+          → WithinBody (false ∷ control) body code
+          → WithinArms control scratch mask (Mir.otherwise body) code
+
+  -- Forgets the write bounds to recover `Induction.LowersStatement`, `LowersBody` and `LowersArms`.
+  mutual
+    pub to_lowers_statement : {control : List Bool} {statement : Statement} {code : List Instr}
+        → WithinStatement control statement code
+        → LowersStatement m context types Holds count Gives control statement code
+    to_lowers_statement (within_leaf leaf) =
+        lowers_leaf λ locals s held. elim (leaf locals s held) [
+          | inl faults ↦ inl faults
+          | inr done ↦ inr record {
+              after = done.after; state = done.state; runs = done.runs; holds = done.holds;
+              reaches = done.reaches;
+            }
+        ]
+    to_lowers_statement (within_block_stmt inside) = lowers_block (to_lowers_body inside)
+    to_lowers_statement (within_loop_stmt inside) = lowers_loop (to_lowers_body inside)
+    to_lowers_statement (within_cond_stmt pushes when_true when_false) =
+        lowers_cond pushes (to_lowers_body when_true) (to_lowers_body when_false)
+    to_lowers_statement (within_exit_stmt depth) = lowers_exit depth
+    to_lowers_statement (within_return_stmt returns_as) =
+        lowers_return λ locals s value held is_value.
+          let r = returns_as locals s value held is_value in (r.0, r.1, r.3)
+    to_lowers_statement (within_switch_stmt stores lowered) =
+        lowers_switch
+          (λ locals s bits held is_bits.
+            let st = stores locals s bits held is_bits in (st.0, st.1, st.3, st.4, st.5))
+          (to_lowers_arms lowered)
+
+    pub to_lowers_body : {control : List Bool} {body : Body} {code : List Instr}
+        → WithinBody control body code
+        → LowersBody m context types Holds count Gives control body code
+    to_lowers_body within_skip = lowers_skip
+    to_lowers_body (within_seq first rest) =
+        lowers_seq (to_lowers_statement first) (to_lowers_body rest)
+
+    pub to_lowers_arms : {control : List Bool} {scratch mask : ℕ} {arms : Arms} {more : List Instr}
+        → WithinArms control scratch mask arms more
+        → LowersArms m context types Holds count Gives control scratch mask arms more
+    to_lowers_arms (within_arm inside later) = lowers_arm (to_lowers_body inside) (to_lowers_arms later)
+    to_lowers_arms (within_otherwise inside) = lowers_otherwise (to_lowers_body inside)
+
+  settled_in : {control : List Bool} {code : List Instr} {tree : Tree (Op ⊕ Call) Flow}
+      {s : State} {fuel : ℕ}
+      → SettlesIn code tree s → EndsIn control code tree s fuel
+  settled_in (inl faults) = faulted_in faults
+  settled_in (inr done) = finished_in done
+
+  retree_in : {control : List Bool} {code : List Instr} {tree other : Tree (Op ⊕ Call) Flow}
+      {s : State} {fuel : ℕ}
+      → ((goal : Option Flow) → Reaches goal tree → Reaches goal other)
+      → ((n : ℕ) → Spins n tree → Spins n other)
+      → EndsIn control code tree s fuel → EndsIn control code other s fuel
+  retree_in lift _ (faulted_in faults) = faulted_in (lift none faults)
+  retree_in lift _ (finished_in done) = finished_in record {
+    after = done.after; state = done.state; runs = done.runs; writes = done.writes;
+    holds = done.holds; reaches = lift _ done.reaches;
+  }
+  retree_in lift _ (exited_in e) = exited_in record {
+    after = e.after; state = e.state; depth = e.depth; exits = e.exits; writes = e.writes;
+    holds = e.holds; reaches = lift _ e.reaches;
+  }
+  retree_in lift _ (returned_in r) = returned_in record {
+    value = r.value; state = r.state; returns = r.returns; writes = r.writes;
+    gives = r.gives; reaches = lift _ r.reaches;
+  }
+  retree_in _ spin (lasted_in l spins) = lasted_in l (spin _ spins)
+
+  ends_after_in : {control : List Bool} {xs ys : List Instr} {tree : Tree (Op ⊕ Call) Flow}
+      {s t : State} {fuel : ℕ}
+      → RunsUnder m xs s t [] → Writes s.mem t.mem
+      → EndsIn control ys tree t fuel → EndsIn control (xs ++ ys) tree s fuel
+  ends_after_in _ _ (faulted_in faults) = faulted_in faults
+  ends_after_in first w (finished_in done) = finished_in record {
+    after = done.after; state = done.state; runs = runs_then first done.runs;
+    writes = writes_then _ _ _ w done.writes; holds = done.holds; reaches = done.reaches;
+  }
+  ends_after_in first w (exited_in e) = exited_in record {
+    after = e.after; state = e.state; depth = e.depth; exits = exits_then first e.exits;
+    writes = writes_then _ _ _ w e.writes; holds = e.holds; reaches = e.reaches;
+  }
+  ends_after_in first w (returned_in r) = returned_in record {
+    value = r.value; state = r.state; returns = returns_then first r.returns;
+    writes = writes_then _ _ _ w r.writes; gives = r.gives; reaches = r.reaches;
+  }
+  ends_after_in first _ (lasted_in l spins) = lasted_in (lasts_then first l) spins
+
+  seq_ends_in : {control : List Bool} {xs ys : List Instr} {first : Tree (Op ⊕ Call) Flow}
+      {rest : Locals → Tree (Op ⊕ Call) Flow} {s : State} {fuel : ℕ}
+      → EndsIn control xs first s fuel
+      → ((after : Locals) (t : State) → Holds after t → EndsIn control ys (rest after) t fuel)
+      → EndsIn control (xs ++ ys) (first >>= and_then rest) s fuel
+  seq_ends_in {rest = rest} (faulted_in faults) _ = faulted_in (faults_bind (and_then rest) faults)
+  seq_ends_in {rest = rest} (finished_in head) next =
+      retree_in (λ goal tail. reaches_bind (and_then rest) head.reaches tail)
+        (λ n tail. spins_after (and_then rest) head.reaches tail)
+        (ends_after_in head.runs head.writes (next head.after head.state head.holds))
+  seq_ends_in {rest = rest} (exited_in e) _ = exited_in record {
+    after = e.after; state = e.state; depth = e.depth; exits = exits_before e.exits;
+    writes = e.writes; holds = e.holds;
+    reaches = reaches_bind (and_then rest) e.reaches (reaches_pure (exiting e.depth e.after));
+  }
+  seq_ends_in {rest = rest} (returned_in r) _ = returned_in record {
+    value = r.value; state = r.state; returns = returns_before r.returns; writes = r.writes;
+    gives = r.gives;
+    reaches = reaches_bind (and_then rest) r.reaches (reaches_pure (returning r.value));
+  }
+  seq_ends_in {rest = rest} {s = s} (lasted_in l spins) _ =
+      lasted_in (lasts_before {s = s} l) (spins_bind (and_then rest) spins)
+
+  pick_in : {control : List Bool} {yes no : List Instr} {on_true on_false : Tree (Op ⊕ Call) Flow}
+      {s : State} {fuel : ℕ} (holds : Bool)
+      → EndsIn control yes on_true s fuel → EndsIn control no on_false s fuel
+      → EndsIn control (cond holds yes no) (cond holds on_true on_false) s fuel
+  pick_in true chosen _ = chosen
+  pick_in false _ chosen = chosen
+
+  pub data LoopEndsIn (control : List Bool) (code : List Instr) (entry : List Val)
+      (tree : Tree (Op ⊕ Call) Flow) (s : State) (fuel : ℕ) : Type 0 where
+    loop_faults_in : Reaches none tree → LoopEndsIn control code entry tree s fuel
+    loop_leaves_in : (after : Locals) (t u : State) (depth : ℕ)
+        → Turns m code entry s t
+        → ExitsUnder m code t u (suc (wasm_depth control depth))
+        → Writes s.mem u.mem
+        → Holds after u
+        → Reaches (some (exiting depth after)) tree
+        → LoopEndsIn control code entry tree s fuel
+    loop_gives_in : (value : Value) (t u : State)
+        → Turns m code entry s t
+        → ReturnsUnder m code t u count
+        → Writes s.mem u.mem
+        → Gives value u
+        → Reaches (some (returning value)) tree
+        → LoopEndsIn control code entry tree s fuel
+    loop_spins_in : TurnsLast m code entry s fuel → Spins fuel tree
+        → LoopEndsIn control code entry tree s fuel
+
+  abbrev turn_of : Body → Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+  turn_of = turn m context types Holds count Gives
+
+  unrolls_in : (body : Body) (locals : Locals)
+      → iterate (turn_of body) locals
+        ≡ (run_body context types body locals
+          >>= λ flow. again (turn_of body) (after_iteration flow))
+  unfolding ◌>>=◌
+  unrolls_in body locals =
+      iterate_unfold (turn_of body) locals
+        ∙ bind_assoc (run_body context types body locals) (λ flow. pure (after_iteration flow))
+            (again (turn_of body))
+        ∙ ap (λ next. run_body context types body locals >>= next)
+            (fun_ext λ flow. pure-bind (after_iteration flow) (again (turn_of body)))
+
+  pass_again_in : {control : List Bool} {code : List Instr} {entry : List Val} {s t : State}
+      {fuel : ℕ} (body : Body) (locals after : Locals) (flow : Flow)
+      → again (turn_of body) (after_iteration flow)
+          ≡ step (iterate (turn_of body) after)
+      → Reaches (some flow) (run_body context types body locals)
+      → (pass : Turns m code entry s t) → 0 < pass.steps → Writes s.mem t.mem
+      → LoopEndsIn control code entry (iterate (turn_of body) after) t fuel
+      → LoopEndsIn control code entry (iterate (turn_of body) locals) s (suc fuel)
+  pass_again_in {control} {code} {entry} {s} {t} {fuel} body locals after flow goes path pass moves
+      pass_writes later = by_later later
+    where
+      lift : {goal : Option Flow}
+          → Reaches goal (iterate (turn_of body) after)
+          → Reaches goal (iterate (turn_of body) locals)
+      lift {goal} rest =
+          subst (Reaches goal) (sym (unrolls_in body locals))
+            (reaches_bind (λ f. again (turn_of body) (after_iteration f)) path
+              (subst (Reaches goal) (sym goes) (reaches_step rest)))
+
+      by_later : LoopEndsIn control code entry (iterate (turn_of body) after) t fuel
+          → LoopEndsIn control code entry (iterate (turn_of body) locals) s (suc fuel)
+      by_later (loop_faults_in faults) = loop_faults_in (lift faults)
+      by_later (loop_leaves_in after' t' u depth turns last w held reach) =
+          loop_leaves_in after' t' u depth (turns_then pass turns) last
+            (writes_then _ _ _ pass_writes w) held (lift reach)
+      by_later (loop_gives_in value t' u turns last w gives reach) =
+          loop_gives_in value t' u (turns_then pass turns) last
+            (writes_then _ _ _ pass_writes w) gives (lift reach)
+      by_later (loop_spins_in passes spins) =
+          loop_spins_in (turns_last_more pass moves passes)
+            (subst (Spins (suc fuel)) (sym (unrolls_in body locals))
+              (spins_after (λ f. again (turn_of body) (after_iteration f)) path
+                (subst (Spins (suc fuel)) (sym goes) (spins_step_of spins))))
+
+  mod _ (restack : (locals : Locals) (s : State) (stack : List Val)
+          → Holds locals s → Holds locals (record s { stack = stack })) where
+    block_exit_in : {control : List Bool} {code : List Instr} {tree : Tree (Op ⊕ Call) Flow}
+        {s t : State} {fuel : ℕ} {after : Locals} (depth : ℕ)
+        → ExitsUnder m code s t (wasm_depth (true ∷ control) depth)
+        → Writes s.mem t.mem
+        → Holds after t
+        → Reaches (some (exiting depth after)) tree
+        → EndsIn control [ block (code_of code) ] (tree >>= λ flow. pure (after_block flow)) s fuel
+    block_exit_in {s = s} {t} {after = after} zero exit w held reach = finished_in record {
+      after = after; state = record t { stack = s.stack }; runs = block_exits_here exit;
+      writes = w; holds = restack after t s.stack held;
+      reaches = reaches_bind (λ flow. pure (after_block flow)) reach (reaches_pure (normally after));
+    }
+    block_exit_in {control} {t = t} {after = after} (suc depth) exit w held reach = exited_in record {
+      after = after; state = t; depth = depth; exits = block_exits_past (wasm_depth control depth) exit;
+      writes = w; holds = held;
+      reaches = reaches_bind (λ flow. pure (after_block flow)) reach
+        (reaches_pure (exiting depth after));
+    }
+
+    block_ends_in : {control : List Bool} {code : List Instr} {tree : Tree (Op ⊕ Call) Flow}
+        {s : State} {fuel : ℕ}
+        → EndsIn (true ∷ control) code tree s fuel
+        → EndsIn control [ block (code_of code) ] (tree >>= λ flow. pure (after_block flow)) s fuel
+    block_ends_in (faulted_in faults) =
+        faulted_in (faults_bind (λ flow. pure (after_block flow)) faults)
+    block_ends_in {s = s} (finished_in inside) = finished_in record {
+      after = inside.after; state = record inside.state { stack = s.stack };
+      runs = block_runs inside.runs; writes = inside.writes;
+      holds = restack inside.after inside.state s.stack inside.holds;
+      reaches = reaches_bind (λ flow. pure (after_block flow)) inside.reaches
+        (reaches_pure (normally inside.after));
+    }
+    block_ends_in (exited_in e) = block_exit_in e.depth e.exits e.writes e.holds e.reaches
+    block_ends_in (returned_in r) = returned_in record {
+      value = r.value; state = r.state; returns = block_returns r.returns; writes = r.writes;
+      gives = r.gives;
+      reaches = reaches_bind (λ flow. pure (after_block flow)) r.reaches
+        (reaches_pure (returning r.value));
+    }
+    block_ends_in {s = s} (lasted_in l spins) =
+        lasted_in (block_lasts {s = s} l) (spins_bind (λ flow. pure (after_block flow)) spins)
+
+    cond_ends_in : {control : List Bool} {yes no : List Instr} {tree : Tree (Op ⊕ Call) Flow}
+        {s : State} {fuel : ℕ} (holds : Bool)
+        → EndsIn (false ∷ control) (cond holds yes no) tree s fuel
+        → EndsIn control [ const (vi64 0), i64_binop b_ne, if_else (code_of yes) (code_of no) ] tree
+            (record s { stack = vi64 (cond holds 1 0) ∷ s.stack }) fuel
+    cond_ends_in holds (faulted_in faults) = faulted_in faults
+    cond_ends_in {s = s} holds (finished_in chosen) = finished_in record {
+      after = chosen.after; state = record chosen.state { stack = s.stack };
+      runs = cond_runs holds {s = record s { stack = vi64 (cond holds 1 0) ∷ s.stack }}
+        {below = s.stack} refl chosen.runs;
+      writes = chosen.writes; holds = restack chosen.after chosen.state s.stack chosen.holds;
+      reaches = chosen.reaches;
+    }
+    cond_ends_in {control} {s = s} holds (exited_in e) = exited_in record {
+      after = e.after; state = e.state; depth = e.depth;
+      exits = cond_exits holds {s = record s { stack = vi64 (cond holds 1 0) ∷ s.stack }}
+        {below = s.stack} (wasm_depth control e.depth) refl e.exits;
+      writes = e.writes; holds = e.holds; reaches = e.reaches;
+    }
+    cond_ends_in {s = s} holds (returned_in r) = returned_in record {
+      value = r.value; state = r.state;
+      returns = cond_returns holds {s = record s { stack = vi64 (cond holds 1 0) ∷ s.stack }}
+        {below = s.stack} refl r.returns;
+      writes = r.writes; gives = r.gives; reaches = r.reaches;
+    }
+    cond_ends_in {s = s} holds (lasted_in l spins) =
+        lasted_in (cond_lasts holds {s = record s { stack = vi64 (cond holds 1 0) ∷ s.stack }}
+          {below = s.stack} refl l) spins
+
+    hit_ends_in : {control : List Bool} {yes before after : List Instr}
+        {tree : Tree (Op ⊕ Call) Flow} {s : State} {fuel : ℕ} (scratch bits key : ℕ)
+        → RunsUnder m before s s []
+        → get_elem? s.locals scratch ≡ some (vi64 bits)
+        → eqb bits key ≡ true
+        → EndsIn (false ∷ false ∷ control) yes tree s fuel
+        → EndsIn control [ block (code_of (before ++ (key_test scratch key yes ++ after))) ] tree s fuel
+    hit_ends_in scratch bits key misses found same (faulted_in faults) = faulted_in faults
+    hit_ends_in {s = s} scratch bits key misses found same (finished_in arm) = finished_in record {
+      after = arm.after; state = record arm.state { stack = s.stack };
+      runs = switch_hits scratch bits key misses found same arm.runs;
+      writes = arm.writes; holds = restack arm.after arm.state s.stack arm.holds;
+      reaches = arm.reaches;
+    }
+    hit_ends_in {control} scratch bits key misses found same (exited_in e) = exited_in record {
+      after = e.after; state = e.state; depth = e.depth;
+      exits = switch_hit_exits scratch bits key (wasm_depth control e.depth) misses found same e.exits;
+      writes = e.writes; holds = e.holds; reaches = e.reaches;
+    }
+    hit_ends_in scratch bits key misses found same (returned_in r) = returned_in record {
+      value = r.value; state = r.state;
+      returns = switch_hit_returns scratch bits key misses found same r.returns;
+      writes = r.writes; gives = r.gives; reaches = r.reaches;
+    }
+    hit_ends_in scratch bits key misses found same (lasted_in l spins) =
+        lasted_in (switch_hit_lasts scratch bits key misses found same l) spins
+
+    otherwise_ends_in : {control : List Bool} {before code : List Instr}
+        {tree : Tree (Op ⊕ Call) Flow} {s : State} {fuel : ℕ}
+        → RunsUnder m before s s []
+        → EndsIn (false ∷ control) code tree s fuel
+        → EndsIn control [ block (code_of (before ++ code)) ] tree s fuel
+    otherwise_ends_in misses (faulted_in faults) = faulted_in faults
+    otherwise_ends_in {s = s} misses (finished_in inside) = finished_in record {
+      after = inside.after; state = record inside.state { stack = s.stack };
+      runs = block_runs (runs_then misses inside.runs); writes = inside.writes;
+      holds = restack inside.after inside.state s.stack inside.holds; reaches = inside.reaches;
+    }
+    otherwise_ends_in {control} misses (exited_in e) = exited_in record {
+      after = e.after; state = e.state; depth = e.depth;
+      exits = block_exits_past (wasm_depth control e.depth) (exits_then misses e.exits);
+      writes = e.writes; holds = e.holds; reaches = e.reaches;
+    }
+    otherwise_ends_in misses (returned_in r) = returned_in record {
+      value = r.value; state = r.state; returns = block_returns (returns_then misses r.returns);
+      writes = r.writes; gives = r.gives; reaches = r.reaches;
+    }
+    otherwise_ends_in {s = s} misses (lasted_in l spins) =
+        lasted_in (block_lasts {s = s} (lasts_then misses l)) spins
+
+    loop_ends_in : {control : List Bool} {code : List Instr} {tree : Tree (Op ⊕ Call) Flow}
+        {s : State} {fuel : ℕ}
+        → LoopEndsIn control code s.stack tree s fuel
+        → EndsIn control [ loop (loop_code code) ] tree s fuel
+    loop_ends_in (loop_faults_in faults) = faulted_in faults
+    loop_ends_in {control} {s = s} (loop_leaves_in after t u depth turns last w held reach) =
+        exited_in record {
+          after = after; state = u; depth = depth;
+          exits = loop_exits s (wasm_depth control depth) turns last;
+          writes = w; holds = held; reaches = reach;
+        }
+    loop_ends_in {s = s} (loop_gives_in value t u turns last w gives reach) = returned_in record {
+      value = value; state = u; returns = loop_returns s turns last; writes = w; gives = gives;
+      reaches = reach;
+    }
+    loop_ends_in {s = s} (loop_spins_in passes spins) = lasted_in (loop_lasts s passes) spins
+
+    loop_from_in : {control : List Bool} {code : List Instr} (body : Body) (entry : List Val)
+        → ((fuel : ℕ) (locals : Locals) (s : State) → Holds locals s
+            → EndsIn (true ∷ control) code (run_body context types body locals) s fuel)
+        → (fuel : ℕ) (locals : Locals) (s : State) → Holds locals s
+        → LoopEndsIn control code entry (iterate (turn_of body) locals) s fuel
+    loop_from_in body entry body_ends zero locals s held = loop_spins_in (turns_start s) spun
+    loop_from_in {control} {code} body entry body_ends (suc fuel) locals s held =
+        by_pass (body_ends (suc fuel) locals s held) (loop_from_in body entry body_ends fuel)
+      where
+        unrolled : {goal : Option Flow}
+            → Reaches goal (run_body context types body locals
+                >>= λ flow. again (turn_of body) (after_iteration flow))
+            → Reaches goal (iterate (turn_of body) locals)
+        unrolled {goal} path = subst (Reaches goal) (sym (unrolls_in body locals)) path
+
+        Later : Type 0
+        Later = (locals : Locals) (s : State) → Holds locals s
+            → LoopEndsIn control code entry (iterate (turn_of body) locals) s fuel
+
+        by_exit : {t : State} {after : Locals} (later : Later) (depth : ℕ)
+            → ExitsUnder m code s t (wasm_depth (true ∷ control) depth)
+            → Writes s.mem t.mem
+            → Holds after t
+            → Reaches (some (exiting depth after)) (run_body context types body locals)
+            → LoopEndsIn control code entry (iterate (turn_of body) locals) s (suc fuel)
+        by_exit {t} {after} later zero exit w held_after reach =
+            pass_again_in body locals after (exiting zero after) refl reach
+              (turn_exits entry exit) (turn_exits_moves entry exit) w
+              (later after (record t { stack = entry }) (restack after t entry held_after))
+        by_exit {t} {after} later (suc depth) exit w held_after reach =
+            loop_leaves_in after s t depth (turns_none s) exit w held_after
+              (unrolled (reaches_bind (λ flow. again (turn_of body) (after_iteration flow))
+                reach (reaches_pure (exiting depth after))))
+
+        by_pass : EndsIn (true ∷ control) code (run_body context types body locals) s (suc fuel) → Later
+            → LoopEndsIn control code entry (iterate (turn_of body) locals) s (suc fuel)
+        by_pass (faulted_in faults) _ =
+            loop_faults_in (unrolled (faults_bind
+              (λ flow. again (turn_of body) (after_iteration flow)) faults))
+        by_pass (finished_in done) later =
+            pass_again_in body locals done.after (normally done.after) refl done.reaches
+              (turn_runs entry done.runs) (turn_runs_moves entry done.runs) done.writes
+              (later done.after (record done.state { stack = entry })
+                (restack done.after done.state entry done.holds))
+        by_pass (exited_in e) later = by_exit later e.depth e.exits e.writes e.holds e.reaches
+        by_pass (returned_in r) _ =
+            loop_gives_in r.value s r.state (turns_none s) r.returns r.writes r.gives
+              (unrolled (reaches_bind (λ flow. again (turn_of body) (after_iteration flow))
+                r.reaches (reaches_pure (returning r.value))))
+        by_pass (lasted_in l spins) _ =
+            loop_spins_in (body_last {s = s} entry l)
+              (subst (Spins (suc fuel)) (sym (unrolls_in body locals))
+                (spins_bind (λ flow. again (turn_of body) (after_iteration flow)) spins))
+
+    code_after_in : (pre before key_code after more : List Instr)
+        → pre ++ ((before ++ (key_code ++ after)) ++ more)
+          ≡ (pre ++ before) ++ (key_code ++ (after ++ more))
+    code_after_in pre before key_code after more =
+        ap (λ c. pre ++ c)
+            (append_assoc before (key_code ++ after) more
+              ∙ ap (λ c. before ++ c) (append_assoc key_code after more))
+          ∙ sym (append_assoc pre before (key_code ++ (after ++ more)))
+
+    mutual
+      pub statement_ends_in : {control : List Bool} {statement : Statement} {code : List Instr}
+          → WithinStatement control statement code
+          → (fuel : ℕ) (locals : Locals) (s : State) → Holds locals s
+          → EndsIn control code (run_reserved m context types Holds count Gives statement locals) s fuel
+      statement_ends_in (within_leaf leaf) fuel locals s held = settled_in (leaf locals s held)
+      statement_ends_in (within_block_stmt inside) fuel locals s held =
+          block_ends_in (body_ends_in inside fuel locals s held)
+      statement_ends_in (within_loop_stmt {body = body} inside) fuel locals s held =
+          loop_ends_in
+            (loop_from_in body s.stack (λ k l t now. body_ends_in inside k l t now) fuel locals s held)
+      statement_ends_in {control} (within_cond_stmt {condition = condition} {on_true} {on_false}
+            {push} {yes} {no} pushes when_true when_false) fuel locals s held =
+          by_read (bind (read context locals condition) as_bool) refl
+            (λ holds. pick_in holds (body_ends_in when_true fuel locals s held)
+              (body_ends_in when_false fuel locals s held))
+        where
+          rest : Bool → Tree (Op ⊕ Call) Flow
+          rest holds =
+              cond holds (run_body context types on_true locals) (run_body context types on_false locals)
+
+          by_read : (read_as : Option Bool) → bind (read context locals condition) as_bool ≡ read_as
+              → ((holds : Bool) → EndsIn (false ∷ control) (cond holds yes no) (rest holds) s fuel)
+              → EndsIn control (push ++ [ const (vi64 0), i64_binop b_ne, if_else (code_of yes) (code_of no) ])
+                  (or_fault read_as >>= rest) s fuel
+          by_read none _ _ = faulted_in (faults_bind rest reaches_fault)
+          by_read (some holds) is_bool chosen =
+              retree_in (λ goal path. reaches_bind rest (reaches_pure holds) path)
+                (λ n path. spins_after rest (reaches_pure holds) path)
+                (ends_after_in (pushes locals s holds held is_bool) (writes_same s.mem)
+                  (cond_ends_in holds (chosen holds)))
+      statement_ends_in (within_exit_stmt depth) fuel locals s held = exited_in record {
+        after = locals; state = s; depth = depth; exits = exits_now s _; writes = writes_same s.mem;
+        holds = held; reaches = reaches_pure (exiting depth locals);
+      }
+      statement_ends_in {control} (within_return_stmt {source = source} {code} returns_as) fuel locals s held =
+          by_read (read context locals source) refl
+        where
+          by_read : (read_as : Option Value) → read context locals source ≡ read_as
+              → EndsIn control code (or_fault (bind read_as λ value. some (returning value))) s fuel
+          by_read none _ = faulted_in reaches_fault
+          by_read (some value) is_value =
+              let r = returns_as locals s value held is_value in
+              returned_in record {
+                value = value; state = r.0; returns = r.1; writes = r.2; gives = r.3;
+                reaches = reaches_pure (returning value);
+              }
+      statement_ends_in {control} (within_switch_stmt {subject = subject} {arms} {push} {more}
+            {scratch} {mask} stores lowered) fuel locals s held =
+          by_read (bind (read context locals subject) as_bits) refl
+            (λ bits t now found small.
+              arms_ends_in lowered bits locals t now found small fuel [] (runs_nil m t))
+        where
+          rest : ℕ → Tree (Op ⊕ Call) Flow
+          rest bits = run_arms context types arms bits locals
+
+          by_read : (read_as : Option ℕ) → bind (read context locals subject) as_bits ≡ read_as
+              → ((bits : ℕ) (t : State) → Holds locals t → get_elem? t.locals scratch ≡ some (vi64 bits)
+                  → bits ≤ mask → EndsIn control [ block (code_of ([] ++ more)) ] (rest bits) t fuel)
+              → EndsIn control (push ++ [ block (code_of more) ]) (or_fault read_as >>= rest) s fuel
+          by_read none _ _ = faulted_in (faults_bind rest reaches_fault)
+          by_read (some bits) is_bits arms =
+              let st = stores locals s bits held is_bits in
+              retree_in (λ goal path. reaches_bind rest (reaches_pure bits) path)
+                (λ n path. spins_after rest (reaches_pure bits) path)
+                (ends_after_in st.1 st.2 (arms bits st.0 st.3 st.4 st.5))
+
+      pub body_ends_in : {control : List Bool} {body : Body} {code : List Instr}
+          → WithinBody control body code
+          → (fuel : ℕ) (locals : Locals) (s : State) → Holds locals s
+          → EndsIn control code (run_body context types body locals) s fuel
+      body_ends_in within_skip fuel locals s held = finished_in record {
+        after = locals; state = s; runs = runs_nil m s; writes = writes_same s.mem;
+        holds = held; reaches = reaches_pure (normally locals);
+      }
+      body_ends_in (within_seq first rest) fuel locals s held =
+          seq_ends_in (statement_ends_in first fuel locals s held)
+            (λ after t now. body_ends_in rest fuel after t now)
+
+      pub arms_ends_in : {control : List Bool} {scratch mask : ℕ} {arms : Arms} {more : List Instr}
+          → WithinArms control scratch mask arms more
+          → (bits : ℕ) (locals : Locals) (s : State) → Holds locals s
+          → get_elem? s.locals scratch ≡ some (vi64 bits)
+          → bits ≤ mask
+          → (fuel : ℕ) (before : List Instr)
+          → RunsUnder m before s s []
+          → EndsIn control [ block (code_of (before ++ more)) ] (run_arms context types arms bits locals)
+              s fuel
+      arms_ends_in {control} {scratch} {mask} (within_arm {keys = keys} {body} {rest} {yes} {more}
+            inside later) bits locals s held found small fuel before misses =
+          by_find (is_some (find (eqb bits) keys)) refl (body_ends_in inside fuel locals s held)
+            (λ more_before missed. arms_ends_in later bits locals s held found small fuel more_before missed)
+        where
+          by_find : (hit : Bool) → is_some (find (eqb bits) keys) ≡ hit
+              → EndsIn (false ∷ false ∷ control) yes (run_body context types body locals) s fuel
+              → ((more_before : List Instr) → RunsUnder m more_before s s []
+                  → EndsIn control [ block (code_of (more_before ++ more)) ]
+                      (run_arms context types rest bits locals) s fuel)
+              → EndsIn control [ block (code_of (before ++ (key_tests scratch mask keys yes ++ more))) ]
+                  (cond hit (run_body context types body locals) (run_arms context types rest bits locals))
+                  s fuel
+          by_find true is_hit arm _ =
+              let h = keys_hit scratch mask bits keys yes found is_hit small in
+              subst (λ c. EndsIn control [ block (code_of c) ] (run_body context types body locals) s fuel)
+                (sym (code_after_in before h.before (key_test scratch h.key yes) h.after more)
+                  ∙ ap (λ c. before ++ (c ++ more)) (sym h.split))
+                (hit_ends_in scratch bits h.key (runs_then misses h.misses) found h.same arm)
+          by_find false is_miss _ next =
+              subst (λ c. EndsIn control [ block (code_of c) ]
+                  (run_arms context types rest bits locals) s fuel)
+                (append_assoc before (key_tests scratch mask keys yes) more)
+                (next (before ++ key_tests scratch mask keys yes)
+                  (runs_then misses (keys_miss scratch mask bits keys yes found is_miss)))
+      arms_ends_in (within_otherwise inside) bits locals s held found small fuel before misses =
+          otherwise_ends_in misses (body_ends_in inside fuel locals s held)
+
+-- ## Concrete `FrameWrites` and `FrameOrBlockWrites` specializations
+
+pub finishes_runs_within : {m : Module} {context : Context} {types : List Ty}
+    {Holds : Locals → State → Type 0} {count : ℕ} {Gives : Value → State → Type 0}
+    {low high : ℕ} {code : List Instr} {tree : Tree (Op ⊕ Call) Flow} {s : State}
+    → (done : FinishesIn (FrameWrites low high) (frame_writes_same low high)
+        (λ _ _ _. frame_writes_then) m context types Holds count Gives code tree s)
+    → RunsWithin m code s done.state [] low high
+finishes_runs_within done = record { runs = done.runs; writes = done.writes }
+
+pub exits_within_of : {m : Module} {context : Context} {types : List Ty}
+    {Holds : Locals → State → Type 0} {count : ℕ} {Gives : Value → State → Type 0}
+    {low high : ℕ} {control : List Bool} {code : List Instr} {tree : Tree (Op ⊕ Call) Flow} {s : State}
+    → (e : ExitsIn (FrameWrites low high) (frame_writes_same low high)
+        (λ _ _ _. frame_writes_then) m context types Holds count Gives control code tree s)
+    → ExitsWithin m code s e.state (wasm_depth control e.depth) low high
+exits_within_of e = record { exits = e.exits; writes = e.writes }
+
+pub returns_within_of : {m : Module} {context : Context} {types : List Ty}
+    {Holds : Locals → State → Type 0} {count : ℕ} {Gives : Value → State → Type 0}
+    {low high : ℕ} {code : List Instr} {tree : Tree (Op ⊕ Call) Flow} {s : State}
+    → (r : ReturnsIn (FrameWrites low high) (frame_writes_same low high)
+        (λ _ _ _. frame_writes_then) m context types Holds count Gives code tree s)
+    → ReturnsWithin m code s r.state count low high
+returns_within_of r = record { returns = r.returns; writes = r.writes }
+
+-- `body_ends_within` gives a body's run carrying `FrameWrites low high` (and hence `RunsWithin`
+-- on `finished_in`, `ExitsWithin` on `exited_in` and `ReturnsWithin` on `returned_in`).
+pub body_ends_within : {m : Module} {context : Context} {types : List Ty}
+    {Holds : Locals → State → Type 0} {count : ℕ} {Gives : Value → State → Type 0}
+    {low high : ℕ} {control : List Bool} {body : Body} {code : List Instr}
+    → ((locals : Locals) (s : State) (stack : List Val)
+        → Holds locals s → Holds locals (record s { stack = stack }))
+    → WithinBody (FrameWrites low high) (frame_writes_same low high) (λ _ _ _. frame_writes_then)
+        m context types Holds count Gives control body code
+    → (fuel : ℕ) (locals : Locals) (s : State) → Holds locals s
+    → EndsIn (FrameWrites low high) (frame_writes_same low high) (λ _ _ _. frame_writes_then)
+        m context types Holds count Gives control code (run_body context types body locals) s fuel
+body_ends_within {low} {high} restack lowered fuel locals s held =
+    body_ends_in (FrameWrites low high) (frame_writes_same low high) (λ _ _ _. frame_writes_then)
+      _ _ _ _ _ _ restack lowered fuel locals s held
+
+-- `body_ends_or_blocks` instantiates the same induction at `FrameOrBlockWrites low high base`,
+-- for a callee that writes both to its own frame `[low, high)` and into live blocks of `base`.
+pub body_ends_or_blocks : {m : Module} {context : Context} {types : List Ty}
+    {Holds : Locals → State → Type 0} {count : ℕ} {Gives : Value → State → Type 0}
+    {low high : ℕ} {base : MirMemory} {control : List Bool} {body : Body} {code : List Instr}
+    → ((locals : Locals) (s : State) (stack : List Val)
+        → Holds locals s → Holds locals (record s { stack = stack }))
+    → WithinBody (FrameOrBlockWrites low high base) (frame_or_block_same low high base)
+        (λ _ _ _. frame_or_block_then) m context types Holds count Gives control body code
+    → (fuel : ℕ) (locals : Locals) (s : State) → Holds locals s
+    → EndsIn (FrameOrBlockWrites low high base) (frame_or_block_same low high base)
+        (λ _ _ _. frame_or_block_then) m context types Holds count Gives control code
+        (run_body context types body locals) s fuel
+body_ends_or_blocks {low} {high} {base} restack lowered fuel locals s held =
+    body_ends_in (FrameOrBlockWrites low high base) (frame_or_block_same low high base)
+      (λ _ _ _. frame_or_block_then) _ _ _ _ _ _ restack lowered fuel locals s held

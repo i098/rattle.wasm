@@ -18,13 +18,13 @@ from RattleMemory.Memory use
     Block, BlockKind, Memory as MirMemory, access, deallocate, has_address, is_clear_of, new_block,
     perform_memory, pointer_into, stack, store_bytes
 from RattleMemory.Result use Result, done, impossible, undefined
-from RattleWasm.Calls use aligned_frame, callee_keeps
+from RattleWasm.Calls use aligned_frame, callee_keeps, callee_keeps_blocks
 from RattleWasm.Execution use Executes, exec_const, exec_local_get, exec_memory_copy, executes_append, executes_cons, executes_to
 from RattleWasm.Machine use State
-from RattleWasm.Matching use Home, Homes, Matches
-from RattleWasm.Memory use Memory, bytes_in, copy, in_bounds, load_le, store_le
+from RattleWasm.Matching use Encodes, Home, Homes, Matches
+from RattleWasm.Memory use Memory, bytes_in, copy, in_bounds, load_byte, load_le, store_le
 from RattleWasm.PointerValues use load_le_shift
-from RattleWasm.Pointers use before_store, store_found
+from RattleWasm.Pointers use Found, before_store, store_found, stored_block, written, written_has
 from RattleWasm.Proofs.Memory use copy_outside, copy_pages, copy_reads, store_le_outside, store_le_pages
 from RattleWasm.Simulation use address_code, push_address
 from RattleWasm.Syntax use Module, const, local_get, memory_copy
@@ -114,6 +114,161 @@ pub callee_frame_keeps : {homes : Homes} {frame_local : ℕ} {locals : Locals} {
 callee_frame_keeps s t low matched same_frame pointer writes clear =
     callee_keeps s t low matched same_frame pointer writes.pages writes.outside clear
 
+-- ## Writes inside a frame or caller blocks
+
+-- `a` is a live byte of some block of `memory`.
+abbrev pub InBlocks : (memory : MirMemory) → (a : ℕ) → Type 0
+InBlocks memory a =
+    (id : BlockId) × (block : Block) × (get_elem? memory id ≡ some block) × (has_address block a ≡ true)
+
+-- Every live byte of `memory` is either a live byte of `base` or inside the frame `[low, high)`.
+abbrev pub BlocksWithin : (low high : ℕ) → (base memory : MirMemory) → Type 0
+BlocksWithin low high base memory =
+    (id : BlockId) (block : Block) (a : ℕ)
+    → get_elem? memory id ≡ some block → has_address block a ≡ true
+    → InBlocks base a ⊎ ((low ≤ a) × (a < high))
+
+-- Linear memory changed only in `[low, high)` or in live bytes of `memory`.
+pub record FrameOrBlockWrites (low high : ℕ) (memory : MirMemory) (old new : Memory) : Type 0 where
+  pub pages : new.pages ≡ old.pages
+  pub outside : (a : ℕ) → (not (ltb a low) && ltb a high) ≡ false
+      → (InBlocks memory a → ⊥)
+      → new.read a ≡ old.read a
+
+pub frame_writes_or_blocks : {low high : ℕ} {memory : MirMemory} {old new : Memory}
+    → FrameWrites low high old new → FrameOrBlockWrites low high memory old new
+frame_writes_or_blocks writes = record {
+  pages = writes.pages;
+  outside = λ a out _. writes.outside a out;
+}
+
+pub frame_or_block_same : (low high : ℕ) (memory : MirMemory) (mem : Memory)
+    → FrameOrBlockWrites low high memory mem mem
+frame_or_block_same low high memory mem =
+    frame_writes_or_blocks (frame_writes_same low high mem)
+
+pub frame_or_block_then : {low high : ℕ} {memory : MirMemory} {a b c : Memory}
+    → FrameOrBlockWrites low high memory a b → FrameOrBlockWrites low high memory b c
+    → FrameOrBlockWrites low high memory a c
+frame_or_block_then first second = record {
+  pages = second.pages ∙ first.pages;
+  outside = λ i out not_in. second.outside i out not_in ∙ first.outside i out not_in;
+}
+
+-- A nested callee's writes in its own frame or in `memory` stay within the caller's frame or `base`
+-- when `memory`'s live bytes lie in `base` or the caller's frame.
+pub frame_or_block_widen : {low high : ℕ} {memory base : MirMemory} {a b : Memory}
+    (low' high' : ℕ)
+    → low' ≤ low → high ≤ high'
+    → BlocksWithin low' high' base memory
+    → FrameOrBlockWrites low high memory a b
+    → FrameOrBlockWrites low' high' base a b
+frame_or_block_widen low' high' lower higher within writes = record {
+  pages = writes.pages;
+  outside = λ x out not_in.
+    writes.outside x (grind_qf (out, lower, higher))
+      (λ in_mem. elim (within in_mem.0 in_mem.1 x in_mem.2 in_mem.3) [
+        | inl in_base ↦ not_in in_base
+        | inr in_frame ↦ absurd (false≢true (sym out ∙ grind_qf (in_frame.0, in_frame.1)))
+      ]);
+}
+
+pub frame_or_block_store_frame : (low high : ℕ) (memory : MirMemory) (size value : ℕ)
+    (mem : Memory) (start : ℕ)
+    → low ≤ start → start + size ≤ high
+    → FrameOrBlockWrites low high memory mem (store_le size value mem start)
+frame_or_block_store_frame low high memory size value mem start lower higher =
+    frame_writes_or_blocks (frame_writes_store low high size value mem start lower higher)
+
+pub frame_or_block_copy_frame : (low high : ℕ) (memory : MirMemory) (mem : Memory)
+    (dest source size : ℕ)
+    → low ≤ dest → dest + size ≤ high
+    → FrameOrBlockWrites low high memory mem (copy mem dest source size)
+frame_or_block_copy_frame low high memory mem dest source size lower higher =
+    frame_writes_or_blocks (frame_writes_copy low high mem dest source size lower higher)
+
+written_in_or_block : {low high : ℕ} {base memory : MirMemory} {pointer : Pointer} {size : ℕ}
+    (found : Found memory pointer size) (old new : Memory)
+    → BlocksWithin low high base memory
+    → new.pages ≡ old.pages
+    → ((a : ℕ) → written pointer size a ≡ false → new.read a ≡ old.read a)
+    → FrameOrBlockWrites low high base old new
+written_in_or_block {low} {high} {base} {memory} {pointer} {size} found old new within pages outside =
+    record {
+      pages = pages;
+      outside = λ a out not_in. by_written a (written pointer size a) refl out not_in;
+    }
+  where
+    by_written : (a : ℕ) → (w : Bool) → written pointer size a ≡ w
+        → (not (ltb a low) && ltb a high) ≡ false → (InBlocks base a → ⊥) → new.read a ≡ old.read a
+    by_written a false is_out _ _ = outside a is_out
+    by_written a true is_in out not_in =
+        elim (within found.id found.block a found.at (written_has memory pointer size (λ _. uninit) found a is_in)) [
+          | inl in_base ↦ absurd (not_in in_base)
+          | inr in_frame ↦ absurd (false≢true (sym out ∙ grind_qf (in_frame.0, in_frame.1)))
+        ]
+
+pub frame_or_block_store_block : {low high : ℕ} {base memory : MirMemory} {pointer : Pointer}
+    (size value : ℕ) (mem : Memory) (found : Found memory pointer size)
+    → BlocksWithin low high base memory
+    → FrameOrBlockWrites low high base mem (store_le size value mem pointer.address)
+frame_or_block_store_block {pointer = pointer} size value mem found within =
+    written_in_or_block found mem (store_le size value mem pointer.address) within
+      (store_le_pages size value mem pointer.address)
+      (store_le_outside size value mem pointer.address)
+
+pub frame_or_block_copy_block : {low high : ℕ} {base memory : MirMemory} {dest : Pointer}
+    (mem : Memory) (source size : ℕ) (found : Found memory dest size)
+    → BlocksWithin low high base memory
+    → FrameOrBlockWrites low high base mem (copy mem dest.address source size)
+frame_or_block_copy_block {dest = dest} mem source size found within =
+    written_in_or_block found mem (copy mem dest.address source size) within
+      (copy_pages mem dest.address source size)
+      (copy_outside mem dest.address source size)
+
+pub blocks_within_refl : (low high : ℕ) (memory : MirMemory) → BlocksWithin low high memory memory
+blocks_within_refl low high memory id block a at has = inl (id, block, at, has)
+
+pub blocks_within_store : {low high : ℕ} {base memory : MirMemory} {pointer : Pointer} {size : ℕ}
+    (new : Bytes) (found : Found memory pointer size)
+    → BlocksWithin low high base memory
+    → BlocksWithin low high base (set memory found.id (stored_block memory pointer size new found))
+blocks_within_store {memory = memory} {pointer = pointer} {size = size} new found within id block a at has =
+    let before = before_store memory pointer size new found id block at in
+    within id before.0 a before.1 (sym (before.2 a) ∙ has)
+
+-- A live byte of `after` that came from `base` or the frame is from `base` when `after` is clear
+-- of the frame, as when a callee freed its own stack blocks before returning.
+pub blocks_in_of_within : {low high : ℕ} {base after : MirMemory}
+    → BlocksWithin low high base after → ClearBelow low high after
+    → (id : BlockId) (block : Block) (a : ℕ) → get_elem? after id ≡ some block → has_address block a ≡ true
+    → InBlocks base a
+blocks_in_of_within within clear id block a at has =
+    elim (within id block a at has) [
+      | inl in_base ↦ in_base
+      | inr in_frame ↦ absurd (false≢true (sym (clear id block a at has) ∙ grind_qf (in_frame.0, in_frame.1)))
+    ]
+
+-- A callee that writes only in `[low, frame)` or in live bytes of `memory` keeps the caller's
+-- match for `after` when `after`'s bytes match linear memory and every live byte of `after` came
+-- from `memory`.
+pub callee_frame_keeps_blocks : {homes : Homes} {frame_local : ℕ} {locals : Locals}
+    {memory after : MirMemory}
+    (s t : State) (low : ℕ)
+    → (matched : Matches homes frame_local locals memory s)
+    → get_elem? t.locals frame_local ≡ get_elem? s.locals frame_local
+    → get_elem? t.globals 0 ≡ some (vi64 matched.frame)
+    → FrameOrBlockWrites low matched.frame memory s.mem t.mem
+    → ((id : BlockId) (block : Block) (a : ℕ) → get_elem? after id ≡ some block → has_address block a ≡ true
+        → Encodes (block.contents a) (load_byte t.mem a))
+    → ((id : BlockId) (block : Block) (a : ℕ) → get_elem? after id ≡ some block → has_address block a ≡ true
+        → InBlocks memory a)
+    → Matches homes frame_local locals after t
+callee_frame_keeps_blocks s t low matched same_frame pointer writes bytes blocks_in =
+    callee_keeps_blocks s t low matched same_frame pointer writes.pages
+      (λ a out not_in. writes.outside a out (λ in_mem. not_in in_mem.0 in_mem.1 in_mem.2 in_mem.3))
+      bytes blocks_in
+
 impossible_not_done : {A : Type 0} (a : A) → impossible ≡ done a → ⊥
 impossible_not_done a same = subst (λ r. elim r [ done _ ↦ ⊥ | _ ↦ Unit ]) same tt
 
@@ -176,6 +331,21 @@ allocate_keeps_clear low frame target size align offset memory p after clear per
     elim (appended_block memory (stack_block (frame + offset) size) id block (rw added.0 at at)) [
       | inl old ↦ clear id block a old has
       | inr is_new ↦ grind_qf (rw is_new at has)
+    ]
+
+-- A stack block allocated inside `[low, high)` keeps every live byte in `base` or `[low, high)`.
+pub blocks_within_allocate : {low high : ℕ} {base memory after : MirMemory}
+    (target : Target) (size align frame offset : ℕ) (p : Pointer)
+    → low ≤ frame + offset → frame + offset + size ≤ high
+    → perform_memory target (allocate_stack size align) (frame + offset) memory ≡ done (p, after)
+    → BlocksWithin low high base memory
+    → BlocksWithin low high base after
+blocks_within_allocate {low} {high} {base} {memory} {after} target size align frame offset p lower higher
+    performed within id block a at has =
+    let added = allocated target size align (frame + offset) memory p after performed in
+    elim (appended_block memory (stack_block (frame + offset) size) id block (rw added.0 at at)) [
+      | inl old ↦ within id block a old has
+      | inr is_new ↦ inr (grind_qf (rw is_new at has, lower, higher))
     ]
 
 -- A range that `ClearBelow` holds for holds it for each range inside.
@@ -351,6 +521,17 @@ matches_allocate {homes} {frame_local} {locals} {memory} {s} target size align o
     ];
   })
 
+-- A store through a pointer keeps every live byte in `base` or `[low, high)`.
+pub blocks_within_store_bytes : {low high : ℕ} {base memory after : MirMemory}
+    (pointer : Pointer) (size align : ℕ) (new : Bytes)
+    → 0 < size
+    → store_bytes memory pointer size align new ≡ done after
+    → BlocksWithin low high base memory
+    → BlocksWithin low high base after
+blocks_within_store_bytes {memory = memory} {after = after} pointer size align new some_bytes stored within =
+    let found = store_found memory after pointer size align new some_bytes stored in
+    rw found.1 (blocks_within_store new found.0 within)
+
 -- A store through a pointer keeps the blocks clear of `[low, frame)`: it changes only the contents
 -- of the block it found.
 pub store_keeps_clear : (low frame : ℕ) (memory after : MirMemory) (pointer : Pointer) (size align : ℕ)
@@ -399,6 +580,34 @@ free_keeps_clear low frame memory after pointer size may_free clear freed =
               done_injective (rw (accessed, allowed) at freed) in
             elim (set_block memory found_id id (record found { live = false }) block (rw (sym gives) at at)) [
               | inl old ↦ clear id block a old has
+              | inr dead ↦ absurd (false≢true (rw dead at has))
+            ]
+    by_access undefined accessed _ _ _ _ _ = absurd (undefined_not_done after (rw accessed at freed))
+    by_access impossible accessed _ _ _ _ _ = absurd (impossible_not_done after (rw accessed at freed))
+
+-- A free only marks one block dead, so every live byte of `after` was a live byte of `memory`.
+pub blocks_within_free : {low high : ℕ} {base memory after : MirMemory}
+    (pointer : Pointer) (size : ℕ) (may_free : BlockKind → Bool)
+    → deallocate memory pointer size may_free ≡ done after
+    → BlocksWithin low high base memory
+    → BlocksWithin low high base after
+blocks_within_free {low = low} {high = high} {base = base} {memory = memory} {after = after}
+    pointer size may_free freed within =
+    by_access (access memory pointer size) refl
+  where
+    by_access : (result : Result (BlockId × Block)) → access memory pointer size ≡ result
+        → BlocksWithin low high base after
+    by_access (done (found_id, found)) accessed id block a at has =
+        by_test (eqb size found.addresses.size && may_free found.kind) refl id block a at has
+      where
+        by_test : (ok : Bool) → (eqb size found.addresses.size && may_free found.kind) ≡ ok
+            → BlocksWithin low high base after
+        by_test false refused _ _ _ _ _ = absurd (undefined_not_done after (rw (accessed, refused) at freed))
+        by_test true allowed id block a at has =
+            let gives : set memory found_id (record found { live = false }) ≡ after =
+              done_injective (rw (accessed, allowed) at freed) in
+            elim (set_block memory found_id id (record found { live = false }) block (rw (sym gives) at at)) [
+              | inl old ↦ within id block a old has
               | inr dead ↦ absurd (false≢true (rw dead at has))
             ]
     by_access undefined accessed _ _ _ _ _ = absurd (undefined_not_done after (rw accessed at freed))
