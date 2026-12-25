@@ -1,0 +1,498 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Concrete checks that `RattleWasm.Invariant` works on the instruction and control shapes of
+-- `_map_pages` and `_free_pages`: an atomic spin-lock loop, an unbounded free-list walk that
+-- links a node (preserving aligned next-pointers above `top`), `memory.grow` (both succeeding and
+-- failing), `memory.fill`, an atomic unlock store, a `call` to a helper routine, `return`, and
+-- adequacy over every `Run m`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleWasm.Execution use get_elem?-set_other, get_elem?-set_same
+from RattleWasm.Invariant use
+    AtMem, Keeps, RunInvariant, ShiftExit, keeps_adequacy, keeps_atomic_cmpxchg, keeps_atomic_store,
+    keeps_block, keeps_br, keeps_br_if, keeps_call, keeps_const, keeps_i32_eqz, keeps_i64_binop,
+    keeps_i64_eqz, keeps_load_i64_maybe, keeps_local_get, keeps_local_set, keeps_local_tee,
+    keeps_loop, keeps_memory_fill, keeps_memory_grow, keeps_nil, keeps_return, keeps_single_ok,
+    keeps_store_i64, keeps_then, keeps_weaken, keeps_with_mem, run_keeps
+from RattleWasm.Machine use Run, State, starting, step
+from RattleWasm.Memory use Memory, bytes_in, fill, grow, in_bounds, load_le, store_byte, store_le
+from RattleWasm.Proofs.Memory use
+    byte_elsewhere, grow_keeps_bytes, load_le_store_apart, store_le_keeps_below, store_le_pages,
+    store_le_read_back
+from RattleWasm.Syntax use
+    Func, Instr, Module, Outcome, a_cmpxchg, a_store, at_i32, atomic, b_ge_u, block, br, br_if,
+    call, ccons, cnil, code_of, const, drop, i32_eqz as ins_i32_eqz, i64_binop, i64_eqz as ins_i64_eqz,
+    load_i64, local_get, local_set, local_tee, loop, memory_fill, memory_grow, nop, return,
+    returned, store_i64
+from RattleWasm.Values use i32_eqz, i64_eqz, i64_ge_u, t_i64, two64, vi32, vi64, wrap64
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length, length-set, set
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Memory fact: bytes below `top` stay equal to `base`, and memory never shrinks
+
+pub record BelowKept (top : ℕ) (base mem : Memory) : Type 0 where
+  pub kept : (a : ℕ) → a < top → mem.read a ≡ base.read a
+  pub grew : base.pages ≤ mem.pages
+
+pub below_kept_refl : (top : ℕ) (mem : Memory) → BelowKept top mem mem
+below_kept_refl _ _ = record { kept = λ _ _. refl; grew = omega }
+
+pub below_kept_store_above : (top width value address : ℕ) (base mem : Memory)
+    → BelowKept top base mem → top ≤ address
+    → BelowKept top base (store_le width value mem address)
+below_kept_store_above top width value address base mem prev above = record {
+  kept = λ a lt. store_le_keeps_below width value mem address a (omega only (above, lt)) ∙ prev.kept a lt;
+  grew = subst (λ n. base.pages ≤ n) (sym (store_le_pages width value mem address)) prev.grew;
+}
+
+fill_keeps_below : (count : ℕ) (mem : Memory) (dest value a : ℕ)
+    → a < dest → (fill mem dest value count).read a ≡ mem.read a
+fill_keeps_below zero _ _ _ _ _ = refl
+fill_keeps_below (suc count) mem dest value a lt =
+    fill_keeps_below count (store_byte mem dest value) (dest + 1) value a (omega only lt)
+      ∙ byte_elsewhere mem dest a value (grind_qf only lt)
+
+fill_pages : (count : ℕ) (mem : Memory) (dest value : ℕ)
+    → (fill mem dest value count).pages ≡ mem.pages
+fill_pages zero _ _ _ = refl
+fill_pages (suc count) mem dest value = fill_pages count (store_byte mem dest value) (dest + 1) value
+
+pub below_kept_fill_above : (top dest value count : ℕ) (base mem : Memory)
+    → BelowKept top base mem → top ≤ dest
+    → BelowKept top base (fill mem dest value count)
+below_kept_fill_above top dest value count base mem prev above = record {
+  kept = λ a lt. fill_keeps_below count mem dest value a (omega only (above, lt)) ∙ prev.kept a lt;
+  grew = subst (λ n. base.pages ≤ n) (sym (fill_pages count mem dest value)) prev.grew;
+}
+
+pub below_kept_grow : (top delta : ℕ) (base mem : Memory)
+    → BelowKept top base mem → top ≤ bytes_in base
+    → BelowKept top base (grow mem delta)
+below_kept_grow top delta base mem prev fit = record {
+  kept = λ a lt.
+    let in_mem : a < bytes_in mem = omega only (fit, lt, prev.grew) in
+    grow_keeps_bytes mem delta a in_mem ∙ prev.kept a lt;
+  grew = omega only prev.grew;
+}
+
+-- ## Example 1: atomic spin-lock loop (`lock_code` shape)
+
+abbrev pub lock_body : (head : ℕ) → List Instr
+lock_body head =
+    [ const (vi64 (head + 8)), const (vi32 0), const (vi32 1),
+      atomic a_cmpxchg at_i32 0, ins_i32_eqz, ins_i32_eqz, br_if 0 ]
+
+abbrev pub lock_instrs : (head : ℕ) → List Instr
+lock_instrs head = [ loop (code_of (lock_body head)) ]
+
+lock_body_keeps : {Ret : State → Type 0} → (m : Module) (top head : ℕ) (base : Memory) (u : State)
+    → top ≤ head
+    → Keeps m (BelowKept top base) (λ t. t.stack ≡ u.stack)
+        (ShiftExit (λ _ _. ⊥) (λ _. Unit {0})) Ret (lock_body head) u
+lock_body_keeps m top head base u above =
+    keeps_then {Mid = λ t. t.stack ≡ vi64 (head + 8) ∷ u.stack}
+      (keeps_const (vi64 (head + 8)) (λ _. refl)) λ s1 h1.
+    keeps_then {Mid = λ t. t.stack ≡ vi32 0 ∷ vi64 (head + 8) ∷ u.stack}
+      (keeps_const (vi32 0) (λ _. ap (λ st. vi32 0 ∷ st) h1)) λ s2 h2.
+    keeps_then {Mid = λ t. t.stack ≡ vi32 1 ∷ vi32 0 ∷ vi64 (head + 8) ∷ u.stack}
+      (keeps_const (vi32 1) (λ _. ap (λ st. vi32 1 ∷ st) h2)) λ s3 h3.
+    keeps_then {Mid = λ t. (old : ℕ) × (t.stack ≡ vi32 old ∷ u.stack)}
+      (keeps_atomic_cmpxchg at_i32 0 (head + 8) 0 1 u.stack h3
+        (λ _ _ p. below_kept_store_above top 4 1 (head + 8 + 0) base s3.mem p (omega only above))
+        (λ _ _. (load_le 4 s3.mem (head + 8 + 0), refl))) λ s4 h4.
+    keeps_then {Mid = λ t. (n : ℕ) × (t.stack ≡ vi32 n ∷ u.stack)}
+      (keeps_i32_eqz h4.0 u.stack h4.1 (λ _. (i32_eqz h4.0, refl))) λ s5 h5.
+    keeps_then {Mid = λ t. (n : ℕ) × (t.stack ≡ vi32 n ∷ u.stack)}
+      (keeps_i32_eqz h5.0 u.stack h5.1 (λ _. (i32_eqz h5.0, refl))) λ s6 h6.
+    keeps_br_if 0 h6.0 u.stack h6.1 (λ _ _. refl) (λ _. tt)
+
+-- For any module, starting state and `head ≥ top`, the spin-lock loop keeps `BelowKept top base`
+-- at every step, even if the compare-exchange spins forever.
+pub lock_keeps_below : {Ret : State → Type 0} → (m : Module) (top head : ℕ) (base : Memory) (s : State)
+    → top ≤ head
+    → Keeps m (BelowKept top base) (λ t. t.stack ≡ s.stack) (λ _ _. ⊥) Ret (lock_instrs head) s
+lock_keeps_below {Ret = Ret} m top head base s above =
+    keeps_loop {Inv = λ _. Unit {0}} {BodyPost = λ t. t.stack ≡ s.stack}
+      tt
+      (λ u stk _. keeps_then (lock_body_keeps {Ret = Ret} m top head base u above) (λ _ h. keeps_nil (λ _. h ∙ stk)))
+      (λ _ _ _. refl) (λ _ _. tt)
+
+-- ## Example 2: free-list walk + link (`_free_pages` shape)
+
+-- Every 8-byte-aligned word at or above `top` holds 0 (end) or an 8-byte-aligned address ≥ `top`.
+abbrev pub GoodNode : ℕ → ℕ → Type 0
+GoodNode top v = (v ≡ 0) ⊎ ((top ≤ v) × (v % 8 ≡ 0))
+
+abbrev pub NextWordsAbove : ℕ → Memory → Type 0
+NextWordsAbove top mem =
+    (addr : ℕ) → top ≤ addr → addr % 8 ≡ 0 → in_bounds mem addr 8 ≡ true
+    → GoodNode top (load_le 8 mem addr)
+
+-- Storing a good 64-bit node pointer at an aligned address ≥ `top` preserves `NextWordsAbove`.
+pub next_words_store_above : (top target value : ℕ) (mem : Memory)
+    → NextWordsAbove top mem → top ≤ target → target % 8 ≡ 0
+    → value < two64 → GoodNode top value
+    → NextWordsAbove top (store_le 8 value mem target)
+next_words_store_above top target value mem prev above aligned small good addr a_above a_aligned a_fit =
+    let cmp : (eqb addr target ≡ true) ⊎ (eqb addr target ≡ false) = grind_qf in
+    elim cmp [
+      | inl same ↦
+          let eq : addr ≡ target = grind_qf only same in
+          let mod_eq : value % 2 ^ 64 ≡ value = grind_qf only small in
+          let read : load_le 8 (store_le 8 value mem target) addr ≡ value =
+            ap (λ x. load_le 8 (store_le 8 value mem target) x) eq
+              ∙ store_le_read_back 8 value mem target
+              ∙ mod_eq in
+          subst (GoodNode top) (sym read) good
+      | inr diff ↦
+          let apart : (addr + 8 ≤ target) ⊎ (target + 8 ≤ addr) = grind only (aligned, a_aligned, diff) in
+          let read : load_le 8 (store_le 8 value mem target) addr ≡ load_le 8 mem addr =
+            load_le_store_apart 8 8 value mem addr target apart in
+          let old_fit : in_bounds mem addr 8 ≡ true =
+            subst (λ n. in_bounds (record { pages = n; read = mem.read }) addr 8 ≡ true)
+              (store_le_pages 8 value mem target) a_fit in
+          subst (GoodNode top) (sym read) (prev addr a_above a_aligned old_fit)
+    ]
+
+abbrev pub walk_body : List Instr
+walk_body =
+    [ local_get 2, load_i64 8 false 0, local_tee 3, ins_i64_eqz, br_if 1,
+      local_get 3, local_get 0, i64_binop b_ge_u, br_if 1,
+      local_get 3, local_set 2, br 0 ]
+
+abbrev pub walk_and_link : (head : ℕ) → List Instr
+walk_and_link head =
+    [ const (vi64 head), local_set 2, block (code_of [ loop (code_of walk_body) ]),
+      local_get 2, local_get 0, store_i64 8 0 ]
+
+-- Walks a list of arbitrary length (dependent on memory!) and links `local 0` into `prev`.
+-- Every single step preserves both `BelowKept top base` and `NextWordsAbove top`.
+pub walk_and_link_keeps : (m : Module) (top head start : ℕ) (base : Memory) (s : State)
+    → top ≤ head → head % 8 ≡ 0
+    → start < two64 → GoodNode top start
+    → get_elem? s.locals 0 ≡ some (vi64 start)
+    → ltb 2 (length s.locals) ≡ true
+    → ltb 3 (length s.locals) ≡ true
+    → Keeps m (λ mem. BelowKept top base mem × NextWordsAbove top mem)
+        (λ _. Unit {0}) (λ _ _. ⊥) (λ _. ⊥) (walk_and_link head) s
+walk_and_link_keeps m top head start base s head_above head_align start_small start_good loc0 has2 has3 =
+    let P : Memory → Type 0 = λ mem. BelowKept top base mem × NextWordsAbove top mem in
+    let LinkInv : State → Type 0 = λ u.
+      (prev : ℕ) × (top ≤ prev) × (prev % 8 ≡ 0)
+      × (get_elem? u.locals 0 ≡ some (vi64 start))
+      × (get_elem? u.locals 2 ≡ some (vi64 prev))
+      × (ltb 2 (length u.locals) ≡ true)
+      × (ltb 3 (length u.locals) ≡ true)
+      × (u.stack ≡ s.stack) in
+    let store_step : (u : State) → LinkInv u
+        → Keeps m P (λ _. Unit {0}) (λ _ _. ⊥) (λ _. ⊥) [ local_get 2, local_get 0, store_i64 8 0 ] u =
+      λ u inv.
+        keeps_then {Mid = λ t. (t.stack ≡ vi64 inv.0 ∷ s.stack) × (t.locals ≡ u.locals)}
+          (keeps_local_get 2 (vi64 inv.0) inv.4 (λ _. (ap (λ st. vi64 inv.0 ∷ st) inv.7, refl)))
+          λ s1 h1.
+        keeps_then {Mid = λ t. t.stack ≡ vi64 start ∷ vi64 inv.0 ∷ s.stack}
+          (keeps_local_get 0 (vi64 start) (subst (λ l. get_elem? l 0 ≡ some (vi64 start)) (sym h1.1) inv.3)
+            (λ _. ap (λ st. vi64 start ∷ st) h1.0))
+          λ s2 h2.
+        keeps_store_i64 8 0 inv.0 start s.stack h2
+          (λ _ p.
+            (below_kept_store_above top 8 start (inv.0 + 0) base s2.mem p.0 (omega only inv.1),
+             next_words_store_above top (inv.0 + 0) start s2.mem p.1 (omega only inv.1) (omega only inv.2) start_small start_good))
+          (λ _ _. tt) in
+    let walk_step : (u : State) → u.stack ≡ s.stack → LinkInv u
+        → Keeps m P (λ _. ⊥) (ShiftExit (ShiftExit (λ _ _. ⊥) LinkInv) LinkInv) (λ _. ⊥) walk_body u =
+      λ u stk inv.
+        keeps_then {Mid = λ t. (t.stack ≡ vi64 inv.0 ∷ s.stack) × (t.locals ≡ u.locals)}
+          (keeps_local_get 2 (vi64 inv.0) inv.4 (λ _. (ap (λ st. vi64 inv.0 ∷ st) stk, refl)))
+          λ s1 h1.
+        keeps_then {Mid = λ t. (next : ℕ) × GoodNode top next × (t.stack ≡ vi64 next ∷ s.stack) × (t.locals ≡ u.locals)}
+          (keeps_with_mem λ p1.
+            keeps_load_i64_maybe 8 false 0 inv.0 s.stack h1.0
+              (λ fits _.
+                let raw : ℕ = load_le 8 s1.mem (inv.0 + 0) in
+                let raw0 : load_le 8 s1.mem inv.0 ≡ raw = ap (λ x. load_le 8 s1.mem x) (omega) in
+                let fit0 : in_bounds s1.mem inv.0 8 ≡ true = grind_qf only fits in
+                let wrap_eq : wrap64 (load_le 8 s1.mem inv.0) ≡ load_le 8 s1.mem inv.0 =
+                  grind_qf only (fit0) in
+                let next_good : GoodNode top (wrap64 raw) =
+                  subst (GoodNode top)
+                    (sym wrap_eq ∙ ap wrap64 raw0)
+                    (p1.1 inv.0 inv.1 inv.2 fit0) in
+                (wrap64 raw, next_good, refl, h1.1)))
+          λ s2 h2.
+        keeps_then {Mid = λ t. (t.stack ≡ vi64 h2.0 ∷ s.stack) × (get_elem? t.locals 0 ≡ some (vi64 start))
+            × (get_elem? t.locals 2 ≡ some (vi64 inv.0)) × (get_elem? t.locals 3 ≡ some (vi64 h2.0))
+            × (ltb 2 (length t.locals) ≡ true) × (ltb 3 (length t.locals) ≡ true)}
+          (keeps_local_tee 3 (vi64 h2.0) s.stack h2.2
+            (subst (λ l. ltb 3 (length l) ≡ true) (sym h2.3) inv.6)
+            (λ _.
+              let len_eq : length (set s2.locals 3 (vi64 h2.0)) ≡ length s2.locals =
+                length-set s2.locals 3 (vi64 h2.0) in
+              (h2.2,
+               get_elem?-set_other s2.locals 3 0 (vi64 h2.0) refl
+                 ∙ subst (λ l. get_elem? l 0 ≡ some (vi64 start)) (sym h2.3) inv.3,
+               get_elem?-set_other s2.locals 3 2 (vi64 h2.0) refl
+                 ∙ subst (λ l. get_elem? l 2 ≡ some (vi64 inv.0)) (sym h2.3) inv.4,
+               get_elem?-set_same s2.locals 3 (vi64 h2.0)
+                 (subst (λ l. ltb 3 (length l) ≡ true) (sym h2.3) inv.6),
+               subst (λ n. ltb 2 n ≡ true) (sym len_eq)
+                 (subst (λ l. ltb 2 (length l) ≡ true) (sym h2.3) inv.5),
+               subst (λ n. ltb 3 n ≡ true) (sym len_eq)
+                 (subst (λ l. ltb 3 (length l) ≡ true) (sym h2.3) inv.6))))
+          λ s3 h3.
+        keeps_then {Mid = λ t. (t.stack ≡ vi32 (i64_eqz h2.0) ∷ s.stack) × (t.locals ≡ s3.locals)}
+          (keeps_i64_eqz h2.0 s.stack h3.0 (λ _. (refl, refl)))
+          λ s4 h4.
+        keeps_then {Mid = λ t. (t.stack ≡ s.stack) × (t.locals ≡ s3.locals) × (eqb (i64_eqz h2.0) 0 ≡ true)}
+          (keeps_br_if 1 (i64_eqz h2.0) s.stack h4.0
+            (λ is_z _. (refl, h4.1, is_z))
+            (λ _. (inv.0, inv.1, inv.2,
+              subst (λ l. get_elem? l 0 ≡ some (vi64 start)) (sym h4.1) h3.1,
+              subst (λ l. get_elem? l 2 ≡ some (vi64 inv.0)) (sym h4.1) h3.2,
+              subst (λ l. ltb 2 (length l) ≡ true) (sym h4.1) h3.4,
+              subst (λ l. ltb 3 (length l) ≡ true) (sym h4.1) h3.5,
+              refl)))
+          λ s5 h5.
+        keeps_then {Mid = λ t. (t.stack ≡ vi64 h2.0 ∷ s.stack) × (t.locals ≡ s3.locals)}
+          (keeps_local_get 3 (vi64 h2.0) (subst (λ l. get_elem? l 3 ≡ some (vi64 h2.0)) (sym h5.1) h3.3)
+            (λ _. (ap (λ st. vi64 h2.0 ∷ st) h5.0, h5.1)))
+          λ s6 h6.
+        keeps_then {Mid = λ t. (t.stack ≡ vi64 start ∷ vi64 h2.0 ∷ s.stack) × (t.locals ≡ s3.locals)}
+          (keeps_local_get 0 (vi64 start) (subst (λ l. get_elem? l 0 ≡ some (vi64 start)) (sym h6.1) h3.1)
+            (λ _. (ap (λ st. vi64 start ∷ st) h6.0, h6.1)))
+          λ s7 h7.
+        keeps_then {Mid = λ t. (t.stack ≡ vi32 (i64_ge_u h2.0 start) ∷ s.stack) × (t.locals ≡ s3.locals)}
+          (keeps_i64_binop b_ge_u h2.0 start (vi32 (i64_ge_u h2.0 start)) s.stack h7.0 refl refl
+            (λ _. (refl, h7.1)))
+          λ s8 h8.
+        keeps_then {Mid = λ t. (t.stack ≡ s.stack) × (t.locals ≡ s3.locals)}
+          (keeps_br_if 1 (i64_ge_u h2.0 start) s.stack h8.0
+            (λ _ _. (refl, h8.1))
+            (λ _. (inv.0, inv.1, inv.2,
+              subst (λ l. get_elem? l 0 ≡ some (vi64 start)) (sym h8.1) h3.1,
+              subst (λ l. get_elem? l 2 ≡ some (vi64 inv.0)) (sym h8.1) h3.2,
+              subst (λ l. ltb 2 (length l) ≡ true) (sym h8.1) h3.4,
+              subst (λ l. ltb 3 (length l) ≡ true) (sym h8.1) h3.5,
+              refl)))
+          λ s9 h9.
+        keeps_then {Mid = λ t. (t.stack ≡ vi64 h2.0 ∷ s.stack) × (t.locals ≡ s3.locals)}
+          (keeps_local_get 3 (vi64 h2.0) (subst (λ l. get_elem? l 3 ≡ some (vi64 h2.0)) (sym h9.1) h3.3)
+            (λ _. (ap (λ st. vi64 h2.0 ∷ st) h9.0, h9.1)))
+          λ s10 h10.
+        keeps_then {Mid = LinkInv}
+          (keeps_local_set 2 (vi64 h2.0) s.stack h10.0
+            (subst (λ l. ltb 2 (length l) ≡ true) (sym h10.1) h3.4)
+            (λ _.
+              let nz : (h2.0 ≡ 0) → ⊥ = λ z. grind_qf only (z, h5.2) in
+              let next_good : (top ≤ h2.0) × (h2.0 % 8 ≡ 0) =
+                elim h2.1 [ inl z ↦ absurd (nz z) | inr g ↦ g ] in
+              let len_eq : length (set s10.locals 2 (vi64 h2.0)) ≡ length s10.locals =
+                length-set s10.locals 2 (vi64 h2.0) in
+              let has2_10 : ltb 2 (length s10.locals) ≡ true =
+                subst (λ l. ltb 2 (length l) ≡ true) (sym h10.1) h3.4 in
+              let has3_10 : ltb 3 (length s10.locals) ≡ true =
+                subst (λ l. ltb 3 (length l) ≡ true) (sym h10.1) h3.5 in
+              (h2.0, next_good.0, next_good.1,
+                get_elem?-set_other s10.locals 2 0 (vi64 h2.0) refl
+                  ∙ subst (λ l. get_elem? l 0 ≡ some (vi64 start)) (sym h10.1) h3.1,
+                get_elem?-set_same s10.locals 2 (vi64 h2.0) has2_10,
+                subst (λ n. ltb 2 n ≡ true) (sym len_eq) has2_10,
+                subst (λ n. ltb 3 n ≡ true) (sym len_eq) has3_10,
+                refl)))
+          λ _ inv11.
+        keeps_br 0 inv11 in
+    keeps_then {Mid = λ t. (t.stack ≡ vi64 head ∷ s.stack) × (t.locals ≡ s.locals)}
+      (keeps_const (vi64 head) (λ _. (refl, refl))) λ s1 h1.
+    keeps_then {Mid = LinkInv}
+      (keeps_local_set 2 (vi64 head) s.stack h1.0 (subst (λ l. ltb 2 (length l) ≡ true) (sym h1.1) has2)
+        (λ _.
+          let len_eq : length (set s1.locals 2 (vi64 head)) ≡ length s1.locals =
+            length-set s1.locals 2 (vi64 head) in
+          let has2_1 : ltb 2 (length s1.locals) ≡ true =
+            subst (λ l. ltb 2 (length l) ≡ true) (sym h1.1) has2 in
+          let has3_1 : ltb 3 (length s1.locals) ≡ true =
+            subst (λ l. ltb 3 (length l) ≡ true) (sym h1.1) has3 in
+          (head, head_above, head_align,
+            get_elem?-set_other s1.locals 2 0 (vi64 head) refl
+              ∙ subst (λ l. get_elem? l 0 ≡ some (vi64 start)) (sym h1.1) loc0,
+            get_elem?-set_same s1.locals 2 (vi64 head) has2_1,
+            subst (λ n. ltb 2 n ≡ true) (sym len_eq) has2_1,
+            subst (λ n. ltb 3 n ≡ true) (sym len_eq) has3_1,
+            refl)))
+      λ _ inv2.
+    keeps_then {Mid = LinkInv}
+      (keeps_block
+        (keeps_loop {Inv = LinkInv} {BodyPost = λ _. ⊥} inv2
+          (λ u stk invu. walk_step u (stk ∙ inv2.7) invu)
+          (λ _ _ b. absurd b)
+          (λ _ invt. (invt.0, invt.1, invt.2, invt.3, invt.4, invt.5, invt.6, inv2.7)))
+        (λ _ _ invt. (invt.0, invt.1, invt.2, invt.3, invt.4, invt.5, invt.6, inv2.7)))
+      store_step
+
+-- ## Example 3: full module (lock, `call`, `memory.grow`, `memory.fill`, unlock, `return`)
+
+abbrev pub unlock_instrs : (head : ℕ) → List Instr
+unlock_instrs head = [ const (vi64 (head + 8)), const (vi32 0), atomic a_store at_i32 0 ]
+
+pub unlock_keeps_below : {Ret : State → Type 0} → (m : Module) (top head : ℕ) (base : Memory) (s : State)
+    → top ≤ head
+    → Keeps m (BelowKept top base) (λ t. t.stack ≡ s.stack) (λ _ _. ⊥) Ret (unlock_instrs head) s
+unlock_keeps_below m top head base s above =
+    keeps_then {Mid = λ t. t.stack ≡ vi64 (head + 8) ∷ s.stack}
+      (keeps_const (vi64 (head + 8)) (λ _. refl)) λ s1 h1.
+    keeps_then {Mid = λ t. t.stack ≡ vi32 0 ∷ vi64 (head + 8) ∷ s.stack}
+      (keeps_const (vi32 0) (λ _. ap (λ st. vi32 0 ∷ st) h1)) λ s2 h2.
+    keeps_atomic_store at_i32 0 (head + 8) 0 s.stack h2
+      (λ _ p. below_kept_store_above top 4 0 (head + 8 + 0) base s2.mem p (omega only above))
+      (λ _ _. refl)
+
+abbrev pub alloc_demo_module : (head : ℕ) → Module
+alloc_demo_module head = record {
+  funcs = [
+    record {
+      params = [];
+      results = [];
+      locals = [];
+      body = code_of (unlock_instrs head);
+    },
+    record {
+      params = [];
+      results = [ t_i64 ];
+      locals = [];
+      body = code_of (
+        lock_instrs head
+        ++ call 0
+        ∷ const (vi64 1)
+        ∷ memory_grow
+        ∷ drop
+        ∷ const (vi64 (head + 16))
+        ∷ const (vi32 0)
+        ∷ const (vi64 8)
+        ∷ memory_fill
+        ∷ unlock_instrs head
+        ++ [ const (vi64 (head + 16)), return ]
+      );
+    },
+  ];
+  globals = [];
+  memory = record { pages = 1; read = λ _. 0 };
+  start = 1;
+  types = [];
+  table = [];
+  datas = [];
+}
+
+-- Proves every step of every run of `alloc_demo_module head` keeps `BelowKept top m.memory`, and
+-- its `return` yields `head + 16` (at or above `top`).
+pub alloc_demo_keeps_below : (top head : ℕ)
+    → top ≤ head → top ≤ 65536
+    → (r : Run (alloc_demo_module head)) (t : ℕ)
+    → BelowKept top (alloc_demo_module head).memory (r.state t).mem
+alloc_demo_keeps_below top head above fit r t =
+    let m = alloc_demo_module head in
+    let base = m.memory in
+    let P = BelowKept top base in
+    let body : List Instr =
+      lock_instrs head
+      ++ call 0
+      ∷ const (vi64 1)
+      ∷ memory_grow
+      ∷ drop
+      ∷ const (vi64 (head + 16))
+      ∷ const (vi32 0)
+      ∷ const (vi64 8)
+      ∷ memory_fill
+      ∷ unlock_instrs head
+      ++ [ const (vi64 (head + 16)), return ] in
+    let start_s = starting m in
+    let callee_f : Func = record { params = []; results = []; locals = []; body = code_of (unlock_instrs head) } in
+    let k : Keeps m P (λ _. Unit {0}) (λ _ _. ⊥) (λ u. u.stack ≡ vi64 (head + 16) ∷ []) body start_s =
+      keeps_then (lock_keeps_below m top head base start_s above) λ s1 h1.
+      keeps_then {Mid = λ u. u.stack ≡ []}
+        (keeps_call 0 callee_f (unlock_instrs head) [] s1.stack refl refl refl
+          (unlock_keeps_below m top head base (record s1 { locals = []; stack = [] }) above)
+          (λ _ _ _. h1)
+          (λ _ _ impossible. absurd impossible))
+        λ s2 h2.
+      keeps_then {Mid = λ u. u.stack ≡ vi64 1 ∷ []}
+        (keeps_const (vi64 1) (λ _. ap (λ st. vi64 1 ∷ st) h2)) λ s3 h3.
+      keeps_then {Mid = λ u. (v : ℕ) × (u.stack ≡ vi64 v ∷ [])}
+        (keeps_memory_grow 1 [] h3
+          (λ _ p. below_kept_grow top 1 base s3.mem p fit)
+          (λ _ _. (s3.mem.pages, refl))
+          (λ _ _. (18446744073709551615, refl)))
+        λ s4 h4.
+      keeps_then {Mid = λ u. u.stack ≡ []}
+        (keeps_with_mem λ p4. keeps_single_ok {ins = drop} {t = record s4 { stack = [] }} (λ _ _. rw h4.1 refl) p4 (λ _. refl))
+        λ s4' h4'.
+      keeps_then {Mid = λ u. u.stack ≡ vi64 (head + 16) ∷ []}
+        (keeps_const (vi64 (head + 16)) (λ _. ap (λ st. vi64 (head + 16) ∷ st) h4')) λ s5 h5.
+      keeps_then {Mid = λ u. u.stack ≡ vi32 0 ∷ vi64 (head + 16) ∷ []}
+        (keeps_const (vi32 0) (λ _. ap (λ st. vi32 0 ∷ st) h5)) λ s6 h6.
+      keeps_then {Mid = λ u. u.stack ≡ vi64 8 ∷ vi32 0 ∷ vi64 (head + 16) ∷ []}
+        (keeps_const (vi64 8) (λ _. ap (λ st. vi64 8 ∷ st) h6)) λ s7 h7.
+      keeps_then {Mid = λ u. u.stack ≡ []}
+        (keeps_memory_fill (head + 16) 0 8 [] h7
+          (λ _ p. below_kept_fill_above top (head + 16) 0 8 base s7.mem p (omega only above))
+          (λ _ _. refl))
+        λ s8 h8.
+      keeps_then {Mid = λ u. u.stack ≡ []}
+        (keeps_weaken (λ _ eq. eq ∙ h8) (λ _ _ e. e) (λ _ e. e) (unlock_keeps_below m top head base s8 above))
+        λ s9 h9.
+      keeps_then {Mid = λ u. u.stack ≡ vi64 (head + 16) ∷ []}
+        (keeps_const (vi64 (head + 16)) (λ _. ap (λ st. vi64 (head + 16) ∷ st) h9)) λ s10 h10.
+      keeps_return h10 in
+    keeps_adequacy {code = body}
+      (record { params = []; results = [ t_i64 ]; locals = []; body = code_of body })
+      refl refl k (below_kept_refl top base) r t
+
+-- ## Example 4: `RunInvariant` + `AtMem` + `exec_ins_pure_mem` on a pure module
+
+abbrev pub nop_module : Module
+nop_module = record {
+  funcs = [ record { params = []; results = []; locals = []; body = code_of [ nop ] } ];
+  globals = [];
+  memory = record { pages = 1; read = λ _. 0 };
+  start = 0;
+  types = [];
+  table = [];
+  datas = [];
+}
+
+pub nop_keeps_below : (top : ℕ) (r : Run nop_module) (t : ℕ)
+    → BelowKept top nop_module.memory (r.state t).mem
+nop_keeps_below top r t =
+    let P : State → Type 0 = λ s.
+      AtMem (BelowKept top nop_module.memory) s
+      × (s.frames ≡ [])
+      × ((s.code ≡ cnil) ⊎ (s.code ≡ ccons nop cnil)) in
+    let inv : RunInvariant nop_module P = record { keeps = λ s held. by_out s held s.outcome refl } in
+    (run_keeps inv r (below_kept_refl top nop_module.memory, refl, inr refl) t).0
+  where
+    by_out : (s : State)
+        → (AtMem (BelowKept top nop_module.memory) s × (s.frames ≡ []) × ((s.code ≡ cnil) ⊎ (s.code ≡ ccons nop cnil)))
+        → (o : Option Outcome) → s.outcome ≡ o
+        → (AtMem (BelowKept top nop_module.memory) (step nop_module s)
+            × ((step nop_module s).frames ≡ [])
+            × (((step nop_module s).code ≡ cnil) ⊎ ((step nop_module s).code ≡ ccons nop cnil)))
+    by_out s held (some _) eq_o =
+      let eq : step nop_module s ≡ s = rw eq_o refl in
+      subst (λ st. AtMem (BelowKept top nop_module.memory) st × (st.frames ≡ []) × ((st.code ≡ cnil) ⊎ (st.code ≡ ccons nop cnil))) (sym eq) held
+    by_out s held none run_o =
+      elim held.2 [
+        | inl empty ↦
+            let eq : step nop_module s ≡ record s { code = cnil; frames = []; outcome = some returned } =
+              rw (run_o, held.1, empty) refl in
+            (subst (BelowKept top nop_module.memory) (sym (ap (λ x. x.mem) eq)) held.0,
+             ap (λ x. x.frames) eq, inl (ap (λ x. x.code) eq))
+        | inr one_nop ↦
+            let eq : step nop_module s ≡ record s { code = cnil } = rw (run_o, one_nop) refl in
+            (subst (BelowKept top nop_module.memory) (sym (ap (λ x. x.mem) eq)) held.0,
+             ap (λ x. x.frames) eq ∙ held.1, inl (ap (λ x. x.code) eq))
+      ]

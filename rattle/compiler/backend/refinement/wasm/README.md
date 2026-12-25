@@ -269,6 +269,21 @@ and the x86-64 and Linux layers.
   arms and an arm's keys part way through, as the backend's loops emit them. The backend's
   `emit_body`, `emit_statement`, `emit_switch`, `emit_arms` and `emit_keys` ensure their output
   is such bytes (`BodyShape`, `StatementShape`, `ArmsShape`, `KeysShape`).
+- `Invariant`: unbounded run invariants that need no step count known up front. `RunInvariant m I`
+  states a fact preserved by every `step m`, lifted to `run_for` and every `Run m` by
+  `run_for_keeps` and `run_keeps`; `AtMem P` lifts a memory fact and `exec_ins_pure_mem` handles
+  every non-writing instruction. `Keeps m P Post Exit Ret code s` states that running `code` from
+  `s` keeps `P` on linear memory at every step across sequences, `block`, `if_else`, unbounded or
+  non-terminating `loop`, `br`, `br_if`, `call`, `return`, traps, `store_i64`, `memory_fill`,
+  `memory_grow` (both outcomes), `atomic a_store` and `atomic a_cmpxchg` (hit and miss).
+  `keeps_adequacy` lifts a `Keeps` proof of a module's start function to `(r : Run m) (t : ℕ) →
+  P (r.state t).mem`.
+- `InvariantExamples`: concrete proofs using `Invariant` on the instruction and control shapes of
+  `_map_pages` and `_free_pages`: an atomic spin-lock loop (`lock_keeps_below`), an unbounded
+  free-list walk that links a node while keeping aligned next-pointers above `top`
+  (`walk_and_link_keeps`), a module combining the spin lock, `call`, `memory.grow`, `memory.fill`,
+  atomic unlock and `return` (`alloc_demo_keeps_below`), and a `RunInvariant` example
+  (`nop_keeps_below`).
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
