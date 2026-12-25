@@ -22,6 +22,7 @@ ghost { from Rattle.wasm64_backend.types use abi-Scalar as AbiScalar };
 ghost { from Rattle.mir.specs.Bodies use arms_with, body_of, statement_of };
 ghost { from Rattle.mir.specs.Meaning use operand_of };
 ghost { use RattleLanguage.Syntax as Mir };
+ghost { from RattleLanguage.Proofs.Usable.Conditions use IsPowerOfTwo };
 
 use crate::abi::{self, MAX_LOCAL, Passing, Scalar, Signature, TyInfo, ValType, ValueKind};
 use crate::encode::Emit;
@@ -286,6 +287,12 @@ struct Codegen<'a> {
     term_scopes: Vec<TermScope>,
     /// The layouts of the enclosing `WithWitness` scopes' opened terms, outermost first.
     scope_layouts: Vec<Layouts<'a>>,
+    ghost invariant: {
+        record {
+          frame_power : IsPowerOfTwo frame_align;
+          locals_fit : specs.FitFrame frame_align locals;
+        }
+    },
 }
 
 /// A term of a `WithWitness` scope, without borrowing its list.
@@ -414,6 +421,7 @@ impl<'a> Codegen<'a> {
         ensures {
             IfOk result λ it. specs.FixedLocals it.frame_local.field-0 it.tmp_i64.field-0 it.tmp_f64.field-0
         }
+        ensures aligned { IfOk result λ it. IsPowerOfTwo it.frame_align × specs.FitFrame it.frame_align it.locals }
     {
         let mut local_types: Vec<Ty> = Vec::new();
         let parameters = function.parameters.clone();
@@ -689,11 +697,21 @@ impl<'a> Codegen<'a> {
         Ok(self.locals[local as usize])
     }
 
-    fn emit_prologue(&mut self) -> Result<(), Refusal> {
-        // fp = align_down(sp - frame_size, frame_align). The alignment may take more than
-        // frame_size from sp, so a return restores sp itself, not fp + frame_size.
+    /// Starts the code with the frame: the frame pointer is the stack pointer less `frame_size`,
+    /// rounded down to a multiple of `frame_align`, which the invariant makes a power of two no
+    /// smaller than any local's alignment.
+    fn emit_frame_setup(&mut self)
+        ensures out {
+            specs.Emits self.old.out self.new.out
+              (specs.prologue_code self.old.sp_local.field-0 self.old.frame_local.field-0
+                self.old.frame_size self.old.frame_align)
+        }
+        ensures same { self.new ≡ record self.old { out = self.new.out } }
+    {
+        // The alignment may take more than frame_size from sp, so a return restores sp itself,
+        // not fp + frame_size.
         self.op(0x23);
-        self.out.u32(0);
+        self.uleb32(0);
         self.local_tee(self.sp_local);
         self.i64_const(self.frame_size);
         self.op(0x7d);
@@ -704,8 +722,20 @@ impl<'a> Codegen<'a> {
         }
         self.local_tee(self.frame_local);
         self.op(0x24);
-        self.out.u32(0);
+        self.uleb32(0);
+    }
 
+    fn emit_prologue(&mut self) -> Result<(), Refusal>
+        ensures head {
+            (a : List ℕ)
+              × specs.Emits self.old.out a
+                  (specs.prologue_code self.old.sp_local.field-0 self.old.frame_local.field-0
+                    self.old.frame_size self.old.frame_align)
+              × specs.Grows a self.new.out
+        }
+        ensures aligned { IsPowerOfTwo self.old.frame_align × specs.FitFrame self.old.frame_align self.old.locals }
+    {
+        self.emit_frame_setup();
         let param_count = self.signature.mir_params.len();
         for i in 0..param_count {
             let Some(&Some(wasm)) = self.signature.param_wasms.get(i) else {
@@ -1427,7 +1457,9 @@ fn atomic_scalar(ty: Ty) -> Result<Scalar, Refusal> {
 
 /// The frame offset past the deepest `WithStorage` in `body`, whose storage starts at `base`, and
 /// the largest alignment that its storage needs.
-fn storage_extent(mut body: Body<'_>, base: u64, layouts: &Layouts<'_>) -> Result<(u64, u64), Refusal> {
+fn storage_extent(mut body: Body<'_>, base: u64, layouts: &Layouts<'_>) -> Result<(u64, u64), Refusal>
+    ensures aligned { IfOk result λ it. IsPowerOfTwo it.1 }
+{
     let mut end = base;
     let mut align = 1;
     while let Some(statement) = body.next() {

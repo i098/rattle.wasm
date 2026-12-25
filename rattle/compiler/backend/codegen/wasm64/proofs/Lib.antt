@@ -14,6 +14,7 @@ pub mod Leaves
 pub mod Data
 pub mod Runtime
 pub mod Shapes
+pub mod Frame
 
 mod proofs ⦃this_target : ThisTarget⦄ where
 
@@ -90,6 +91,7 @@ from Rattle.wasm64_backend.crate.needs use
 
 
     codegen-memory-impl-Codegen-a-end_offset_loop-returns-clause-out-goal,
+    codegen-impl-Codegen-a-i32_const-returns-clause-out-goal,
     codegen-impl-Codegen-a-canonicalize-returns-clause-out-goal,
     codegen-arith-impl-Codegen-a-emit_strict_div_rem-returns-in_default-clause-grows-goal,
     codegen-arith-impl-Codegen-a-emit_strict_div_rem-returns-clause-grows-goal,
@@ -158,6 +160,8 @@ from RattleGenerated.Prelude use Option as POption
 from Rattle.core.specs.Numbers.Int use SomeIf
 from RattleLemmas.Results use OnOk
 from RattleWasm.Proofs.Encoding use sleb-pass, sleb-step, uleb-last, uleb-pass
+from RattleWasm.Encoding use sleb, sign_extend32_64
+from Rattle.core.specs.Numbers.Int use unsigned
 from std.List use List, append-nil, append_assoc, [], ◌++◌, ◌∷◌
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -438,6 +442,15 @@ pop-push xs v =
 pub ruleset default_tactic =
     (usual, append_assoc, pop-push, uleb-pass, uleb-last, sleb-step, grows-refl, grows-trans, grows-app,
       grows-then-appends, grows-then-adds, grows-then-eq, flatten-map-cons, flatten-map-nil)
+
+pub codegen-impl-Codegen-a-i32_const-returns-clause-out {𝓁} : codegen-impl-Codegen-a-i32_const-returns-clause-out-goal {𝓁}
+codegen-impl-Codegen-a-i32_const-returns-clause-out known =
+    let out : known.args.self.new.out ≡ known.borrow-i64.new = ap (λ it. it.out) known.end-self in
+    let ext : sign_extend32_64 (unsigned 32 known.args.value) ≡ unsigned 64 known.args.value = grind in
+    ( 0x41 ∷ sleb (unsigned 64 known.args.value)
+    , ap (λ b. 0x41 ∷ sleb b) (sym ext)
+    , rw out (appends_then known.args.self.old.out [ 0x41 ] (sleb (unsigned 64 known.args.value))
+        known.op.ensures.out known.i64.ensures.value) )
 
 -- Thirteen helper calls in a row are past what `grind` chains alone.
 -- Two runs of instructions one after the other are the run of both.
@@ -3583,15 +3596,21 @@ codegen-impl-Codegen-a-emit_statement-returns-clause-grows known =
       | inr (inr (inr (inr (inr (inl w))))) ↦
           w.emit_vector.ensures.grows
       | inr (inr (inr (inr (inr (inr (inl w)))))) ↦
-          w.emit_operand_scalar-in-Cond.ensures.grows ⨾ w.i64_const-in-Cond.ensures.grows ⨾ w.op-in-Cond.ensures.grows
-          ⨾ w.op-in-Cond-2.ensures.grows ⨾ w.op-in-Cond-3.ensures.grows ⨾ w.emit_body.ensures.grows
-          ⨾ w.op-in-Cond-4.ensures.grows ⨾ w.emit_body-in-Cond.ensures.grows ⨾ w.op-in-Cond-5.ensures.grows
+          grows-then-eq _ _ _
+            (  w.emit_operand_scalar-in-Cond.ensures.grows ⨾ w.i64_const-in-Cond.ensures.grows ⨾ w.op-in-Cond.ensures.grows
+             ⨾ w.op-in-Cond-2.ensures.grows ⨾ w.op-in-Cond-3.ensures.grows ⨾ w.emit_body.ensures.grows
+             ⨾ w.op-in-Cond-4.ensures.grows ⨾ w.emit_body-in-Cond.ensures.grows ⨾ w.op-in-Cond-5.ensures.grows)
+            (ap (λ it. it.out) w.end-self)
       | inr (inr (inr (inr (inr (inr (inr (inl w))))))) ↦
-          w.op-in-Block.ensures.grows ⨾ w.op-in-Block-2.ensures.grows ⨾ w.emit_body-in-Block.ensures.grows
-          ⨾ w.op-in-Block-3.ensures.grows
+          grows-then-eq _ _ _
+            (  w.op-in-Block.ensures.grows ⨾ w.op-in-Block-2.ensures.grows ⨾ w.emit_body-in-Block.ensures.grows
+             ⨾ w.op-in-Block-3.ensures.grows)
+            (ap (λ it. it.out) w.end-self)
       | inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))) ↦
-          w.op-in-Loop.ensures.grows ⨾ w.op-in-Loop-2.ensures.grows ⨾ w.emit_body-in-Loop.ensures.grows
-          ⨾ w.op-in-Loop-3.ensures.grows ⨾ grows-from-appends w.u32.ensures.value ⨾ w.op-in-Loop-4.ensures.grows
+          grows-then-eq _ _ _
+            (  w.op-in-Loop.ensures.grows ⨾ w.op-in-Loop-2.ensures.grows ⨾ w.emit_body-in-Loop.ensures.grows
+             ⨾ w.op-in-Loop-3.ensures.grows ⨾ grows-from-appends w.u32.ensures.value ⨾ w.op-in-Loop-4.ensures.grows)
+            (ap (λ it. it.out) w.end-self)
       | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))) ↦
           grows-then-eq _ _ _ (w.op-in-Exit.ensures.grows ⨾ grows-from-appends w.u32-in-Exit.ensures.value)
           (ap (λ it. it.out) w.end-self)
@@ -3655,22 +3674,23 @@ codegen-impl-Codegen-a-emit_statement-returns-clause-out known =
             , w.op-in-Cond-4.ensures.out
             , grind only (no_code, first, yes_keeps, w.i64_const-in-Cond.ensures.same, w.op-in-Cond.ensures.same,
                 w.op-in-Cond-2.ensures.same, w.op-in-Cond-3.ensures.same, w.op-in-Cond-4.ensures.same)
-            , w.op-in-Cond-5.ensures.out ))
+            , rw (ap (λ it. it.out) w.end-self) w.op-in-Cond-5.ensures.out ))
       | inr (inr (inr (inr (inr (inr (inr (inl w))))))) ↦ (
           let inner = rw w.in_ok-emit_body-3.is at w.emit_body-in-Block.ensures.out in
           rw (w.in-Block.is, w.value-is)
             ( w.borrow-op-in-Block-2.new.out, w.borrow-emit_body-in-Block.new.out
             , appends_then _ [ 0x02 ] [ 0x40 ] w.op-in-Block.ensures.out w.op-in-Block-2.ensures.out
             , grind only (inner, w.op-in-Block.ensures.same, w.op-in-Block-2.ensures.same)
-            , w.op-in-Block-3.ensures.out ))
+            , rw (ap (λ it. it.out) w.end-self) w.op-in-Block-3.ensures.out ))
       | inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))) ↦ (
           let inner = rw w.in_ok-emit_body-4.is at w.emit_body-in-Loop.ensures.out in
           rw (w.in-Loop.is, w.value-is)
             ( w.borrow-op-in-Loop-2.new.out, w.borrow-emit_body-in-Loop.new.out
             , appends_then _ [ 0x03 ] [ 0x40 ] w.op-in-Loop.ensures.out w.op-in-Loop-2.ensures.out
             , grind only (inner, w.op-in-Loop.ensures.same, w.op-in-Loop-2.ensures.same)
-            , appends_then _ [ 0x0c ] ([ 0x00 ] ++ [ 0x0b ]) w.op-in-Loop-3.ensures.out
-                (appends_then _ [ 0x00 ] [ 0x0b ] w.u32.ensures.value w.op-in-Loop-4.ensures.out) ))
+            , rw (ap (λ it. it.out) w.end-self)
+                (appends_then _ [ 0x0c ] ([ 0x00 ] ++ [ 0x0b ]) w.op-in-Loop-3.ensures.out
+                  (appends_then _ [ 0x00 ] [ 0x0b ] w.u32.ensures.value w.op-in-Loop-4.ensures.out)) ))
       | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))) ↦ (
           rw (w.in-Exit.is, w.value-is)
             ( w.in_ok-branch.field-0, (0x0c ∷ uleb w.in_ok-branch.field-0, refl
