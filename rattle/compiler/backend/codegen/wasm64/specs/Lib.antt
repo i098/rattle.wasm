@@ -2516,9 +2516,10 @@ BinaryPick op ty tmp pieces =
       ⊎ ((scalar : Scalar) × ScalarOfTy ty scalar × WideSign ty none
         × (binary_code op scalar tmp (tmp_at tmp 1) (tmp_at tmp 2) ≡ some pieces))
 
--- How `emit_scalar_rvalue` lowers an rvalue that reads only operands: the pieces of one of the
--- operand lowerings, each operand read from its home. `tmp` and `x` are the first `i64` temporary
--- and the scratch `f64` local. For an rvalue of another kind, only that the code grows at the end.
+-- How `emit_scalar_rvalue` lowers a scalar rvalue: operand pieces for operand lowerings, place
+-- projections and a scalar load for loads, a constant for sizes, constants and function slots, and a
+-- table or method slot for table and method pointers. `tmp` and `x` are the first `i64` temporary and
+-- the scratch `f64` local. For every other rvalue, only that the code grows at the end.
 abbrev pub EmitsRvalue : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → Rvalue
     → (old new : List ℕ) → Type 0
 EmitsRvalue frame locals _ _ (Rvalue-variants.Operand operand) old new =
@@ -2530,6 +2531,25 @@ EmitsRvalue frame locals tmp _ (Rvalue-variants.Binary op ty left right) old new
     (pieces : List Piece) × BinaryPick op ty tmp pieces × EmitsPieces frame locals [ left, right ] old new pieces
 EmitsRvalue frame locals _ _ (Rvalue-variants.ChooseBits _ value) old new =
     PushesOperand frame locals value old new
+EmitsRvalue frame locals _ _ (Rvalue-variants.AddressOf place) old new =
+    PushesPlace frame locals place old new
+EmitsRvalue frame locals _ _ (Rvalue-variants.Load place) old new =
+    (mid : List ℕ) × PushesPlace frame locals place old mid
+      × (scalar : Scalar) × AddsSome mid new (scalar_load scalar 0)
+EmitsRvalue frame locals _ _ (Rvalue-variants.SizeOf _) old new =
+    (size : ℕ) × Adds old new (const (vi64 size))
+EmitsRvalue frame locals _ _ (Rvalue-variants.AlignOf _) old new =
+    (align : ℕ) × Adds old new (const (vi64 align))
+EmitsRvalue frame locals _ _ (Rvalue-variants.ConstValue _) old new =
+    (value : ℕ) × Adds old new (const (vi64 value))
+EmitsRvalue frame locals _ _ (Rvalue-variants.StaticPointer _) old new =
+    (address : ℕ) × Adds old new (const (vi64 address))
+EmitsRvalue frame locals _ _ (Rvalue-variants.FunctionPointer (FunctionRef-variants.Function _ _)) old new =
+    (slot : ℕ) × Adds old new (const (vi64 slot))
+EmitsRvalue _ _ _ x (Rvalue-variants.TablePointer _) old new =
+    PushesTermTable x old new
+EmitsRvalue frame locals _ x (Rvalue-variants.FunctionPointer (FunctionRef-variants.Method witness _ index _)) old new =
+    PushesMethodSlot frame locals x witness index old new
 EmitsRvalue _ _ _ _ _ old new = Grows old new
 
 -- `count` runs of `body`, one for each lane from `first` up, in lane order.
