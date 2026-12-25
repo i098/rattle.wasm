@@ -17,6 +17,9 @@ use crate::refusal::Refusal;
 use layout::{Kind, ShapeId};
 use mir::{BinaryOp, List, Local, Mask, Operand, Rvalue, Ty, VectorOp};
 
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
 /// The lanes of a vector type.
 #[derive(Clone, Copy)]
 pub(super) struct Lanes {
@@ -29,14 +32,18 @@ pub(super) struct Lanes {
 
 impl Lanes {
     /// The byte offset of `lane` within the vector.
-    pub(super) fn offset(self, lane: u64) -> Result<u64, Refusal> {
+    pub(super) fn offset(self, lane: u64) -> Result<u64, Refusal>
+        ensures { IfOk result λ it. it ≡ lane * self.size }
+    {
         lane.checked_mul(self.size).ok_or(Refusal::TooLarge)
     }
 }
 
 /// Another `rvalue`, for the next lane's code, if it is one that works on lanes. The others refer to
 /// a place or a value as a whole.
-fn lane_copy<'b>(rvalue: &Rvalue<'b>) -> Option<Rvalue<'b>> {
+fn lane_copy<'b>(rvalue: &Rvalue<'b>) -> Option<Rvalue<'b>>
+    ensures { IfSome result λ it. it ≡ rvalue.now }
+{
     Some(match *rvalue {
         Rvalue::Operand(a) => Rvalue::Operand(a),
         Rvalue::Unary(op, ty, a) => Rvalue::Unary(op, ty, a),
@@ -84,7 +91,9 @@ impl<'a> Codegen<'a> {
         })
     }
 
-    fn vector_operand(&self, operand: Operand) -> Result<(Local, Lanes), Refusal> {
+    fn vector_operand(&self, operand: Operand) -> Result<(Local, Lanes), Refusal>
+        ensures { IfOk result λ it. specs.CopiesLocal operand it.0 }
+    {
         let Operand::Copy(local) = operand else {
             return Err(Refusal::IllTyped);
         };
@@ -92,7 +101,9 @@ impl<'a> Codegen<'a> {
         Ok((local, self.lanes_of(info.shape)?))
     }
 
-    fn scalar_local(&self, local: Local) -> Result<(Scalar, u64), Refusal> {
+    fn scalar_local(&self, local: Local) -> Result<(Scalar, u64), Refusal>
+        ensures { IfOk result λ it. specs.ScalarLocal self.now.locals local it.0 }
+    {
         let info = self.local_info(local)?;
         let ValueKind::Scalar(scalar) = info.kind else {
             return Err(Refusal::IllTyped);
@@ -101,6 +112,7 @@ impl<'a> Codegen<'a> {
     }
 
     pub(super) fn emit_vector(&mut self, local: Local, op: VectorOp<'_>) -> Result<(), Refusal>
+        ensures out { OnOk result (specs.Vectors self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0 self.old.tmp_f64.field-0 self.old.buffer_offset local op self.old.out self.new.out) }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
@@ -124,6 +136,7 @@ impl<'a> Codegen<'a> {
 
     /// Pushes the operand's value in `lane`: its lane if it is a vector, or else itself.
     fn emit_lane_operand(&mut self, operand: Operand, lane: u64) -> Result<(), Refusal>
+        ensures out { OnOk result (specs.PushesOperand self.old.frame_local.field-0 self.old.locals operand self.old.out self.new.out) }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
@@ -137,6 +150,7 @@ impl<'a> Codegen<'a> {
     /// Pushes the value of `rvalue` in `lane`, whose operands that are vectors stand for their
     /// lane.
     fn emit_in_lane(&mut self, rvalue: Rvalue<'_>, lane: u64, dest: Scalar) -> Result<(), Refusal>
+        ensures out { OnOk result (specs.EmitsRvalue self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0 self.old.tmp_f64.field-0 rvalue self.old.out self.new.out) }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
@@ -149,17 +163,20 @@ impl<'a> Codegen<'a> {
 
     /// Makes the destination a lane at a time.
     fn emit_build(&mut self, local: Local, op: VectorOp<'_>) -> Result<(), Refusal>
+        ensures out { OnOk result (specs.Builds self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0 self.old.tmp_f64.field-0 self.old.buffer_offset local op self.old.out self.new.out) }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
         let info = self.local_info(local)?;
         let lanes = self.lanes_of(info.shape)?;
         let buffered = matches!(op, VectorOp::Shuffle(..) | VectorOp::Swizzle(..));
+        // Read once, as the lanes' code does not promise to keep it.
+        let buffer = self.buffer_offset;
         for lane in 0..lanes.count {
             if buffered {
                 self.local_get(self.frame_local);
-                if self.buffer_offset != 0 {
-                    self.i64_const(self.buffer_offset);
+                if buffer != 0 {
+                    self.i64_const(buffer);
                     self.op(0x7c);
                 }
             } else {
@@ -171,8 +188,8 @@ impl<'a> Codegen<'a> {
         if buffered && info.size != 0 {
             self.local_address(local);
             self.local_get(self.frame_local);
-            if self.buffer_offset != 0 {
-                self.i64_const(self.buffer_offset);
+            if buffer != 0 {
+                self.i64_const(buffer);
                 self.op(0x7c);
             }
             self.i64_const(info.size);
@@ -183,6 +200,7 @@ impl<'a> Codegen<'a> {
 
     /// Pushes the destination's value in `lane`.
     fn emit_lane(&mut self, op: &VectorOp<'_>, lanes: Lanes, lane: u64) -> Result<(), Refusal>
+        ensures out { OnOk result (specs.LaneOf self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0 self.old.tmp_f64.field-0 lanes.scalar op.now lane self.old.out self.new.out) }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
@@ -224,6 +242,7 @@ impl<'a> Codegen<'a> {
 
     /// Pushes an `i32` that is 1 if `lane` is active.
     fn emit_mask(&mut self, mask: Mask, lane: u64) -> Result<(), Refusal>
+        ensures out { OnOk result (specs.Masks self.old.frame_local.field-0 self.old.locals mask lane self.old.out self.new.out) }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
@@ -280,6 +299,7 @@ impl<'a> Codegen<'a> {
         indices: List<'_, u32>,
         lane: u64,
     ) -> Result<(), Refusal>
+        ensures out { OnOk result (specs.Shuffles self.old.frame_local.field-0 self.old.locals first second self.old.out self.new.out) }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
@@ -303,6 +323,7 @@ impl<'a> Codegen<'a> {
 
     /// Pushes the lane of `table` that `lane` of `indices` picks, or 0 for an index past the table.
     fn emit_swizzled(&mut self, table: Operand, indices: Operand, lane: u64) -> Result<(), Refusal>
+        ensures out { OnOk result (specs.Swizzles self.old.frame_local.field-0 self.old.locals self.old.tmp_f64.field-0 table indices self.old.out self.new.out) }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
@@ -342,6 +363,7 @@ impl<'a> Codegen<'a> {
         start: Operand,
         source: Operand,
     ) -> Result<(), Refusal>
+        ensures out { OnOk result (specs.Folds self.old.frame_local.field-0 self.old.locals self.old.tmp_i64.field-0 local operator start source self.old.out self.new.out) }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
@@ -364,6 +386,7 @@ impl<'a> Codegen<'a> {
 
     /// A bit for each lane, from its value if it is a `bool` or else from its top bit.
     fn emit_to_bitmask(&mut self, local: Local, source: Operand) -> Result<(), Refusal>
+        ensures out { OnOk result (specs.ToBitmask self.old.frame_local.field-0 self.old.locals local source self.old.out self.new.out) }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
         ensures grows { specs.Grows self.old.out self.new.out }
     {

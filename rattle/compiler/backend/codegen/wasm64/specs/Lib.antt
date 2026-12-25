@@ -9,7 +9,7 @@ pub mod TheConstants
 -- What it means for a lowering to emit wasm code: it adds bytes to the end of the function body
 -- that stand for those instructions in RattleWasm, and it changes nothing else.
 
-from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use min, suc, zero as nat-zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleWasm.Binary use
     Body, Export, FuncType, Import, export_func, export_memory, import_func, import_shared_memory,
     valtype_code
@@ -28,6 +28,8 @@ from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place
 from Rattle.mir.types use rvalue-Rvalue as Rvalue-variants, operator-Intrinsic as Intrinsic-variants
 from Rattle.mir.specs.Types.OperatorIntrinsic use Intrinsic
 from Rattle.mir.types use operator-BulkOp as BulkOp
+from Rattle.mir.types use rvalue-VectorOp as VectorOp-variants, rvalue-Mask as Mask
+from Rattle.mir.specs.Types.Rvalues.RvalueVectorOp use VectorOp
 from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue
 from Rattle.mir.specs.Types.BodyStatement use Statement
 from Rattle.mir.specs.Types.BodyArm use Arm
@@ -2528,6 +2530,172 @@ EmitsRvalue frame locals tmp _ (Rvalue-variants.Binary op ty left right) old new
 EmitsRvalue frame locals _ _ (Rvalue-variants.ChooseBits _ value) old new =
     PushesOperand frame locals value old new
 EmitsRvalue _ _ _ _ _ old new = Grows old new
+
+-- `count` runs of `body`, one for each lane from `first` up, in lane order.
+abbrev pub PerLane : (body : ℕ → List ℕ → List ℕ → Type 0) → (first count : ℕ) → (old new : List ℕ) → Type 0
+PerLane _ _ nat-zero old new = new ≡ old
+PerLane body first (suc count) old new = (mid : List ℕ) × body first old mid × PerLane body (suc first) count mid new
+
+-- An operand that `vector_operand` takes: a copy of local `from`.
+abbrev pub CopiesLocal : Operand → (from : ℕ) → Type 0
+CopiesLocal operand from = operand ≡ Operand.Copy from
+
+-- Local `local` is a scalar one, of `scalar`, as `scalar_local` checks.
+abbrev pub ScalarLocal : (locals : List LocalInfo) → (local : ℕ) → Scalar → Type 0
+ScalarLocal locals local scalar =
+    (info : LocalInfo) × (get_elem? locals local ≡ some info) × (info.kind ≡ ValueKind.Scalar scalar)
+
+-- How `emit_mask` pushes an i32 that is 1 when lane `lane` of `mask` is active. A lane's own scalar
+-- comes from the layouts, which the specs do not model.
+abbrev pub Masks : (frame : ℕ) → (locals : List LocalInfo) → Mask → (lane : ℕ) → (old new : List ℕ) → Type 0
+Masks frame locals (Mask.TrueLanes source) _ old new =
+    (mid : List ℕ) × PushesOperand frame locals source old mid × Adds mid new i32_wrap_i64
+Masks frame locals (Mask.TopBits source) _ old new =
+    (scalar : Scalar) × (mid : List ℕ) × PushesOperand frame locals source old mid
+      × Emits mid new [ const (vi64 (8 * scalar_bytes scalar - 1)), i64_binop b_shr_u, const (vi64 1),
+          i64_binop b_and, i32_wrap_i64 ]
+Masks frame locals (Mask.SetBits source) lane old new =
+    (mid : List ℕ) × PushesOperand frame locals source old mid
+      × Emits mid new [ const (vi64 lane), i64_binop b_shr_u, const (vi64 1), i64_binop b_and, i32_wrap_i64 ]
+Masks _ _ (Mask.FirstLanes _) _ _ _ = false ≡ true
+
+-- How `emit_swizzled` pushes the lane of `table` that a lane of `indices` picks, or 0 past the
+-- table. `count`, `size` and `scalar` are the table's lanes, from the layouts.
+abbrev pub Swizzles : (frame : ℕ) → (locals : List LocalInfo) → (x : ℕ) → (table indices : Operand)
+    → (old new : List ℕ) → Type 0
+Swizzles frame locals x table indices old new =
+    (from : ℕ) × CopiesLocal table from × (count size : ℕ) × (scalar : Scalar) × (a b c d : List ℕ)
+      × PushesOperand frame locals indices old a
+      × Emits a b ([ local_tee (extra_at x 8), const (vi64 count), i64_binop b_lt_u, i64_extend_i32_u,
+            local_set (extra_at x 9) ] ++ frame_address frame (home_offset locals from)
+          ++ [ local_get (extra_at x 8), const (vi64 0), local_get (extra_at x 9), i32_wrap_i64, select,
+            const (vi64 size), i64_binop b_mul, i64_binop b_add ])
+      × AddsSome b c (scalar_load scalar 0) × PushesConstant scalar 0 c d
+      × Emits d new [ local_get (extra_at x 9), i32_wrap_i64, select ]
+
+-- How `emit_shuffled` pushes the lane of `first` or `second` that the indices pick: that lane's
+-- load from its vector's home. Which lane, and so its offset, is left open, as are the lanes' scalar.
+abbrev pub Shuffles : (frame : ℕ) → (locals : List LocalInfo) → (first second : Operand) → (old new : List ℕ) → Type 0
+Shuffles frame locals first second old new =
+    (from : ℕ) × (CopiesLocal first from ⊎ CopiesLocal second from) × (picked : Scalar) × (at : ℕ)
+      × (mid : List ℕ) × AddsAll old mid (frame_address frame (home_offset locals from))
+      × AddsSome mid new (scalar_load picked at)
+
+-- How `emit_lane` pushes lane `lane` of what `op` makes, whose lanes are `scalar`s.
+abbrev pub LaneOf : (frame : ℕ) → (locals : List LocalInfo) → (tmp x : ℕ) → (scalar : Scalar) → VectorOp
+    → (lane : ℕ) → (old new : List ℕ) → Type 0
+LaneOf frame locals tmp x _ (VectorOp-variants.EachLane rvalue) _ old new =
+    EmitsRvalue frame locals tmp x rvalue old new
+LaneOf frame locals tmp x scalar (VectorOp-variants.AllOnesIf test) _ old new =
+    (float_scalar scalar ≡ false) × (mid : List ℕ) × EmitsRvalue frame locals tmp x test old mid
+      × Emits mid new ([ const (vi64 0xffff_ffff_ffff_ffff), i64_binop b_mul ] ++ canonical_code scalar)
+LaneOf frame locals _ _ _ (VectorOp-variants.Select mask on_true on_false) lane old new =
+    (a b c : List ℕ) × PushesOperand frame locals on_true old a × PushesOperand frame locals on_false a b
+      × Masks frame locals mask lane b c × Adds c new select
+LaneOf frame locals _ _ _ (VectorOp-variants.Shuffle first second _) _ old new =
+    Shuffles frame locals first second old new
+LaneOf frame locals _ x _ (VectorOp-variants.Swizzle _ table indices) _ old new =
+    Swizzles frame locals x table indices old new
+LaneOf _ _ _ _ _ _ _ _ _ = false ≡ true
+
+-- Whether `emit_build` fills the frame's buffer first: an op that reads other lanes does.
+abbrev pub buffered_op : VectorOp → Bool
+buffered_op (VectorOp-variants.Shuffle _ _ _) = true
+buffered_op (VectorOp-variants.Swizzle _ _ _) = true
+buffered_op _ = false
+
+-- What `emit_build` adds after its lanes: a copy of the buffer into the destination, when there is
+-- one and the destination has bytes.
+abbrev pub CopiesBack : (buffered : Bool) → (frame home buffer size : ℕ) → (old new : List ℕ) → Type 0
+CopiesBack false _ _ _ _ old new = new ≡ old
+CopiesBack true frame home buffer size old new =
+    ((size ≡ 0) × (new ≡ old))
+      ⊎ ((0 < size) × Emits old new (frame_address frame home ++ frame_address frame buffer
+          ++ [ const (vi64 size), memory_copy ]))
+
+-- How one pass of `emit_build`'s loop makes lane `lane`: its address, its value, then its store.
+abbrev pub BuildsLane : (frame : ℕ) → (locals : List LocalInfo) → (tmp x buffer target : ℕ) → VectorOp
+    → (scalar : Scalar) → (size lane : ℕ) → (old new : List ℕ) → Type 0
+BuildsLane frame locals tmp x buffer target op scalar size lane old new =
+    (a b : List ℕ)
+      × AddsAll old a (cond (buffered_op op) (frame_address frame buffer)
+          (frame_address frame (home_offset locals target)))
+      × LaneOf frame locals tmp x scalar op lane a b × AddsSome b new (scalar_store scalar (lane * size))
+
+-- How `emit_build` makes `target` a lane at a time: each lane's address, its value, then a store
+-- at its offset. An op that reads other lanes stores into the frame's buffer at `buffer` instead,
+-- and then copies the buffer.
+abbrev pub Builds : (frame : ℕ) → (locals : List LocalInfo) → (tmp x buffer target : ℕ) → VectorOp
+    → (old new : List ℕ) → Type 0
+Builds frame locals tmp x buffer target op old new =
+    (info : LocalInfo) × (get_elem? locals target ≡ some info) × (scalar : Scalar) × (count size : ℕ)
+      × (mid : List ℕ)
+      × PerLane (BuildsLane frame locals tmp x buffer target op scalar size) 0 count old mid
+      × CopiesBack (buffered_op op) frame (home_offset locals target) buffer info.size mid new
+
+-- How one pass of `emit_fold`'s loop takes in a lane: the target's address, `operator` of the
+-- target and the lane, then its store.
+abbrev pub FoldsLane : (frame : ℕ) → (locals : List LocalInfo) → (tmp target : ℕ) → BinaryOp → MirTy → Scalar
+    → (source : Operand) → (lane : ℕ) → (old new : List ℕ) → Type 0
+FoldsLane frame locals tmp target operator ty scalar source _ old new =
+    (d e : List ℕ) × AddsAll old d (frame_address frame (home_offset locals target))
+      × (pieces : List Piece) × BinaryPick operator ty tmp pieces
+      × EmitsPieces frame locals [ Operand.Copy target, source ] d e pieces
+      × AddsSome e new (scalar_store scalar 0)
+
+-- How `emit_fold` folds the lanes of `source` into scalar local `target`: it stores `start`, then
+-- for each lane stores `operator` of the target and that lane.
+abbrev pub Folds : (frame : ℕ) → (locals : List LocalInfo) → (tmp target : ℕ) → BinaryOp → (start source : Operand)
+    → (old new : List ℕ) → Type 0
+Folds frame locals tmp target operator start source old new =
+    (scalar : Scalar) × ScalarLocal locals target scalar × (from : ℕ) × CopiesLocal source from
+      × (count : ℕ) × (ty : MirTy) × (a b c : List ℕ)
+      × AddsAll old a (frame_address frame (home_offset locals target)) × PushesOperand frame locals start a b
+      × AddsSome b c (scalar_store scalar 0)
+      × PerLane (FoldsLane frame locals tmp target operator ty scalar source) 0 count c new
+
+-- How one pass of `emit_to_bitmask`'s loop or-s in lane `lane`'s bit.
+abbrev pub BitmaskLane : (frame : ℕ) → (locals : List LocalInfo) → Mask → (lane : ℕ) → (old new : List ℕ) → Type 0
+BitmaskLane frame locals mask lane old new =
+    (d : List ℕ) × Masks frame locals mask lane old d
+      × Emits d new (i64_extend_i32_u ∷ cond (eqb lane 0) [] [ const (vi64 lane), i64_binop b_shl ] ++ [ i64_binop b_or ])
+
+-- How `emit_to_bitmask` sets scalar local `target` to a bit for each lane of `source`: lane `i`'s
+-- mask, shifted left by `i`, or-ed in.
+abbrev pub ToBitmask : (frame : ℕ) → (locals : List LocalInfo) → (target : ℕ) → (source : Operand)
+    → (old new : List ℕ) → Type 0
+ToBitmask frame locals target source old new =
+    (scalar : Scalar) × ScalarLocal locals target scalar × (from : ℕ) × CopiesLocal source from
+      × (count : ℕ) × (count ≤ 64) × (mask : Mask)
+      × ((mask ≡ Mask.TrueLanes source) ⊎ (mask ≡ Mask.TopBits source)) × (a b : List ℕ)
+      × Emits old a (frame_address frame (home_offset locals target) ++ [ const (vi64 0) ])
+      × PerLane (BitmaskLane frame locals mask) 0 count a b
+      × AddsSome b new (scalar_store scalar 0)
+
+-- What `emit_vector` emits for `target = op`.
+abbrev pub Vectors : (frame : ℕ) → (locals : List LocalInfo) → (tmp x buffer target : ℕ) → VectorOp
+    → (old new : List ℕ) → Type 0
+Vectors frame locals _ _ _ target (VectorOp-variants.FromArray (Operand.Copy from)) old new =
+    CopiesSlot frame locals target from old new
+Vectors frame locals _ _ _ target (VectorOp-variants.ToArray (Operand.Copy from)) old new =
+    CopiesSlot frame locals target from old new
+Vectors frame locals _ _ _ target (VectorOp-variants.Reinterpret (Operand.Copy from)) old new =
+    CopiesSlot frame locals target from old new
+Vectors frame locals tmp _ _ target (VectorOp-variants.Fold operator start source) old new =
+    Folds frame locals tmp target operator start source old new
+Vectors frame locals _ _ _ target (VectorOp-variants.ToBitmask source) old new =
+    ToBitmask frame locals target source old new
+Vectors frame locals tmp x buffer target (VectorOp-variants.EachLane rvalue) old new =
+    Builds frame locals tmp x buffer target (VectorOp-variants.EachLane rvalue) old new
+Vectors frame locals tmp x buffer target (VectorOp-variants.AllOnesIf test) old new =
+    Builds frame locals tmp x buffer target (VectorOp-variants.AllOnesIf test) old new
+Vectors frame locals tmp x buffer target (VectorOp-variants.Select mask a b) old new =
+    Builds frame locals tmp x buffer target (VectorOp-variants.Select mask a b) old new
+Vectors frame locals tmp x buffer target (VectorOp-variants.Shuffle a b indices) old new =
+    Builds frame locals tmp x buffer target (VectorOp-variants.Shuffle a b indices) old new
+Vectors frame locals tmp x buffer target (VectorOp-variants.Swizzle none a b) old new =
+    Builds frame locals tmp x buffer target (VectorOp-variants.Swizzle none a b) old new
+Vectors _ _ _ _ _ _ _ _ _ = false ≡ true
 
 -- How `emit_statement` lowers `target = rvalue` into a scalar local: it pushes the address of
 -- the target's home, the rvalue's code, and a store of `scalar` there.

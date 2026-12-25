@@ -12,17 +12,17 @@ from Rattle.wasm64_backend.specs use
     atomic_base, atomic_lane, atomic_store, AtomicCode, PushesWasiArguments,
     by_op, by_bytes, appends_then, emits_cons, emits_nil, emits_append, emits_block, emits_if, emits_loop, Bulks, PushesOperand, load_byte, compare_loop, scalar_store,
     Adds, AddsAll, AddsSome, Appends, Emits, Grows, ConstructsField, ConstructsFields, PushesOperands, StoresWideConstant, PassesThrough, emits_of_adds_all,
-    frame_address, home_offset, tmp_at
+    frame_address, home_offset, tmp_at, extra_at, buffered_op, BuildsLane, PerLane, CopiesBack, Builds, BitmaskLane, ToBitmask, FoldsLane, Folds, CopiesLocal, Masks, Shuffles, Swizzles, LaneOf, EmitsRvalue, canonical_code
 from Rattle.wasm64_backend.types use codegen-Codegen as Codegen
 from Rattle.wasm64_backend.crate.proofs use nil-of-length, grows-from-emits, grows-from-appends, grows-from-adds-all, grows-from-eq, adds-all-then, adds-all-join, on-ok-lift, ◌⨾◌
 from Rattle.wasm64_backend.crate.proofs.Wide use none_of_not_some
-from RattleWasm.Syntax use Instr, Lane, atomic_notify, atomic_wait32, drop, host, fd_write, i64_extend_i32_s, i64_extend_i32_u, i64_eqz, br_if, br, select, b_ne, b_lt_u, load_i64, local_set, block, loop, if_else, code_of, cnil, const, i64_binop, b_add, memory_copy, memory_fill, store_i64, i32_wrap_i64, local_get
-from Rattle.mir.types use rvalue-Operand as Operand
+from RattleWasm.Syntax use Instr, b_shl, b_or, b_shr_u, b_and, b_mul, local_tee, Lane, atomic_notify, atomic_wait32, drop, host, fd_write, i64_extend_i32_s, i64_extend_i32_u, i64_eqz, br_if, br, select, b_ne, b_lt_u, load_i64, local_set, block, loop, if_else, code_of, cnil, const, i64_binop, b_add, memory_copy, memory_fill, store_i64, i32_wrap_i64, local_get
+from Rattle.mir.types use rvalue-Operand as Operand, rvalue-Mask as Mask
 from RattleWasm.Values use vi64
 from RattleWasm.Encoding use uleb, lane_index, lane_align, memarg
 from Rattle.wasm64_backend.types use codegen-Atomic as Atomic
 from std.Option use Option
-from Prim.Native.Nat use ◌+◌
+from Prim.Native.Nat use suc, ◌+◌, ◌-◌, ◌%◌, ◌^◌
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌, ◌++◌
@@ -943,3 +943,356 @@ codegen-calls-impl-Codegen-a-emit_unit_intrinsic-returns-clause-out known =
           rw (w.value-is, w.in-BlackBox.is) (ap (λ it. it.out) w.end-self)
       | inr (inr (inr (inr (inr (inr (inr (inr w))))))) ↦ rw w.value-is tt
     ]
+
+-- Each mask's lane value: its operand, then the shift and the low bit, then the wrap to an i32.
+pub codegen-vectors-impl-Codegen-a-emit_mask-returns-clause-out {𝓁}
+    : goal.codegen-vectors-impl-Codegen-a-emit_mask-returns-clause-out-goal {𝓁}
+codegen-vectors-impl-Codegen-a-emit_mask-returns-clause-out known =
+    elim known.match-mask.branch [
+      | inl w ↦
+          rw w.in-TrueLanes.is
+            (w.borrow-emit_lane_operand.new.out,
+              rw w.in_ok-emit_lane_operand.is at w.emit_lane_operand.ensures.out,
+              ([ 167 ], refl, w.op.ensures.out))
+      | inr (inl w) ↦
+          rw w.in-TopBits.is
+            (w.in_ok-lane_scalar.field-0, w.borrow-emit_lane_operand-in-TopBits.new.out,
+              rw w.in_ok-emit_lane_operand-2.is at w.emit_lane_operand-in-TopBits.ensures.out,
+              emits_cons (rw (w.bits-2.is, w.bits.ensures.value.2) at w.i64_const.ensures.out)
+                (by_op (i64_binop b_shr_u) w.op-in-TopBits.ensures.out refl
+                  (emits_cons w.i64_const-in-TopBits.ensures.out
+                    (by_op (i64_binop b_and) w.op-in-TopBits-2.ensures.out refl
+                      (by_op i32_wrap_i64 w.op-in-TopBits-3.ensures.out refl (emits_nil _))))))
+      | inr (inr w) ↦
+          rw w.in-SetBits.is
+            (w.borrow-emit_operand_scalar.new.out,
+              rw w.in_ok-emit_operand_scalar.is at w.emit_operand_scalar.ensures.out,
+              emits_cons w.i64_const-in-SetBits.ensures.out
+                (by_op (i64_binop b_shr_u) w.op-in-SetBits.ensures.out refl
+                  (emits_cons w.i64_const-in-SetBits-2.ensures.out
+                    (by_op (i64_binop b_and) w.op-in-SetBits-2.ensures.out refl
+                      (by_op i32_wrap_i64 w.op-in-SetBits-3.ensures.out refl (emits_nil _))))))
+    ]
+
+-- The picked lane's vector is the first operand or the second, and its load is from that vector's
+-- home.
+pub codegen-vectors-impl-Codegen-a-emit_shuffled-returns-clause-out {𝓁}
+    : goal.codegen-vectors-impl-Codegen-a-emit_shuffled-returns-clause-out-goal {𝓁}
+codegen-vectors-impl-Codegen-a-emit_shuffled-returns-clause-out known =
+    let first = rw known.in_ok-first.is at known.vector_operand-first.ensures.value in
+    let second = rw known.in_ok-second.is at known.vector_operand-second.ensures.value in
+    let which : CopiesLocal known.args.first known.if-index-count.value-field-0
+        ⊎ CopiesLocal known.args.second known.if-index-count.value-field-0 =
+      elim known.if-index-count.branch [
+        | inl b ↦ inl (rw b.value-field-0-is first)
+        | inr b ↦ inr (rw b.value-field-0-is second) ] in
+    (known.if-index-count.value-field-0, which, known.in_ok-first.field-0.1.scalar, known.in_ok-offset.field-0, known.borrow-local_address.new.out,
+      known.local_address.ensures.home, known.load_scalar_at.ensures.out)
+
+-- The index kept in extra 8 and whether it is inside the table in extra 9, the load at the index or
+-- at 0, then a 0 in its place past the table.
+pub codegen-vectors-impl-Codegen-a-emit_swizzled-returns-clause-out {𝓁}
+    : goal.codegen-vectors-impl-Codegen-a-emit_swizzled-returns-clause-out-goal {𝓁}
+codegen-vectors-impl-Codegen-a-emit_swizzled-returns-clause-out known =
+    let s1 = known.extra-index.ensures.same in
+    let s2 = known.extra-inside.ensures.same in
+    let ka : Kept known.borrow-extra.new known.args.self.old =
+      kept-of (ap (λ it. it.frame_local) s1) (ap (λ it. it.locals) s1) (ap (λ it. it.tmp_i64) s1) (ap (λ it. it.tmp_f64) s1) in
+    let k0 : Kept known.borrow-extra-2.new known.args.self.old =
+      kept-then (kept-of (ap (λ it. it.frame_local) s2) (ap (λ it. it.locals) s2) (ap (λ it. it.tmp_i64) s2)
+        (ap (λ it. it.tmp_f64) s2)) ka in
+    let ti = known.extra-index.ensures.value in
+    let te = rw ka.extra at known.extra-inside.ensures.value in
+    let o0 = known.extra-inside.ensures.out ∙ known.extra-index.ensures.out in
+    let ok = known.in_ok-emit_lane_operand.is in
+    let kl = rw ok at known.emit_lane_operand.ensures.keeps in
+    let kt : Kept known.borrow-emit_lane_operand.new known.args.self.old = kept-then (kept-of kl.0 kl.1 kl.2 kl.3) k0 in
+    let k1 : Kept known.borrow-local_set.new known.args.self.old =
+      kept-then (kept-rec known.local_set.ensures.same)
+        (kept-then (kept-rec known.op-2.ensures.same)
+          (kept-then (kept-rec known.op.ensures.same)
+            (kept-then (kept-rec known.i64_const.ensures.same)
+              (kept-then (kept-rec known.local_tee.ensures.same) kt)))) in
+    let pushed = rw (k0.frame, k0.locals, o0) at (rw ok at known.emit_lane_operand.ensures.out) in
+    let x = known.args.self.old.tmp_f64.field-0 in
+    let test : Emits known.borrow-emit_lane_operand.new.out known.borrow-local_set.new.out
+        [ local_tee (extra_at x 8), const (vi64 known.in_ok-table.field-0.1.count), i64_binop b_lt_u,
+          i64_extend_i32_u, local_set (extra_at x 9) ] =
+      emits_cons (rw ti at known.local_tee.ensures.out)
+        (emits_cons known.i64_const.ensures.out
+          (by_op (i64_binop b_lt_u) known.op.ensures.out refl
+            (by_op i64_extend_i32_u known.op-2.ensures.out refl
+              (emits_cons (rw te at known.local_set.ensures.out) (emits_nil _))))) in
+    let pick : Emits known.borrow-local_address.new.out known.borrow-op-6.new.out
+        [ local_get (extra_at x 8), const (vi64 0), local_get (extra_at x 9), i32_wrap_i64, select,
+          const (vi64 known.in_ok-table.field-0.1.size), i64_binop b_mul, i64_binop b_add ] =
+      emits_cons (rw ti at known.local_get.ensures.out)
+        (emits_cons known.i64_const-2.ensures.out
+          (emits_cons (rw te at known.local_get-2.ensures.out)
+            (by_op i32_wrap_i64 known.op-3.ensures.out refl
+              (by_op select known.op-4.ensures.out refl
+                (emits_cons known.i64_const-3.ensures.out
+                  (by_op (i64_binop b_mul) known.op-5.ensures.out refl
+                    (by_op (i64_binop b_add) known.op-6.ensures.out refl (emits_nil _)))))))) in
+    let home = rw (k1.frame, k1.locals) at known.local_address.ensures.home in
+    let frame = frame_address known.args.self.old.frame_local.field-0
+        (home_offset known.args.self.old.locals known.in_ok-table.field-0.0) in
+    let address = emits_append [ local_tee (extra_at x 8), const (vi64 known.in_ok-table.field-0.1.count),
+        i64_binop b_lt_u, i64_extend_i32_u, local_set (extra_at x 9) ] test
+      (emits_append frame (emits_of_adds_all frame home) pick) in
+    let table = rw known.in_ok-table.is at known.vector_operand-table.ensures.value in
+    (known.in_ok-table.field-0.0, table, known.in_ok-table.field-0.1.count, known.in_ok-table.field-0.1.size,
+      known.in_ok-table.field-0.1.scalar, known.borrow-emit_lane_operand.new.out, known.borrow-op-6.new.out,
+      known.borrow-load_scalar_at.new.out, known.borrow-emit_scalar_constant.new.out,
+      pushed, address, known.load_scalar_at.ensures.out, known.emit_scalar_constant.ensures.out,
+      emits_cons (rw te at known.local_get-3.ensures.out)
+        (by_op i32_wrap_i64 known.op-7.ensures.out refl (by_op select known.op-8.ensures.out refl (emits_nil _))))
+
+-- Each lane-wise op's lane: its rvalue or test in the lane, the select of two operands by the mask,
+-- or the shuffled or swizzled lane. A refused op makes no promise.
+pub codegen-vectors-impl-Codegen-a-emit_lane-returns-clause-out {𝓁}
+    : goal.codegen-vectors-impl-Codegen-a-emit_lane-returns-clause-out-goal {𝓁}
+codegen-vectors-impl-Codegen-a-emit_lane-returns-clause-out known =
+    elim known.match-op.branch [
+      | inl w ↦
+          let same = rw w.in-Some.is at w.lane_copy-rvalue.ensures.value in
+          rw (w.value-is, w.in-EachLane.is)
+            (rw same at w.emit_in_lane.ensures.out)
+      | inr (inl w) ↦
+          let same = rw w.in-Some-lane_copy.is at w.lane_copy-test.ensures.value in
+          let ok = w.in_ok-emit_in_lane.is in
+          rw (w.value-is, w.in-AllOnesIf.is)
+            (sym w.is_float.ensures.value ∙ w.if-is_float.is, w.borrow-emit_in_lane-in-AllOnesIf.new.out,
+              rw same at (rw ok at w.emit_in_lane-in-AllOnesIf.ensures.out),
+              emits_cons w.i64_const.ensures.out
+                (by_op (i64_binop b_mul) w.op.ensures.out refl w.canonicalize.ensures.out))
+      | inr (inr (inl w)) ↦
+          let ok1 = w.in_ok-emit_lane_operand.is in
+          let ok2 = w.in_ok-emit_lane_operand-2.is in
+          let k1 = rw ok1 at w.emit_lane_operand.ensures.keeps in
+          let k2 = rw ok2 at w.emit_lane_operand-in-Select.ensures.keeps in
+          rw (w.value-is, w.in-Select.is)
+            (w.borrow-emit_lane_operand.new.out, w.borrow-emit_lane_operand-in-Select.new.out, w.borrow-emit_mask.new.out,
+              rw ok1 at w.emit_lane_operand.ensures.out,
+              rw (k1.0, k1.1) at (rw ok2 at w.emit_lane_operand-in-Select.ensures.out),
+              rw (k2.0 ∙ k1.0, k2.1 ∙ k1.1) at (rw w.in_ok-emit_mask.is at w.emit_mask.ensures.out),
+              ([ 27 ], refl, w.op-in-Select.ensures.out))
+      | inr (inr (inr (inl w))) ↦ rw (w.value-is, w.in-Shuffle.is) w.emit_shuffled.ensures.out
+      | inr (inr (inr (inr (inl w)))) ↦ rw (w.value-is, w.in-Swizzle.is) w.emit_swizzled.ensures.out
+      | inr (inr (inr (inr (inr w)))) ↦ rw w.value-is tt
+    ]
+
+-- One pass: the lane's address (the buffer's, or the target's home), its value, then its store at
+-- `lane * size`. That pass, then the lanes after it, is the lanes from this one on.
+pub codegen-vectors-impl-Codegen-a-emit_build-loop-lane-preserved {𝓁}
+    : goal.codegen-vectors-impl-Codegen-a-emit_build-loop-lane-preserved-goal {𝓁}
+codegen-vectors-impl-Codegen-a-emit_build-loop-lane-preserved known =
+    let now = known.loop-lane.invariant in
+    let k_inv : Kept known.loop-lane.self known.args.self.old = kept-of now.2 now.3 now.4 now.5 in
+    let bo : buffered_op known.args.op ≡ known.matches!match-op.buffered =
+      elim known.matches!match-op.branch [
+        | inl w ↦ elim w.matches!in-Shuffle.is [
+            | inl c ↦ rw c.is (sym w.buffered-is)
+            | inr c ↦ rw c.is (sym w.buffered-is) ]
+        | inr w ↦ grind (w.matches!in_default.is, w.buffered-is) ] in
+    let frame = known.args.self.old.frame_local.field-0 in
+    let buffer = known.args.self.old.buffer_offset in
+    let addr : AddsAll known.loop-lane.self.out known.if-buffered.self.out
+          (cond (buffered_op known.args.op) (frame_address frame buffer)
+            (frame_address frame (home_offset known.args.self.old.locals known.args.local)))
+        × Kept known.if-buffered.self known.args.self.old =
+      elim known.if-buffered.branch [
+        | inl w ↦
+            let get = rw now.2 at w.local_get.ensures.out in
+            rw (bo, w.if-buffered.is) (elim w.if-buffer-ne0.branch [
+              | inl v ↦
+                  ((w.borrow-local_get.new.out, get,
+                    offset-added buffer (grind (v.if-buffer-ne0.is)) v.i64_const.ensures.out v.op.ensures.out
+                      (ap (λ it. it.out) (w.self-is ∙ v.self-is))),
+                   kept-then (kept-eq (w.self-is ∙ v.self-is))
+                     (kept-then (kept-rec v.op.ensures.same)
+                       (kept-then (kept-rec v.i64_const.ensures.same) (kept-then (kept-rec w.local_get.ensures.same) k_inv))))
+              | inr v ↦
+                  ((w.borrow-local_get.new.out, get,
+                    offset-none buffer (grind (v.if-buffer-ne0.is)) (ap (λ it. it.out) (w.self-is ∙ v.self-is))),
+                   kept-then (kept-eq (w.self-is ∙ v.self-is)) (kept-then (kept-rec w.local_get.ensures.same) k_inv)) ])
+        | inr w ↦
+            rw (bo, w.if-buffered.is, w.self-is)
+              (rw (now.2, now.3) at w.local_address.ensures.home,
+               kept-then (kept-rec w.local_address.ensures.same) k_inv) ] in
+    let ka = addr.1 in
+    let ok = known.in_ok-emit_lane.is in
+    let kl = rw ok at known.emit_lane.ensures.keeps in
+    let kb : Kept known.borrow-emit_lane.new known.args.self.old = kept-then (kept-of kl.0 kl.1 kl.2 kl.3) ka in
+    let lane = rw (ka.frame, ka.locals, ka.tmp, ka.extra) at (rw ok at known.emit_lane.ensures.out) in
+    let at = rw known.in_ok-offset.is at known.offset.ensures.value in
+    let store = rw at at known.store_scalar_at.ensures.out in
+    let ks : Kept known.borrow-store_scalar_at.new known.args.self.old = kept-then (kept-rec known.store_scalar_at.ensures.same) kb in
+    let step : BuildsLane frame known.args.self.old.locals known.args.self.old.tmp_i64.field-0
+        known.args.self.old.tmp_f64.field-0 buffer known.args.local known.args.op known.in_ok-lanes.field-0.scalar
+        known.in_ok-lanes.field-0.size known.loop-lane.lane known.loop-lane.self.out known.borrow-store_scalar_at.new.out =
+      (known.if-buffered.self.out, known.borrow-emit_lane.new.out, addr.0, lane, store) in
+    let m : (known.loop-lane.lane + 1) % (2 ^ 64) ≡ suc known.loop-lane.lane =
+      grind (known.loop-lane-test.is, known.ranges-value-field-0-2.value-count) in
+    let d : known.in_ok-lanes.field-0.count - known.loop-lane.lane
+        ≡ suc (known.in_ok-lanes.field-0.count - suc known.loop-lane.lane) = grind (known.loop-lane-test.is) in
+    ( now.0 ⨾ grows-from-adds-all _ addr.0 ⨾ known.emit_lane.ensures.grows ⨾ known.store_scalar_at.ensures.grows
+    , (λ end p. now.1 end (rw d (known.borrow-store_scalar_at.new.out, step, rw m at p)))
+    , ks.frame, ks.locals, ks.tmp, ks.extra )
+
+-- After the last lane: every lane is built, and a buffered op copies its buffer into the target when
+-- the target has bytes.
+pub codegen-vectors-impl-Codegen-a-emit_build-returns-clause-out {𝓁}
+    : goal.codegen-vectors-impl-Codegen-a-emit_build-returns-clause-out-goal {𝓁}
+codegen-vectors-impl-Codegen-a-emit_build-returns-clause-out known =
+    let now = known.loop-lane.invariant in
+    let k_inv : Kept known.loop-lane.self known.args.self.old = kept-of now.2 now.3 now.4 now.5 in
+    let bo : buffered_op known.args.op ≡ known.matches!match-op.buffered =
+      elim known.matches!match-op.branch [
+        | inl w ↦ elim w.matches!in-Shuffle.is [
+            | inl c ↦ rw c.is (sym w.buffered-is)
+            | inr c ↦ rw c.is (sym w.buffered-is) ]
+        | inr w ↦ grind (w.matches!in_default.is, w.buffered-is) ] in
+    let count = known.in_ok-lanes.field-0.count in
+    let done : known.loop-lane.lane ≡ count = grind (known.loop-lane-test.is, known.loop-lane.is-between) in
+    let none : count - known.loop-lane.lane ≡ 0 = grind (done) in
+    let zero : count - 0 ≡ count = grind in
+    let lanes = rw zero at (now.1 known.loop-lane.self.out (rw none refl)) in
+    let frame = known.args.self.old.frame_local.field-0 in
+    let buffer = known.args.self.old.buffer_offset in
+    let found = rw known.in_ok-info.is at known.local_info-info.ensures.value in
+    let back : CopiesBack (buffered_op known.args.op) frame (home_offset known.args.self.old.locals known.args.local)
+        buffer known.in_ok-info.field-0.size known.loop-lane.self.out known.args.self.new.out =
+      elim known.after-if-buffered.branch [
+        | inl w ↦
+            let home = rw (now.2, now.3) at w.local_address-then-size-ne0.ensures.home in
+            let ka : Kept w.borrow-local_address-then-size-ne0.new known.args.self.old =
+              kept-then (kept-rec w.local_address-then-size-ne0.ensures.same) k_inv in
+            let get = rw ka.frame at w.local_get-then-size-ne0.ensures.out in
+            let src : AddsAll w.borrow-local_address-then-size-ne0.new.out w.if-buffer-ne0-then-size-ne0.self.out
+                (frame_address frame buffer) =
+              elim w.if-buffer-ne0-then-size-ne0.branch [
+                | inl v ↦ (w.borrow-local_get-then-size-ne0.new.out, get,
+                    offset-added buffer (grind (v.if-buffer-ne0-then-size-ne0.is)) v.i64_const-then-buffer-ne0.ensures.out
+                      v.op-then-buffer-ne0.ensures.out (ap (λ it. it.out) v.self-is))
+                | inr v ↦ (w.borrow-local_get-then-size-ne0.new.out, get,
+                    offset-none buffer (grind (v.if-buffer-ne0-then-size-ne0.is)) (ap (λ it. it.out) v.self-is)) ] in
+            let tail : AddsAll w.if-buffer-ne0-then-size-ne0.self.out known.args.self.new.out
+                [ const (vi64 known.in_ok-info.field-0.size), memory_copy ] =
+              (w.borrow-i64_const-then-size-ne0.new.out, w.i64_const-then-size-ne0.ensures.out,
+                (known.args.self.new.out, w.memory_copy.ensures.out, refl)) in
+            let dst = frame_address frame (home_offset known.args.self.old.locals known.args.local) in
+            rw (bo, w.if-buffered-2.is) (inr (grind (usual, w.if-size-ne0.is),
+              emits_of_adds_all ((dst ++ frame_address frame buffer) ++ [ const (vi64 known.in_ok-info.field-0.size), memory_copy ])
+                (adds-all-join (dst ++ frame_address frame buffer) [ const (vi64 known.in_ok-info.field-0.size), memory_copy ]
+                  (adds-all-join dst (frame_address frame buffer) home src) tail)))
+        | inr w ↦
+            let end = ap (λ it. it.out) w.end-self in
+            elim w.not-then-buffered.branch [
+              | inl v ↦ rw (bo, v.if-buffered-2.is) end
+              | inr v ↦ rw (bo, v.if-buffered-2.is) (inl (v.if-size-ne0.is, end)) ] ] in
+    (known.in_ok-info.field-0, found, known.in_ok-lanes.field-0.scalar, count, known.in_ok-lanes.field-0.size,
+      known.loop-lane.self.out, lanes, back)
+
+-- One pass: the lane's mask bit, widened, shifted up to bit `lane` (lane 0 needs no shift), then or-ed
+-- into the bits so far.
+pub codegen-vectors-impl-Codegen-a-emit_to_bitmask-loop-lane-preserved {𝓁}
+    : goal.codegen-vectors-impl-Codegen-a-emit_to_bitmask-loop-lane-preserved-goal {𝓁}
+codegen-vectors-impl-Codegen-a-emit_to_bitmask-loop-lane-preserved known =
+    let now = known.loop-lane.invariant in
+    let lane = known.loop-lane.lane in
+    let ok = known.in_ok-emit_mask.is in
+    let kl = rw ok at known.emit_mask.ensures.keeps in
+    let mask = rw (now.2, now.3) at (rw ok at known.emit_mask.ensures.out) in
+    let shift : Emits known.borrow-op.new.out known.if-lane-ne0.self.out
+        (cond (eqb lane 0) [] [ const (vi64 lane), i64_binop b_shl ]) =
+      elim known.if-lane-ne0.branch [
+        | inl w ↦
+            let t : eqb lane 0 ≡ false = grind (w.if-lane-ne0.is) in
+            rw t (emits_cons w.i64_const-then-lane-ne0.ensures.out
+              (by_op (i64_binop b_shl) w.op-then-lane-ne0.ensures.out refl
+                (rw (ap (λ it. it.out) w.self-is) (emits_nil _))))
+        | inr w ↦
+            let t : eqb lane 0 ≡ true = grind (w.if-lane-ne0.is) in
+            rw t (rw (ap (λ it. it.out) w.self-is) (emits_nil _)) ] in
+    let tail : Emits known.borrow-emit_mask.new.out known.borrow-op-2.new.out
+        (i64_extend_i32_u ∷ cond (eqb lane 0) [] [ const (vi64 lane), i64_binop b_shl ] ++ [ i64_binop b_or ]) =
+      by_op i64_extend_i32_u known.op.ensures.out refl
+        (emits_append (cond (eqb lane 0) [] [ const (vi64 lane), i64_binop b_shl ]) shift
+          (by_op (i64_binop b_or) known.op-2.ensures.out refl (emits_nil _))) in
+    let step : BitmaskLane known.args.self.old.frame_local.field-0 known.args.self.old.locals known.if-matches.mask lane
+        known.loop-lane.self.out known.borrow-op-2.new.out = (known.borrow-emit_mask.new.out, mask, tail) in
+    let m : (lane + 1) % (2 ^ 64) ≡ suc lane =
+      grind (known.loop-lane-test.is, known.ranges-value-field-0-2.value-field-1-count) in
+    let d : known.in_ok-lanes.field-0.1.count - lane ≡ suc (known.in_ok-lanes.field-0.1.count - suc lane) =
+      grind (known.loop-lane-test.is) in
+    ( now.0 ⨾ known.emit_mask.ensures.grows ⨾ grows-from-emits _ tail
+    , (λ end p. now.1 end (rw d (known.borrow-op-2.new.out, step, rw m at p)))
+    , grind_qf, grind_qf, grind_qf, grind_qf, grind_qf )
+
+-- The target's address and a 0, every lane's bit or-ed in, then the store of the bits.
+pub codegen-vectors-impl-Codegen-a-emit_to_bitmask-returns-clause-out {𝓁}
+    : goal.codegen-vectors-impl-Codegen-a-emit_to_bitmask-returns-clause-out-goal {𝓁}
+codegen-vectors-impl-Codegen-a-emit_to_bitmask-returns-clause-out known =
+    let now = known.loop-lane.invariant in
+    let count = known.in_ok-lanes.field-0.1.count in
+    let done : known.loop-lane.lane ≡ count = grind (known.loop-lane-test.is, known.loop-lane.is-between) in
+    let none : count - known.loop-lane.lane ≡ 0 = grind (done) in
+    let zero : count - 0 ≡ count = grind in
+    let lanes = rw zero at (now.1 known.loop-lane.self.out (rw none refl)) in
+    let frame = known.args.self.old.frame_local.field-0 in
+    let dst = frame_address frame (home_offset known.args.self.old.locals known.args.local) in
+    let start : Emits known.args.self.old.out known.borrow-i64_const.new.out (dst ++ [ const (vi64 0) ]) =
+      emits_append dst (emits_of_adds_all dst known.local_address.ensures.home)
+        (emits_cons known.i64_const.ensures.out (emits_nil _)) in
+    let which : (known.if-matches.mask ≡ Mask.TrueLanes known.args.source) ⊎ (known.if-matches.mask ≡ Mask.TopBits known.args.source) =
+      elim known.if-matches.branch [ | inl w ↦ inl w.mask-is | inr w ↦ inr w.mask-is ] in
+    (known.in_ok-scalar.field-0.0, rw known.in_ok-scalar.is at known.scalar_local-scalar.ensures.value,
+      known.in_ok-lanes.field-0.0, rw known.in_ok-lanes.is at known.vector_operand-lanes.ensures.value,
+      count, known.if-count-gt64.is, known.if-matches.mask, which, known.borrow-i64_const.new.out,
+      known.loop-lane.self.out, start, lanes, known.store_scalar_op.ensures.out)
+
+-- One pass: the target's address, `operator` of the target and the lane, then its store.
+pub codegen-vectors-impl-Codegen-a-emit_fold-loop-lane-preserved {𝓁}
+    : goal.codegen-vectors-impl-Codegen-a-emit_fold-loop-lane-preserved-goal {𝓁}
+codegen-vectors-impl-Codegen-a-emit_fold-loop-lane-preserved known =
+    let now = known.loop-lane.invariant in
+    let lane = known.loop-lane.lane in
+    let home = rw (now.2, now.3) at known.local_address-2.ensures.home in
+    let k_inv : Kept known.loop-lane.self known.args.self.old = kept-of now.2 now.3 now.4 now.5 in
+    let ka : Kept known.borrow-local_address-2.new known.args.self.old =
+      kept-then (kept-rec known.local_address-2.ensures.same) k_inv in
+    let ok = known.in_ok-done.is in
+    let binary = rw (ka.frame, ka.locals, ka.tmp) at (rw ok at known.emit_binary-done.ensures.out) in
+    let step : FoldsLane known.args.self.old.frame_local.field-0 known.args.self.old.locals
+        known.args.self.old.tmp_i64.field-0 known.args.local known.args.operator known.in_ok-lanes.field-0.1.ty
+        known.in_ok-scalar.field-0.0 known.args.source lane known.loop-lane.self.out known.borrow-store_scalar_op-2.new.out =
+      (known.borrow-local_address-2.new.out, known.borrow-emit_binary.new.out, home,
+        binary.0, binary.1, binary.2, known.store_scalar_op-2.ensures.out) in
+    let m : (lane + 1) % (2 ^ 64) ≡ suc lane =
+      grind (known.loop-lane-test.is, known.ranges-value-field-0-2.value-field-1-count) in
+    let d : known.in_ok-lanes.field-0.1.count - lane ≡ suc (known.in_ok-lanes.field-0.1.count - suc lane) =
+      grind (known.loop-lane-test.is) in
+    ( now.0 ⨾ grows-from-adds-all (frame_address known.args.self.old.frame_local.field-0 (home_offset known.args.self.old.locals known.args.local)) home
+        ⨾ known.emit_binary-done.ensures.grows
+        ⨾ known.store_scalar_op-2.ensures.grows
+    , (λ end p. now.1 end (rw d (known.borrow-store_scalar_op-2.new.out, step, rw m at p)))
+    , grind_qf, grind_qf, grind_qf, grind_qf, grind_qf )
+
+-- The target's address, `start` and its store, then every lane folded in.
+pub codegen-vectors-impl-Codegen-a-emit_fold-returns-clause-out {𝓁}
+    : goal.codegen-vectors-impl-Codegen-a-emit_fold-returns-clause-out-goal {𝓁}
+codegen-vectors-impl-Codegen-a-emit_fold-returns-clause-out known =
+    let now = known.loop-lane.invariant in
+    let count = known.in_ok-lanes.field-0.1.count in
+    let done : known.loop-lane.lane ≡ count = grind (known.loop-lane-test.is, known.loop-lane.is-between) in
+    let none : count - known.loop-lane.lane ≡ 0 = grind (done) in
+    let zero : count - 0 ≡ count = grind in
+    let lanes = rw (← ap (λ it. it.out) known.end-self) at (rw zero at (now.1 known.loop-lane.self.out (rw none refl))) in
+    let ok = known.in_ok-emit_operand_scalar.is in
+    let ka : Kept known.borrow-local_address.new known.args.self.old = kept-rec known.local_address.ensures.same in
+    (known.in_ok-scalar.field-0.0, rw known.in_ok-scalar.is at known.scalar_local-scalar.ensures.value,
+      known.in_ok-lanes.field-0.0, rw known.in_ok-lanes.is at known.vector_operand-lanes.ensures.value,
+      count, known.in_ok-lanes.field-0.1.ty, known.borrow-local_address.new.out, known.borrow-emit_operand_scalar.new.out,
+      known.borrow-store_scalar_op.new.out, known.local_address.ensures.home,
+      rw (ka.frame, ka.locals) at (rw ok at known.emit_operand_scalar.ensures.out), known.store_scalar_op.ensures.out, lanes)
