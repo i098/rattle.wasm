@@ -60,7 +60,7 @@ use RattleWasm.WideMore as wm
 from RattleWasm.Matching use Home, Homes, Matches, matches_keep, matches_store, suits, word_of
 from RattleWasm.Memory use store_le
 from RattleWasm.Simulation use load_local, push_address, store_local
-from RattleWasm.Syntax use BinOp, const, FBinOp, FRel, FUnOp, Instr, f_compare, fr_ne, f_unop, fb_copysign, fu_abs, fu_neg, b_add, b_div_s, b_sub, i64_binop, local_set, i64_extend_i32_u, Module, f_binop, load_f, load_i64, store_f, store_i64
+from RattleWasm.Syntax use BinOp, b_shl, const, FBinOp, FRel, FUnOp, Instr, f_compare, fr_ne, f_unop, fb_copysign, fu_abs, fu_neg, b_add, b_div_s, b_sub, i64_binop, local_set, i64_extend_i32_u, Module, f_binop, load_f, load_i64, store_f, store_i64
 from RattleWasm.Values use Val, two64, vf32, vi64
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
 from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
@@ -1128,6 +1128,71 @@ bit_assign_runs m s tmp x op t code target left right target_info a b result
   binary_assign_runs m s tmp x op (MirTy.Int t) tail target left right target_info (ties.int_scalar t) (int (int_ty_of t) a) (int (int_ty_of t) b) result
     matched fit tf tk ls rs shape runs suited (plain ∙ sym (int_plain t)) assigns
 
+-- MIR's wrapping `<<` on an integer of at most 64 bits, shifted by an integer of any type.
+pub shl_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tmp x : ℕ) (t : IntTy) (right_ty : IntTy)
+    (target : ℕ) (left right : Operand) (target_info : LocalInfo) (a b : ℤ) (result : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → leb (width (int_ty_of t)) 64 ≡ true
+    → binary_value (shl wrapping) (int (int_ty_of t) a) (int (int_ty_of right_ty) b) ≡ some result
+    → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar (ties.int_scalar t)
+    → Supplies locals values left (int (int_ty_of t) a) → Supplies locals values right (int (int_ty_of right_ty) b)
+    → suits (home_of target_info (ties.int_scalar t)) result ≡ true
+    → value_format result ≡ none
+    → AssignsScalar frame locals tmp x target (ties.int_scalar t)
+        (Rvalue-variants.Binary (BinaryOp.Shl MirMode.Wrapping) (MirTy.Int t) left right) old new
+    → (code : List Instr) × Emits old new code × (u : State) × Executes m code s u
+      × Matches homes frame (update values target result) memory u
+shl_assign_runs m s tmp x t right_ty target left right target_info a b result
+    matched fit w gives tf tk ls rs suited plain assigns =
+  let tail = io.amount_mask (int_ty_of t) ++ (i64_binop b_shl ∷ lw.canonical (int_ty_of t)) in
+  let shape : (pieces : List Piece) → BinaryPick (BinaryOp.Shl MirMode.Wrapping) (MirTy.Int t) tmp pieces → pieces ≡ on_both tail =
+    λ pieces pick. some-injective _ _ (sym (pick_scalar {op = BinaryOp.Shl MirMode.Wrapping} {ty = MirTy.Int t} {tmp = tmp} {pieces = pieces} (ties.int_scalar t) (int_scalar_of t w) pick)
+      ∙ ties.shl_tie t tmp (tmp_at tmp 1) (tmp_at tmp 2) w) in
+  let runs : (below : List Val)
+      → Executes m tail (record s { stack = value_val (int (int_ty_of right_ty) b) ∷ value_val (int (int_ty_of t) a) ∷ below })
+          (record s { stack = value_val result ∷ below }) =
+    λ below. rw plain
+      (io.shl_lowering m (record s { stack = value_val (int (int_ty_of right_ty) b) ∷ value_val (int (int_ty_of t) a) ∷ below })
+        (int_ty_of t) (int_ty_of right_ty) a b result below w gives refl) in
+  binary_assign_runs m s tmp x (BinaryOp.Shl MirMode.Wrapping) (MirTy.Int t) tail target left right target_info (ties.int_scalar t)
+    (int (int_ty_of t) a) (int (int_ty_of right_ty) b) result
+    matched fit tf tk ls rs shape runs suited (plain ∙ sym (int_plain t)) assigns
+
+-- MIR's wrapping `>>` on an integer of at most 64 bits, shifted by an integer of any type.
+pub shr_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tmp x : ℕ) (t : IntTy) (right_ty : IntTy)
+    (target : ℕ) (left right : Operand) (target_info : LocalInfo) (a b : ℤ) (result : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → leb (width (int_ty_of t)) 64 ≡ true
+    → fits (int_ty_of t) a ≡ true
+    → binary_value (shr wrapping) (int (int_ty_of t) a) (int (int_ty_of right_ty) b) ≡ some result
+    → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar (ties.int_scalar t)
+    → Supplies locals values left (int (int_ty_of t) a) → Supplies locals values right (int (int_ty_of right_ty) b)
+    → suits (home_of target_info (ties.int_scalar t)) result ≡ true
+    → value_format result ≡ none
+    → AssignsScalar frame locals tmp x target (ties.int_scalar t)
+        (Rvalue-variants.Binary (BinaryOp.Shr MirMode.Wrapping) (MirTy.Int t) left right) old new
+    → (code : List Instr) × Emits old new code × (u : State) × Executes m code s u
+      × Matches homes frame (update values target result) memory u
+shr_assign_runs m s tmp x t right_ty target left right target_info a b result
+    matched fit w fa gives tf tk ls rs suited plain assigns =
+  let tail = io.amount_mask (int_ty_of t) ++ (i64_binop (io.shr_of (int_ty_of t)) ∷ lw.canonical (int_ty_of t)) in
+  let shape : (pieces : List Piece) → BinaryPick (BinaryOp.Shr MirMode.Wrapping) (MirTy.Int t) tmp pieces → pieces ≡ on_both tail =
+    λ pieces pick. some-injective _ _ (sym (pick_scalar {op = BinaryOp.Shr MirMode.Wrapping} {ty = MirTy.Int t} {tmp = tmp} {pieces = pieces} (ties.int_scalar t) (int_scalar_of t w) pick)
+      ∙ ties.shr_tie t tmp (tmp_at tmp 1) (tmp_at tmp 2) w) in
+  let runs : (below : List Val)
+      → Executes m tail (record s { stack = value_val (int (int_ty_of right_ty) b) ∷ value_val (int (int_ty_of t) a) ∷ below })
+          (record s { stack = value_val result ∷ below }) =
+    λ below. rw plain
+      (io.shr_lowering m (record s { stack = value_val (int (int_ty_of right_ty) b) ∷ value_val (int (int_ty_of t) a) ∷ below })
+        (int_ty_of t) (int_ty_of right_ty) a b result below w fa gives refl) in
+  binary_assign_runs m s tmp x (BinaryOp.Shr MirMode.Wrapping) (MirTy.Int t) tail target left right target_info (ties.int_scalar t)
+    (int (int_ty_of t) a) (int (int_ty_of right_ty) b) result
+    matched fit tf tk ls rs shape runs suited (plain ∙ sym (int_plain t)) assigns
+
 -- An i32 boolean flag widened to an i64 is the boolean's i64.
 word_bool : (c : Bool) → cond c 1 0 ≡ word_of (bool c)
 word_bool true = refl
@@ -1280,6 +1345,65 @@ float_unop_assign_runs {homes = homes} {frame = frame} {values = values} {memory
   join_assign m s target target_info (Scalar.Float format) result (loaded.0 ++ [ f_unop f fop ]) s.locals matched fit
     tf tk suited refl refl (subst (λ o. AddsAll old mid1 (frame_address frame (offset_or_zero o))) tf address)
     (emits_append loaded.0 loaded.1 (subst (λ n. Emits m1 n [ f_unop f fop ]) (sym ends) emits_op)) run store
+
+-- `target = op source` on an integer operand, for a lowering that pushes the operand and runs
+-- `tail`, which may set temporaries but keeps the frame local.
+pub int_unary_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tmp x : ℕ) (op : UnaryOp) (t : IntTy) (tail : List Instr)
+    (target : ℕ) (source : Operand) (target_info : LocalInfo) (a result : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → unary_code op (ties.int_scalar t) tmp x ≡ some [ piece_operand, piece_code tail ]
+    → unary_operands op source ≡ [ source ]
+    → leb (width (int_ty_of t)) 64 ≡ true
+    → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar (ties.int_scalar t)
+    → Supplies locals values source a
+    → ((q : State) (below : List Val) → q.stack ≡ value_val a ∷ below → length q.locals ≡ length s.locals
+        → (after : List Val) × (get_elem? after frame ≡ get_elem? q.locals frame)
+          × Executes m tail q (record q { locals = after; stack = value_val result ∷ below }))
+    → suits (home_of target_info (ties.int_scalar t)) result ≡ true
+    → value_format result ≡ none
+    → AssignsScalar frame locals tmp x target (ties.int_scalar t)
+        (Rvalue-variants.Unary op (MirTy.Int t) source) old new
+    → (code : List Instr) × Emits old new code × (u : State) × Executes m code s u
+      × Matches homes frame (update values target result) memory u
+int_unary_assign_runs {homes = homes} {frame = frame} {values = values} {memory = memory} {locals = locals} {old = old}
+    m s tmp x op t tail target source target_info a result matched fit tie one w tf tk ss computes suited plain
+    (mid1, mid2, address, (scalar, of_ty, pieces, picked, emitted), store) =
+  let same : scalar ≡ ties.int_scalar t = of_ty (ties.int_scalar t) (int_scalar_of t w) in
+  let shape : pieces ≡ [ piece_operand, piece_code tail ] = some-injective _ _ (sym picked ∙ rw same tie) in
+  let pushed = record s { stack = vi64 (matched.frame + target_info.offset) ∷ s.stack } in
+  let still : Matches homes frame values memory pushed = matches_keep matched refl refl refl in
+  let (m1, pushes, (m2, emits_op, ends)) =
+    subst (λ p. EmitsPieces frame locals [ source ] mid1 mid2 p) shape
+      (subst (λ o. EmitsPieces frame locals o mid1 mid2 pieces) one emitted) in
+  let loaded = operand_runs m pushed source a still fit ss pushes in
+  let done = computes (record pushed { stack = value_val a ∷ pushed.stack }) pushed.stack refl refl in
+  join_assign m s target target_info (ties.int_scalar t) result (loaded.0 ++ tail) done.0 matched fit
+    tf tk suited (plain ∙ sym (int_plain t)) done.1 (subst (λ o. AddsAll old mid1 (frame_address frame (offset_or_zero o))) tf address)
+    (emits_append loaded.0 loaded.1 (subst (λ n. Emits m1 n tail) (sym ends) emits_op)) (executes_append loaded.2 done.2) store
+
+-- MIR's `!` on an integer of at most 64 bits.
+pub not_assign_runs : {homes : Homes} {frame : ℕ} {values : Locals} {memory : MirMemory}
+    {locals : List LocalInfo} {old new : List ℕ}
+    (m : Module) (s : State) (tmp x : ℕ) (t : IntTy)
+    (target : ℕ) (source : Operand) (target_info : LocalInfo) (a : ℤ) (result : Value)
+    → (matched : Matches homes frame values memory s) → HomesFit locals homes values
+    → leb (width (int_ty_of t)) 64 ≡ true
+    → unary_value (unary_op_of UnaryOp.Not) (int (int_ty_of t) a) ≡ some result
+    → get_elem? locals target ≡ some target_info → target_info.kind ≡ ValueKind.Scalar (ties.int_scalar t)
+    → Supplies locals values source (int (int_ty_of t) a)
+    → suits (home_of target_info (ties.int_scalar t)) result ≡ true
+    → value_format result ≡ none
+    → AssignsScalar frame locals tmp x target (ties.int_scalar t)
+        (Rvalue-variants.Unary UnaryOp.Not (MirTy.Int t) source) old new
+    → (code : List Instr) × Emits old new code × (u : State) × Executes m code s u
+      × Matches homes frame (update values target result) memory u
+not_assign_runs m s tmp x t target source target_info a result matched fit w gives tf tk ss suited plain assigns =
+  int_unary_assign_runs m s tmp x UnaryOp.Not t _ target source target_info (int (int_ty_of t) a) result
+    matched fit (ties.not_tie t tmp x) refl w tf tk ss
+    (λ q below top sized. (q.locals, refl, rw plain (io.not_lowering m q (int_ty_of t) a result below w gives top)))
+    suited plain assigns
 
 -- Every unary lowering but `is_nan` reads its operand once.
 abbrev pub is_nan_op : UnaryOp → Bool

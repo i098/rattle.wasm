@@ -5,26 +5,29 @@
 -- values, minimum and maximum, bit counts and bit swaps: on the i64s of MIR's operands, the code
 -- each one emits computes the i64 of MIR's result.
 
-from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleIntegers.Integer use modulo, negsuc, pos, ℤ
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, ℕ, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use floor_div, positive_part, modulo, negsuc, pos, ℤ, ◌*ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-lt, modulo-mul
 from RattleLanguage.Operators use binary_value, unary_value, wrap
-from RattleLanguage.Proofs.Value use eqb_IntTy_refl
-from RattleLanguage.Syntax use BinaryOp, IntTy, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, bit_and as mir_and, bit_or as mir_or, bit_xor as mir_xor, not as mir_not
-from RattleLanguage.Value use Value, from_bits, int, to_bits, width
-from RattleWasm.Execution use Executes, exec_const, executes_cons
-from RattleWasm.Lowerings use canonical, stacked_operation
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl, fits_iff
+from RattleLanguage.Syntax use BinaryOp, IntTy, i8, i16, i32, i64, i128, u8, u16, u32, u64, u128, bit_and as mir_and, bit_or as mir_or, bit_xor as mir_xor, not as mir_not, shl, shr, wrapping
+from RattleLanguage.Value use Value, fits, is_signed, max_value, from_bits, int, to_bits, width
+from RattleWasm.Execution use Executes, exec_const, exec_i64_binop, executes_append, executes_cons, executes_nil, executes_to
+from RattleWasm.Lowerings use canonical, canonical_lowering, stacked_operation
 from RattleWasm.Machine use State, eval_i64, overflows
 from RattleWasm.Matching use word_of
+from RattleWasm.WideArith use fill, fits_floor, sar, shr_s_sar
+from RattleWasm.Words use wrap_fits
 from RattleWasm.Pointers use modulo_mod_dvd, modulo_narrow
-from RattleWasm.Syntax use BinOp, Module, b_and, b_or, b_xor, Instr, const, i64_binop
-from RattleWasm.Values use Val, i64_and, i64_or, i64_xor, two64, vi64
-from native.Bits use bit_and-two-pow-sub-one, bit_not, bit_not_of_lt, digit_laws, eq_of_test_bit-eq, two-pow-pos
+from RattleWasm.Syntax use BinOp, Module, b_shl, b_shr_s, b_shr_u, cnil, b_and, b_or, b_xor, Instr, const, i64_binop
+from RattleWasm.Values use Val, i64_and, i64_or, i64_shl, i64_shr_u, i64_xor, shr_s_in, two64, vi64
+from native.Bits use bit_and-two-pow-sub-one, bit_not, test_bit, bit_not_of_lt, digit_laws, eq_of_test_bit-eq, two-pow-pos
 from native.Bool use leb, ltb
-from native.Nat use mod-mod
-from std.Bool use cond, false, false≢true, true
+from native.Nat use div-le_self, mod-lt, mod-eq_of_lt, mod-mod, mul-mod-mod
+from std.Bool use Bool, cond, false, false≢true, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some, some-injective
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Bit operations
 
@@ -144,3 +147,188 @@ amount_word u32 b w = grind_qf (bit_and-two-pow-sub-one 5 (modulo b two64), modu
 amount_word u64 b w = grind_qf (bit_and-two-pow-sub-one 6 (modulo b two64), modulo_mod_dvd b 64 (2 ^ 58) (omega) (omega))
 amount_word i128 b w = absurd (false≢true w)
 amount_word u128 b w = absurd (false≢true w)
+
+-- After the mask, the amount on the stack is MIR's wrapping amount, mod 64.
+masked : (m : Module) (s : State) (ty : IntTy) (y : ℤ) (wx : ℕ) (below : List Val)
+    → leb (width ty) 64 ≡ true
+    → s.stack ≡ vi64 (modulo y two64) ∷ vi64 wx ∷ below
+    → (n : ℕ) × (n % 64 ≡ modulo y (width ty))
+      × Executes m (amount_mask ty) s (record s { stack = vi64 n ∷ vi64 wx ∷ below })
+masked m s ty y wx below w top = by (ltb (width ty) 64) refl
+  where
+    by : (narrow : Bool) → ltb (width ty) 64 ≡ narrow
+        → (n : ℕ) × (n % 64 ≡ modulo y (width ty))
+          × Executes m (amount_mask ty) s (record s { stack = vi64 n ∷ vi64 wx ∷ below })
+    by true narrow =
+      let n = i64_and (word_of (int ty y)) (width ty - 1) in
+      let small : modulo y (width ty) < 64 =
+        grind_qf (narrow, modulo-lt (width ty) (grind_qf (w)) y) in
+      ( n
+      , ap (λ k. k % 64) (amount_word ty y w) ∙ mod-eq_of_lt small
+      , rw narrow
+          (executes_cons (exec_const m s (vi64 (width ty - 1)))
+            (exec_i64_binop m _ b_and (word_of (int ty y)) (width ty - 1) (vi64 n) (vi64 wx ∷ below)
+              (ap (λ st. vi64 (width ty - 1) ∷ st) top) refl refl)) )
+    by false wide =
+      let full : width ty ≡ 64 = grind_qf (w, wide) in
+      ( word_of (int ty y)
+      , rw full (modulo_mod_dvd y 64 (2 ^ 58) (omega) (omega))
+      , rw wide (executes_to (ap (λ st. record s { stack = st; code = cnil; outcome = none }) top) (executes_nil m s)) )
+
+-- The i64 of a value, shifted left by an amount that is `k` mod 64, is the i64 of the value times
+-- `2 ^ k`.
+shl_word : (x : ℤ) (n k : ℕ) → n % 64 ≡ k
+    → i64_shl (modulo x two64) n ≡ modulo (x *ℤ pos (2 ^ k)) two64
+shl_word x n k same =
+    rw same (sym (modulo-mul two64 (two-pow-pos 64) x (pos (2 ^ k)) ∙ mul-mod-mod (modulo x two64) (2 ^ k) two64))
+
+-- MIR's wrapping `<<` on integers of at most 64 bits, on the operands' i64s on the stack: the
+-- amount mask, `i64.shl` and the canonical code push the i64 of MIR's value.
+pub shl_lowering : (m : Module) (s : State) (ty rty : IntTy) (x y : ℤ) (v : Value) (below : List Val)
+    → leb (width ty) 64 ≡ true
+    → binary_value (shl wrapping) (int ty x) (int rty y) ≡ some v
+    → s.stack ≡ vi64 (modulo y two64) ∷ vi64 (word_of (int ty x)) ∷ below
+    → Executes m (amount_mask ty ++ (i64_binop b_shl ∷ canonical ty)) s (record s { stack = vi64 (word_of v) ∷ below })
+shl_lowering m s ty rty x y v below w gives top =
+    let k = modulo y (width ty) in
+    let z = x *ℤ pos (2 ^ k) in
+    let (n, same, mask) = masked m s ty y (word_of (int ty x)) below w top in
+    let shifted = record s { stack = vi64 n ∷ vi64 (word_of (int ty x)) ∷ below } in
+    executes_append mask
+      (executes_cons
+        (exec_i64_binop m shifted b_shl (word_of (int ty x)) n (vi64 (modulo z two64)) below refl
+          (ap (λ u. some (vi64 u)) (shl_word x n k same)) refl)
+        (executes_to
+          (ap (λ u. record s { stack = vi64 (word_of u) ∷ below; code = cnil; outcome = none })
+            (some-injective _ _ gives))
+          (canonical_lowering m _ ty z below w refl)))
+
+-- `sar` of a negative number's 64-bit two's complement is the two's complement of the floor.
+sar_neg_bits : (n k : ℕ) → k < 64 → bit_or (bit_not 64 (n % 2 ^ 63) / 2 ^ k) (fill 64 k) ≡ bit_not 64 (n % 2 ^ 63 / 2 ^ k)
+sar_neg_bits n k short = eq_of_test_bit-eq _ _ λ place. simp digit_laws (grind_qf (short))
+
+sar_neg_top : (n : ℕ) → test_bit (bit_not 64 (n % 2 ^ 63)) 63 ≡ true
+sar_neg_top n = simp digit_laws grind_qf
+
+-- `i64.shr_s` by `k` of the i64 of a value in `i64`'s range is the i64 of the floor of the value
+-- over `2 ^ k`.
+shr_s_word : (x : ℤ) (n k : ℕ) → n % 64 ≡ k → fits i64 x ≡ true
+    → shr_s_in 64 (modulo x two64) n ≡ modulo (floor_div x (2 ^ k)) two64
+shr_s_word (pos a) n k same fit =
+    let bounds = (fits_iff i64 (pos a)).0 fit in
+    let small : a < 2 ^ 63 = omega only (bounds.1) in
+    let below : a / 2 ^ k < two64 = omega only (small, div-le_self a (2 ^ k)) in
+    let whole : a % two64 ≡ a = omega only (small) in
+    let positive : leb (2 ^ 63) a ≡ false = grind_qf (small) in
+    rw (whole, positive, same, mod-eq_of_lt below) refl
+shr_s_word (negsuc a) n k same fit =
+    let bounds = (fits_iff i64 (negsuc a)).0 fit in
+    let small : a < 2 ^ 63 = omega only (bounds.0) in
+    let short : k < 64 = rw (sym same) (mod-lt n (omega)) in
+    let e : a % 2 ^ 63 ≡ a = mod-eq_of_lt small in
+    let flip : (u : ℕ) → u < 2 ^ 64 → two64 - suc (u % two64) ≡ bit_not 64 u = λ u lt. omega only (lt) in
+    let word_small : bit_not 64 a < 2 ^ 64 = omega in
+    let top : test_bit (bit_not 64 a) 63 ≡ true =
+      subst (λ u. test_bit (bit_not 64 u) 63 ≡ true) e (sar_neg_top a) in
+    let bits : bit_or (bit_not 64 a / 2 ^ k) (fill 64 k) ≡ bit_not 64 (a / 2 ^ k) =
+      subst (λ u. bit_or (bit_not 64 u / 2 ^ k) (fill 64 k) ≡ bit_not 64 (u / 2 ^ k)) e (sar_neg_bits a k short) in
+    let quotient_small : a / 2 ^ k < 2 ^ 64 = omega only (small, div-le_self a (2 ^ k)) in
+    let amount : shr_s_in 64 (bit_not 64 a) n ≡ shr_s_in 64 (bit_not 64 a) k = rw (same, mod-eq_of_lt short) refl in
+    let shifted : sar 64 (bit_not 64 a) k ≡ bit_not 64 (a / 2 ^ k) = rw (top, bits) refl in
+    ap (λ u. shr_s_in 64 u n) (flip a (omega only (small)))
+      ∙ amount ∙ shr_s_sar (bit_not 64 a) k word_small short ∙ shifted
+      ∙ sym (flip (a / 2 ^ k) quotient_small)
+
+-- A value in a signed type of at most 64 bits is in `i64`'s range.
+widen : (ty : IntTy) (x : ℤ) → is_signed ty ≡ true → leb (width ty) 64 ≡ true → fits ty x ≡ true → fits i64 x ≡ true
+widen i8 (pos a) s w fit = grind_qf (fit)
+widen i8 (negsuc a) s w fit = grind_qf (fit)
+widen i16 (pos a) s w fit = grind_qf (fit)
+widen i16 (negsuc a) s w fit = grind_qf (fit)
+widen i32 (pos a) s w fit = grind_qf (fit)
+widen i32 (negsuc a) s w fit = grind_qf (fit)
+widen i64 x s w fit = fit
+widen u8 x s w fit = absurd (false≢true s)
+widen u16 x s w fit = absurd (false≢true s)
+widen u32 x s w fit = absurd (false≢true s)
+widen u64 x s w fit = absurd (false≢true s)
+widen u128 x s w fit = absurd (false≢true s)
+widen i128 x s w fit = absurd (false≢true w)
+
+-- `i64.shr_u` by `k` of the i64 of a value in an unsigned type of at most 64 bits is the i64 of its
+-- floor over `2 ^ k`.
+shr_u_word : (ty : IntTy) (x : ℤ) (n k : ℕ) → n % 64 ≡ k → is_signed ty ≡ false → leb (width ty) 64 ≡ true
+    → fits ty x ≡ true → i64_shr_u (modulo x two64) n ≡ modulo (floor_div x (2 ^ k)) two64
+shr_u_word ty (pos a) n k same s w fit =
+    let bounds = (fits_iff ty (pos a)).0 fit in
+    let small : a < two64 = narrow ty s w bounds.1 in
+    let below : a / 2 ^ k < two64 = omega only (small, div-le_self a (2 ^ k)) in
+    rw (mod-eq_of_lt small, same, mod-eq_of_lt below) refl
+  where
+    narrow : (ty : IntTy) → is_signed ty ≡ false → leb (width ty) 64 ≡ true
+        → a ≤ positive_part (max_value ty) → a < two64
+    narrow u8 s w le = omega only (le)
+    narrow u16 s w le = omega only (le)
+    narrow u32 s w le = omega only (le)
+    narrow u64 s w le = omega only (le)
+    narrow u128 s w le = absurd (false≢true w)
+    narrow i8 s w le = absurd (false≢true (sym s))
+    narrow i16 s w le = absurd (false≢true (sym s))
+    narrow i32 s w le = absurd (false≢true (sym s))
+    narrow i64 s w le = absurd (false≢true (sym s))
+    narrow i128 s w le = absurd (false≢true (sym s))
+shr_u_word ty (negsuc a) n k same s w fit = absurd (false≢true (unsigned_negative ty a s fit))
+  where
+    unsigned_negative : (ty : IntTy) (a : ℕ) → is_signed ty ≡ false → fits ty (negsuc a) ≡ true → false ≡ true
+    unsigned_negative u8 a s fit = grind_qf (fit)
+    unsigned_negative u16 a s fit = grind_qf (fit)
+    unsigned_negative u32 a s fit = grind_qf (fit)
+    unsigned_negative u64 a s fit = grind_qf (fit)
+    unsigned_negative u128 a s fit = grind_qf (fit)
+    unsigned_negative i8 a s fit = sym s
+    unsigned_negative i16 a s fit = sym s
+    unsigned_negative i32 a s fit = sym s
+    unsigned_negative i64 a s fit = sym s
+    unsigned_negative i128 a s fit = sym s
+
+-- The i64 shift right `shift_op` picks: arithmetic for a signed type, logical for an unsigned one.
+abbrev pub shr_of : IntTy → BinOp
+shr_of ty = cond (is_signed ty) b_shr_s b_shr_u
+
+shr_word : (ty : IntTy) (x : ℤ) (n k : ℕ) → n % 64 ≡ k → leb (width ty) 64 ≡ true → fits ty x ≡ true
+    → eval_i64 (shr_of ty) (modulo x two64) n ≡ some (vi64 (modulo (floor_div x (2 ^ k)) two64))
+shr_word ty x n k same w fit = by (is_signed ty) refl
+  where
+    by : (signed : Bool) → is_signed ty ≡ signed
+        → eval_i64 (shr_of ty) (modulo x two64) n ≡ some (vi64 (modulo (floor_div x (2 ^ k)) two64))
+    by true s = rw s (ap (λ u. some (vi64 u)) (shr_s_word x n k same (widen ty x s w fit)))
+    by false s = rw s (ap (λ u. some (vi64 u)) (shr_u_word ty x n k same s w fit))
+
+-- MIR's wrapping `>>` on integers of at most 64 bits, on the operands' i64s on the stack: the
+-- amount mask, the i64 shift right and the canonical code push the i64 of MIR's value.
+pub shr_lowering : (m : Module) (s : State) (ty rty : IntTy) (x y : ℤ) (v : Value) (below : List Val)
+    → leb (width ty) 64 ≡ true → fits ty x ≡ true
+    → binary_value (shr wrapping) (int ty x) (int rty y) ≡ some v
+    → s.stack ≡ vi64 (modulo y two64) ∷ vi64 (word_of (int ty x)) ∷ below
+    → Executes m (amount_mask ty ++ (i64_binop (shr_of ty) ∷ canonical ty)) s (record s { stack = vi64 (word_of v) ∷ below })
+shr_lowering m s ty rty x y v below w fit gives top =
+    let k = modulo y (width ty) in
+    let z = floor_div x (2 ^ k) in
+    let (n, same, mask) = masked m s ty y (word_of (int ty x)) below w top in
+    let shifted = record s { stack = vi64 n ∷ vi64 (word_of (int ty x)) ∷ below } in
+    let stays : int ty (wrap ty z) ≡ v =
+      ap (int ty) (wrap_fits ty z (fits_floor ty x (2 ^ k) (two-pow-pos k) fit)) ∙ some-injective _ _ gives in
+    executes_append mask
+      (executes_cons
+        (exec_i64_binop m shifted (shr_of ty) (word_of (int ty x)) n (vi64 (modulo z two64)) below refl
+          (shr_word ty x n k same w fit) (overflow_free ty (word_of (int ty x)) n))
+        (executes_to
+          (ap (λ u. record s { stack = vi64 (word_of u) ∷ below; code = cnil; outcome = none }) stays)
+          (canonical_lowering m _ ty z below w refl)))
+  where
+    overflow_free : (ty : IntTy) (a n : ℕ) → overflows 64 (shr_of ty) a n ≡ false
+    overflow_free ty a n = by (is_signed ty) refl
+      where
+        by : (signed : Bool) → is_signed ty ≡ signed → overflows 64 (shr_of ty) a n ≡ false
+        by true s = rw s refl
+        by false s = rw s refl
