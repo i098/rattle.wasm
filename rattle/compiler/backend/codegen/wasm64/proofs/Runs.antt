@@ -26,7 +26,7 @@ from RattleWasm.Proofs.Memory use byte_at, byte_elsewhere, copy_outside, copy_pa
 from RattleWasm.Simulation use address_code, push_address
 from RattleWasm.Syntax use Instr, Module, b_add, b_eq, cnil, code_of, const, drop, i32_wrap_i64, if_else, i64_binop, load_i64, local_get, local_set, memory_copy, memory_fill, store_f, store_i64, unreachable
 from RattleWasm.Values use Val, i64_eq, two64, vi32, vi64, wrap32
-from Rattle.wasm64_backend.specs use Adds, AddsSome, ConstructsField, ConstructsFields, Emits, PushesOperand, emits_append, emits_cons, emits_nil
+from Rattle.wasm64_backend.specs use Adds, AddsSome, Constructs, ConstructsField, ConstructsFields, Emits, PushesOperand, emits_append, emits_cons, emits_nil
 from Rattle.wasm64_backend.crate.proofs.Statements use HomesFit, Supplies, operand_runs, push_val, scalar_format, value_format, value_val
 from Rattle.mir.types use rvalue-Operand as Operand, ty-IntTy as IntTy, ty-Format as MirFormat
 from RattleIeee.Float use Format
@@ -1023,3 +1023,43 @@ bulk_fill_runs {homes = homes} {frame_local = frame_local} {values = values} {me
       (λ a out. fill_outside s.mem dest (wrap32 byteval) count a out)
       apart_write blocks_write in
   (code, code_emits, run, kept)
+
+-- `assign_construct`'s whole statement: the per-field runs over `ConstructsFields`, then the
+-- optional tag store at `offset` in `size` bytes, whose run `tag_ready` supplies from the state
+-- the fields leave.
+pub construct_runs : {homes : Homes} {frame_local : ℕ} {values : Locals}
+    {memory : MirMemory}
+    (m : Module) (s : State)
+    → (frame : ℕ) (locals : List LocalInfo) (tmp target : ℕ) (fields : List Operand)
+      (old new : List ℕ)
+    → (matched : Matches homes frame_local values memory s)
+    → (ready : (field : Operand) (a b : List ℕ) (st : State)
+        → Matches homes frame_local values memory st
+        → ConstructsField frame locals tmp target field a b
+        → (t : State) × (code : List Instr) × Emits a b code
+          × Executes m code st t × Matches homes frame_local values memory t)
+    → (tag_ready : (mid : List ℕ) (offset size bits : ℕ)
+        → (emitted : Emits mid new (field_address frame locals target offset
+            ++ [ const (vi64 bits), store_i64 size 0 ]))
+        → (t : State) → Matches homes frame_local values memory t
+        → (u : State) × (code : List Instr) × Emits mid new code
+          × Executes m code t u × Matches homes frame_local values memory u)
+    → (cs : Constructs frame locals tmp target fields old new)
+    → (t : State) × (code : List Instr) × Emits old new code
+      × Executes m code s t × Matches homes frame_local values memory t
+construct_runs m s frame locals tmp target fields old new matched ready tag_ready cs =
+  let done_fields = construct_fields_runs m s frame locals tmp target fields old cs.0 matched ready cs.1 in
+  elim cs.2 [
+  | inl same ↦
+      ( done_fields.0
+      , done_fields.1
+      , subst (λ b. Emits old b done_fields.1) (sym same) done_fields.2
+      , done_fields.3
+      , done_fields.4 )
+  | inr tag ↦
+      let tagged = tag_ready cs.0 tag.0 tag.1 tag.2 tag.3 done_fields.0 done_fields.4 in
+      ( tagged.0
+      , done_fields.1 ++ tagged.1
+      , emits_append done_fields.1 done_fields.2 tagged.2
+      , executes_append done_fields.3 tagged.3
+      , tagged.4 ) ]
