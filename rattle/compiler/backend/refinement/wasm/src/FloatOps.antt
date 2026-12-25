@@ -25,8 +25,8 @@ from RattleLanguage.Value use fits, is_signed, width
 from RattleWasm.Values use two64
 from RattleMemory.Memory use Memory as MirMemory
 from RattleLanguage.Syntax use Local
-from RattleWasm.Execution use Executes, exec_f_compare, exec_if_skip, exec_local_tee, prepend, with_code, exec_f_binop, exec_f_unop, exec_load_f, exec_store_f, exec_f32_demote_f64, exec_f64_promote_f32, exec_f_convert_i64, executes_nil, exec_i64_trunc_f, exec_i64_trunc_sat_f, exec_const, exec_local_get, exec_local_set, exec_i64_binop, exec_select, executes_append, executes_cons, executes_to, get_elem?-set_other, get_elem?-set_same, length_set_inside, vi64_cond
-from RattleWasm.FloatSimulation use assign_float, float_home, float_binary_locals, float_unary_local, load_float_local
+from RattleWasm.Execution use Executes, executes_then_stops, prepend_append, exec_f_compare, exec_if_skip, exec_local_tee, prepend, with_code, exec_f_binop, exec_f_unop, exec_load_f, exec_store_f, exec_f32_demote_f64, exec_f64_promote_f32, exec_f_convert_i64, executes_nil, exec_i64_trunc_f, exec_i64_trunc_sat_f, exec_const, exec_local_get, exec_local_set, exec_i64_binop, exec_select, executes_append, executes_cons, executes_to, get_elem?-set_other, get_elem?-set_same, length_set_inside, vi64_cond
+from RattleWasm.FloatSimulation use store_float_local, assign_float, float_home, float_binary_locals, float_unary_local, load_float_local
 from RattleWasm.Lowerings use trap_code, canonical, canonical_lowering
 from RattleWasm.Words use clamp_fits, clamp_s_word, wrap_fits
 from RattleLanguage.Operators use wrap
@@ -35,7 +35,7 @@ from RattleWasm.Memory use max_pages, in_bounds, load_le, store_le
 from RattleWasm.Proofs.Memory use load_le_store_apart, store_le_outside, store_le_pages, store_le_read_back
 from RattleWasm.Encoding use float_bytes
 from RattleMemory.Memory use Block, has_address
-from RattleWasm.Matching use Home, Homes, Matches, in_home, matches_keep, matches_store, suits, word_of
+from RattleWasm.Matching use Home, Homes, Matches, in_home, matches_keep, matches_store, stored, suits, word_of
 from RattleWasm.Simulation use address_code, assign_scalar, load_local, push_address, store_local
 from RattleWasm.Syntax use Code, f_compare, fr_ne, local_tee, trap_out_of_bounds, trapped, BinOp, b_gt_s, b_lt_s, const, i64_binop, i64_trunc_sat_f, local_get, local_set, select, Instr, Module, cnil, f32_demote_f64, f64_promote_f32, f_binop, f_convert_i64, load_i64, f_unop, i64_trunc_f, load_f, store_f, store_i64
 from RattleWasm.Values use Val, below_s, vi32, vi64
@@ -2579,9 +2579,8 @@ is_nan_value f a = ap (λ b. some (bool b)) (sym (self_ne (of_bits f a)))
     self_ne (fin s m e) = ne_self (fin s m e) refl
 
 -- On a pattern other than a NaN's the check does not trap. It leaves the scratch local set, and
--- both copies of the pattern are gone from the stack: `f*.ne` pops the one `local.tee` kept. So
--- `rounding_cast_code true` leaves no value for the `store_f` after it, and no lemma relates the
--- whole statement to MIR until the code pushes the scratch local again.
+-- both copies of the pattern are gone from the stack: `f*.ne` pops the one `local.tee` kept, so
+-- the code pushes the scratch local again before the store, as `nan_kept_code` does.
 pub nan_check_pass : (m : Module) (s : State) (f : Format) (x c : ℕ) (below : List Val)
     → s.stack ≡ vfloat f c ∷ below
     → ltb x (length s.locals) ≡ true
@@ -2614,3 +2613,364 @@ nan_check_traps m s binary64 x c below rest on_top inside is_nan_bits small =
     ne_nan (of_bits binary64 c) (sym (nan_bits-is_nan binary64 c) ∙ is_nan_bits) in
   let beyond : leb (18446744073709551615 + 0 + 8) (s.mem.pages * 65536) ≡ false = grind_qf (small) in
   rw (on_top, inside, get_elem?-set_same s.locals x (vfloat binary64 c) inside, flag, beyond) refl
+
+-- What `emit_scalar_rounding_cast` emits after the conversion for a strict rounding cast from a
+-- `maybe_nan` to a `float`: the NaN check, then the scratch local `x` pushed again for the store.
+abbrev pub nan_kept_code : Format → ℕ → List Instr
+nan_kept_code f x = nan_trap_code f x ++ [ local_get x ]
+
+-- On a pattern other than a NaN's the whole check leaves the pattern on the stack, as it found it,
+-- and the scratch local set to it.
+pub nan_check_keeps : (m : Module) (s : State) (f : Format) (x c : ℕ) (below : List Val)
+    → s.stack ≡ vfloat f c ∷ below
+    → ltb x (length s.locals) ≡ true
+    → nan_bits f c ≡ false
+    → Executes m (nan_kept_code f x) s
+        (record s { locals = set s.locals x (vfloat f c); stack = vfloat f c ∷ below })
+nan_check_keeps m s f x c below on_top inside clean =
+  executes_append (nan_check_pass m s f x c below on_top inside clean)
+    (exec_local_get m (record s { locals = set s.locals x (vfloat f c); stack = below }) x (vfloat f c)
+      (get_elem?-set_same s.locals x (vfloat f c) inside))
+
+-- ### A pattern's NaN test on a rounded value
+
+-- A NaN rounds to the canonical NaN, whose pattern is a NaN's.
+rounded_nan_bits : (f : Format) (x : Float) → is_nan x ≡ true → nan_bits f (to_bits f (rounded f x)) ≡ true
+rounded_nan_bits binary32 (nan _ _ _) _ = refl
+rounded_nan_bits binary64 (nan _ _ _) _ = refl
+rounded_nan_bits f (inf _) never = absurd (false≢true never)
+rounded_nan_bits f (fin _ _ _) never = absurd (false≢true never)
+
+inf_clean : (f : Format) (s : Bool) → nan_bits f (to_bits f (inf s)) ≡ false
+inf_clean binary32 true = refl
+inf_clean binary32 false = refl
+inf_clean binary64 true = refl
+inf_clean binary64 false = refl
+
+-- The pattern of a finite value `a / 2 ^ low f`, with the exponent's field that `to_bits` picks.
+to_bits-valued : (f : Format) (v : Float) (s : Bool) (a : ℕ)
+    → HasValue v s a (2 ^ low f)
+    → to_bits f v ≡ cond s (top f) 0 + (size a - prec f) * hid f + a / 2 ^ (size a - prec f)
+to_bits-valued _ (nan _ _ _) _ _ never = absurd never
+to_bits-valued _ (inf _) _ _ never = absurd never
+to_bits-valued f (fin _ _ e) _ a value =
+    rw (div-eq_of_eq-mul_left (down_pos e) value.1, value.0) (omega only)
+
+-- Below the format's bound, the exponent's field stays under all ones, so the pattern is no NaN's.
+clean_fields : (f : Format) (s : Bool) (z q : ℕ)
+    → z ≤ low f + suc (emax f) → q < 2 ^ prec f
+    → nan_bits f (cond s (top f) 0 + (z - prec f) * hid f + q) ≡ false
+clean_fields binary32 s z q few small = grind_qf (few, small)
+clean_fields binary64 s z q few small = grind_qf (few, small)
+
+fin_clean : (f : Format) (s : Bool) (a : ℕ) → a < 2 ^ (low f + suc (emax f))
+    → nan_bits f (cond s (top f) 0 + (size a - prec f) * hid f + a / 2 ^ (size a - prec f)) ≡ false
+fin_clean f s a bound =
+    let sized : size a ≤ low f + suc (emax f) = size-le a _ bound in
+    let k : ℕ = size a - prec f in
+    let whole : a < 2 ^ (prec f + k) =
+      omega only (size-lt a, pow_mono {i = size a} {j = prec f + k} (omega only)) in
+    clean_fields f s (size a) (a / 2 ^ k) sized (shr_lt (prec f) k whole)
+
+units_clean : (f : Format) (s : Bool) (q k : ℕ) → nan_bits f (to_bits f (units f s q k)) ≡ false
+units_clean f s q k = by_fit (ltb (q * 2 ^ k) (2 ^ (low f + suc (emax f)))) refl
+  where
+    by_fit : (c : Bool) → ltb (q * 2 ^ k) (2 ^ (low f + suc (emax f))) ≡ c
+        → nan_bits f (to_bits f (cond c (odd (suc (prec f)) s q k (low f)) (inf s))) ≡ false
+    by_fit false _ = inf_clean f s
+    by_fit true below =
+        ap (nan_bits f) (to_bits-valued f _ s (q * 2 ^ k) (odd_sign (suc (prec f)) s q k (low f)))
+          ∙ fin_clean f s (q * 2 ^ k) (grind_qf (below))
+
+-- A value other than a NaN rounds to a pattern other than a NaN's.
+rounded_clean : (f : Format) (x : Float) → is_nan x ≡ false → nan_bits f (to_bits f (rounded f x)) ≡ false
+rounded_clean f (nan _ _ _) never = absurd (true≢false never)
+rounded_clean f (inf s) _ = inf_clean f s
+rounded_clean f (fin s m e) _ =
+    let num : ℕ = m * up e * 2 ^ low f in
+    let k : ℕ = size (num / down e) - prec f in
+    let u : ℕ = down e * 2 ^ k in
+    units_clean f s (nearest (num / u) (compare (num % u * 2) u)) k
+
+-- ### The checked pattern
+
+-- MIR's strict rounding cast from a `maybe_nan` to a `float` has a value only when the rounded
+-- float is no NaN, and the value is that float's pattern.
+strict_float_parts : (from to : Format) (n : Option ℕ) (result : Value)
+    → rounded_value strict (Ty.float to) (maybe_nan from n) ≡ some result
+    → (is_nan (rounded to (nan_float from n)) ≡ false)
+      × (result ≡ float to (to_bits to (rounded to (nan_float from n))))
+strict_float_parts from to none result gives = absurd (none-ne-some result gives)
+strict_float_parts from to (some b) result gives = by_nan (is_nan (rounded to (of_bits from b))) refl
+  where
+    by_nan : (c : Bool) → is_nan (rounded to (of_bits from b)) ≡ c
+        → (is_nan (rounded to (of_bits from b)) ≡ false)
+          × (result ≡ float to (to_bits to (rounded to (of_bits from b))))
+    by_nan false clean = (clean, sym (some-injective _ _ (rw clean at gives)))
+    by_nan true lost = absurd (none-ne-some result (rw lost at gives))
+
+-- Without a value, the rounded float is a NaN.
+strict_float_faults : (from to : Format) (n : Option ℕ)
+    → rounded_value strict (Ty.float to) (maybe_nan from n) ≡ none
+    → is_nan (rounded to (nan_float from n)) ≡ true
+strict_float_faults from to none gone = refl
+strict_float_faults from to (some b) gone = by_nan (is_nan (rounded to (of_bits from b))) refl
+  where
+    by_nan : (c : Bool) → is_nan (rounded to (of_bits from b)) ≡ c
+        → is_nan (rounded to (of_bits from b)) ≡ true
+    by_nan false clean = absurd (none-ne-some _ (sym (rw clean at gone)))
+    by_nan true lost = lost
+
+-- Within one format the conversion keeps the loaded pattern: the `maybe_nan`'s own bits, which
+-- round to themselves when they are no NaN's.
+same_pass : (f : Format) (n : Option ℕ) (word : ℕ) (home : Home)
+    → nan_suits home (maybe_nan f n) ≡ true
+    → nan_holds (maybe_nan f n) word ≡ true
+    → is_nan (rounded f (nan_float f n)) ≡ false
+    → convert_bits f f word ≡ to_bits f (rounded f (nan_float f n))
+same_pass f none word home suited held never = absurd (true≢false never)
+same_pass f (some b) word home suited held clean =
+    let is_b : word ≡ b = (eqb-eq-true_iff word b).0 held in
+    let wide : home.width ≡ float_bytes f = grind_qf (suited) in
+    let small : b < 2 ^ (8 * home.width) = grind_qf (suited) in
+    let within : b < 2 * top f =
+      subst (λ k. b < k) (wide_top f) (subst (λ k. b < 2 ^ (8 * k)) wide small) in
+    let clean_b : nan_bits f b ≡ false =
+      nan_bits-is_nan f b ∙ sym (rounded-is_nan f (of_bits f b)) ∙ clean in
+    convert_same f word ∙ is_b ∙ sym (to_bits-rounded f b within clean_b)
+
+-- When MIR's cast has a value, the converted pattern is that value's.
+pass_bits : (from to : Format) (n : Option ℕ) (word : ℕ) (home : Home)
+    → nan_suits home (maybe_nan from n) ≡ true
+    → nan_holds (maybe_nan from n) word ≡ true
+    → is_nan (rounded to (nan_float from n)) ≡ false
+    → convert_bits from to word ≡ to_bits to (rounded to (nan_float from n))
+pass_bits binary32 binary64 n word _ _ held _ =
+    convert_rounds binary32 binary64 word refl
+      ∙ ap (to_bits binary64) (rounded_reads binary32 binary64 (maybe n) word held)
+pass_bits binary64 binary32 n word _ _ held _ =
+    convert_rounds binary64 binary32 word refl
+      ∙ ap (to_bits binary32) (rounded_reads binary64 binary32 (maybe n) word held)
+pass_bits binary32 binary32 n word home suited held clean = same_pass binary32 n word home suited held clean
+pass_bits binary64 binary64 n word home suited held clean = same_pass binary64 n word home suited held clean
+
+same_trap : (f : Format) (n : Option ℕ) (word : ℕ)
+    → nan_holds (maybe_nan f n) word ≡ true
+    → is_nan (rounded f (nan_float f n)) ≡ true
+    → nan_bits f (convert_bits f f word) ≡ true
+same_trap f none word held _ = ap (nan_bits f) (convert_same f word) ∙ held
+same_trap f (some b) word held lost =
+    ap (nan_bits f) (convert_same f word ∙ (eqb-eq-true_iff word b).0 held)
+      ∙ nan_bits-is_nan f b ∙ sym (rounded-is_nan f (of_bits f b)) ∙ lost
+
+-- When MIR's cast has no value, the converted pattern is a NaN's.
+trap_bits : (from to : Format) (n : Option ℕ) (word : ℕ)
+    → nan_holds (maybe_nan from n) word ≡ true
+    → is_nan (rounded to (nan_float from n)) ≡ true
+    → nan_bits to (convert_bits from to word) ≡ true
+trap_bits binary32 binary64 n word held lost =
+    ap (nan_bits binary64) (convert_rounds binary32 binary64 word refl
+        ∙ ap (to_bits binary64) (rounded_reads binary32 binary64 (maybe n) word held))
+      ∙ rounded_nan_bits binary64 (nan_float binary32 n) (sym (rounded-is_nan binary64 _) ∙ lost)
+trap_bits binary64 binary32 n word held lost =
+    ap (nan_bits binary32) (convert_rounds binary64 binary32 word refl
+        ∙ ap (to_bits binary32) (rounded_reads binary64 binary32 (maybe n) word held))
+      ∙ rounded_nan_bits binary32 (nan_float binary64 n) (sym (rounded-is_nan binary32 _) ∙ lost)
+trap_bits binary32 binary32 n word held lost = same_trap binary32 n word held lost
+trap_bits binary64 binary64 n word held lost = same_trap binary64 n word held lost
+
+-- ### The whole statement
+
+-- Storing a scalar in its local's home keeps the match of the `maybe_nan` homes too: no
+-- `maybe_nan` home overlaps a scalar one.
+pub nan_matches_scalar_store : {homes nans : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    {s : State} (target : Local) (home : Home) (value : Value)
+    → (w : NanMatches homes nans frame_local locals memory s)
+    → homes target ≡ some home
+    → suits home value ≡ true
+    → NanMatches homes nans frame_local (update locals target value) memory
+        (record s { mem = store_le home.width (word_of value) s.mem (w.matched.frame + home.offset) })
+nan_matches_scalar_store {homes} {nans} {frame_local} {locals} {memory} {s} target home value w at suited =
+  let frame : ℕ = w.matched.frame in
+  let start : ℕ = frame + home.offset in
+  let new_mem = store_le home.width (word_of value) s.mem start in
+  let pages : new_mem.pages ≡ s.mem.pages = store_le_pages home.width (word_of value) s.mem start in
+  record {
+    matched = record {
+      frame = frame;
+      frame_is = w.matched.frame_is;
+      stack_pointer = w.matched.stack_pointer;
+      apart = w.matched.apart;
+      lives = λ local other found.
+        let old = w.matched.lives local other found in (old.0, rw pages old.1, old.2);
+      holds = λ local other held found has. scalar_holds local other held found has (eqb local target) refl;
+      bytes = λ id block address in_memory inside.
+        let kept : new_mem.read address ≡ s.mem.read address =
+          store_le_outside home.width (word_of value) s.mem start address
+            (w.matched.private id block address target home in_memory at inside) in
+        rw kept (w.matched.bytes id block address in_memory inside);
+      in_memory = λ id block address found inside. rw pages (w.matched.in_memory id block address found inside);
+      private = w.matched.private;
+    };
+    one_kind = w.one_kind;
+    lives = λ local other found. let old = w.lives local other found in (rw pages old.0, old.1);
+    holds = λ local other held found has.
+      let has' : locals local ≡ some held =
+        subst (λ b. cond b (some value) (locals local) ≡ some held)
+          (not_target local other found (eqb local target) refl) has in
+      let old = w.holds local other held found has' in
+      let apart :
+          (frame + other.offset + other.width ≤ start) ⊎ (start + home.width ≤ frame + other.offset) =
+        elim (w.apart_scalar local target other home found at) [
+          | inl below ↦ inl (omega)
+          | inr above ↦ inr (omega)
+        ] in
+      (old.0, rw (load_le_store_apart other.width home.width (word_of value) s.mem
+        (frame + other.offset) start apart) old.1);
+    apart_scalar = w.apart_scalar;
+    apart_nan = w.apart_nan;
+    private = w.private;
+  }
+  where
+    not_target : (local : Local) (other : Home) → nans local ≡ some other → (same : Bool)
+        → eqb local target ≡ same → eqb local target ≡ false
+    not_target local other found false is = is
+    not_target local other found true is =
+      let same : local ≡ target = (eqb-eq-true_iff local target).0 is in
+      absurd (none-ne-some home (sym (w.one_kind local other found) ∙ ap homes same ∙ at))
+    scalar_holds : (local : Local) (other : Home) (held : Value) → homes local ≡ some other
+        → update locals target value local ≡ some held → (same : Bool) → eqb local target ≡ same
+        → (suits other held ≡ true)
+          × (load_le other.width (store_le home.width (word_of value) s.mem (w.matched.frame + home.offset))
+              (w.matched.frame + other.offset) ≡ stored other held)
+    scalar_holds local other held found has true is_target =
+      let same_local : local ≡ target = (eqb-eq-true_iff local target).0 is_target in
+      let same_home : other ≡ home = some-injective other home (sym found ∙ ap homes same_local ∙ at) in
+      let has' : some value ≡ some held =
+        subst (λ b. cond b (some value) (locals local) ≡ some held) is_target has in
+      let same_value : held ≡ value = sym (some-injective value held has') in
+      rw (same_home, same_value)
+        (suited, store_le_read_back home.width (word_of value) s.mem (w.matched.frame + home.offset))
+    scalar_holds local other held found has false not_target =
+      let has' : locals local ≡ some held =
+        subst (λ b. cond b (some value) (locals local) ≡ some held) not_target has in
+      let old = w.matched.holds local other held found has' in
+      let apart :
+          (w.matched.frame + other.offset + other.width ≤ w.matched.frame + home.offset)
+          ⊎ (w.matched.frame + home.offset + home.width ≤ w.matched.frame + other.offset) =
+        elim (w.matched.apart local target other home found at not_target) [
+          | inl below ↦ inl (omega)
+          | inr above ↦ inr (omega)
+        ] in
+      (old.0, load_le_store_apart other.width home.width (word_of value) s.mem
+        (w.matched.frame + other.offset) (w.matched.frame + home.offset) apart ∙ old.1)
+
+-- The statement `target = source as to` from a `maybe_nan` local to a `float` local, as
+-- `emit_rounding_cast` lowers MIR's strict rounding cast: when MIR's cast gives a value, the NaN
+-- check passes, the scratch local `x` pushes the pattern again, and the store leaves a state that
+-- matches the MIR state where `target` holds the value.
+pub strict_nan_to_float_cast : {homes nans : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (from to : Format)
+    (target source : Local) (home source_home : Home) (n : Option ℕ) (x : ℕ) (result : Value)
+    → (w : NanMatches homes nans frame_local locals memory s)
+    → homes target ≡ some home
+    → nans source ≡ some source_home → locals source ≡ some (maybe_nan from n)
+    → ltb x (length s.locals) ≡ true → eqb x frame_local ≡ false
+    → rounded_value strict (Ty.float to) (maybe_nan from n) ≡ some result
+    → suits home result ≡ true
+    → (t : State)
+      × Executes m
+          (address_code frame_local home.offset
+            ++ ((((address_code frame_local source_home.offset ++ [ load_f from 0 ])
+                ++ convert_code from to)
+                ++ nan_kept_code to x)
+              ++ [ store_f to 0 ]))
+          s t
+      × NanMatches homes nans frame_local (update locals target result) memory t
+strict_nan_to_float_cast {homes} {nans} {frame_local} {locals} {memory} m s from to
+    target source home source_home n x result w at sa has inside apart gives suited =
+  let parts = strict_float_parts from to n result gives in
+  let pushed = record s { stack = vi64 (w.matched.frame + home.offset) ∷ s.stack } in
+  let still : NanMatches homes nans frame_local locals memory pushed = nan_matches_keep w refl refl refl in
+  let word : ℕ = load_le source_home.width s.mem (w.matched.frame + source_home.offset) in
+  let held = w.holds source source_home (maybe_nan from n) sa has in
+  let c : ℕ = convert_bits from to word in
+  let c_is : c ≡ to_bits to (rounded to (nan_float from n)) =
+    pass_bits from to n word source_home held.0 held.1 parts.0 in
+  let clean : nan_bits to c ≡ false =
+    ap (nan_bits to) c_is ∙ rounded_clean to (nan_float from n) (sym (rounded-is_nan to _) ∙ parts.0) in
+  let is_result : result ≡ float to c = parts.1 ∙ ap (float to) (sym c_is) in
+  let fits : suits home (float to c) ≡ true = subst (λ v. suits home v ≡ true) is_result suited in
+  let lives = w.matched.lives target home at in
+  let s1 = record s { locals = set s.locals x (vfloat to c) } in
+  let w1 : NanMatches homes nans frame_local locals memory s1 =
+    nan_matches_keep w (get_elem?-set_other s.locals x frame_local (vfloat to c) apart) refl refl in
+  let loaded = record pushed { stack = vfloat from word ∷ pushed.stack } in
+  let converted = record pushed { stack = vfloat to c ∷ pushed.stack } in
+  let computes = executes_append
+    (executes_append (load_nan_local m pushed source source_home from n still sa has)
+      (exec_convert m loaded from to word pushed.stack refl))
+    (nan_check_keeps m converted to x c pushed.stack refl inside clean) in
+  ( record s1 { mem = store_le home.width c s.mem (w.matched.frame + home.offset) }
+  , executes_append
+      (push_address m s frame_local w.matched.frame home.offset w.matched.frame_is
+        (grind_qf (lives.0, lives.2)))
+      (executes_append computes
+        (store_float_local m s1 target home to c w1.matched at (float_home home to c fits).0))
+  , subst (λ v. NanMatches homes nans frame_local (update locals target v) memory
+        (record s1 { mem = store_le home.width c s.mem (w.matched.frame + home.offset) }))
+      (sym is_result) (nan_matches_scalar_store target home (float to c) w1 at fits) )
+
+-- When MIR's cast has no value, the rounded float is a NaN: the NaN check stops the machine with
+-- the out-of-bounds trap before the scratch local is pushed again and before the store.
+pub strict_nan_to_float_traps : {homes nans : Homes} {frame_local : ℕ} {locals : Locals} {memory : MirMemory}
+    (m : Module) (s : State) (from to : Format)
+    (target source : Local) (home source_home : Home) (n : Option ℕ) (x : ℕ)
+    → (w : NanMatches homes nans frame_local locals memory s)
+    → homes target ≡ some home
+    → nans source ≡ some source_home → locals source ≡ some (maybe_nan from n)
+    → ltb x (length s.locals) ≡ true
+    → rounded_value strict (Ty.float to) (maybe_nan from n) ≡ none
+    → s.mem.pages ≤ max_pages
+    → (steps : ℕ) × ((rest : Code)
+        → (run_for steps m (with_code s (prepend
+            (address_code frame_local home.offset
+              ++ ((((address_code frame_local source_home.offset ++ [ load_f from 0 ])
+                  ++ convert_code from to)
+                  ++ nan_kept_code to x)
+                ++ [ store_f to 0 ])) rest))).outcome
+          ≡ some (trapped trap_out_of_bounds))
+strict_nan_to_float_traps {homes} {nans} {frame_local} {locals} {memory} m s from to
+    target source home source_home n x w at sa has inside gone small =
+  let pushed = record s { stack = vi64 (w.matched.frame + home.offset) ∷ s.stack } in
+  let still : NanMatches homes nans frame_local locals memory pushed = nan_matches_keep w refl refl refl in
+  let word : ℕ = load_le source_home.width s.mem (w.matched.frame + source_home.offset) in
+  let held = w.holds source source_home (maybe_nan from n) sa has in
+  let c : ℕ = convert_bits from to word in
+  let bad : nan_bits to c ≡ true = trap_bits from to n word held.1 (strict_float_faults from to n gone) in
+  let lives = w.matched.lives target home at in
+  let loaded = record pushed { stack = vfloat from word ∷ pushed.stack } in
+  let converted = record pushed { stack = vfloat to c ∷ pushed.stack } in
+  let lead = address_code frame_local home.offset in
+  let load = (address_code frame_local source_home.offset ++ [ load_f from 0 ]) ++ convert_code from to in
+  let run : Executes m (lead ++ load) s converted = executes_append
+    (push_address m s frame_local w.matched.frame home.offset w.matched.frame_is
+      (grind_qf (lives.0, lives.2)))
+    (executes_append (load_nan_local m pushed source source_home from n still sa has)
+      (exec_convert m loaded from to word pushed.stack refl)) in
+  ( run.steps + 6
+  , λ rest.
+      let after = prepend [ store_f to 0 ] rest in
+      let tail = prepend [ local_get x ] after in
+      let reshape : prepend (lead ++ ((load ++ nan_kept_code to x) ++ [ store_f to 0 ])) rest
+          ≡ prepend ((lead ++ load) ++ nan_trap_code to x) tail =
+        prepend_append lead ((load ++ nan_kept_code to x) ++ [ store_f to 0 ]) rest
+          ∙ ap (prepend lead)
+              (prepend_append (load ++ nan_kept_code to x) [ store_f to 0 ] rest
+                ∙ prepend_append load (nan_kept_code to x) after
+                ∙ ap (prepend load) (prepend_append (nan_trap_code to x) [ local_get x ] after))
+          ∙ sym (prepend_append (lead ++ load) (nan_trap_code to x) tail
+              ∙ prepend_append lead load (prepend (nan_trap_code to x) tail)) in
+      ap (λ code. (run_for (run.steps + 6) m (with_code s code)).outcome) reshape
+        ∙ executes_then_stops {ys = nan_trap_code to x} tail 6 (trapped trap_out_of_bounds) run
+            (nan_check_traps m converted to x c pushed.stack tail refl inside bad small) )
