@@ -170,7 +170,9 @@ and the x86-64 and Linux layers.
   result passed by a hidden address is copied there before a `return` with no word
   (`copy_result`, `return_nothing`); and the caller's match comes back when the callee kept the
   caller's homes and MIR's blocks, which holds for a callee that writes linear memory only below
-  the caller's frame pointer and outside MIR's blocks (`callee_keeps`).
+  the caller's frame pointer and outside MIR's blocks (`callee_keeps`), or also inside live bytes
+  of MIR's memory when the updated memory's bytes match and came from the entry memory
+  (`callee_keeps_blocks`).
 - `PointerValues`: float and 128-bit values through a pointer. `f32.load`/`f64.load` with the
   pointer's address on the stack pushes the pattern that MIR's load reads (`load_float`), and
   `f32.store`/`f64.store` matches MIR's store of the pattern's bytes (`store_float`). A 128-bit
@@ -180,7 +182,11 @@ and the x86-64 and Linux layers.
   `WideMatches` (`wide_write_through`).
 - `Frames`: call frames on the wasm stack. `FrameWrites low high` says that linear memory changed
   only in `[low, high)`; it composes, widens, and holds for a store or a `memory.copy` inside the
-  range. `callee_home_below` puts every home of a callee's frame, which `aligned_prologue` makes
+  range. `FrameOrBlockWrites low high base` also allows writes in live bytes of `base`, with
+  `BlocksWithin` tracking that every live byte of an updated MIR memory came from `base` or
+  `[low, high)` across stores, stack allocations inside the frame, and frees;
+  `callee_frame_keeps_blocks` recovers the caller's match for the updated memory.
+  `callee_home_below` puts every home of a callee's frame, which `aligned_prologue` makes
   from the caller's frame pointer, at or below that pointer. `callee_frame_keeps` is
   `callee_keeps` with these premises. `ClearBelow` says that no MIR block has a byte in
   `[low, frame)`; it holds for a smaller range (`clear_narrow`) and after a block is added
@@ -200,12 +206,19 @@ and the x86-64 and Linux layers.
   top, as the backend does with its data above the 8 MiB stack, no block of MIR's first memory
   has a byte below that top (`first_clear`), and a mapping of pages at or above it keeps the
   range clear (`map_keeps_clear`).
-- `BodyWrites`: a body's writes. `RunsWithin` is a `RunsUnder` run with its `FrameWrites`. Each
+- `BodyWrites`: a body's writes. `RunsWithin` is a `RunsUnder` run with its `FrameWrites`, beside
+  `ExitsWithin` and `ReturnsWithin`. Each
   join of `Bodies` carries the writes of its parts (`within_then`, `within_block`,
   `within_exit`, `within_cond`, `within_misses`, `within_switch`, `passes_within`), and a leaf
   run gives them from what it did to linear memory (`within_same`, `within_store`,
   `within_copy`, `within_widen` for a nested callee). `callee_run_keeps` gives
-  `callee_frame_keeps` its `FrameWrites` from such a run of the callee's body.
+  `callee_frame_keeps` its `FrameWrites` from such a run of the callee's body, and
+  `callee_run_keeps_blocks` recovers the caller's match after a callee that also wrote into live
+  caller blocks and freed its own stack blocks. `WithinStatement`, `WithinBody`, `WithinArms`,
+  `statement_ends_in`, `body_ends_in` and `arms_ends_in` carry any reflexive, transitive write
+  relation over `Induction`'s body induction (with `to_lowers_body` and `to_ends` forgetting it);
+  `body_ends_within` instantiates it at `FrameWrites` (`finishes_runs_within` gives `RunsWithin`),
+  and `body_ends_or_blocks` at `FrameOrBlockWrites`.
 - `Bodies`: whole bodies. `RunsUnder` is a code run that holds under every list of outer
   control frames, with one count of steps, and that leaves a list of inner frames open (none for
   code that runs to its end, the frames inside the target for code that stops at an exit). Runs
@@ -247,9 +260,11 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
 
 - `Simulation`, `Lowerings`, `Control`, `Pointers` and `Calls` prove only the lowerings above.
   `BodyWrites` joins `FrameWrites` over every join of `Bodies`, so a callee body's run built
-  from them carries its writes; the leaves still take their own runs as premises, as below. A
-  callee that stores through a pointer into a caller's block changes MIR's memory, which
-  `callee_keeps` does not cover. `first_clear` takes the backend's placement of each static at or
+  from them carries its writes; the leaves still take their own runs as premises, as below.
+  `callee_keeps_blocks`, `callee_frame_keeps_blocks` and `callee_run_keeps_blocks` cover a callee
+  that stores through a pointer into a caller's block when its updated memory's bytes match linear
+  memory and came from the caller's entry memory. `first_clear` takes the backend's placement of
+  each static at or
   above the stack's top as a premise: no lemma yet ties `Placement.of_static` to the addresses
   that `data::place` gives from `STACK_SIZE` up, nor ties a mapping's address to the page
   allocator. `frame_slot` takes the frame's clear range and the frame pointer's alignment as
@@ -265,8 +280,10 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `EmitsStatement` gives exact code for a scalar assignment, a store, a return, an exit, an abort,
   an unreachable statement, a block, a loop, a `Cond`, a switch and a statement with storage or a
   witness, and only that the code grows for a call, a constant read, a bulk or vector statement
-  and the assignment of another rvalue or into a unit or fixed local. The run `Induction` builds is a `RunsUnder`, not a `RunsWithin`, so it does not
-  carry `FrameWrites` yet.
+  and the assignment of another rvalue or into a unit or fixed local. `Induction.body_ends` still
+  builds a `RunsUnder`; `BodyWrites.body_ends_within` carries `FrameWrites` (`finishes_runs_within`
+  gives `RunsWithin`) over `WithinBody`, and `body_ends_or_blocks` carries `FrameOrBlockWrites`,
+  with leaf, switch-subject and return write bounds as premises.
   The wasm64 backend's `proofs/Statements` runs some leaves from the bytes `emit_statement`
   states, on operands that are copied scalar locals or constants: a scalar assignment of a copy;
   of an integer compare; of plain wrapping `+`, `-`, `*`, `/` and `%`; of strict, saturating and

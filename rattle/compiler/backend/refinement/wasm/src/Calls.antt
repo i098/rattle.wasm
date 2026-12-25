@@ -250,6 +250,50 @@ return_nothing m s inner caller_locals caller_stack caller_code rest outer frame
 -- ## The callee keeps the caller's frame
 
 -- A callee that writes linear memory only inside its own frame, below the caller's frame pointer
+-- and from `low` up, or inside live blocks of MIR's memory, keeps the caller's match for `after`
+-- when `after`'s bytes match linear memory and every live address of `after` came from `memory`.
+-- The caller's homes lie at or above its frame pointer and outside every live block of `memory`,
+-- so the callee changed none of their bytes.
+pub callee_keeps_blocks : {homes : Homes} {frame_local : ℕ} {locals : Locals}
+    {memory after : MirMemory}
+    (s t : State) (low : ℕ)
+    → (matched : Matches homes frame_local locals memory s)
+    → get_elem? t.locals frame_local ≡ get_elem? s.locals frame_local
+    → get_elem? t.globals 0 ≡ some (vi64 matched.frame)
+    → t.mem.pages ≡ s.mem.pages
+    → ((a : ℕ) → (not (ltb a low) && ltb a matched.frame) ≡ false
+        → ((id : ℕ) (block : Block) → get_elem? memory id ≡ some block → has_address block a ≡ true → ⊥)
+        → t.mem.read a ≡ s.mem.read a)
+    → ((id : ℕ) (block : Block) (a : ℕ) → get_elem? after id ≡ some block → has_address block a ≡ true
+        → Encodes (block.contents a) (load_byte t.mem a))
+    → ((id : ℕ) (block : Block) (a : ℕ) → get_elem? after id ≡ some block → has_address block a ≡ true
+        → (old_id : ℕ) × (old : Block) × (get_elem? memory old_id ≡ some old) × (has_address old a ≡ true))
+    → Matches homes frame_local locals after t
+callee_keeps_blocks s t low matched same_frame pointer pages kept blocks_matched blocks_in = record {
+  frame = matched.frame;
+  frame_is = same_frame ∙ matched.frame_is;
+  stack_pointer = pointer;
+  apart = matched.apart;
+  lives = λ local home at. let old = matched.lives local home at in (old.0, rw pages old.1, old.2);
+  holds = λ local home value at has.
+    let old = matched.holds local home value at has in
+    (old.0, load_le_same home.width s.mem t.mem (matched.frame + home.offset)
+      (λ i above below.
+        kept i (grind_qf (above))
+          (λ id block b_at b_has.
+            absurd (false≢true
+              (sym (matched.private id block i local home b_at at b_has) ∙ grind_qf (above, below)))))
+      ∙ old.1);
+  bytes = blocks_matched;
+  in_memory = λ id block a at has.
+    let old = blocks_in id block a at has in
+    rw pages (matched.in_memory old.0 old.1 a old.2 old.3);
+  private = λ id block a local home at home_at has.
+    let old = blocks_in id block a at has in
+    matched.private old.0 old.1 a local home old.2 home_at old.3;
+}
+
+-- A callee that writes linear memory only inside its own frame, below the caller's frame pointer
 -- and from `low` up, keeps the caller's match: the caller's homes lie at or above its frame
 -- pointer, and no MIR block of the caller has a byte in `[low, frame)`. MIR's memory is the same
 -- after the call, as for a callee that stores through no pointer it was given.
@@ -264,8 +308,7 @@ pub callee_keeps : {homes : Homes} {frame_local : ℕ} {locals : Locals} {memory
         → (not (ltb a low) && ltb a matched.frame) ≡ false)
     → Matches homes frame_local locals memory t
 callee_keeps s t low matched same_frame pointer pages kept outside_frame =
-    caller_matches s t matched same_frame pointer pages
-      (λ local home at. load_le_same home.width s.mem t.mem (matched.frame + home.offset)
-        λ i above _. kept i (grind_qf (above)))
+    callee_keeps_blocks s t low matched same_frame pointer pages
+      (λ a out _. kept a out)
       (λ id block a at has. rw (kept a (outside_frame id block a at has)) (matched.bytes id block a at has))
-      (λ id block a at has. (block, at, has))
+      (λ id block a at has. (id, block, at, has))
