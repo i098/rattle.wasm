@@ -84,10 +84,10 @@ library to the front end's logic.
 - `map_pages_code`, `free_pages_code` and `unmap_wrapper_code` in `src/runtime.rt` state
   `IsMapPages head locked`, `IsFreePages head` and `IsUnmapWrapper head`: each routine's code is
   the `EncodesCode` of `specs/Runtime.antt`'s instruction list, then `end`. Each step of
-  `_map_pages` (`lock_if`, `round_up`, `search_step`, `take_range`, `grow_memory`, `unlock_if`)
+  `_map_pages` (`lock_if`, `round_up`, `room`, `search_step`, `take_range`, `grow_memory`, `unlock_if`)
   adds its named part of that list. `proofs/Ties.antt` equates those three instruction lists with
   the ones `RattleWasm.Allocator` proves keep every free-list range at or above `top` (under the
-  `huge_align + round_up_val size` headroom bound), so `map_keeps_clear` derives `top ≤ address`
+  free list's own `huge_align` headroom bound), so `map_keeps_clear` derives `top ≤ address`
   from `MapRetCap` instead of taking it as a premise.
 - Each lowering that `emit_statement` reaches, and `emit_body`, states that its output only grows
   (`grows`), and that it keeps the frame pointer's local, the locals' list and the first
@@ -216,8 +216,9 @@ range at its offset 0, and its end at offset 8. `_unmap_pages` adds the pages a 
 to the list, and joins them to the free ranges next to them. `_map_pages` takes the first range
 that is large enough, from its start, and fills the pages with zeros. It grows the memory only
 when no range is large enough, and adds the new pages to the list first, so that they join a free
-range at the end of the heap. A size of 0, or one that rounds up past `u64::MAX`, gives a null
-pointer, as does a memory that cannot grow. The routines take a lock only in a program that starts
+range at the end of the heap. A size of 0, or one within 4 MiB of `u64::MAX`, gives a null
+pointer, as does a memory that cannot grow or one whose end, plus 2 MiB and the size, passes
+`u64::MAX`, so no aligned start or end wraps. The routines take a lock only in a program that starts
 threads, as `src/target.rt` decides. `_start`
 copies the data segment into memory with `memory.init` when there is one, calls `main` and passes
 its returned status to `proc_exit`. `_panic` traps with `unreachable`; `_overflow`

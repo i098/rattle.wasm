@@ -112,18 +112,32 @@ grow_code head locked =
       if_else (code_of (when_locked locked (unlock_code head) ++ [ const (vi64 0), return ])) cnil,
       local_get 5 ] ++ memory_end ++ [ local_get 5, i64_binop b_sub, call 0, br 0 ]
 
--- The whole body of `_map_pages` before its `end`: a size of 0 or one past the last page maps
+-- The largest size `_map_pages` takes: 4 MiB below 2^64, so `need` plus the 2 MiB alignment stays
+-- below 2^64.
+abbrev pub map_limit : ℕ
+map_limit = 0xffff_ffff_ffc0_0000
+
+-- Before each walk, gives 0 unless the memory's end plus 2 MiB plus `need` fits in a u64: every
+-- range ends at or below the memory's end, so then neither an aligned start nor the start plus
+-- `need` wraps. It counts in pages, since the memory's end in bytes is 2^64 at the largest memory.
+abbrev pub room_code : ℕ → Bool → List Instr
+room_code head locked =
+    [ memory_size, const (vi64 0xffff_ffff_ffe0_0000), local_get 1, i64_binop b_sub, const (vi64 16),
+      i64_binop b_shr_u, i64_binop b_gt_u,
+      if_else (code_of (when_locked locked (unlock_code head) ++ [ const (vi64 0), return ])) cnil ]
+
+-- The whole body of `_map_pages` before its `end`: a size of 0 or one past `map_limit` maps
 -- nothing; `need` is the size in whole pages, and a mapping of 2 MiB or more is aligned to 2 MiB.
 abbrev pub map_pages_instrs : ℕ → Bool → List Instr
 map_pages_instrs head locked =
     [ local_get 0, i64_eqz, if_else (code_of [ const (vi64 0), return ]) cnil,
-      local_get 0, const (vi64 page_mask), i64_binop b_gt_u, if_else (code_of [ const (vi64 0), return ]) cnil,
+      local_get 0, const (vi64 map_limit), i64_binop b_gt_u, if_else (code_of [ const (vi64 0), return ]) cnil,
       local_get 0 ] ++ round_up_code
       ++ [ local_set 1, const (vi64 4096), local_set 7, local_get 1, const (vi64 0x20_0000), i64_binop b_ge_u,
       if_else (code_of [ const (vi64 0x20_0000), local_set 7 ]) cnil ]
       ++ when_locked locked (lock_code head)
-      ++ [ loop (code_of (const (vi64 head) ∷ local_set 2 ∷ block (code_of [ loop (code_of (search_code head locked)) ])
-          ∷ grow_code head locked)),
+      ++ [ loop (code_of (room_code head locked ++ (const (vi64 head) ∷ local_set 2
+          ∷ block (code_of [ loop (code_of (search_code head locked)) ]) ∷ grow_code head locked))),
         unreachable ]
 
 -- `map_pages_code`'s bytes: the body's instructions, then the `end` that closes the function.

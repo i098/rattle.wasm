@@ -42,7 +42,8 @@ ghost { from RattleWasm.Decoding use ascii };
 ghost { from RattleWasm.Encoding use sleb, uleb };
 ghost {
     from Rattle.wasm64_backend.specs.Runtime use
-        IsFreePages, IsMapPages, IsUnmapWrapper, grow_code, lock_code, round_up_code, search_code, take_code, unlock_code, when_locked
+        IsFreePages, IsMapPages, IsUnmapWrapper, grow_code, lock_code, room_code, round_up_code, search_code, take_code,
+        unlock_code, when_locked
 };
 
 const START_ID: u64 = 2003;
@@ -717,8 +718,8 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
     ensures { IsMapPages head locked result }
 {
     let mut out = Emit::new();
-    // A size of 0 maps nothing, as on Linux, and neither does one whose rounding passes the
-    // largest u64.
+    // A size of 0 maps nothing, as on Linux, and neither does one within 4 MiB of the largest u64:
+    // no memory holds it, and refusing it keeps `need` and the 2 MiB alignment from wrapping.
     local(&mut out, LOCAL_GET, 0);
     out.byte(I64_EQZ);
     empty_block(&mut out, IF);
@@ -726,7 +727,7 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
     out.byte(RETURN);
     out.byte(END);
     local(&mut out, LOCAL_GET, 0);
-    const64(&mut out, !(PAGE - 1));
+    const64(&mut out, !(2 * HUGE - 1));
     out.byte(I64_GT_U);
     empty_block(&mut out, IF);
     const64(&mut out, 0);
@@ -746,6 +747,7 @@ fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
     out.byte(END);
     lock_if(&mut out, head, locked);
     empty_block(&mut out, LOOP);
+    room(&mut out, head, locked);
     const64(&mut out, head);
     local(&mut out, LOCAL_SET, 2);
     empty_block(&mut out, BLOCK);
@@ -868,6 +870,27 @@ fn take_range(out: &mut Emit, head: u64, locked: bool)
     out.byte(RETURN);
 }
 
+/// Gives 0 before a walk unless the memory's end plus `HUGE` plus `need` fits in a u64. Each range
+/// ends at or below the memory's end, so then neither an aligned start nor the start plus `need`
+/// wraps. It compares pages, since the memory's end in bytes is 2^64 when the memory is largest;
+/// `need` is at most `2^64 - 2 * HUGE`, so the subtraction does not wrap either.
+fn room(out: &mut Emit, head: u64, locked: bool)
+    ensures { specs.Emits out.old out.new (room_code head locked) }
+{
+    memory_op(out, MEMORY_SIZE);
+    const64(out, !(HUGE - 1));
+    local(out, LOCAL_GET, 1);
+    out.byte(I64_SUB);
+    const64(out, 16);
+    out.byte(I64_SHR_U);
+    out.byte(I64_GT_U);
+    empty_block(out, IF);
+    unlock_if(out, head, locked);
+    const64(out, 0);
+    out.byte(RETURN);
+    out.byte(END);
+}
+
 /// One step of the walk down the free list from `prev`: leaves the inner block when the list ends,
 /// and takes a range that fits.
 fn search_step(out: &mut Emit, head: u64, locked: bool)
@@ -881,8 +904,9 @@ fn search_step(out: &mut Emit, head: u64, locked: bool)
     local(out, LOCAL_GET, 3);
     access(out, I64_LOAD, END_AT);
     local(out, LOCAL_SET, 4);
-    // The first aligned start in the range. Addresses stay far below the largest u64, so these
-    // sums do not wrap.
+    // The first aligned start in the range. `room` checked that the memory's end plus the
+    // alignment and `need` fits in a u64, and the range ends below the memory's end, so these sums
+    // do not wrap.
     local(out, LOCAL_GET, 3);
     local(out, LOCAL_GET, 7);
     out.byte(I64_ADD);
