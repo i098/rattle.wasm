@@ -124,6 +124,10 @@ library to the front end's logic.
   `proofs/CallStatements.antt` proves direct and indirect call statement runs from a callee
   body's fixed-step return, gives well-founded recursion on call depth, and maps the call-stack
   trap to MIR's `stack_overflow` abort status.
+  `proofs/Theorem.antt` states the refinement theorem: when `compile_program` returns bytes,
+  they decode to a module (`decodes_to`), and that module `IsCompiledFrom` the ghost source
+  (`compile_program_compiled_from`) given `ModuleSteps`, a related MIR state at every wasm step,
+  which no lemma builds yet.
 
 ## Module
 

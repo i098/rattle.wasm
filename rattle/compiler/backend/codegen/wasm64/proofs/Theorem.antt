@@ -1,0 +1,79 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The refinement theorem for `compile_program`: the bytes it returns decode to a module that
+-- `IsCompiledFrom` the ghost `Source`. `compile_program`'s contract gives the target, system calls,
+-- `main`'s signature and the start function's signature (`ProgramFacts`), and ties the source's
+-- functions, statics and `main` to what it compiled (`SourceFacts`). Every wasm run of the module
+-- is explained by a fair MIR run once `StepRuns` relates a MIR state to the module at every wasm
+-- step: `runs_as_of_step_runs` lifts that to `RunsAs`. No lemma builds `StepRuns` for the module
+-- yet, so `ModuleSteps` is the theorem's one premise.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Theorem ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from RattleBehavior.Behavior use HangingCalls, Source
+from RattleWasm.Binary use Binary, binary_bytes
+from RattleWasm.Decoding use decode
+from RattleWasm.Proofs.Decoding use Fits, decode-binary_bytes
+from RattleWasm.Proofs.Modules use Decodes
+from RattleWasm.Refinement use IsCompiledFrom
+from RattleWasm.StepSimulation use StepRuns, runs_as_of_step_runs
+from RattleWasm.Syntax use Module
+from Rattle.wasm64_backend.specs.Program use DecodesModule, ProgramFacts
+from Rattle.wasm64_backend.specs.Source use SourceFacts
+from Rattle.wasm64_backend.types use abi-Signature, data-Datum as Datum, module-Entry as Entry
+from std.List use List
+from std.Option use some
+from std.Path use ap, subst, ◌∙◌, ◌≡◌
+from RattleGenerated.Prelude use Result, Ok
+from RattleLemmas.Results use IfOk
+
+-- What the module still needs: a related MIR state at every wasm step, for every set of calls
+-- that may hang. It is the only premise of `compile_program_compiled_from`.
+abbrev pub ModuleSteps : Source → Module → Type 0
+ModuleSteps source m = (may_hang : HangingCalls) → StepRuns source m may_hang
+
+-- A module with `compile_program`'s program facts, whose every run is stepped by MIR, is compiled
+-- from the source.
+pub is_compiled_from :
+    {source : Source} {m : Module}
+    → ProgramFacts source m
+    → ModuleSteps source m
+    → IsCompiledFrom source m
+is_compiled_from facts steps = record {
+  is_for_wasm64 = facts.is_for_wasm64;
+  has_signature = facts.has_signature;
+  is_executable = record {
+    has_start_function = facts.has_start_function;
+    runs = λ may_hang. runs_as_of_step_runs (steps may_hang);
+  };
+}
+
+-- The bytes that `compile_program` returns decode to the module its contract names.
+pub decodes_to :
+    {bytes : List ℕ} (b : Binary) {m : Module}
+    → bytes ≡ binary_bytes b → Fits b → DecodesModule b m → decode bytes ≡ some m
+decodes_to b same fits module_is = ap decode same ∙ decode-binary_bytes b fits ∙ module_is
+
+-- What `compile_program` ensures of the bytes it returns, as its contract states it.
+abbrev pub Compiled :
+    Source → List Entry → List (ℕ × abi-Signature) → List Datum → ℕ → List ℕ → Type 0
+Compiled source entries declarations datums main bytes =
+    (b : Binary) × (bytes ≡ binary_bytes b) × Fits b × Decodes b
+      × (m : Module) × DecodesModule b m × ProgramFacts source m
+      × SourceFacts source entries declarations datums main
+
+-- When `compile_program` returns `Ok bytes`, those bytes decode to a module, and that module is
+-- compiled from the source once its runs are stepped by MIR.
+pub compile_program_compiled_from :
+    {source : Source} {entries : List Entry} {declarations : List (ℕ × abi-Signature)}
+    {datums : List Datum} {main : ℕ} {E : Type 0} {result : Result (List ℕ) E} {bytes : List ℕ}
+    → IfOk result (Compiled source entries declarations datums main)
+    → result ≡ Ok bytes
+    → (m : Module) × (decode bytes ≡ some m) × (ModuleSteps source m → IsCompiledFrom source m)
+compile_program_compiled_from {source = source} {entries = entries} {declarations = declarations}
+      {datums = datums} {main = main} ensured is_ok =
+    let made = subst (λ r. IfOk r (Compiled source entries declarations datums main)) is_ok ensured in
+    (made.4, decodes_to made.0 made.1 made.2 made.5, λ steps. is_compiled_from made.6 steps)
