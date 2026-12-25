@@ -553,9 +553,9 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `fd_write_step`), but neither says which bytes were written: that needs the raw calls to take
   pointers. `start_calls_main` assumes `_start`'s body is the runtime's `call main; i32.wrap_i64;
   call proc_exit` tail; `start_with_data_calls_main` covers the data-segment prefix before that
-  tail, but the whole argument-preparation sequence (`prep_arguments`, including `widen_pointers`'
-  loop and the `_map_pages` call's branch to the runtime routine) is not joined into one run, and
-  the runtime routines' `Keeps` proofs are not yet lifted into `RunsAs.Simulation`.
+  tail. `PrepArguments` joins the whole argument-preparation sequence (`prep_arguments`, with
+  `widen_pointers`' loop and the `_map_pages` call) into one run, and `RuntimeLift` lifts the
+  runtime routines' `Keeps` proofs to the states `RunsAs.Simulation` relates.
 - `//compiler/backend/codegen/wasm64:wasm64_backend_test` proves the backend's own contracts:
   no overflow, no lossy cast and no out-of-bounds index, for every input. It also checks
   `proofs/Theorem.antt`'s `compile_program_compiled_from`, which gives `IsCompiledFrom` from
