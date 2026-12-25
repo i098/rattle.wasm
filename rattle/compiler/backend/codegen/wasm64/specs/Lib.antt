@@ -8,7 +8,7 @@ pub mod TheConstants
 -- What it means for a lowering to emit wasm code: it adds bytes to the end of the function body
 -- that stand for those instructions in RattleWasm, and it changes nothing else.
 
-from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from RattleWasm.Binary use
     Body, Export, FuncType, Import, export_func, export_memory, import_func, import_shared_memory,
     valtype_code
@@ -446,16 +446,20 @@ load_half frame offset at into = frame_address frame offset ++ [ load_i64 8 fals
 abbrev pub store_half : (frame offset at from : ℕ) → List Instr
 store_half frame offset at from = frame_address frame offset ++ [ local_get from, store_i64 8 at ]
 
+-- The code that sets `low` and `high` to the halves of a constant's bits: the low 64 bits and the
+-- rest.
+abbrev pub constant_halves : (bits low high : ℕ) → List Instr
+constant_halves bits low high =
+    [ const (vi64 (bits % 2 ^ 64)), local_set low, const (vi64 (bits / 2 ^ 64)), local_set high ]
+
 -- A 128-bit operand's halves set into `low` and `high`: loaded from the copied local's own home,
--- which `locals` gives, or constants.
+-- which `locals` gives, or the halves of the constant's bits.
 abbrev pub LoadsHalves : (frame : ℕ) → (locals : List LocalInfo) → Operand → (low high : ℕ) → (old new : List ℕ) → Type 0
 LoadsHalves frame locals (Operand.Copy local) low high old new =
     (info : LocalInfo) × (get_elem? locals local ≡ some info) × (info.kind ≡ ValueKind.Fixed)
       × Emits old new (load_half frame info.offset 0 low ++ load_half frame info.offset 8 high)
-LoadsHalves _ _ (Operand.Constant _ _) low high old new =
-    (lo hi : ℕ) × Emits old new [ const (vi64 lo), local_set low, const (vi64 hi), local_set high ]
-LoadsHalves _ _ (Operand.WideConstant _ _) low high old new =
-    (lo hi : ℕ) × Emits old new [ const (vi64 lo), local_set low, const (vi64 hi), local_set high ]
+LoadsHalves _ _ (Operand.Constant _ bits) low high old new = Emits old new (constant_halves bits low high)
+LoadsHalves _ _ (Operand.WideConstant _ bits) low high old new = Emits old new (constant_halves bits low high)
 
 -- `low` and `high` stored as the halves of a 128-bit value in the frame.
 abbrev pub StoresHalves : (frame low high : ℕ) → (old new : List ℕ) → Type 0
