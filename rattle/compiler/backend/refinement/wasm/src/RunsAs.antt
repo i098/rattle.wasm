@@ -1,0 +1,521 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From a simulation of each compiled function's run, lift every wasm run to a fair MIR run
+-- that explains it at every time.
+
+from Prim.Native.Nat use zero, suc, ℕ, ◌≤◌, ◌<◌
+from RattleBehavior.Behavior use HangingCalls, Shows, Source, StartsIn, Status
+from RattleDenotation.Platform use Event as PlatformEvent
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use all
+from RattleMachine.Fairness use
+    IsFair, MayHang, Run, access_count, in_calls, is_runnable, missed_writes, mover
+from RattleMachine.History use Message
+from RattleMachine.Machine use
+    Outcome as MirOutcome, State as MirState, Step, StepBy, halted, is_asleep, pauses, running,
+    schedules
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World
+from RattleWasm.Machine use State as WasmState, Run as WasmRun, starting, step
+from RattleWasm.Refinement use
+    Explanation, RequestOf, RunsAs, WasmSnapshot, behavior_of, matched_events, outcome_status,
+    snapshot_of_state
+from RattleWasm.Syntax use Module
+from native.Bool use leb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, Subset, [], map, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A MIR state explains a wasm snapshot when it shows the same status and every observed wasm
+-- event is one of its system calls.
+abbrev pub ShowOf : MirState → WasmSnapshot → Type 0
+ShowOf mir seen =
+    (shown_status : Status) × (shown_trace : List PlatformEvent) ×
+    Shows mir shown_status shown_trace ×
+    (shown_status ≡ outcome_status seen.outcome) ×
+    Subset (map RequestOf (matched_events seen.outcome seen.trace)) shown_trace
+
+-- The shape of a MIR state that a simulated wasm state has reached: halted with some outcome and
+-- trace, or running with at most one thread.
+pub data Shape (mir : MirState) : Type 0 where
+  halted_shape : (outcome : MirOutcome) (trace : List PlatformEvent)
+      → mir ≡ halted outcome trace → Shape mir
+  running_shape : (threads : List Thread) (world : World)
+      → mir ≡ running threads world → length threads ≤ 1 → Shape mir
+
+-- A wasm state and the MIR state that explains it.
+pub record Related (wasm : WasmState) (mir : MirState) : Type 0 where
+  pub shows : ShowOf mir (snapshot_of_state wasm)
+  pub shape : Shape mir
+
+-- A MIR step that advances thread 0 while it is awake and passes over no pending write.
+pub data CleanStep (program : Program) : {a b : MirState} → Step program a b → Type 0 where
+  clean_step :
+      (threads : List Thread) (world : World) (thread : Thread) {after : MirState}
+      → (found : get_elem? threads 0 ≡ some thread)
+      → (awake : is_asleep world 0 ≡ false)
+      → (by : StepBy program threads world 0 thread after)
+      → (reads_latest : missed_writes (schedules threads world 0 thread found awake by) ≡ [])
+      → (shaped : Shape after)
+      → CleanStep program (schedules threads world 0 thread found awake by)
+
+abbrev CleanAction : (program : Program) → MirState → MirState → Type 0
+CleanAction program a b = (step : Step program a b) × CleanStep program step
+
+-- A clean walk of MIR steps, as the simulation of one wasm call supplies.
+pub data CleanWalk (program : Program) : MirState → MirState → Type 0 where
+  cw_nil : (state : MirState) → CleanWalk program state state
+  cw_step : (a b c : MirState) (step : Step program a b)
+      → CleanStep program step → CleanWalk program b c
+      → CleanWalk program a c
+
+-- One or more clean steps, as a real path.
+pub data RealPath (program : Program) : MirState → MirState → Type 0 where
+  r_last : (a b : MirState) → CleanAction program a b → RealPath program a b
+  r_more : (a b c : MirState) → CleanAction program a b
+      → RealPath program b c → RealPath program a c
+
+-- A non-empty path of clean actions, or a pause at a state with no clean step.
+pub data Path (program : Program) : MirState → MirState → Type 0 where
+  p_pause : (state : MirState) → Path program state state
+  p_real : (a b : MirState) → RealPath program a b → Path program a b
+
+real_from_walk :
+    {program : Program} {a b c : MirState}
+    (act : CleanAction program a b) (rest : CleanWalk program b c)
+    → RealPath program a c
+real_from_walk {a = a} {c = c} act (cw_nil state) = r_last a c act
+real_from_walk {a = a} {b = b} {c = c} act (cw_step a' b' c' step clean rest) =
+    r_more a b c act (real_from_walk (step, clean) rest)
+
+walk_path :
+    {program : Program} {a b : MirState} (walk : CleanWalk program a b)
+    → Path program a b
+walk_path (cw_nil state) = p_pause state
+walk_path (cw_step a b c step clean rest) = p_real a c (real_from_walk (step, clean) rest)
+
+real_length : {program : Program} {a b : MirState} → RealPath program a b → ℕ
+real_length (r_last _ _ _) = 1
+real_length (r_more _ _ _ _ rest) = suc (real_length rest)
+
+path_length : {program : Program} {a b : MirState} → Path program a b → ℕ
+path_length (p_pause state) = 1
+path_length (p_real a b real) = real_length real
+
+path_length_pos :
+    {program : Program} {a b : MirState} (path : Path program a b)
+    → 1 ≤ path_length path
+unfolding path_length real_length
+path_length_pos (p_pause state) = omega
+path_length_pos (p_real a b (r_last a' b' act)) = omega
+path_length_pos (p_real a b (r_more a' b' c' act rest)) = omega
+
+clean_missed :
+    {program : Program} {a b : MirState} {step : Step program a b}
+    → CleanStep program step → missed_writes step ≡ []
+clean_missed (clean_step _ _ _ _ _ _ reads_latest _) = reads_latest
+
+clean_shape :
+    {program : Program} {a b : MirState} {step : Step program a b}
+    → CleanStep program step → Shape b
+clean_shape (clean_step _ _ _ _ _ _ _ shaped) = shaped
+
+-- The simulation of each compiled function: a MIR state related to the wasm state it explains,
+-- reached from a start state, with a clean walk to the next related state at every wasm step.
+-- When the walk is empty, no thread is runnable at the related MIR state.
+pub data NilWalk (program : Program) : {a b : MirState} → CleanWalk program a b → Type 0 where
+  nil_walk : (state : MirState) → NilWalk program (cw_nil state)
+
+-- What a clean step is about to do: thread 0 moves.
+pub record TurnFacts (program : Program) (a b : MirState) (step : Step program a b) : Type 0 where
+  pub threads : List Thread
+  pub world : World
+  pub thread : Thread
+  pub source : a ≡ running threads world
+  pub found : get_elem? threads 0 ≡ some thread
+  pub awake : is_asleep world 0 ≡ false
+  pub moved : mover step ≡ some (0, thread)
+
+turn_facts :
+    {program : Program} {a b : MirState} {step : Step program a b}
+    → CleanStep program step → TurnFacts program a b step
+turn_facts (clean_step threads world thread found awake by reads_latest shaped) =
+    record {
+      threads = threads;
+      world = world;
+      thread = thread;
+      source = refl;
+      found = found;
+      awake = awake;
+      moved = refl;
+    }
+
+-- What the state is, as far as the thread list is concerned.
+abbrev state_running : MirState → Bool
+state_running (running threads world) = true
+state_running (halted outcome trace) = false
+
+abbrev state_thread_count : MirState → ℕ
+state_thread_count (running threads world) = length threads
+state_thread_count (halted outcome trace) = 0
+
+-- A running MIR state tucked into Shape has at most one thread.
+shape_sole :
+    (threads : List Thread) (world : World) → Shape (running threads world)
+    → length threads ≤ 1
+shape_sole threads world (running_shape other there same len) =
+    let eq_len : length threads ≡ length other = ap state_thread_count same in
+    subst (λ n. n ≤ 1) (sym eq_len) len
+shape_sole threads world (halted_shape outcome trace same) =
+    absurd (false≢true (sym (ap state_running same)))
+
+-- An element found at an index lies inside the list.
+get_elem?-lt :
+    {A : Type 0} (l : List A) {i : ℕ} {a : A}
+    → get_elem? l i ≡ some a → i < length l
+get_elem?-lt [] h = absurd (none-ne-some _ h)
+get_elem?-lt (x ∷ xs) {i = zero} h = omega
+get_elem?-lt (x ∷ xs) {i = suc i} h = omega (get_elem?-lt xs h)
+
+-- A runnable thread is in the thread list.
+runnable_thread_found :
+    (may : MayHang) (threads : List Thread) (world : World) (id : ℕ)
+    (found : Option Thread)
+    → get_elem? threads id ≡ found
+    → is_runnable may (running threads world) id ≡ true
+    → (thread : Thread) × (get_elem? threads id ≡ some thread)
+runnable_thread_found may threads world id none same runnable =
+    absurd (grind_qf only (same, runnable))
+runnable_thread_found may threads world id (some thread) same runnable =
+    (thread, same)
+
+runnable_thread :
+    (may : MayHang) (threads : List Thread) (world : World) (id : ℕ)
+    → is_runnable may (running threads world) id ≡ true
+    → (thread : Thread) × (get_elem? threads id ≡ some thread)
+runnable_thread may threads world id runnable =
+    runnable_thread_found may threads world id (get_elem? threads id) refl runnable
+
+-- With at most one thread, the only runnable thread is thread 0.
+runnable_index_zero :
+    (may : MayHang) (threads : List Thread) (world : World) (id : ℕ)
+    → length threads ≤ 1
+    → is_runnable may (running threads world) id ≡ true
+    → id ≡ 0
+runnable_index_zero may threads world id bound runnable =
+    let pair = runnable_thread may threads world id runnable in
+    let below = get_elem?-lt threads pair.1 in
+    omega only (below, bound)
+
+pub record Simulation (source : Source) (m : Module) (may_hang : HangingCalls) : Type 0 where
+  pub first : MirState
+  pub starts : StartsIn source first
+  pub at_start : Related (starting m) first
+  pub advance :
+      (wasm : WasmState) (mir : MirState) → Related wasm mir
+      → (next : MirState) × (walk : CleanWalk source.program mir next)
+        × Related (step m wasm) next
+  pub no_idle :
+      (wasm : WasmState) (mir : MirState) → Related wasm mir
+      → (next : MirState) (walk : CleanWalk source.program mir next)
+        (after : Related (step m wasm) next)
+      → (id : ℕ) → is_runnable (in_calls may_hang) mir id ≡ true
+      → NilWalk source.program walk → ⊥
+
+mod _ {source : Source} {m : Module} {may_hang : HangingCalls}
+    (d : Simulation source m may_hang) (wr : WasmRun m) where
+
+  -- The state and relatedness at every wasm time, and the clean walk to the next time.
+  next_checkpoint :
+      (t : ℕ) (ck : (mir : MirState) × Related (wr.state t) mir)
+      → (next : MirState) × (walk : CleanWalk source.program ck.0 next)
+        × Related (wr.state (suc t)) next
+  next_checkpoint t ck =
+      let out = d.advance (wr.state t) ck.0 ck.1 in
+      (out.0, out.1, subst (λ s. Related s out.0) (sym (wr.steps t)) out.2)
+
+  checkpoint : (t : ℕ) → (mir : MirState) × Related (wr.state t) mir
+  checkpoint zero = (d.first, subst (λ s. Related s d.first) (sym wr.starts) d.at_start)
+  checkpoint (suc t) =
+      let out = next_checkpoint t (checkpoint t) in
+      (out.0, out.2)
+
+  next_out :
+      (t : ℕ) → (next : MirState) × (walk : CleanWalk source.program (checkpoint t).0 next)
+        × Related (wr.state (suc t)) next
+  next_out t = next_checkpoint t (checkpoint t)
+
+  segment_path : (t : ℕ) → Path source.program (checkpoint t).0 (checkpoint (suc t)).0
+  unfolding checkpoint next_out
+  segment_path t = walk_path (next_out t).1
+
+  abbrev Cursor : Type 0
+  Cursor = (t : ℕ) × (mir : MirState) × Path source.program mir (checkpoint (suc t)).0
+
+  abbrev start_of : ℕ → Cursor
+  start_of t = (t, (checkpoint t).0, segment_path t)
+
+  advance_cursor : Cursor → Cursor
+  advance_cursor (t, mir, p_pause state) = start_of (suc t)
+  advance_cursor (t, mir, p_real a b (r_last a' b' act)) = start_of (suc t)
+  advance_cursor (t, mir, p_real a c (r_more a' mid c' act rest)) =
+      (t, mid, p_real mid c rest)
+
+  cursor : (time : ℕ) → Cursor
+  cursor zero = start_of zero
+  cursor (suc time) = advance_cursor (cursor time)
+
+  -- Every cursor is either at a segment start or part-way through a real path.
+  data CursorPlace : Cursor → Type 0 where
+    at_start_place : (k : ℕ) → CursorPlace (start_of k)
+    inside_place :
+        (t : ℕ) (mid : MirState)
+        (rest : RealPath source.program mid (checkpoint (suc t)).0)
+        → CursorPlace (t, mid, p_real mid (checkpoint (suc t)).0 rest)
+
+  start_place : (k : ℕ) → CursorPlace (start_of k)
+  start_place k = at_start_place k
+
+  place_after_start :
+      (k : ℕ) (from : MirState) (path : Path source.program from (checkpoint (suc k)).0)
+      → CursorPlace (advance_cursor (k, from, path))
+  unfolding advance_cursor checkpoint
+  place_after_start k from (p_pause state) = start_place (suc k)
+  place_after_start k from (p_real a end (r_last a' b' act)) = start_place (suc k)
+  place_after_start k from (p_real a end (r_more a' mid c act rest)) =
+      inside_place k mid rest
+
+  place_after_inside :
+      (t : ℕ) (mid : MirState)
+      (rest : RealPath source.program mid (checkpoint (suc t)).0)
+      → CursorPlace (advance_cursor (t, mid, p_real mid (checkpoint (suc t)).0 rest))
+  unfolding advance_cursor checkpoint
+  place_after_inside t mid (r_last a b act) = start_place (suc t)
+  place_after_inside t mid (r_more a m c act rest) = inside_place t m rest
+
+  place_next : (at : Cursor) (place : CursorPlace at) → CursorPlace (advance_cursor at)
+  unfolding checkpoint
+  place_next at (at_start_place k) =
+      place_after_start k (checkpoint k).0 (segment_path k)
+  place_next at (inside_place t mid rest) = place_after_inside t mid rest
+
+  cursor_place : (now : ℕ) → CursorPlace (cursor now)
+  unfolding cursor
+  cursor_place zero = start_place 0
+  cursor_place (suc now) = place_next (cursor now) (cursor_place now)
+
+  real_length_pos :
+      {mir end : MirState} (real : RealPath source.program mir end)
+      → 1 ≤ real_length real
+  unfolding real_length
+  real_length_pos (r_last a b act) = omega
+  real_length_pos (r_more a mid c act rest) = omega
+
+  real_finishes_by :
+      (steps : ℕ) (t : ℕ) (mir : MirState)
+      (real : RealPath source.program mir (checkpoint (suc t)).0)
+      (time : ℕ) → cursor time ≡ (t, mir, p_real mir (checkpoint (suc t)).0 real)
+      → real_length real ≡ steps
+      → (later : ℕ) × suc time ≤ later × cursor later ≡ start_of (suc t)
+  unfolding cursor advance_cursor checkpoint real_length
+  real_finishes_by zero t mir real time same count =
+      absurd (omega only (real_length_pos real, count))
+  real_finishes_by (suc k) t mir (r_last a b act) time same count =
+      (suc time, omega, ap advance_cursor same)
+  real_finishes_by (suc k) t mir (r_more a mid c act rest) time same count =
+      let smaller : real_length rest ≡ k = omega only (count) in
+      let found = real_finishes_by k t mid rest (suc time) (ap advance_cursor same) smaller in
+      (found.0, omega found.1, found.2)
+
+  finishes :
+      (t : ℕ) (mir : MirState) (path : Path source.program mir (checkpoint (suc t)).0)
+      (time : ℕ) → cursor time ≡ (t, mir, path)
+      → (later : ℕ) × suc time ≤ later × cursor later ≡ start_of (suc t)
+  unfolding cursor advance_cursor checkpoint
+  finishes t mir (p_pause state) time same =
+      (suc time, omega, ap advance_cursor same)
+  finishes t mir (p_real a c real) time same =
+      real_finishes_by (real_length real) t mir real time same refl
+
+  arrival : (k : ℕ) → (time : ℕ) × cursor time ≡ start_of k
+  unfolding cursor checkpoint
+  arrival zero = (zero, refl)
+  arrival (suc k) =
+      let earlier = arrival k in
+      let found = finishes k (checkpoint k).0 (segment_path k) earlier.0 earlier.1 in
+      (found.0, found.2)
+
+  arrival_rises : (k : ℕ) → suc (arrival k).0 ≤ (arrival (suc k)).0
+  unfolding arrival finishes
+  arrival_rises k =
+      (finishes k (checkpoint k).0 (segment_path k) (arrival k).0 (arrival k).1).1
+
+  arrival_is_late : (k : ℕ) → k ≤ (arrival k).0
+  arrival_is_late zero = omega
+  arrival_is_late (suc k) = omega (arrival_is_late k, arrival_rises k)
+
+  clock : ℕ → ℕ
+  clock k = (arrival k).0
+
+  edge_step : (at : Cursor) → Step source.program at.1 (advance_cursor at).1
+  unfolding checkpoint advance_cursor
+  edge_step (t, mir, p_pause state) = pauses state
+  edge_step (t, mir, p_real a c (r_last a' b' act)) = act.0
+  edge_step (t, mir, p_real a c (r_more a' mid c' act rest)) = act.0
+
+  edge_missed : (at : Cursor) → missed_writes (edge_step at) ≡ []
+  unfolding edge_step
+  edge_missed (t, mir, p_pause state) = refl
+  edge_missed (t, mir, p_real a c (r_last a' b' act)) = clean_missed act.1
+  edge_missed (t, mir, p_real a c (r_more a' mid c' act rest)) = clean_missed act.1
+
+  edge_shape : (at : Cursor) → Shape at.1 → Shape (advance_cursor at).1
+  unfolding advance_cursor checkpoint
+  edge_shape (t, mir, p_pause state) shape = shape
+  edge_shape (t, mir, p_real a c (r_last a' b' act)) shape = clean_shape act.1
+  edge_shape (t, mir, p_real a c (r_more a' mid c' act rest)) shape = clean_shape act.1
+
+  walk_first :
+      {program : Program} {a b : MirState} (walk : CleanWalk program a b)
+      → (next : MirState) × Step program a next
+  walk_first (cw_nil state) = (state, pauses state)
+  walk_first (cw_step a b c step clean rest) = (b, step)
+
+  turn_from_clean_b :
+      {a b : MirState} (shape : Shape a) (id : ℕ)
+      (stepped : Step source.program a b)
+      (clean : CleanStep source.program stepped)
+      → is_runnable (in_calls may_hang) a id ≡ true
+      → (thread : Thread) × (mover stepped ≡ some (id, thread))
+  turn_from_clean_b shape id stepped clean runnable =
+      let facts = turn_facts clean in
+      let at_running : is_runnable (in_calls may_hang) (running facts.threads facts.world) id ≡ true =
+          subst (λ mir. is_runnable (in_calls may_hang) mir id ≡ true) facts.source runnable in
+      let running_shape : Shape (running facts.threads facts.world) =
+          subst (λ mir. Shape mir) facts.source shape in
+      let bound : length facts.threads ≤ 1 = shape_sole facts.threads facts.world running_shape in
+      let zero = runnable_index_zero (in_calls may_hang) facts.threads facts.world id bound at_running in
+      let moved_at_step : mover stepped ≡ some (id, facts.thread) =
+          facts.moved ∙ ap (λ (n : ℕ). some (n, facts.thread)) (sym zero) in
+      (facts.thread, moved_at_step)
+
+  turn_of_walk :
+      (k : ℕ) (from next : MirState)
+      (walk : CleanWalk source.program from next)
+      (related : Related (wr.state k) from)
+      (after : Related (wr.state (suc k)) next)
+      (shape : Shape from) (id : ℕ)
+      → is_runnable (in_calls may_hang) from id ≡ true
+      → (thread : Thread) × (mover (walk_first walk).1 ≡ some (id, thread))
+  unfolding walk_first
+  turn_of_walk k from next (cw_nil state) related after shape id runnable =
+      let at_step : Related (step m (wr.state k)) next =
+          subst (λ s. Related s next) (wr.steps k) after in
+      absurd (d.no_idle (wr.state k) from related next (cw_nil state) at_step id runnable (nil_walk state))
+  turn_of_walk k from next (cw_step a b c first clean rest) related after shape id runnable =
+      turn_from_clean_b shape id first clean runnable
+
+  edge_mover_walk :
+      (t : ℕ) (mir : MirState)
+      (walk : CleanWalk source.program mir (checkpoint (suc t)).0)
+      → mover (edge_step (t, mir, walk_path walk)) ≡ mover (walk_first walk).1
+  unfolding edge_step walk_path walk_first real_from_walk
+  edge_mover_walk t mir (cw_nil state) = refl
+  edge_mover_walk t mir (cw_step a b c first clean (cw_nil state)) = refl
+  edge_mover_walk t mir (cw_step a b c first clean (cw_step d e f next another rest)) = refl
+
+  turn_at_start :
+      (k : ℕ) (shape : Shape (checkpoint k).0) (id : ℕ)
+      → is_runnable (in_calls may_hang) (checkpoint k).0 id ≡ true
+      → (thread : Thread) × (mover (edge_step (start_of k)) ≡ some (id, thread))
+  unfolding segment_path edge_step
+  turn_at_start k shape id runnable =
+      let got = turn_of_walk k (checkpoint k).0 (next_out k).0 (next_out k).1
+        (checkpoint k).1 (next_out k).2 shape id runnable in
+      (got.0, edge_mover_walk k (checkpoint k).0 (next_out k).1 ∙ got.1)
+
+  turn_from_clean :
+      (at : Cursor) (step : Step source.program at.1 (advance_cursor at).1)
+      (clean : CleanStep source.program step)
+      (same : edge_step at ≡ step)
+      (shape : Shape at.1) (id : ℕ)
+      → is_runnable (in_calls may_hang) at.1 id ≡ true
+      → (thread : Thread) × (mover (edge_step at) ≡ some (id, thread))
+  turn_from_clean at step clean same shape id runnable =
+      let got = turn_from_clean_b shape id step clean runnable in
+      (got.0, ap mover same ∙ got.1)
+
+  turn_at :
+      (at : Cursor) (place : CursorPlace at) (shape : Shape at.1) (id : ℕ)
+      → is_runnable (in_calls may_hang) at.1 id ≡ true
+      → (thread : Thread) × (mover (edge_step at) ≡ some (id, thread))
+  unfolding edge_step advance_cursor
+  turn_at at (at_start_place k) shape id runnable = turn_at_start k shape id runnable
+  turn_at at (inside_place t mid (r_last a b act)) shape id runnable =
+      turn_from_clean at act.0 act.1 refl shape id runnable
+  turn_at at (inside_place t mid (r_more a m c act rest)) shape id runnable =
+      turn_from_clean at act.0 act.1 refl shape id runnable
+
+  run_state : (time : ℕ) → MirState
+  run_state time = (cursor time).1
+
+  shape_at : (time : ℕ) → Shape (run_state time)
+  unfolding run_state checkpoint cursor
+  shape_at zero = (checkpoint zero).1.shape
+  shape_at (suc time) = edge_shape (cursor time) (shape_at time)
+
+  mir_run : Run source.program
+  unfolding run_state cursor advance_cursor
+  mir_run = record {
+    state = run_state;
+    step = λ time. edge_step (cursor time);
+  }
+
+  explains : (time : ℕ) → ShowOf (run_state (clock time)) (snapshot_of_state (wr.state time))
+  unfolding run_state cursor clock arrival
+  explains time =
+      let same : run_state (clock time) ≡ (checkpoint time).0 =
+          ap (λ (at : Cursor). at.1) (arrival time).1 in
+      subst (λ mir. ShowOf mir (snapshot_of_state (wr.state time))) (sym same)
+        (checkpoint time).1.shows
+  fair : IsFair (in_calls may_hang) mir_run
+  unfolding mir_run run_state cursor edge_step
+  fair = record {
+    to_threads = λ id now.
+        (now, omega, λ runnable.
+          let turn = turn_at (cursor now) (cursor_place now) (shape_at now) id runnable in
+          (turn.0, turn.1));
+    to_writes = λ now.
+        (now, λ time _.
+          let none_here : missed_writes (mir_run.step time) ≡ [] =
+              edge_missed (cursor time) in
+          subst (λ writes. all (λ (write : Message). leb (access_count (mir_run.state now)) write.access) writes ≡ true)
+            (sym none_here) refl);
+  }
+
+  explanation : Explanation source may_hang (behavior_of wr)
+  unfolding mir_run run_state cursor advance_cursor checkpoint edge_step clock
+  explanation = record {
+    run = mir_run;
+    starts = subst (λ state. StartsIn source state) refl d.starts;
+    is_fair = fair;
+    clock = clock;
+    never_goes_back = λ time. omega (arrival_rises time);
+    never_stops = λ target. (target, arrival_is_late target);
+    explains = explains;
+  }
+
+-- The lift: a simulation of every wasm step yields the full refinement statement.
+pub runs_as_of_simulation :
+    {source : Source} {m : Module} {may_hang : HangingCalls}
+    (d : Simulation source m may_hang)
+    → RunsAs source m may_hang
+runs_as_of_simulation d = record {
+  is_explained = λ run time.
+      let why = explanation d run in
+      ∣ (why.run, why.clock time, why.starts, why.explains time) ∣₁;
+  is_allowed = λ run. ∣ explanation d run ∣₁;
+}

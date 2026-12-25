@@ -322,6 +322,13 @@ and the x86-64 and Linux layers.
   refuses a size above `map_limit` (4 MiB below `2 ^ 64`), and before each walk its `room_code`
   returns 0 unless the memory, 2 MiB and `need` fit below `2 ^ 64` (`room_keeps`), so neither
   the aligned start nor `start + need` wraps.
+- `RunsAs`: the lift from a simulation (`Simulation`) of the compiled function's wasm run to
+  `RunsAs`. A clean step advances thread 0 while it is awake and passes over no pending write.
+  `runs_as_of_simulation` follows each wasm step's clean walk one MIR step at a time: every cursor
+  is at a segment start or part-way through a real path (`CursorPlace`), so every runnable thread
+  moves (`turn_at`, `fair`) and every checkpoint explains the wasm snapshot (`explains`) at a
+  nondecreasing clock that reaches every target (`arrival_is_late`). When a walk is empty at a
+  related state, no thread is runnable (`no_idle`), so pauses are excluded.
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
