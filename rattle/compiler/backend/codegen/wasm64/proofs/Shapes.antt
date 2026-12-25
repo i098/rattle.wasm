@@ -1,0 +1,609 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The control shape of what `emit_body`, `emit_statement`, `emit_switch`, `emit_arms` and `emit_keys`
+-- append, against `RattleWasm.Shapes`.
+
+from RattleGenerated.Prelude use ThisTarget
+mod Shapes ⦃this_target : ThisTarget⦄ where
+
+use Rattle.wasm64_backend.crate.needs as goal
+from Rattle.goal_lemmas.specs.Bridge use usual
+from Rattle.wasm64_backend.specs use Appends, Grows, OpenLeaf, OpenPush, OpenStore
+from Rattle.wasm64_backend.crate.proofs use grows-appends, grows-refl, inl, inr, ◌⨾◌
+from Rattle.mir.specs.Bodies use body_of, statement_of
+from Rattle.mir.specs.Meaning use operand_of
+from Rattle.wasm64_backend.specs use BodyShape, StatementShape, is_leaf
+from RattleWasm.Shapes use bytes_block, bytes_cond, bytes_exit, bytes_loop
+from RattleWasm.Encoding use const_bytes, uleb
+from RattleWasm.Values use vi64
+from Rattle.wasm64_backend.crate.proofs use codegen-impl-Codegen-a-emit_statement-returns-clause-grows
+from RattleWasm.Shapes use bytes_leaf
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Results use OnOk
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleWasm.Shapes use so_far_end, so_far_start, so_far_step
+from Prim.Native.Nat use suc, suc-le-suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from std.List use List, [], append_assoc, append-nil, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Bool use Bool, beq, cond, false, true
+from Rattle.core.specs.Sequences.Slice use Gets
+from native.Nat use le_refl, le_of_lt, sub_self, zero-lt-suc
+from Rattle.wasm64_backend.specs use ExitScan, InSwitch, emits_body_step
+from RattleWasm.Induction use wasm_depth
+from std.List use reverse, reverse-append
+from native.List use length, take-length
+from std.Option use some, some-injective
+from native.List use get_elem?, take
+from RattleWasm.Shapes use arms_so_far_next, arms_so_far_end, arms_so_far_start, bytes_switch, keys_so_far_end
+from RattleWasm.Shapes use keys_so_far_skip, keys_so_far_start, keys_so_far_test
+from Rattle.mir.specs.Bodies use arms_with
+from Rattle.wasm64_backend.crate.proofs use grows-from-appends, grows-from-eq, grows-then-eq, pop-push
+from native.Bits use bit_and-two-pow-sub-one, two-pow-lt-two-pow, two-pow-pos
+from native.Nat use lt_of_le_of_lt, mod-eq_of_lt, one-mul
+from native.List use length-append, take-append_of_le
+from Prim.Native.Nat use bit_and, ◌%◌, ◌^◌
+from RattleLemmas.Proofs.Tests use leb_of_le, not-leb_of_lt
+from Rattle.wasm64_backend.specs use appends_then, keys_end, keys_skip, keys_test, arms_end, arms_next
+from native.Bool use leb
+
+-- An index whose element is there is below the length.
+get_elem?-some-lt : {A : Type 0} (l : List A) {i : ℕ} {a : A} → get_elem? l i ≡ some a → i < length l
+get_elem?-some-lt [] never = absurd (cc only never)
+get_elem?-some-lt (x ∷ xs) {i = zero} _ = zero-lt-suc _
+get_elem?-some-lt (x ∷ xs) {i = suc i} at = suc-le-suc (get_elem?-some-lt xs at)
+
+-- Bytes appended after bytes appended are appended.
+appends-then : (old mid new a b : List ℕ) → Appends old mid a → Appends mid new b → Appends old new (a ++ b)
+appends-then old mid new a b am mb = mb ∙ (ap (λ it. it ++ b) am ∙ append_assoc old a b)
+
+pub codegen-impl-Codegen-a-emit_body-loop-body-init {𝓁} : goal.codegen-impl-Codegen-a-emit_body-loop-body-init-goal {𝓁}
+codegen-impl-Codegen-a-emit_body-loop-body-init known =
+    (grows-refl known.args.self.old.out, (λ end rest. rest), refl, refl, refl, refl, refl,
+      ([], sym (append-nil known.args.self.old.out), so_far_start OpenLeaf OpenPush (OpenStore _) _ _))
+
+-- The invariant's parts, in order: growth, the `EmitsBody` continuation, the frame local, locals,
+-- `tmp_i64`, `tmp_f64`, `control`, then the bytes so far, their `Appends` and the `BodySoFar` for
+-- what is left.
+pub codegen-impl-Codegen-a-emit_body-loop-body-preserved {𝓁} : goal.codegen-impl-Codegen-a-emit_body-loop-body-preserved-goal {𝓁}
+codegen-impl-Codegen-a-emit_body-loop-body-preserved known =
+    let inv = known.loop-body.invariant in
+    let keeps = rw known.in_ok-emit_statement.is at known.emit_statement.ensures.keeps in
+    let grows = known.emit_statement.ensures.grows in
+    let shape = rw known.in_ok-emit_statement.is at known.emit_statement.ensures.shape in
+    let takes = (rw known.in-Some.is at known.next.ensures.value).lower in
+    let so = inv.7 in
+    let first = rw (inv.4, inv.6) at shape.1 in
+    let emitted = rw known.in_ok-emit_statement.is at known.emit_statement.ensures.out in
+    let step = rw (inv.2, inv.3, inv.4, inv.5) at emitted in
+    (inv.0 ⨾ grows, (λ end rest. inv.1 end (emits_body_step known.in-Some.field-0 takes step rest)),
+      keeps.0 ∙ inv.2, keeps.1 ∙ inv.3, keeps.2 ∙ inv.4, keeps.3 ∙ inv.5, keeps.4 ∙ inv.6,
+      (so.0 ++ shape.0, appends-then _ _ _ so.0 shape.0 so.1 shape.2,
+        so_far_step OpenLeaf OpenPush (OpenStore _) (rw takes at so.2) first))
+
+pub codegen-impl-Codegen-a-emit_body-returns-clause-shape {𝓁} : goal.codegen-impl-Codegen-a-emit_body-returns-clause-shape-goal {𝓁}
+codegen-impl-Codegen-a-emit_body-returns-clause-shape known =
+    let inv = known.loop-body.invariant in
+    let done = (rw known.in-None.is at known.next.ensures.value).lower in
+    let so = inv.7 in
+    (so.0, so_far_end OpenLeaf OpenPush (OpenStore _) (rw done.0 at so.2), rw (known.end-self) so.1)
+
+-- One frame further out in `Exit`'s search: the prefix gains the frame at `position` on its inner end.
+take-suc-at : (control : List Bool) (position : ℕ) (frame : Bool) → get_elem? control position ≡ some frame
+    → take (suc position) control ≡ take position control ++ [ frame ]
+take-suc-at [] _ _ never = absurd (cc only never)
+take-suc-at (x ∷ xs) zero frame at = ap (λ it. [ it ]) (some-injective _ _ at)
+take-suc-at (x ∷ xs) (suc position) frame at = ap (λ it. x ∷ it) (take-suc-at xs position frame at)
+
+-- The frames before `suc position`, innermost first, start with the frame at `position`.
+reverse-take-suc-at : (control : List Bool) (position : ℕ) (frame : Bool) → get_elem? control position ≡ some frame
+    → reverse (take (suc position) control) ≡ frame ∷ reverse (take position control)
+reverse-take-suc-at control position frame at =
+    ap reverse (take-suc-at control position frame at) ∙ reverse-append (take position control) [ frame ]
+
+-- The search starts at the innermost frame, having passed none.
+exit-scan-start : (control : List Bool) (depth : ℕ) → ExitScan control depth (length control) depth
+exit-scan-start control depth =
+    (le_refl (length control),
+      rw (take-length control, sub_self (length control)) omega)
+
+sub-suc-one : (n : ℕ) → suc n - 1 ≡ n
+sub-suc-one n = omega
+
+beq-is-true : (b : Bool) → beq b true ≡ true → b ≡ true
+beq-is-true true _ = refl
+beq-is-true false never = absurd (cc only never)
+
+beq-is-false : (b : Bool) → beq b true ≡ false → b ≡ false
+beq-is-false true never = absurd (cc only never)
+beq-is-false false _ = refl
+
+-- A frame that is not the target adds one to the depth, and a `block` or `loop` among them takes
+-- one off what is left.
+exit-scan-step : (control : List Bool) (depth position remaining : ℕ) (frame : Bool)
+    → ExitScan control depth (suc position) remaining → get_elem? control position ≡ some frame
+    → (frame ≡ true → remaining ≡ 0 → ⊥)
+    → ExitScan control depth position (cond frame (remaining - 1) remaining)
+exit-scan-step control depth position zero true _ _ not_target = absurd (not_target refl refl)
+exit-scan-step control depth position (suc remaining) true (inside, total) at not_target =
+    let step : wasm_depth (reverse (take (suc position) control)) (suc remaining)
+          ≡ suc (wasm_depth (reverse (take position control)) remaining) =
+        ap (λ it. wasm_depth it (suc remaining)) (reverse-take-suc-at control position true at) in
+    let lt = get_elem?-some-lt control at in
+    let total' : wasm_depth (reverse control) depth ≡ (length control - position) + wasm_depth (reverse (take position control)) remaining =
+        omega (total, step, lt) in
+    (le_of_lt lt, rw (sub-suc-one remaining) total')
+exit-scan-step control depth position remaining false (inside, total) at not_target =
+    let step : wasm_depth (reverse (take (suc position) control)) remaining
+          ≡ suc (wasm_depth (reverse (take position control)) remaining) =
+        ap (λ it. wasm_depth it remaining) (reverse-take-suc-at control position false at) in
+    let lt = get_elem?-some-lt control at in
+    (le_of_lt lt, omega (total, step, lt))
+
+-- The search stops at the target: the depth counts the frames it passed.
+exit-scan-hit : (control : List Bool) (depth position : ℕ)
+    → ExitScan control depth (suc position) 0 → get_elem? control position ≡ some true
+    → wasm_depth (reverse control) depth ≡ length control - 1 - position
+exit-scan-hit control depth position (inside, total) at =
+    let step : wasm_depth (reverse (take (suc position) control)) 0 ≡ 0 =
+        ap (λ it. wasm_depth it 0) (reverse-take-suc-at control position true at) in
+    omega (total, step, inside)
+
+-- `Exit`'s search starts at the innermost frame with the whole depth left.
+pub codegen-impl-Codegen-a-emit_statement-loop-position-init {𝓁} : goal.codegen-impl-Codegen-a-emit_statement-loop-position-init-goal {𝓁}
+codegen-impl-Codegen-a-emit_statement-loop-position-init known =
+    (refl, subst (λ p. ExitScan known.args.self.old.control known.in-Exit.field-0 p known.in-Exit.field-0)
+      (sym known.len-position.ensures.value) (exit-scan-start known.args.self.old.control known.in-Exit.field-0))
+
+-- The frame before `position` is the one `get` read: a `block` or `loop` that is not the target takes
+-- one off what is left, an `if` takes none.
+pub codegen-impl-Codegen-a-emit_statement-loop-position-preserved {𝓁} : goal.codegen-impl-Codegen-a-emit_statement-loop-position-preserved-goal {𝓁}
+codegen-impl-Codegen-a-emit_statement-loop-position-preserved known =
+    let control = known.args.self.old.control in
+    let back : known.loop-position.position ≡ suc known.position.result =
+        omega (known.position.is, known.loop-position-test.is) in
+    let scan = subst (λ p. ExitScan control known.in-Exit.field-0 p known.loop-position.remaining) back
+        known.loop-position.invariant.1 in
+    let gets = subst (λ l. Gets (known.position.result < length l)
+        (λ frame. get_elem? l known.position.result ≡ some frame.now) known.get.result)
+        known.deref.ensures.value known.get.ensures.value in
+    let step : (frame : Bool) → get_elem? control known.position.result ≡ some frame
+          → (frame ≡ true → known.loop-position.remaining ≡ 0 → ⊥)
+          → ExitScan control known.in-Exit.field-0 known.position.result
+              (cond frame (known.loop-position.remaining - 1) known.loop-position.remaining) =
+        λ frame.
+        exit-scan-step control known.in-Exit.field-0 known.position.result known.loop-position.remaining frame scan in
+    (refl, elim known.after-match-get.branch [
+      | inl way ↦
+          let block = rw (beq-is-true way.in-Some.field-0.now way.if-get-eq.is) at
+              (subst (Gets _ _) way.in-Some.is gets).1 in
+          rw (way.remaining-is ∙ way.remaining.is) (step true block (λ _. way.if-remaining-eq0.is))
+      | inr way ↦ rw way.remaining-is (elim way.not-in-Some.branch [
+          | inl none ↦ absurd ((subst (Gets _ _) none.in-None.is gets)
+              (omega (scan.0)))
+          | inr other ↦
+              let frame = rw (beq-is-false other.in-Some.field-0.now other.if-get-eq.is) at
+                  (subst (Gets _ _) other.in-Some.is gets).1 in
+              step false frame (λ never. absurd (cc only never)) ]) ])
+
+on-ok-always : {T E : Type 0} {F : Type 0} (r : Result T E) → F → OnOk r F
+on-ok-always (Ok _) fact = fact
+on-ok-always (Err _) _ = tt
+
+-- A leaf statement: any bytes it appends have the shape, since a leaf's code is left open.
+leaf-shape : (tmp : ℕ) (control : List Bool) (statement : Mir.Statement) (old new : List ℕ)
+    → is_leaf statement ≡ true → Grows old new → StatementShape tmp control statement old new
+leaf-shape tmp control statement old new leaf grows =
+    let more = grows-appends old new grows in
+    (more.0, bytes_leaf leaf, more.1)
+
+-- A store of a wide constant, or of a copy of no bytes, is a leaf.
+pub codegen-impl-Codegen-a-emit_statement-returns-else-value-clause-shape {𝓁} :
+    goal.codegen-impl-Codegen-a-emit_statement-returns-else-value-clause-shape-goal {𝓁}
+codegen-impl-Codegen-a-emit_statement-returns-else-value-clause-shape known =
+    on-ok-always known.store_wide_constant.result
+      (leaf-shape known.args.self.old.tmp_i64.field-0 known.args.self.old.control (statement_of known.args.statement)
+        known.args.self.old.out known.args.self.new.out (rw known.in-Store.is refl)
+        (known.emit_place_address-info.ensures.grows ⨾ known.store_wide_constant.ensures.grows))
+
+pub codegen-impl-Codegen-a-emit_statement-returns-then-size-eq0-clause-shape {𝓁} :
+    goal.codegen-impl-Codegen-a-emit_statement-returns-then-size-eq0-clause-shape-goal {𝓁}
+codegen-impl-Codegen-a-emit_statement-returns-then-size-eq0-clause-shape known =
+    leaf-shape known.args.self.old.tmp_i64.field-0 known.args.self.old.control (statement_of known.args.statement)
+      known.args.self.old.out known.args.self.new.out (rw known.in-Store.is refl)
+      (known.emit_place_address-info.ensures.grows ⨾ known.op.ensures.grows)
+
+-- ## The structured statements
+--
+-- Each takes the steps' `Appends` in the order `emit_statement` writes them. `control` has the
+-- innermost frame last, so a pushed frame is the head of the reversed stack.
+
+block-shape : (tmp : ℕ) (control : List Bool) (body : Mir.Body) (old o1 o2 o3 new : List ℕ)
+    → Appends old o1 [ 0x02 ] → Appends o1 o2 [ 0x40 ] → BodyShape tmp (control ++ [ true ]) body o2 o3
+    → Appends o3 new [ 0x0b ] → StatementShape tmp control (Mir.block body) old new
+block-shape tmp control body old o1 o2 o3 new a1 a2 (inner, bb, a3) a4 =
+    (_, bytes_block (rw (reverse-append control [ true ]) at bb),
+      appends-then old o3 new (0x02 ∷ 0x40 ∷ inner) [ 0x0b ]
+        (appends-then old o2 o3 [ 0x02, 0x40 ] inner (appends-then old o1 o2 [ 0x02 ] [ 0x40 ] a1 a2) a3) a4)
+
+loop-shape : (tmp : ℕ) (control : List Bool) (body : Mir.Body) (old o1 o2 o3 o4 o5 new : List ℕ)
+    → Appends old o1 [ 0x03 ] → Appends o1 o2 [ 0x40 ] → BodyShape tmp (control ++ [ true ]) body o2 o3
+    → Appends o3 o4 [ 0x0c ] → Appends o4 o5 (uleb 0) → Appends o5 new [ 0x0b ]
+    → StatementShape tmp control (Mir.loop body) old new
+loop-shape tmp control body old o1 o2 o3 o4 o5 new a1 a2 (inner, bb, a3) a4 a5 a6 =
+    let a = appends-then old o2 o3 [ 0x03, 0x40 ] inner (appends-then old o1 o2 [ 0x03 ] [ 0x40 ] a1 a2) a3 in
+    let b = appends-then old o3 o4 (0x03 ∷ 0x40 ∷ inner) [ 0x0c ] a a4 in
+    let c = appends-then old o4 o5 ((0x03 ∷ 0x40 ∷ inner) ++ [ 0x0c ]) (uleb 0) b a5 in
+    let d = appends-then old o5 new (((0x03 ∷ 0x40 ∷ inner) ++ [ 0x0c ]) ++ uleb 0) [ 0x0b ] c a6 in
+    (_, bytes_loop (rw (reverse-append control [ true ]) at bb),
+      subst (λ m. Appends old new (0x03 ∷ 0x40 ∷ m ++ [ 0x0b ])) (append_assoc inner [ 0x0c ] (uleb 0)) d)
+
+-- The order `emit_statement` writes a `cond` in, regrouped as `bytes_cond` states it.
+cond-bytes : (push cb ys ns : List ℕ)
+    → (((((((push ++ cb) ++ [ 0x52 ]) ++ [ 0x04 ]) ++ [ 0x40 ]) ++ ys) ++ [ 0x05 ]) ++ ns) ++ [ 0x0b ]
+      ≡ push ++ (cb ++ (0x52 ∷ (0x04 ∷ 0x40 ∷ ys ++ 0x05 ∷ ns ++ [ 0x0b ])))
+cond-bytes (x ∷ push) cb ys ns = ap (λ it. x ∷ it) (cond-bytes push cb ys ns)
+cond-bytes [] (x ∷ cb) ys ns = ap (λ it. x ∷ it) (cond-bytes [] cb ys ns)
+cond-bytes [] [] ys ns = ap (λ m. 0x52 ∷ 0x04 ∷ 0x40 ∷ (m ++ [ 0x0b ])) (append_assoc ys [ 0x05 ] ns)
+
+cond-shape : (tmp : ℕ) (control : List Bool) (condition : Mir.Operand) (on_true on_false : Mir.Body)
+    (old o1 o2 o3 o4 o5 o6 o7 o8 new push : List ℕ)
+    → Appends old o1 push → Appends o1 o2 (const_bytes (vi64 0)) → Appends o2 o3 [ 0x52 ] → Appends o3 o4 [ 0x04 ]
+    → Appends o4 o5 [ 0x40 ] → BodyShape tmp (control ++ [ false ]) on_true o5 o6 → Appends o6 o7 [ 0x05 ]
+    → BodyShape tmp (control ++ [ false ]) on_false o7 o8 → Appends o8 new [ 0x0b ]
+    → StatementShape tmp control (Mir.cond condition on_true on_false) old new
+cond-shape tmp control condition on_true on_false old o1 o2 o3 o4 o5 o6 o7 o8 new push
+    a1 a2 a3 a4 a5 (ys, by, a6) a7 (ns, bn, a8) a9 =
+    let cb = const_bytes (vi64 0) in
+    let b2 = appends-then old o1 o2 push cb a1 a2 in
+    let b3 = appends-then old o2 o3 (push ++ cb) [ 0x52 ] b2 a3 in
+    let b4 = appends-then old o3 o4 ((push ++ cb) ++ [ 0x52 ]) [ 0x04 ] b3 a4 in
+    let b5 = appends-then old o4 o5 (((push ++ cb) ++ [ 0x52 ]) ++ [ 0x04 ]) [ 0x40 ] b4 a5 in
+    let b6 = appends-then old o5 o6 ((((push ++ cb) ++ [ 0x52 ]) ++ [ 0x04 ]) ++ [ 0x40 ]) ys b5 a6 in
+    let b7 = appends-then old o6 o7 (((((push ++ cb) ++ [ 0x52 ]) ++ [ 0x04 ]) ++ [ 0x40 ]) ++ ys) [ 0x05 ] b6 a7 in
+    let b8 = appends-then old o7 o8 ((((((push ++ cb) ++ [ 0x52 ]) ++ [ 0x04 ]) ++ [ 0x40 ]) ++ ys) ++ [ 0x05 ]) ns b7 a8 in
+    let b9 = appends-then old o8 new (((((((push ++ cb) ++ [ 0x52 ]) ++ [ 0x04 ]) ++ [ 0x40 ]) ++ ys) ++ [ 0x05 ]) ++ ns)
+        [ 0x0b ] b8 a9 in
+    (_, bytes_cond tt (rw (reverse-append control [ false ]) at by) (rw (reverse-append control [ false ]) at bn),
+      subst (Appends old new) (cond-bytes push cb ys ns) b9)
+
+exit-shape : (tmp : ℕ) (control : List Bool) (depth branch : ℕ) (old o1 new : List ℕ)
+    → Appends old o1 [ 0x0c ] → Appends o1 new (uleb branch) → branch ≡ wasm_depth (reverse control) depth
+    → StatementShape tmp control (Mir.exit depth) old new
+exit-shape tmp control depth branch old o1 new a1 a2 is =
+    (_, bytes_exit depth, subst (λ d. Appends old new (0x0c ∷ uleb d)) is (appends-then old o1 new [ 0x0c ] (uleb branch) a1 a2))
+
+-- Every statement but `cond`, `switch`, `block`, `loop` and `exit` is a leaf; those four take the
+-- bytes of their steps, and `switch` takes `emit_switch`'s shape.
+pub codegen-impl-Codegen-a-emit_statement-returns-clause-shape {𝓁} : goal.codegen-impl-Codegen-a-emit_statement-returns-clause-shape-goal {𝓁}
+codegen-impl-Codegen-a-emit_statement-returns-clause-shape known =
+    let control = known.args.self.old.control in
+    let leaf : is_leaf (statement_of known.args.statement) ≡ true
+          → OnOk known.match-statement.value (StatementShape known.args.self.old.tmp_i64.field-0 control
+              (statement_of known.args.statement) known.args.self.old.out known.args.self.new.out) =
+        λ is. on-ok-always known.match-statement.value
+        (leaf-shape known.args.self.old.tmp_i64.field-0 control (statement_of known.args.statement)
+          known.args.self.old.out known.args.self.new.out is
+          (codegen-impl-Codegen-a-emit_statement-returns-clause-grows known)) in
+    elim known.match-statement.branch [
+      | inl w ↦ leaf (rw w.in-Assign.is refl)
+      | inr (inl w) ↦ leaf (rw w.in-Store.is refl)
+      | inr (inr (inl w)) ↦ leaf (rw w.in-Call.is refl)
+      | inr (inr (inr (inl w))) ↦ leaf (rw w.in-ReadConstant.is refl)
+      | inr (inr (inr (inr (inl w)))) ↦ leaf (rw w.in-Bulk.is refl)
+      | inr (inr (inr (inr (inr (inl w))))) ↦ leaf (rw w.in-Vector.is refl)
+      | inr (inr (inr (inr (inr (inr (inl w)))))) ↦
+          let pushed = rw w.in_ok-emit_operand_scalar-2.is at w.emit_operand_scalar-in-Cond.ensures.same in
+          let c3 : w.borrow-op-in-Cond-3.new.control ≡ control =
+              ap (λ s. s.control) w.op-in-Cond-3.ensures.same ∙ ap (λ s. s.control) w.op-in-Cond-2.ensures.same ∙ ap (λ s. s.control) w.op-in-Cond.ensures.same
+                ∙ ap (λ s. s.control) w.i64_const-in-Cond.ensures.same ∙ ap (λ s. s.control) pushed in
+          let t3 : w.borrow-op-in-Cond-3.new.tmp_i64 ≡ known.args.self.old.tmp_i64 =
+              ap (λ s. s.tmp_i64) w.op-in-Cond-3.ensures.same ∙ ap (λ s. s.tmp_i64) w.op-in-Cond-2.ensures.same
+                ∙ ap (λ s. s.tmp_i64) w.op-in-Cond.ensures.same ∙ ap (λ s. s.tmp_i64) w.i64_const-in-Cond.ensures.same
+                ∙ ap (λ s. s.tmp_i64) pushed in
+          let inner = rw w.in_ok-emit_body.is at w.emit_body.ensures.keeps in
+          let c4 : w.borrow-op-in-Cond-4.new.control ≡ control ++ [ false ] =
+              ap (λ s. s.control) w.op-in-Cond-4.ensures.same ∙ inner.4 ∙ w.push.ensures.value ∙ ap (λ c. c ++ [ false ]) c3 in
+          let t4 : w.borrow-op-in-Cond-4.new.tmp_i64 ≡ known.args.self.old.tmp_i64 =
+              ap (λ s. s.tmp_i64) w.op-in-Cond-4.ensures.same ∙ inner.2 ∙ t3 in
+          let yes = rw (w.push.ensures.value, c3, t3) at (rw w.in_ok-emit_body.is at w.emit_body.ensures.shape) in
+          let no = rw (c4, t4) at (rw w.in_ok-emit_body-2.is at w.emit_body-in-Cond.ensures.shape) in
+          let push = grows-appends _ _ w.emit_operand_scalar-in-Cond.ensures.grows in
+          let cb = w.i64_const-in-Cond.ensures.out in
+          rw (w.value-is, w.in-Cond.is)
+            (cond-shape known.args.self.old.tmp_i64.field-0 control (operand_of w.in-Cond.field-0) (body_of w.in-Cond.field-1) (body_of w.in-Cond.field-2)
+              _ _ _ _ _ _ _ _ _ _ _ push.1 (rw cb.1 at cb.2)
+              w.op-in-Cond.ensures.out w.op-in-Cond-2.ensures.out w.op-in-Cond-3.ensures.out yes
+              w.op-in-Cond-4.ensures.out no w.op-in-Cond-5.ensures.out)
+      | inr (inr (inr (inr (inr (inr (inr (inl w))))))) ↦
+          let c2 : w.borrow-op-in-Block-2.new.control ≡ control =
+              ap (λ s. s.control) w.op-in-Block-2.ensures.same ∙ ap (λ s. s.control) w.op-in-Block.ensures.same in
+          let t2 : w.borrow-op-in-Block-2.new.tmp_i64 ≡ known.args.self.old.tmp_i64 =
+              ap (λ s. s.tmp_i64) w.op-in-Block-2.ensures.same ∙ ap (λ s. s.tmp_i64) w.op-in-Block.ensures.same in
+          let body = rw (w.push-in-Block.ensures.value, c2, t2) at
+              (rw w.in_ok-emit_body-3.is at w.emit_body-in-Block.ensures.shape) in
+          rw (w.value-is, w.in-Block.is)
+            (block-shape known.args.self.old.tmp_i64.field-0 control (body_of w.in-Block.field-0) _ _ _ _ _ w.op-in-Block.ensures.out w.op-in-Block-2.ensures.out body
+              w.op-in-Block-3.ensures.out)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))) ↦
+          let c2 : w.borrow-op-in-Loop-2.new.control ≡ control =
+              ap (λ s. s.control) w.op-in-Loop-2.ensures.same ∙ ap (λ s. s.control) w.op-in-Loop.ensures.same in
+          let t2 : w.borrow-op-in-Loop-2.new.tmp_i64 ≡ known.args.self.old.tmp_i64 =
+              ap (λ s. s.tmp_i64) w.op-in-Loop-2.ensures.same ∙ ap (λ s. s.tmp_i64) w.op-in-Loop.ensures.same in
+          let body = rw (w.push-in-Loop.ensures.value, c2, t2) at
+              (rw w.in_ok-emit_body-4.is at w.emit_body-in-Loop.ensures.shape) in
+          rw (w.value-is, w.in-Loop.is)
+            (loop-shape known.args.self.old.tmp_i64.field-0 control (body_of w.in-Loop.field-0) _ _ _ _ _ _ _ w.op-in-Loop.ensures.out w.op-in-Loop-2.ensures.out body
+              w.op-in-Loop-3.ensures.out w.u32.ensures.value w.op-in-Loop-4.ensures.out)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))) ↦
+          let bd = rw w.in_ok-branch.is at w.branch_depth-branch.ensures.value in
+          let depth : w.in_ok-branch.field-0 ≡ wasm_depth (reverse control) w.in-Exit.field-0 =
+              elim w.after-loop-position.branch [
+                | inl hit ↦
+                    let index : w.in-Some-target.field-0 ≡ hit.position.result =
+                        some-injective _ _ (sym w.in-Some-target.is ∙ hit.target-is) in
+                    let back : w.loop-position.position ≡ suc hit.position.result =
+                        omega (hit.position.is, hit.loop-position-test.is) in
+                    let scan = subst (λ r. ExitScan control w.in-Exit.field-0 (suc hit.position.result) r)
+                        hit.if-remaining-eq0.is
+                        (subst (λ p. ExitScan control w.in-Exit.field-0 p w.loop-position.remaining) back
+                          w.loop-position.invariant.1) in
+                    let gets = subst (λ l. Gets (hit.position.result < length l)
+                        (λ frame. get_elem? l hit.position.result ≡ some frame.now) hit.get.result)
+                        hit.deref.ensures.value hit.get.ensures.value in
+                    let at = rw (beq-is-true _ hit.if-get-eq.is) at (subst (Gets _ _) hit.in-Some.is gets).1 in
+                    bd.1 ∙ ap (λ i. length control - 1 - i) index
+                      ∙ sym (exit-scan-hit control w.in-Exit.field-0 hit.position.result scan at)
+                | inr miss ↦ absurd (cc only (sym w.in-Some-target.is ∙ miss.target-is)) ] in
+          rw (w.value-is, w.in-Exit.is)
+            (exit-shape known.args.self.old.tmp_i64.field-0 control w.in-Exit.field-0 w.in_ok-branch.field-0 _ _ _ w.op-in-Exit.ensures.out
+              (ap (λ s. s.out) w.end-self ∙ w.u32-in-Exit.ensures.value) depth)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))) ↦ leaf (rw w.in-Return.is refl)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))))) ↦ leaf (rw w.in-WithStorage.is refl)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))))) ↦ leaf (rw w.in-WithWitness.is refl)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))))))) ↦
+          rw (w.value-is, w.in-Switch.is) w.emit_switch.ensures.shape
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w)))))))))))))) ↦ leaf (rw w.in-Abort.is refl)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl w))))))))))))))) ↦ leaf (rw w.in-Unreachable.is refl)
+      | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr w))))))))))))))) ↦ leaf (rw w.in-Label.is refl) ]
+
+-- ## `switch`
+
+-- `switch`'s bytes: the subject's store, then one block holding its arms.
+switch-tail : (start push arms : List ℕ)
+    → start ++ ((push ++ [ 0x02, 0x40 ]) ++ (arms ++ [ 0x0b ]))
+      ≡ start ++ (push ++ (0x02 ∷ 0x40 ∷ arms ++ [ 0x0b ]))
+switch-tail start push arms = ap (λ it. start ++ it) (append_assoc push [ 0x02, 0x40 ] (arms ++ [ 0x0b ]))
+
+key-bytes : (get cb ys u : List ℕ)
+    → (((((((get ++ cb) ++ [ 0x51 ]) ++ [ 0x04 ]) ++ [ 0x40 ]) ++ ys) ++ [ 0x0c ]) ++ u) ++ [ 0x0b ]
+      ≡ get ++ (cb ++ (0x51 ∷ 0x04 ∷ 0x40 ∷ (ys ++ (0x0c ∷ u)) ++ [ 0x0b ]))
+key-bytes (x ∷ get) cb ys u = ap (λ it. x ∷ it) (key-bytes get cb ys u)
+key-bytes [] (x ∷ cb) ys u = ap (λ it. x ∷ it) (key-bytes [] cb ys u)
+key-bytes [] [] ys u = ap (λ m. 0x51 ∷ 0x04 ∷ 0x40 ∷ (m ++ [ 0x0b ])) (append_assoc ys [ 0x0c ] u)
+
+-- The code `emit_switch` appends for one key: test the subject, run the body, branch out of the switch.
+key-test-appends : (tmp key : ℕ) (old o1 o2 o3 o4 o5 o6 o7 o8 new ys : List ℕ)
+    → Appends old o1 (0x20 ∷ uleb tmp) → Appends o1 o2 (const_bytes (vi64 key)) → Appends o2 o3 [ 0x51 ]
+    → Appends o3 o4 [ 0x04 ] → Appends o4 o5 [ 0x40 ] → Appends o5 o6 ys → Appends o6 o7 [ 0x0c ]
+    → Appends o7 o8 (uleb 1) → Appends o8 new [ 0x0b ]
+    → Appends old new ((0x20 ∷ uleb tmp) ++ (const_bytes (vi64 key) ++ (0x51 ∷ 0x04 ∷ 0x40 ∷ (ys ++ (0x0c ∷ uleb 1)) ++ [ 0x0b ])))
+key-test-appends tmp key old o1 o2 o3 o4 o5 o6 o7 o8 new ys a1 a2 a3 a4 a5 a6 a7 a8 a9 =
+    let get = 0x20 ∷ uleb tmp in
+    let cb = const_bytes (vi64 key) in
+    let b2 = appends-then old o1 o2 get cb a1 a2 in
+    let b3 = appends-then old o2 o3 (get ++ cb) [ 0x51 ] b2 a3 in
+    let b4 = appends-then old o3 o4 ((get ++ cb) ++ [ 0x51 ]) [ 0x04 ] b3 a4 in
+    let b5 = appends-then old o4 o5 (((get ++ cb) ++ [ 0x51 ]) ++ [ 0x04 ]) [ 0x40 ] b4 a5 in
+    let b6 = appends-then old o5 o6 ((((get ++ cb) ++ [ 0x51 ]) ++ [ 0x04 ]) ++ [ 0x40 ]) ys b5 a6 in
+    let b7 = appends-then old o6 o7 (((((get ++ cb) ++ [ 0x51 ]) ++ [ 0x04 ]) ++ [ 0x40 ]) ++ ys) [ 0x0c ] b6 a7 in
+    let b8 = appends-then old o7 o8 ((((((get ++ cb) ++ [ 0x51 ]) ++ [ 0x04 ]) ++ [ 0x40 ]) ++ ys) ++ [ 0x0c ]) (uleb 1) b7 a8 in
+    let b9 = appends-then old o8 new (((((((get ++ cb) ++ [ 0x51 ]) ++ [ 0x04 ]) ++ [ 0x40 ]) ++ ys) ++ [ 0x0c ]) ++ uleb 1)
+        [ 0x0b ] b8 a9 in
+    subst (Appends old new) (key-bytes get cb ys (uleb 1)) b9
+
+-- A key no wider than a 64-bit mask is its own low 64 bits.
+key-bits-eq : (key mask bits : ℕ) → key ≤ mask → mask < 2 ^ 64 → bits ≡ bit_and key 18446744073709551615 → bits ≡ key
+key-bits-eq key mask bits inside small is =
+    let low : bit_and key 18446744073709551615 ≡ key % 2 ^ 64 = bit_and-two-pow-sub-one 64 key in
+    is ∙ low ∙ mod-eq_of_lt (lt_of_le_of_lt inside small)
+
+
+-- A switch's block frame is the innermost one: `done` of `control` is everything else.
+take-in-switch : (control : List Bool) (done mask : ℕ) → InSwitch control done mask
+    → reverse control ≡ false ∷ reverse (take done control)
+take-in-switch control done mask inside =
+    ap reverse inside.0 ∙ reverse-append (take done control) [ false ]
+
+-- Inside a key's `if`, the branch to the switch's block crosses one frame.
+key-depth : (control : List Bool) (done mask depth : ℕ) → InSwitch control done mask
+    → depth ≡ length (control ++ [ false ]) - 1 - done → depth ≡ 1
+key-depth control done mask depth inside is = omega (is, length-append control [ false ], inside.1)
+
+-- No key emitted yet.
+pub codegen-impl-Codegen-a-emit_keys-loop-key_iter-init {𝓁} : goal.codegen-impl-Codegen-a-emit_keys-loop-key_iter-init-goal {𝓁}
+codegen-impl-Codegen-a-emit_keys-loop-key_iter-init known =
+    ( grows-refl _, (λ end rest. rest), refl, refl, refl, refl, refl
+    , λ inside. ([], sym (append-nil known.args.self.old.out),
+        keys_so_far_start OpenLeaf OpenPush (OpenStore _) _ _ _ _ _) )
+
+-- A key no wider than the mask adds its test, its own copy of the arm's body and a branch out of the
+-- switch; a wider key adds nothing.
+pub codegen-impl-Codegen-a-emit_keys-loop-key_iter-preserved {𝓁}
+    : goal.codegen-impl-Codegen-a-emit_keys-loop-key_iter-preserved-goal {𝓁}
+codegen-impl-Codegen-a-emit_keys-loop-key_iter-preserved known =
+    let now = known.loop-key_iter.invariant in
+    let taken = rw known.in-Some.is at known.next.ensures.value.lower in
+    let control = known.args.self.old.control in
+    elim known.if-key-mask.branch [
+      | inl w ↦ (
+          let test : leb known.in-Some.field-0 known.args.mask ≡ true = grind (usual, w.if-key-mask.is) in
+          let bits : w.key_bits.result ≡ known.in-Some.field-0 % 2 ^ 64 =
+            grind (w.key_bits.is, bit_and-two-pow-sub-one 64 known.in-Some.field-0) in
+          let inner = rw w.in_ok-emit_body.is at w.emit_body.ensures.out in
+          let kept = rw w.in_ok-emit_body.is at w.emit_body.ensures.keeps in
+          let back = ap (λ it. it.out) w.self-is in
+          let before : w.borrow-op-then-key-mask-2.new ≡ record known.loop-key_iter.self { out = w.borrow-op-then-key-mask-2.new.out } =
+            grind only (w.local_get.ensures.same, w.i64_const.ensures.same, w.op.ensures.same,
+              w.op-then-key-mask.ensures.same, w.op-then-key-mask-2.ensures.same) in
+          let pushed : w.borrow-push.new ≡ control ++ [ false ] =
+            w.push.ensures.value ∙ ap (λ c. c ++ [ false ]) (ap (λ it. it.control) before ∙ now.6) in
+          ( now.0 ⨾ w.local_get.ensures.grows ⨾ w.i64_const.ensures.grows ⨾ w.op.ensures.grows
+              ⨾ w.op-then-key-mask.ensures.grows ⨾ w.op-then-key-mask-2.ensures.grows ⨾ w.emit_body.ensures.grows
+              ⨾ w.op-then-key-mask-3.ensures.grows ⨾ grows-from-appends w.u32.ensures.value
+              ⨾ w.op-then-key-mask-4.ensures.grows ⨾ grows-from-eq back
+          , λ end rest. now.1 end (rw taken (keys_test test
+              ( w.borrow-local_get.new.out, rw now.4 at w.local_get.ensures.out
+              , ( w.borrow-i64_const.new.out, rw bits at w.i64_const.ensures.out
+                , ( w.borrow-op.new.out, ([ 0x51 ], refl, w.op.ensures.out), refl)))
+              (appends_then _ [ 0x04 ] [ 0x40 ] w.op-then-key-mask.ensures.out w.op-then-key-mask-2.ensures.out)
+              (grind (inner, before, now.2, now.3, now.4, now.5))
+              (0x0c ∷ uleb w.in_ok-depth.field-0, refl
+                , appends_then _ [ 0x0c ] (uleb w.in_ok-depth.field-0) w.op-then-key-mask-3.ensures.out w.u32.ensures.value)
+              w.op-then-key-mask-4.ensures.out (rw back at rest)))
+          , grind only (kept, before, w.op-then-key-mask-3.ensures.same, w.op-then-key-mask-4.ensures.same, w.self-is, now.2)
+          , grind only (kept, before, w.op-then-key-mask-3.ensures.same, w.op-then-key-mask-4.ensures.same, w.self-is, now.3)
+          , grind only (kept, before, w.op-then-key-mask-3.ensures.same, w.op-then-key-mask-4.ensures.same, w.self-is, now.4)
+          , grind only (kept, before, w.op-then-key-mask-3.ensures.same, w.op-then-key-mask-4.ensures.same, w.self-is, now.5)
+          , grind only (kept, before, w.op-then-key-mask-3.ensures.same, w.op-then-key-mask-4.ensures.same, w.self-is,
+              pop-push known.loop-key_iter.self.control false, w.push.ensures.value, w.pop.ensures.rest, now.6)
+          , λ inside.
+              let pre = now.7 inside in
+              let tmp = known.args.self.old.tmp_i64.field-0 in
+              let shape = rw (pushed, ap (λ it. it.tmp_i64) before ∙ now.4, w.clone.ensures.value)
+                  at (rw w.in_ok-emit_body.is at w.emit_body.ensures.shape) in
+              let bb = rw (reverse-append control [ false ], take-in-switch control known.args.done known.args.mask inside)
+                  at shape.1 in
+              let bd = rw w.in_ok-depth.is at w.branch_depth-depth.ensures.value in
+              let after : w.borrow-emit_body.new.control ≡ control ++ [ false ] = kept.4 ∙ pushed in
+              let one = key-depth control known.args.done known.args.mask w.in_ok-depth.field-0 inside (rw after at bd.1) in
+              let kb = key-bits-eq _ _ _ w.if-key-mask.is (inside.2) w.key_bits.is in
+              let got = w.local_get.ensures.out in
+              let get = rw now.4 at (rw got.1 at got.2) in
+              let cb = w.i64_const.ensures.out in
+              let bytes = (0x20 ∷ uleb tmp) ++ (const_bytes (vi64 known.in-Some.field-0)
+                  ++ (0x51 ∷ 0x04 ∷ 0x40 ∷ (shape.0 ++ (0x0c ∷ uleb 1)) ++ [ 0x0b ])) in
+              let added : Appends known.loop-key_iter.self.out w.borrow-op-then-key-mask-4.new.out bytes =
+                key-test-appends tmp known.in-Some.field-0 _ _ _ _ _ _ _ _ _ _ shape.0
+                  get (rw (cb.1, kb) at cb.2) w.op.ensures.out w.op-then-key-mask.ensures.out w.op-then-key-mask-2.ensures.out
+                  shape.2 w.op-then-key-mask-3.ensures.out (rw one at w.u32.ensures.value) w.op-then-key-mask-4.ensures.out in
+              (pre.0 ++ bytes, appends-then _ _ _ pre.0 bytes pre.1 (rw (sym back) at added),
+                keys_so_far_test OpenLeaf OpenPush (OpenStore _) (rw taken at pre.2) test bb) ))
+      | inr w ↦ (
+          let test : leb known.in-Some.field-0 known.args.mask ≡ false = grind (usual, w.if-key-mask.is) in
+          let back = ap (λ it. it.out) w.self-is in
+          ( now.0 ⨾ grows-from-eq back
+          , λ end rest. now.1 end (rw taken (keys_skip test (rw back at rest)))
+          , grind only (w.self-is, now.2), grind only (w.self-is, now.3), grind only (w.self-is, now.4)
+          , grind only (w.self-is, now.5), grind only (w.self-is, now.6)
+          , λ inside.
+              let pre = now.7 inside in
+              (pre.0, rw back pre.1, keys_so_far_skip OpenLeaf OpenPush (OpenStore _) (rw taken at pre.2) test) )) ]
+
+-- The keys end when none is left: no key adds nothing.
+pub codegen-impl-Codegen-a-emit_keys-returns-clause-out {𝓁}
+    : goal.codegen-impl-Codegen-a-emit_keys-returns-clause-out-goal {𝓁}
+codegen-impl-Codegen-a-emit_keys-returns-clause-out known =
+    let none = (rw known.in-None.is at known.next.ensures.value.lower).0 in
+    rw known.end-self (known.loop-key_iter.invariant.1 known.loop-key_iter.self.out (rw none keys_end))
+
+pub codegen-impl-Codegen-a-emit_keys-returns-clause-shape {𝓁}
+    : goal.codegen-impl-Codegen-a-emit_keys-returns-clause-shape-goal {𝓁}
+codegen-impl-Codegen-a-emit_keys-returns-clause-shape known inside =
+    let pre = known.loop-key_iter.invariant.7 inside in
+    let none = (rw known.in-None.is at known.next.ensures.value.lower).0 in
+    (pre.0, keys_so_far_end OpenLeaf OpenPush (OpenStore _) (rw none at pre.2), rw known.end-self pre.1)
+
+-- No arm emitted yet.
+pub codegen-impl-Codegen-a-emit_arms-loop-arm_iter-init {𝓁} : goal.codegen-impl-Codegen-a-emit_arms-loop-arm_iter-init-goal {𝓁}
+codegen-impl-Codegen-a-emit_arms-loop-arm_iter-init known =
+    ( grows-refl _, (λ end rest. rw known.clone-arm_iter.ensures.value at rest), refl, refl, refl, refl, refl
+    , λ inside. ([], sym (append-nil known.args.self.old.out),
+        rw known.clone-arm_iter.ensures.value (arms_so_far_start OpenLeaf OpenPush (OpenStore _) _ _ _ _)) )
+
+-- Each pass adds one arm's keys after the code so far.
+pub codegen-impl-Codegen-a-emit_arms-loop-arm_iter-preserved {𝓁}
+    : goal.codegen-impl-Codegen-a-emit_arms-loop-arm_iter-preserved-goal {𝓁}
+codegen-impl-Codegen-a-emit_arms-loop-arm_iter-preserved known =
+    let now = known.loop-arm_iter.invariant in
+    let taken = rw known.in-Some.is at known.next.ensures.value.lower in
+    let keyed = rw known.in_ok-emit_keys.is at known.emit_keys.ensures.out in
+    let kept = rw known.in_ok-emit_keys.is at known.emit_keys.ensures.keeps in
+    let step = rw (now.2, now.3, now.4, now.5, known.clone.ensures.value, known.clone-in-Some.ensures.value) at keyed in
+    ( now.0 ⨾ known.emit_keys.ensures.grows
+    , λ end rest. now.1 end (rw taken (arms_next step rest))
+    , kept.0 ∙ now.2, kept.1 ∙ now.3, kept.2 ∙ now.4, kept.3 ∙ now.5, kept.4 ∙ now.6
+    , λ inside.
+        let pre = now.7 inside in
+        let keys = rw (now.4, now.6, known.clone.ensures.value, known.clone-in-Some.ensures.value)
+            at (rw known.in_ok-emit_keys.is at (known.emit_keys.ensures.shape (rw now.6 inside))) in
+        (pre.0 ++ keys.0, appends-then _ _ _ pre.0 keys.0 pre.1 keys.2,
+          arms_so_far_next OpenLeaf OpenPush (OpenStore _) (rw taken at pre.2) keys.1) )
+
+-- After the last arm comes the otherwise body, inside the switch's block.
+pub codegen-impl-Codegen-a-emit_arms-returns-clause-out {𝓁}
+    : goal.codegen-impl-Codegen-a-emit_arms-returns-clause-out-goal {𝓁}
+codegen-impl-Codegen-a-emit_arms-returns-clause-out known =
+    let now = known.loop-arm_iter.invariant in
+    let none = (rw known.in-None.is at known.next.ensures.value.lower).0 in
+    let body = rw known.in_ok-emit_body.is at known.emit_body.ensures.out in
+    let step = rw (now.2, now.3, now.4, now.5) at body in
+    now.1 _ (rw none (arms_end step))
+
+pub codegen-impl-Codegen-a-emit_arms-returns-clause-shape {𝓁}
+    : goal.codegen-impl-Codegen-a-emit_arms-returns-clause-shape-goal {𝓁}
+codegen-impl-Codegen-a-emit_arms-returns-clause-shape known inside =
+    let now = known.loop-arm_iter.invariant in
+    let pre = now.7 inside in
+    let none = (rw known.in-None.is at known.next.ensures.value.lower).0 in
+    let body = rw (now.4, now.6) at (rw known.in_ok-emit_body.is at known.emit_body.ensures.shape) in
+    let bb = rw (take-in-switch known.args.self.old.control known.args.done known.args.mask inside) at body.1 in
+    (pre.0 ++ body.0, arms_so_far_end OpenLeaf OpenPush (OpenStore _) (rw none at pre.2) bb,
+      appends-then _ _ _ pre.0 body.0 pre.1 body.2)
+
+-- The switch's block is pushed on `control`, so the frames before it are `control`.
+take-pushed : (control : List Bool) → take (length control) (control ++ [ false ]) ≡ control
+take-pushed control = take-append_of_le (length control) control [ false ] (le_refl _) ∙ take-length control
+
+in-switch-pushed : (control : List Bool) (mask : ℕ) → mask < 2 ^ 64
+    → InSwitch (control ++ [ false ]) (length control) mask
+in-switch-pushed control mask small =
+    (ap (λ c. c ++ [ false ]) (sym (take-pushed control)), omega (length-append control [ false ]), small)
+
+-- The subject is stored, its block opened with its frame on top, and the arms close the block.
+pub codegen-impl-Codegen-a-emit_switch-returns-clause-shape {𝓁}
+    : goal.codegen-impl-Codegen-a-emit_switch-returns-clause-shape-goal {𝓁}
+codegen-impl-Codegen-a-emit_switch-returns-clause-shape known =
+    let control = known.args.self.old.control in
+    let opened : known.borrow-op-3.new ≡ record known.args.self.old { out = known.borrow-op-3.new.out } =
+        grind (known.emit_operand_scalar.ensures.same, known.if-width-lt64.branch, known.local_set.ensures.same,
+          known.op-2.ensures.same, known.op-3.ensures.same) in
+    let pushed : known.borrow-push.new ≡ control ++ [ false ] =
+        known.push.ensures.value ∙ ap (λ c. c ++ [ false ]) (ap (λ it. it.control) opened) in
+    let done : known.len-done_index.result ≡ length control =
+        known.len-done_index.ensures.value ∙ ap length (ap (λ it. it.control) opened) in
+    let small : known.if-width-lt64-2.width_mask < 2 ^ 64 = elim known.if-width-lt64-2.branch [
+        | inl w ↦
+            let fits : 2 ^ known.bits-width.result < 2 ^ 64 = two-pow-lt-two-pow known.bits-width.result 64 w.if-width-lt64-2.is in
+            let wide : 2 ^ known.bits-width.result < 2 ^ 128 =
+              two-pow-lt-two-pow known.bits-width.result 128 (omega (w.if-width-lt64-2.is)) in
+            let value : known.if-width-lt64-2.width_mask ≡ 2 ^ known.bits-width.result - 1 =
+              rw (w.width_mask-is, w.width_mask.is, one-mul (2 ^ known.bits-width.result), mod-eq_of_lt wide) refl in
+            omega (value, fits)
+        | inr w ↦ omega (w.width_mask-is, two-pow-pos 64) ] in
+    let inside = rw (sym pushed, sym done) at (in-switch-pushed control _ small) in
+    let arms = rw (known.in_ok-emit_arms.is, ap (λ it. it.tmp_i64) opened, pushed, done, take-pushed control)
+        at (known.emit_arms.ensures.shape inside) in
+    let masked : Grows known.borrow-emit_operand_scalar.new.out known.if-width-lt64.self.out =
+      elim known.if-width-lt64.branch [
+        | inl w ↦ w.i64_const.ensures.grows ⨾ w.op.ensures.grows ⨾ grows-from-eq (ap (λ it. it.out) w.self-is)
+        | inr w ↦ grows-from-eq (ap (λ it. it.out) w.self-is) ] in
+    let stored = grows-appends _ _ (known.emit_operand_scalar.ensures.grows ⨾ masked ⨾ known.local_set.ensures.grows) in
+    let block = appends-then _ _ _ [ 0x02 ] [ 0x40 ] known.op-2.ensures.out known.op-3.ensures.out in
+    let closed : Appends known.borrow-emit_arms.new.out known.args.self.new.out [ 0x0b ] =
+        grind (known.op-4.ensures.out, known.pop) in
+    ( _, bytes_switch {subject = operand_of known.args.subject} {push = stored.0} refl arms.1
+    , appends-then _ _ _ (stored.0 ++ [ 0x02, 0x40 ]) (arms.0 ++ [ 0x0b ])
+        (appends-then _ _ _ stored.0 [ 0x02, 0x40 ] stored.1 block)
+        (appends-then _ _ _ arms.0 [ 0x0b ] arms.2 closed)
+      ∙ switch-tail known.args.self.old.out stored.0 arms.0 )

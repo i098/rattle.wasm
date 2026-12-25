@@ -250,16 +250,25 @@ and the x86-64 and Linux layers.
 - `Induction`: a whole body's run, by induction over its statements. `Reaches goal t` is a path
   through a MIR tree's choices and answers to a `ret` (or, for `none`, a fault); `Spins n t` is a
   path through at least `n` silent steps that has not ended. `reaches_bind`, `faults_bind`,
-  `spins_bind` and `spins_after` carry them through `>>=`. `LowersBody`, `LowersStatement` and
-  `LowersArms` state the code that `emit_body` writes, under the backend's control stack, for a
-  sequence, a `block`, a `loop`, a `Cond`, an `exit` (its `br` at `wasm_depth`) and a switch, with
-  a `return` and every other statement a leaf. `body_ends` and `statement_ends` then show that,
+  `spins_bind` and `spins_after` carry them through `>>=`. `LowersBody`, `LowersStatement`,
+  `LowersArms` and `LowersKeys` state the code that `emit_body` writes, under the backend's control
+  stack, for a sequence, a `block`, a `loop`, a `Cond`, an `exit` (its `br` at `wasm_depth`) and a
+  switch, whose every matching key runs its own copy of the arm's body, with a `return` and every
+  other statement a leaf. `body_ends` and `statement_ends` then show that,
   from any state that `Holds` the MIR locals and for every `fuel`, the code ends as MIR's
   `run_body` does: `run_body` reaches a fault; or the code runs to its end, exits by its `br`
   (`ExitsUnder`) or returns (`ReturnsUnder`), in a state related to the flow that `run_body`
   reaches; or the code has not stopped after `fuel` steps while `run_body` spins at least `fuel`
   steps, as a loop that MIR repeats without end. Each leaf's run, each condition's push, each
   switch subject's store and each return's run are premises.
+- `Shapes`: the bytes `emit_body` writes, by the shape of the code they encode. `BodyBytes`,
+  `StatementBytes`, `ArmsBytes` and `KeysBytes` give the exact bytes around each control
+  statement's bodies and leave a leaf's bytes, a condition's push and a switch subject's store
+  open as parameters; `lowers_body` turns them into `LowersBody`, given that each open part
+  encodes code with its premise. `BodySoFar`, `ArmsSoFar` and `KeysSoFar` state a body, a switch's
+  arms and an arm's keys part way through, as the backend's loops emit them. The backend's
+  `emit_body`, `emit_statement`, `emit_switch`, `emit_arms` and `emit_keys` ensure their output
+  is such bytes (`BodyShape`, `StatementShape`, `ArmsShape`, `KeysShape`).
 - `Examples`: executable tests that concrete modules step to expected outcomes, events and
   traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
   loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
@@ -292,11 +301,14 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   `Induction` builds a body's run from them for every statement kind, related to MIR's
   `run_body`. Its leaves are premises: each leaf statement's run, a condition's push, a switch
   subject's store and a return's run, which the emit lemmas do not give yet. `emit_body` states
-  its output as an `EmitsBody`, but no lemma yet shows that an `EmitsBody` is a `LowersBody`:
-  `EmitsStatement` gives exact code for a scalar assignment, a store, a return, an exit, an abort,
-  an unreachable statement, a block, a loop, a `Cond`, a switch and a statement with storage or a
-  witness, and only that the code grows for a call, a constant read, a bulk or vector statement
-  and the assignment of another rvalue or into a unit or fixed local. `Induction.body_ends` still
+  its output as an `EmitsBody`, and also that its bytes have the control shape `lowers_body` reads
+  (`BodyShape`, from `Shapes`). The shape's open parts are not proved: no lemma says what
+  instructions a leaf's bytes encode, that a condition's bytes push it, or that a switch subject's
+  bytes store it in the scratch local under the mask. `EmitsStatement` gives exact code for a
+  scalar assignment, a store, a return, an exit, an abort, an unreachable statement, a block, a
+  loop, a `Cond`, a switch and a statement with storage or a witness, and only that the code grows
+  for a call, a constant read, a bulk or vector statement and the assignment of another rvalue or
+  into a unit or fixed local. `Induction.body_ends` still
   builds a `RunsUnder`; `BodyWrites.body_ends_within` carries `FrameWrites` (`finishes_runs_within`
   gives `RunsWithin`) over `WithinBody`, and `body_ends_or_blocks` carries `FrameOrBlockWrites`,
   with leaf, switch-subject and return write bounds as premises.

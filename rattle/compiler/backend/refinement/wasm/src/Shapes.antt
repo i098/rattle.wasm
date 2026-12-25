@@ -1,0 +1,281 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes the backend's `emit_body` writes, by the shape of the code they encode.
+--
+-- `BodyBytes control body bytes` gives, for each control statement, the exact bytes around its
+-- bodies: a `block` and a `loop` are their opcodes around the body's bytes, the loop's with `br 0`
+-- after it; a `cond` is its condition's push, `i64.const 0`, `i64.ne` and an `if` around the two
+-- bodies; `exit` is the `br` to `wasm_depth`; a `switch` is its subject's store and a block of key
+-- tests, then the otherwise body. A leaf statement's bytes, a condition's push and a subject's store
+-- are left open, as the parameters `Leaf`, `Pushes` and `Stores`.
+--
+-- `lowers_body` turns such bytes into `LowersBody`: they encode code with the shape that `body_ends`
+-- runs, given that each open part encodes code with its own premise.
+
+from Prim.Native.Nat use ℕ
+from RattleWasm.Bodies use key_test, loop_code
+from RattleWasm.Encoding use Encodes, EncodesCode, const_bytes, empty_type, end_code, uleb
+from RattleWasm.Induction use
+    LowersArms, LowersBody, LowersKeys, LowersStatement, PushesCondition, StoresSubject, keys_none,
+    keys_skip, keys_test, lowers_arm, lowers_block, lowers_cond, lowers_exit, lowers_leaf, lowers_loop,
+    lowers_otherwise, lowers_seq, lowers_skip, lowers_switch, wasm_depth, Settles, run_reserved
+from RattleWasm.Machine use State
+from RattleWasm.Syntax use
+    Instr, Module, b_ne, block, cnil, br, code_of, const, i64_binop, if_else, loop
+from RattleWasm.Values use vi64
+from RattleDenotation.Context use Context
+from RattleDenotation.Expressions use Locals
+from RattleLanguage.Syntax use Arms, Body, Operand, Statement, Ty, skip, ◌⨾◌
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Value
+from native.Bool use leb
+from std.Bool use Bool, false, true
+from std.List use List, [], append_assoc, append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (Leaf : List Bool → Statement → List ℕ → Type 0) (Pushes : Operand → List ℕ → Type 0)
+    (Stores : Operand → (scratch mask : ℕ) → List ℕ → Type 0) where
+  mutual
+    pub data StatementBytes : List Bool → Statement → List ℕ → Type 0 where
+      bytes_leaf : {control : List Bool} {statement : Statement} {bytes : List ℕ}
+          → Leaf control statement bytes → StatementBytes control statement bytes
+      bytes_block : {control : List Bool} {body : Body} {inner : List ℕ}
+          → BodyBytes (true ∷ control) body inner
+          → StatementBytes control (Mir.block body) (0x02 ∷ empty_type ∷ inner ++ [ end_code ])
+      bytes_loop : {control : List Bool} {body : Body} {inner : List ℕ}
+          → BodyBytes (true ∷ control) body inner
+          → StatementBytes control (Mir.loop body) (0x03 ∷ empty_type ∷ (inner ++ (0x0c ∷ uleb 0)) ++ [ end_code ])
+      bytes_cond : {control : List Bool} {condition : Operand} {on_true on_false : Body} {push yes no : List ℕ}
+          → Pushes condition push
+          → BodyBytes (false ∷ control) on_true yes
+          → BodyBytes (false ∷ control) on_false no
+          → StatementBytes control (Statement.cond condition on_true on_false)
+              (push ++ (const_bytes (vi64 0) ++ (0x52 ∷ (0x04 ∷ empty_type ∷ yes ++ 0x05 ∷ no ++ [ end_code ]))))
+      bytes_exit : {control : List Bool} (depth : ℕ)
+          → StatementBytes control (Mir.exit depth) (0x0c ∷ uleb (wasm_depth control depth))
+      bytes_switch : {control : List Bool} {subject : Operand} {arms : Arms} {push more : List ℕ}
+          {scratch mask : ℕ}
+          → Stores subject scratch mask push
+          → ArmsBytes control scratch mask arms more
+          → StatementBytes control (Mir.switch subject arms) (push ++ (0x02 ∷ empty_type ∷ more ++ [ end_code ]))
+
+    pub data BodyBytes : List Bool → Body → List ℕ → Type 0 where
+      bytes_skip : {control : List Bool} → BodyBytes control skip []
+      bytes_seq : {control : List Bool} {first : Statement} {rest : Body} {xs ys : List ℕ}
+          → StatementBytes control first xs → BodyBytes control rest ys → BodyBytes control (first ⨾ rest) (xs ++ ys)
+
+    pub data ArmsBytes : List Bool → (scratch mask : ℕ) → Arms → List ℕ → Type 0 where
+      bytes_arm : {control : List Bool} {scratch mask : ℕ} {keys : List ℕ} {body : Body} {rest : Arms}
+          {tests more : List ℕ}
+          → KeysBytes control scratch mask keys body tests
+          → ArmsBytes control scratch mask rest more
+          → ArmsBytes control scratch mask (Mir.arm keys body rest) (tests ++ more)
+      bytes_otherwise : {control : List Bool} {scratch mask : ℕ} {body : Body} {bytes : List ℕ}
+          → BodyBytes (false ∷ control) body bytes
+          → ArmsBytes control scratch mask (Mir.otherwise body) bytes
+
+    -- Each key no wider than `mask` is a test around its own copy of the arm's body.
+    pub data KeysBytes : List Bool → (scratch mask : ℕ) → List ℕ → Body → List ℕ → Type 0 where
+      bytes_keys_none : {control : List Bool} {scratch mask : ℕ} {body : Body} → KeysBytes control scratch mask [] body []
+      bytes_keys_skip : {control : List Bool} {scratch mask key : ℕ} {keys : List ℕ} {body : Body} {tests : List ℕ}
+          → leb key mask ≡ false
+          → KeysBytes control scratch mask keys body tests
+          → KeysBytes control scratch mask (key ∷ keys) body tests
+      bytes_keys_test : {control : List Bool} {scratch mask key : ℕ} {keys : List ℕ} {body : Body} {yes tests : List ℕ}
+          → leb key mask ≡ true
+          → BodyBytes (false ∷ false ∷ control) body yes
+          → KeysBytes control scratch mask keys body tests
+          → KeysBytes control scratch mask (key ∷ keys) body
+              ((0x20 ∷ uleb scratch) ++ (const_bytes (vi64 key) ++ (0x51 ∷ 0x04 ∷ empty_type ∷ (yes
+                ++ (0x0c ∷ uleb 1)) ++ [ end_code ])) ++ tests)
+
+-- ## Code from bytes
+
+-- Code with its bytes, as `EncodesCode` reads them.
+abbrev pub Coded : List ℕ → (List Instr → Type 0) → Type 0
+Coded bytes Shape = (code : List Instr) × EncodesCode bytes (code_of code) × Shape code
+
+pub encodes_one : {bytes : List ℕ} {instr : Instr} → Encodes bytes instr → EncodesCode bytes (code_of [ instr ])
+encodes_one {bytes = bytes} e = (bytes, [], e, refl, sym (append-nil bytes))
+
+-- Two runs of code, one after the other.
+pub encodes_append : (xs : List Instr) {a b : List ℕ} {ys : List Instr}
+    → EncodesCode a (code_of xs) → EncodesCode b (code_of ys) → EncodesCode (a ++ b) (code_of (xs ++ ys))
+encodes_append [] {a} {b} first rest = subst (λ c. EncodesCode (c ++ b) _) (sym first) rest
+encodes_append (x ∷ xs) {a} {b} first rest =
+    (first.0, first.1 ++ b, first.2, encodes_append xs first.3 rest,
+      ap (λ c. c ++ b) first.4 ∙ append_assoc first.0 first.1 b)
+
+mod _ (m : Module) (context : Context) (types : List Ty) (Holds : Locals → State → Type 0) (count : ℕ)
+    (Gives : Value → State → Type 0)
+    (Leaf : List Bool → Statement → List ℕ → Type 0) (Pushes : Operand → List ℕ → Type 0)
+    (Stores : Operand → (scratch mask : ℕ) → List ℕ → Type 0)
+    -- The open parts: each encodes code with its premise.
+    (leaf : (control : List Bool) (statement : Statement) (bytes : List ℕ) → Leaf control statement bytes
+        → Coded bytes (λ code. (locals : Locals) (s : State) → Holds locals s
+            → Settles m context types Holds count Gives code (run_reserved m context types Holds count Gives statement locals) s))
+    (pushes : (condition : Operand) (bytes : List ℕ) → Pushes condition bytes
+        → Coded bytes (PushesCondition m context types Holds count Gives condition))
+    (stores : (subject : Operand) (scratch mask : ℕ) (bytes : List ℕ) → Stores subject scratch mask bytes
+        → Coded bytes (λ code. StoresSubject m context types Holds count Gives subject code scratch mask))
+    where
+  mutual
+    pub lowers_statement : {control : List Bool} {statement : Statement} {bytes : List ℕ}
+        → StatementBytes Leaf Pushes Stores control statement bytes
+        → Coded bytes (LowersStatement m context types Holds count Gives control statement)
+    lowers_statement {control} {statement} {bytes} (bytes_leaf l) =
+        let c = leaf control statement bytes l in (c.0, c.1, lowers_leaf c.2)
+    lowers_statement (bytes_block {inner = inner} b) =
+        let c = lowers_body b in
+        ([ block (code_of c.0) ], encodes_one {instr = block (code_of c.0)} (inner, c.1, refl), lowers_block c.2)
+    lowers_statement (bytes_loop {inner = inner} b) =
+        let c = lowers_body b in
+        ([ loop (loop_code c.0) ],
+          encodes_one {instr = loop (loop_code c.0)}
+            (inner ++ (0x0c ∷ uleb 0), encodes_append c.0 {b = 0x0c ∷ uleb 0} c.1 (encodes_one {instr = br 0} refl), refl),
+          lowers_loop c.2)
+    lowers_statement (bytes_cond {condition = condition} {push = push} {yes = ys} {no = ns} p t f) =
+        let pc = pushes condition push p in
+        let tc = lowers_body t in
+        let fc = lowers_body f in
+        (pc.0 ++ [ const (vi64 0), i64_binop b_ne, if_else (code_of tc.0) (code_of fc.0) ],
+          encodes_append pc.0 pc.1
+            (encodes_append [ const (vi64 0) ] {ys = [ i64_binop b_ne, if_else (code_of tc.0) (code_of fc.0) ]}
+              (encodes_one {instr = const (vi64 0)} refl)
+              (encodes_append [ i64_binop b_ne ] {a = [ 0x52 ]} {b = 0x04 ∷ empty_type ∷ ys ++ 0x05 ∷ ns ++ [ end_code ]}
+                {ys = [ if_else (code_of tc.0) (code_of fc.0) ]}
+                (encodes_one {instr = i64_binop b_ne} refl)
+                (encodes_one {instr = if_else (code_of tc.0) (code_of fc.0)} (ys, ns, tc.1, fc.1, inl refl)))),
+          lowers_cond pc.2 tc.2 fc.2)
+    lowers_statement (bytes_exit {control} depth) =
+        ([ br (wasm_depth control depth) ], encodes_one {instr = br (wasm_depth control depth)} refl, lowers_exit depth)
+    lowers_statement (bytes_switch {subject = subject} {push = push} {more = more} {scratch = scratch} {mask = mask} s a) =
+        let sc = stores subject scratch mask push s in
+        let ac = lowers_arms a in
+        (sc.0 ++ [ block (code_of ac.0) ], encodes_append sc.0 {b = 0x02 ∷ empty_type ∷ more ++ [ end_code ]} sc.1 (encodes_one {instr = block (code_of ac.0)} (more, ac.1, refl)),
+          lowers_switch sc.2 ac.2)
+
+    pub lowers_body : {control : List Bool} {body : Body} {bytes : List ℕ}
+        → BodyBytes Leaf Pushes Stores control body bytes
+        → Coded bytes (LowersBody m context types Holds count Gives control body)
+    lowers_body bytes_skip = ([], refl, lowers_skip)
+    lowers_body (bytes_seq first rest) =
+        let fc = lowers_statement first in
+        let rc = lowers_body rest in
+        (fc.0 ++ rc.0, encodes_append fc.0 fc.1 rc.1, lowers_seq fc.2 rc.2)
+
+    pub lowers_arms : {control : List Bool} {scratch mask : ℕ} {arms : Arms} {bytes : List ℕ}
+        → ArmsBytes Leaf Pushes Stores control scratch mask arms bytes
+        → Coded bytes (LowersArms m context types Holds count Gives control scratch mask arms)
+    lowers_arms (bytes_arm keys rest) =
+        let kc = lowers_keys keys in
+        let rc = lowers_arms rest in
+        (kc.0 ++ rc.0, encodes_append kc.0 kc.1 rc.1, lowers_arm kc.2 rc.2)
+    lowers_arms (bytes_otherwise body) =
+        let c = lowers_body body in (c.0, c.1, lowers_otherwise c.2)
+
+    pub lowers_keys : {control : List Bool} {scratch mask : ℕ} {keys : List ℕ} {body : Body} {bytes : List ℕ}
+        → KeysBytes Leaf Pushes Stores control scratch mask keys body bytes
+        → Coded bytes (LowersKeys m context types Holds count Gives control scratch mask keys body)
+    lowers_keys bytes_keys_none = ([], refl, keys_none)
+    lowers_keys (bytes_keys_skip big rest) =
+        let rc = lowers_keys rest in (rc.0, rc.1, keys_skip big rc.2)
+    lowers_keys {scratch = scratch} (bytes_keys_test {key = key} {yes = ys} small arm rest) =
+        let ac = lowers_body arm in
+        let rc = lowers_keys rest in
+        (key_test scratch key ac.0 ++ rc.0,
+          encodes_append (key_test scratch key ac.0)
+            {a = (0x20 ∷ uleb scratch) ++ (const_bytes (vi64 key) ++ (0x51 ∷ 0x04 ∷ empty_type ∷ (ys ++ (0x0c ∷ uleb 1)) ++ [ end_code ]))}
+            (0x20 ∷ uleb scratch,
+              const_bytes (vi64 key) ++ (0x51 ∷ 0x04 ∷ empty_type ∷ (ys ++ (0x0c ∷ uleb 1)) ++ [ end_code ]), refl,
+              (const_bytes (vi64 key), 0x51 ∷ 0x04 ∷ empty_type ∷ (ys ++ (0x0c ∷ uleb 1)) ++ [ end_code ], refl,
+                ([ 0x51 ], 0x04 ∷ empty_type ∷ (ys ++ (0x0c ∷ uleb 1)) ++ [ end_code ], refl,
+                  encodes_one {instr = if_else (code_of (ac.0 ++ [ br 1 ])) cnil}
+                    (ys ++ (0x0c ∷ uleb 1), [], encodes_append ac.0 {b = 0x0c ∷ uleb 1} ac.1 (encodes_one {instr = br 1} refl), refl,
+                      inr (refl, refl)),
+                  refl),
+                refl),
+              refl)
+            rc.1,
+          keys_test small ac.2 rc.2)
+
+-- ## Bodies built one statement at a time
+
+-- `prefix` is the bytes of the statements already emitted, and `whole` the body they started.
+mod _ (Leaf : List Bool → Statement → List ℕ → Type 0) (Pushes : Operand → List ℕ → Type 0)
+    (Stores : Operand → (scratch mask : ℕ) → List ℕ → Type 0) where
+  -- What is left of `whole` after the statements whose bytes are `done`: each finished prefix and
+  -- the rest's bytes make the whole's.
+  abbrev pub BodySoFar : List Bool → (whole : Body) → (done : List ℕ) → (rest : Body) → Type 0
+  BodySoFar control whole done rest =
+      (more : List ℕ) → BodyBytes Leaf Pushes Stores control rest more → BodyBytes Leaf Pushes Stores control whole (done ++ more)
+
+  pub so_far_start : (control : List Bool) (whole : Body) → BodySoFar control whole [] whole
+  so_far_start control whole more b = b
+
+  pub so_far_step : {control : List Bool} {whole rest : Body} {first : Statement} {done xs : List ℕ}
+      → BodySoFar control whole done (first ⨾ rest)
+      → StatementBytes Leaf Pushes Stores control first xs
+      → BodySoFar control whole (done ++ xs) rest
+  so_far_step {done = done} {xs = xs} before first more rest =
+      subst (BodyBytes Leaf Pushes Stores _ _) (sym (append_assoc done xs more)) (before (xs ++ more) (bytes_seq first rest))
+
+  pub so_far_end : {control : List Bool} {whole : Body} {done : List ℕ}
+      → BodySoFar control whole done skip → BodyBytes Leaf Pushes Stores control whole done
+  so_far_end {done = done} before = subst (BodyBytes Leaf Pushes Stores _ _) (append-nil done) (before [] bytes_skip)
+
+  -- `switch`'s arms part way: every way to end the arms still to come ends all of them.
+  abbrev pub ArmsSoFar : List Bool → (scratch mask : ℕ) → (whole : Arms) → (done : List ℕ) → (rest : Arms) → Type 0
+  ArmsSoFar control scratch mask whole done rest =
+      (more : List ℕ) → ArmsBytes Leaf Pushes Stores control scratch mask rest more
+        → ArmsBytes Leaf Pushes Stores control scratch mask whole (done ++ more)
+
+  pub arms_so_far_start : (control : List Bool) (scratch mask : ℕ) (whole : Arms) → ArmsSoFar control scratch mask whole [] whole
+  arms_so_far_start control scratch mask whole more b = b
+
+  -- One arm's keys part way: every way to end the keys still to come ends all of them.
+  abbrev pub KeysSoFar : List Bool → (scratch mask : ℕ) → (whole : List ℕ) → Body → (done : List ℕ) → (rest : List ℕ) → Type 0
+  KeysSoFar control scratch mask whole body done rest =
+      (more : List ℕ) → KeysBytes Leaf Pushes Stores control scratch mask rest body more
+        → KeysBytes Leaf Pushes Stores control scratch mask whole body (done ++ more)
+
+  pub keys_so_far_start : (control : List Bool) (scratch mask : ℕ) (whole : List ℕ) (body : Body)
+      → KeysSoFar control scratch mask whole body [] whole
+  keys_so_far_start control scratch mask whole body more b = b
+
+  pub keys_so_far_skip : {control : List Bool} {scratch mask key : ℕ} {whole rest : List ℕ} {body : Body} {done : List ℕ}
+      → KeysSoFar control scratch mask whole body done (key ∷ rest) → leb key mask ≡ false
+      → KeysSoFar control scratch mask whole body done rest
+  keys_so_far_skip before wide more rest = before more (bytes_keys_skip wide rest)
+
+  pub keys_so_far_test : {control : List Bool} {scratch mask key : ℕ} {whole rest : List ℕ} {body : Body} {done ys : List ℕ}
+      → KeysSoFar control scratch mask whole body done (key ∷ rest) → leb key mask ≡ true
+      → BodyBytes Leaf Pushes Stores (false ∷ false ∷ control) body ys
+      → KeysSoFar control scratch mask whole body
+          (done ++ ((0x20 ∷ uleb scratch) ++ (const_bytes (vi64 key) ++ (0x51 ∷ 0x04 ∷ empty_type ∷ (ys
+            ++ (0x0c ∷ uleb 1)) ++ [ end_code ])))) rest
+  keys_so_far_test {scratch = scratch} {key = key} {done = done} {ys = ys} before small b more rest =
+      subst (KeysBytes Leaf Pushes Stores _ _ _ _ _) (sym (append_assoc done _ more))
+        (before _ (bytes_keys_test small b rest))
+
+  pub keys_so_far_end : {control : List Bool} {scratch mask : ℕ} {whole : List ℕ} {body : Body} {done : List ℕ}
+      → KeysSoFar control scratch mask whole body done [] → KeysBytes Leaf Pushes Stores control scratch mask whole body done
+  keys_so_far_end {done = done} before =
+      subst (KeysBytes Leaf Pushes Stores _ _ _ _ _) (append-nil done) (before [] bytes_keys_none)
+
+  -- An arm whose keys are `tests`: they join the arms so far.
+  pub arms_so_far_next : {control : List Bool} {scratch mask : ℕ} {whole rest : Arms} {keys : List ℕ} {body : Body}
+      {done tests : List ℕ}
+      → ArmsSoFar control scratch mask whole done (Mir.arm keys body rest)
+      → KeysBytes Leaf Pushes Stores control scratch mask keys body tests
+      → ArmsSoFar control scratch mask whole (done ++ tests) rest
+  arms_so_far_next {done = done} {tests = tests} before keys more rest =
+      subst (ArmsBytes Leaf Pushes Stores _ _ _ _) (sym (append_assoc done tests more)) (before (tests ++ more) (bytes_arm keys rest))
+
+  pub arms_so_far_end : {control : List Bool} {scratch mask : ℕ} {whole : Arms} {body : Body} {done more : List ℕ}
+      → ArmsSoFar control scratch mask whole done (Mir.otherwise body)
+      → BodyBytes Leaf Pushes Stores (false ∷ control) body more
+      → ArmsBytes Leaf Pushes Stores control scratch mask whole (done ++ more)
+  arms_so_far_end before b = before _ (bytes_otherwise b)
