@@ -125,17 +125,20 @@ function inspectModule(bytes) {
     bytes[1] !== 0x61 ||
     bytes[2] !== 0x73 ||
     bytes[3] !== 0x6d ||
-    bytes[4] !== 0x01
+    bytes[4] !== 0x01 ||
+    bytes[5] !== 0x00 ||
+    bytes[6] !== 0x00 ||
+    bytes[7] !== 0x00
   ) {
     throw new Error("not a WebAssembly module (missing magic or version 1)");
   }
   let p = 8;
   const decoder = new TextDecoder();
-  const uleb = () => {
+  const uleb = (limit = bytes.length) => {
     let value = 0;
     let shift = 0;
     for (;;) {
-      if (p >= bytes.length) throw new Error("truncated module");
+      if (p >= limit) throw new Error("truncated module");
       const b = bytes[p++];
       value += (b & 0x7f) * 2 ** shift;
       if ((b & 0x80) === 0) return value;
@@ -143,9 +146,13 @@ function inspectModule(bytes) {
       if (shift > 49) throw new Error("malformed LEB128 value");
     }
   };
-  const readName = () => {
-    const len = uleb();
-    if (p + len > bytes.length) throw new Error("truncated name");
+  const byte = (limit) => {
+    if (p >= limit) throw new Error("truncated module");
+    return bytes[p++];
+  };
+  const readName = (limit) => {
+    const len = uleb(limit);
+    if (p + len > limit) throw new Error("truncated name");
     const text = decoder.decode(bytes.subarray(p, p + len));
     p += len;
     return text;
@@ -159,49 +166,53 @@ function inspectModule(bytes) {
     const end = p + size;
     if (end > bytes.length) throw new Error("truncated section");
     if (id === 2) {
-      const count = uleb();
+      const count = uleb(end);
       for (let i = 0; i < count; i++) {
-        const module = readName();
-        const field = readName();
-        const kind = bytes[p++];
+        const module = readName(end);
+        const field = readName(end);
+        const kind = byte(end);
         if (kind === 0) {
-          uleb();
+          uleb(end);
         } else if (kind === 1) {
-          bytes[p++];
-          const flags = uleb();
-          uleb();
-          if (flags & 1) uleb();
+          byte(end);
+          const flags = uleb(end);
+          uleb(end);
+          if (flags & 1) uleb(end);
         } else if (kind === 2) {
-          const flags = uleb();
-          uleb();
-          if (flags & 1) uleb();
+          const flags = uleb(end);
+          const min = uleb(end);
+          let max = null;
+          if (flags & 1) max = uleb(end);
+          memory.flags = flags;
+          memory.min = min;
+          memory.max = max;
         } else if (kind === 3) {
-          bytes[p++];
-          bytes[p++];
+          byte(end);
+          byte(end);
         } else if (kind === 4) {
-          uleb();
-          uleb();
+          uleb(end);
+          uleb(end);
         } else {
           throw new Error("unknown import kind " + kind);
         }
         imports.push(module + "." + field);
       }
     } else if (id === 5) {
-      const count = uleb();
+      const count = uleb(end);
       if (count !== 1) throw new Error("expected one memory, found " + count);
-      const flags = uleb();
-      const min = uleb();
+      const flags = uleb(end);
+      const min = uleb(end);
       let max = null;
-      if (flags & 1) max = uleb();
+      if (flags & 1) max = uleb(end);
       memory.flags = flags;
       memory.min = min;
       memory.max = max;
     } else if (id === 7) {
-      const count = uleb();
+      const count = uleb(end);
       for (let i = 0; i < count; i++) {
-        const field = readName();
-        bytes[p++];
-        uleb();
+        const field = readName(end);
+        byte(end);
+        uleb(end);
         exports.push(field);
       }
     }
@@ -280,6 +291,9 @@ function runModule(bytes) {
         throw new WasiExit(Number(code) >>> 0);
       },
       fd_write(fd, iovs, iovsLen, nwritten) {
+        iovs >>>= 0;
+        iovsLen >>>= 0;
+        nwritten >>>= 0;
         if (!memory) return 8;
         const buffer = memory.buffer;
         const view = new DataView(buffer);
