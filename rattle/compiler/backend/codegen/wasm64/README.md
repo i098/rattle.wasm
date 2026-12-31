@@ -21,6 +21,19 @@ Layouts come from `compiler/backend/abi/layout`; `src/abi.rt` maps MIR types to 
 above and encodes the wasm function type. The layouts are the 64-bit little-endian layouts, with
 pointer size 8 and alignment 8.
 
+## Operand stack
+
+`Codegen::op` accepts an `Instruction`, not a byte. `src/typed.rt` checks operand types as it
+writes the code. Calls use the callee's signature, including the table index for an indirect
+call. Each control frame records its entry height and result. Unreachable code may pop an
+unknown value at that height, but cannot consume a value below it. Both arms of an `if` must
+leave the expected result. A statement must leave an empty operand stack and restore the
+control depth. A mismatch gives `Refusal::IllTyped` before the function can be assembled.
+
+The body and its deferred prologue are checked separately before they are joined. The AnTT
+model of `TypedEmit` is still the list of encoded bytes. The stack check does not establish
+what an arithmetic operation computes.
+
 ## Contracts
 
 The crate's contracts say which bytes it writes, against `RattleWasm.Encoding` in
@@ -34,8 +47,9 @@ library to the front end's logic.
   `Adds old new instr`, which says the new bytes encode `instr`.
 - The `Codegen` helpers `i64_const`, `i32_const`, `local_get`, `local_set`, `local_tee`,
   `memory_copy` and `memory_fill` add the one RattleWasm instruction they name, and `op` appends
-  its byte. Each changes nothing else in the `Codegen`. A local helper names the local by the
-  `number` ghost member of `WasmLocal`, which `index` returns. `load_scalar_at` and
+  the byte of a typed `Instruction`. Each changes only the output in the `Codegen` model.
+  A local helper names the local by the `number` ghost member of `WasmLocal`, which `index`
+  returns. `load_scalar_at` and
   `store_scalar_at` add the scalar's load or store: an extending `i64` one for a boolean or an
   integer up to 64 bits, and `f32` or `f64` for a float. A 128-bit integer has none.
 - `Codegen::new` starts with no bytes. `Codegen::finish` states that its final bytes are a prefix
@@ -391,9 +405,12 @@ and explicit refusals. Object tests cover
 round trips (also of an indirect call site), single-bit damage at every byte, truncation at every
 length and each decoder error.
 `wasm64_modules_validate` runs the unit tests with `WASM64_MODULES` set, so each module that they
-compile or link is kept, and has the pinned wasmtime compile each one. Compiling validates the
-whole module, such as the type of each value that a local gets, which the tests' byte checks do
-not see.
+compile or link is kept. It also checks standalone compiled functions in single-function modules
+and objects linked against their declared imports. The tests must succeed before the pinned
+wasmtime compiles every module. This catches an invalid stack even if the byte checks pass.
+The matrix includes strict float casts after NaN checks, rounding modes, saturating arithmetic,
+division, overflowing signed and unsigned operations up to 128 bits, atomics, indirect calls,
+vector lanes, storage and witness scopes, and traps.
 Link tests cover cross-object call relocation in both object orders, longer LEB128 call indices,
 exports and memory64 sections, host import linking and each `LinkError` variant. Module tests cover
 the shared memory64 import encoding and the refusal of a shared import without a maximum. The

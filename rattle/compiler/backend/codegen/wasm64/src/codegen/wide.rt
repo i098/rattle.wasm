@@ -76,7 +76,7 @@ impl<'a> Codegen<'a> {
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.local_address(src);
-        self.op(0x29);
+        self.op(typed::I64_LOAD);
         self.uleb32(3);
         self.uleb64(offset);
         self.local_set(into);
@@ -133,7 +133,7 @@ impl<'a> Codegen<'a> {
         ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
     {
         if self.is_uninit(operand) {
-            self.op(0x1a);
+            self.op(typed::DROP);
             return Ok(());
         }
         if size != 16 {
@@ -158,7 +158,7 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(address);
         self.local_get(from);
-        self.op(0x37);
+        self.op(typed::I64_STORE);
         self.out.u32(0);
         self.out.u64(offset);
     }
@@ -174,7 +174,7 @@ impl<'a> Codegen<'a> {
     {
         self.local_address(local);
         self.local_get(from);
-        self.op(0x37);
+        self.op(typed::I64_STORE);
         self.uleb32(3);
         self.uleb64(offset);
     }
@@ -218,9 +218,9 @@ impl<'a> Codegen<'a> {
         self.local_tee(low);
         if scalar.is_signed() {
             self.i64_const(63);
-            self.op(0x87);
+            self.op(typed::I64_SHR_S);
         } else {
-            self.op(0x1a);
+            self.op(typed::DROP);
             self.i64_const(0);
         }
         self.local_set(high);
@@ -313,10 +313,10 @@ impl<'a> Codegen<'a> {
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.local_get(low);
-        self.op(0x7b);
+        self.op(typed::I64_POPCNT);
         self.local_get(high);
-        self.op(0x7b);
-        self.op(0x7c);
+        self.op(typed::I64_POPCNT);
+        self.op(typed::I64_ADD);
         self.set_wide_count(low, high);
     }
 
@@ -327,7 +327,7 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(half);
         self.i64_const(0xffff_ffff_ffff_ffff);
-        self.op(0x85);
+        self.op(typed::I64_XOR);
         self.local_set(half);
     }
 
@@ -339,25 +339,25 @@ impl<'a> Codegen<'a> {
         if signed {
             self.local_get(high);
             self.i64_const(0x8000_0000_0000_0000);
-            self.op(0x51);
+            self.op(typed::I64_EQ);
             self.local_get(low);
-            self.op(0x50);
-            self.op(0x71);
+            self.op(typed::I64_EQZ);
+            self.op(typed::I32_AND);
             self.trap_if();
         }
         // -x = !x + 1: the high half takes a carry only when the low half is zero.
         self.i64_const(0);
         self.local_get(high);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_get(low);
         self.i64_const(0);
-        self.op(0x52);
-        self.op(0xad);
-        self.op(0x7d);
+        self.op(typed::I64_NE);
+        self.op(typed::I64_EXTEND_I32_U);
+        self.op(typed::I64_SUB);
         self.local_set(high);
         self.i64_const(0);
         self.local_get(low);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(low);
     }
 
@@ -394,14 +394,14 @@ impl<'a> Codegen<'a> {
     {
         let (first, second, opcode) = if leading { (high, low, 0x79) } else { (low, high, 0x7a) };
         self.local_get(first);
-        self.op(opcode);
+        self.op(Instruction::Numeric(opcode));
         self.local_get(second);
-        self.op(opcode);
+        self.op(Instruction::Numeric(opcode));
         self.i64_const(0);
         self.local_get(first);
-        self.op(0x50);
-        self.op(0x1b);
-        self.op(0x7c);
+        self.op(typed::I64_EQZ);
+        self.op(typed::SELECT);
+        self.op(typed::I64_ADD);
         self.set_wide_count(low, high);
     }
 
@@ -433,15 +433,15 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(ah);
         self.local_get(bh);
-        self.op(if signed { 0x53 } else { 0x54 });
+        self.op(if signed { typed::I64_LT_S } else { typed::I64_LT_U });
         self.local_get(ah);
         self.local_get(bh);
-        self.op(0x51);
+        self.op(typed::I64_EQ);
         self.local_get(al);
         self.local_get(bl);
-        self.op(0x54);
-        self.op(0x71);
-        self.op(0x72);
+        self.op(typed::I64_LT_U);
+        self.op(typed::I32_AND);
+        self.op(typed::I32_OR);
     }
 
     /// A comparison of two 128-bit integers, which gives a canonical boolean.
@@ -469,25 +469,25 @@ impl<'a> Codegen<'a> {
                 let opcode = if op == BinaryOp::Eq { 0x51 } else { 0x52 };
                 self.local_get(al);
                 self.local_get(bl);
-                self.op(opcode);
+                self.op(Instruction::Numeric(opcode));
                 self.local_get(ah);
                 self.local_get(bh);
-                self.op(opcode);
-                self.op(if op == BinaryOp::Eq { 0x71 } else { 0x72 });
+                self.op(Instruction::Numeric(opcode));
+                self.op(if op == BinaryOp::Eq { typed::I32_AND } else { typed::I32_OR });
             }
             BinaryOp::Lt => self.push_wide_less(signed, al, ah, bl, bh),
             BinaryOp::Gt => self.push_wide_less(signed, bl, bh, al, ah),
             BinaryOp::Le => {
                 self.push_wide_less(signed, bl, bh, al, ah);
-                self.op(0x45);
+                self.op(typed::I32_EQZ);
             }
             BinaryOp::Ge => {
                 self.push_wide_less(signed, al, ah, bl, bh);
-                self.op(0x45);
+                self.op(typed::I32_EQZ);
             }
             other => return Err(Refusal::lacks_value(&other)),
         }
-        self.op(0xad);
+        self.op(typed::I64_EXTEND_I32_U);
         Ok(())
     }
 
@@ -510,11 +510,11 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(al);
         self.local_get(bl);
-        self.op(opcode);
+        self.op(Instruction::Numeric(opcode));
         self.local_set(rl);
         self.local_get(ah);
         self.local_get(bh);
-        self.op(opcode);
+        self.op(Instruction::Numeric(opcode));
         self.local_set(rh);
     }
 
@@ -544,11 +544,11 @@ impl<'a> Codegen<'a> {
         let opcode = if add { 0x7c } else { 0x7d };
         self.local_get(al);
         self.local_get(bl);
-        self.op(opcode);
+        self.op(Instruction::Numeric(opcode));
         self.local_set(rl);
         self.local_get(ah);
         self.local_get(bh);
-        self.op(opcode);
+        self.op(Instruction::Numeric(opcode));
         // The carry out of the low halves, or the borrow.
         if add {
             self.local_get(rl);
@@ -557,21 +557,21 @@ impl<'a> Codegen<'a> {
             self.local_get(al);
             self.local_get(bl);
         }
-        self.op(0x54);
-        self.op(0xad);
-        self.op(opcode);
+        self.op(typed::I64_LT_U);
+        self.op(typed::I64_EXTEND_I32_U);
+        self.op(Instruction::Numeric(opcode));
         self.local_set(rh);
         if mode == Mode::Strict || mode == Mode::Saturating {
             if signed {
                 self.local_get(ah);
                 self.local_get(if add { rh } else { bh });
-                self.op(0x85);
+                self.op(typed::I64_XOR);
                 self.local_get(if add { bh } else { ah });
                 self.local_get(rh);
-                self.op(0x85);
-                self.op(0x83);
+                self.op(typed::I64_XOR);
+                self.op(typed::I64_AND);
                 self.i64_const(0);
-                self.op(0x53);
+                self.op(typed::I64_LT_S);
             } else if add {
                 self.push_wide_less(false, rl, rh, al, ah);
             } else {
@@ -581,23 +581,23 @@ impl<'a> Codegen<'a> {
                 self.trap_if();
             } else {
                 let overflow = self.extra(20);
-                self.op(0xad);
+                self.op(typed::I64_EXTEND_I32_U);
                 self.local_set(overflow);
                 self.local_get(overflow);
                 self.i64_const(0);
-                self.op(0x52);
-                self.op(0x04);
-                self.op(0x40);
+                self.op(typed::I64_NE);
+                self.op(typed::IF);
+                self.op(typed::VOID);
                 if signed {
                     self.local_get(ah);
                     self.i64_const(0);
-                    self.op(0x53);
-                    self.op(0x04);
-                    self.op(0x40);
+                    self.op(typed::I64_LT_S);
+                    self.op(typed::IF);
+                    self.op(typed::VOID);
                     self.set_wide_constant(signed, true, rl, rh);
-                    self.op(0x05);
+                    self.op(typed::ELSE);
                     self.set_wide_constant(signed, false, rl, rh);
-                    self.op(0x0b);
+                    self.op(typed::END);
                 } else if add {
                     self.set_wide_constant(false, false, rl, rh);
                 } else {
@@ -606,7 +606,7 @@ impl<'a> Codegen<'a> {
                     self.i64_const(0);
                     self.local_set(rh);
                 }
-                self.op(0x0b);
+                self.op(typed::END);
             }
         }
         Ok(())
@@ -632,14 +632,14 @@ impl<'a> Codegen<'a> {
         self.local_get(rh);
         self.local_get(al);
         self.local_get(bh);
-        self.op(0x7e);
-        self.op(0x7c);
+        self.op(typed::I64_MUL);
+        self.op(typed::I64_ADD);
         self.local_set(rh);
         self.local_get(rh);
         self.local_get(ah);
         self.local_get(bl);
-        self.op(0x7e);
-        self.op(0x7c);
+        self.op(typed::I64_MUL);
+        self.op(typed::I64_ADD);
         self.local_set(rh);
     }
 
@@ -665,25 +665,25 @@ impl<'a> Codegen<'a> {
         self.emit_wide_mul_128(signed, al, ah, bl, bh, sat_low, sat_high, overflow)?;
         self.local_get(overflow);
         self.i64_const(0);
-        self.op(0x52);
-        self.op(0x04);
-        self.op(0x40);
+        self.op(typed::I64_NE);
+        self.op(typed::IF);
+        self.op(typed::VOID);
         if signed {
             self.local_get(ah);
             self.local_get(bh);
-            self.op(0x85);
+            self.op(typed::I64_XOR);
             self.i64_const(0);
-            self.op(0x53);
-            self.op(0x04);
-            self.op(0x40);
+            self.op(typed::I64_LT_S);
+            self.op(typed::IF);
+            self.op(typed::VOID);
             self.set_wide_constant(true, true, sat_low, sat_high);
-            self.op(0x05);
+            self.op(typed::ELSE);
             self.set_wide_constant(true, false, sat_low, sat_high);
-            self.op(0x0b);
+            self.op(typed::END);
         } else {
             self.set_wide_constant(false, false, sat_low, sat_high);
         }
-        self.op(0x0b);
+        self.op(typed::END);
         self.local_get(sat_low);
         self.local_set(rl);
         self.local_get(sat_high);
@@ -768,15 +768,15 @@ impl<'a> Codegen<'a> {
         self.emit_widening_mul_head(false, a, b, cl, ch);
         self.local_get(overflow);
         self.local_get(ch);
-        self.op(0x84);
+        self.op(typed::I64_OR);
         self.local_get(rh);
         self.local_get(cl);
-        self.op(0x7c);
+        self.op(typed::I64_ADD);
         self.local_tee(ch);
         self.local_get(rh);
-        self.op(0x54);
-        self.op(0xad);
-        self.op(0x84);
+        self.op(typed::I64_LT_U);
+        self.op(typed::I64_EXTEND_I32_U);
+        self.op(typed::I64_OR);
         self.local_set(overflow);
         self.local_get(ch);
         self.local_set(rh);
@@ -789,7 +789,7 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(high);
         self.i64_const(63);
-        self.op(0x87);
+        self.op(typed::I64_SHR_S);
         self.local_set(sign);
         self.wide_negate_if(sign, low, high, spare);
     }
@@ -820,21 +820,21 @@ impl<'a> Codegen<'a> {
             // All ones if exactly one factor is negative, else 0.
             self.local_get(ah);
             self.local_get(bh);
-            self.op(0x85);
+            self.op(typed::I64_XOR);
             self.i64_const(63);
-            self.op(0x87);
+            self.op(typed::I64_SHR_S);
             self.local_set(negative);
             self.negate_if_negative(al, ah, cl, ch);
             self.negate_if_negative(bl, bh, cl, ch);
         }
         // Both high halves nonzero overflow at once.
         self.local_get(ah);
-        self.op(0x50);
+        self.op(typed::I64_EQZ);
         self.local_get(bh);
-        self.op(0x50);
-        self.op(0x72);
-        self.op(0x45);
-        self.op(0xad);
+        self.op(typed::I64_EQZ);
+        self.op(typed::I32_OR);
+        self.op(typed::I32_EQZ);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(overflow);
         self.emit_widening_mul_head(false, al, bl, rl, rh);
         // Each cross product lands 64 bits up: its high half overflows, and so does a carry out
@@ -846,25 +846,25 @@ impl<'a> Codegen<'a> {
             self.local_get(overflow);
             self.local_get(rh);
             self.i64_const(63);
-            self.op(0x88);
+            self.op(typed::I64_SHR_U);
             self.local_get(rh);
             self.i64_const(0x8000_0000_0000_0000);
-            self.op(0x51);
+            self.op(typed::I64_EQ);
             self.local_get(rl);
-            self.op(0x50);
-            self.op(0x71);
+            self.op(typed::I64_EQZ);
+            self.op(typed::I32_AND);
             self.local_get(negative);
-            self.op(0xa7);
-            self.op(0x71);
-            self.op(0x45);
-            self.op(0xad);
-            self.op(0x83);
-            self.op(0x84);
+            self.op(typed::I32_WRAP_I64);
+            self.op(typed::I32_AND);
+            self.op(typed::I32_EQZ);
+            self.op(typed::I64_EXTEND_I32_U);
+            self.op(typed::I64_AND);
+            self.op(typed::I64_OR);
             self.local_set(overflow);
         }
         self.local_get(overflow);
         self.i64_const(0);
-        self.op(0x52);
+        self.op(typed::I64_NE);
         self.trap_if();
         if signed {
             self.wide_negate_if(negative, rl, rh, ch);
@@ -888,19 +888,19 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(low);
         self.local_get(sign);
-        self.op(0x85);
+        self.op(typed::I64_XOR);
         self.local_tee(spare);
         self.local_get(sign);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(low);
         self.local_get(high);
         self.local_get(sign);
-        self.op(0x85);
+        self.op(typed::I64_XOR);
         self.local_get(low);
         self.local_get(spare);
-        self.op(0x54);
-        self.op(0xad);
-        self.op(0x7c);
+        self.op(typed::I64_LT_U);
+        self.op(typed::I64_EXTEND_I32_U);
+        self.op(typed::I64_ADD);
         self.local_set(high);
     }
 
@@ -933,23 +933,23 @@ impl<'a> Codegen<'a> {
         let (sign_a, sign_b) = (self.extra(10), self.extra(11));
         self.local_get(bl);
         self.local_get(bh);
-        self.op(0x84);
-        self.op(0x50);
+        self.op(typed::I64_OR);
+        self.op(typed::I64_EQZ);
         self.trap_if();
         if signed {
             if strict {
                 self.local_get(al);
-                self.op(0x50);
+                self.op(typed::I64_EQZ);
                 self.local_get(ah);
                 self.i64_const(0x8000_0000_0000_0000);
-                self.op(0x51);
-                self.op(0x71);
+                self.op(typed::I64_EQ);
+                self.op(typed::I32_AND);
                 self.local_get(bl);
                 self.local_get(bh);
-                self.op(0x83);
+                self.op(typed::I64_AND);
                 self.i64_const(u64::MAX);
-                self.op(0x51);
-                self.op(0x71);
+                self.op(typed::I64_EQ);
+                self.op(typed::I32_AND);
                 self.trap_if();
             }
             self.negate_if_negative(al, ah, sign_a, spare);
@@ -961,7 +961,7 @@ impl<'a> Codegen<'a> {
             if divides {
                 self.local_get(sign_a);
                 self.local_get(sign_b);
-                self.op(0x85);
+                self.op(typed::I64_XOR);
                 self.local_set(sign_b);
                 self.wide_negate_if(sign_b, low, high, spare);
             } else {
@@ -981,11 +981,11 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(into);
         self.i64_const(1);
-        self.op(0x86);
+        self.op(typed::I64_SHL);
         self.local_get(from);
         self.i64_const(63);
-        self.op(0x88);
-        self.op(0x84);
+        self.op(typed::I64_SHR_U);
+        self.op(typed::I64_OR);
         self.local_set(into);
     }
 
@@ -1014,19 +1014,19 @@ impl<'a> Codegen<'a> {
         self.local_set(r1);
         self.local_get(ah);
         self.local_get(bh);
-        self.op(0x84);
-        self.op(0x50);
-        self.op(0x04);
-        self.op(0x40);
+        self.op(typed::I64_OR);
+        self.op(typed::I64_EQZ);
+        self.op(typed::IF);
+        self.op(typed::VOID);
         self.local_get(al);
         self.local_get(bl);
-        self.op(0x82);
+        self.op(typed::I64_REM_U);
         self.local_set(r0);
         self.local_get(al);
         self.local_get(bl);
-        self.op(0x80);
+        self.op(typed::I64_DIV_U);
         self.local_set(al);
-        self.op(0x05);
+        self.op(typed::ELSE);
         self.i64_const(0);
         self.local_set(r0);
         // After `k` steps the remainder is below `2^k`, so its shift never loses a bit.
@@ -1036,33 +1036,33 @@ impl<'a> Codegen<'a> {
         self.shift_bit_in(ah, al);
         self.local_get(al);
         self.i64_const(1);
-        self.op(0x86);
+        self.op(typed::I64_SHL);
         self.local_set(al);
         self.push_wide_less(false, r0, r1, bl, bh);
-        self.op(0x45);
-        self.op(0x04);
-        self.op(0x40);
+        self.op(typed::I32_EQZ);
+        self.op(typed::IF);
+        self.op(typed::VOID);
         // The remainder less the divisor, with the borrow out of the low half.
         self.local_get(r1);
         self.local_get(bh);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_get(r0);
         self.local_get(bl);
-        self.op(0x54);
-        self.op(0xad);
-        self.op(0x7d);
+        self.op(typed::I64_LT_U);
+        self.op(typed::I64_EXTEND_I32_U);
+        self.op(typed::I64_SUB);
         self.local_set(r1);
         self.local_get(r0);
         self.local_get(bl);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(r0);
         self.local_get(al);
         self.i64_const(1);
-        self.op(0x84);
+        self.op(typed::I64_OR);
         self.local_set(al);
-        self.op(0x0b);
+        self.op(typed::END);
         self.end_offset_loop(count, 1, 128);
-        self.op(0x0b);
+        self.op(typed::END);
     }
 
     /// Sets `amount` to a shift's amount, which may be any integer type.
@@ -1094,8 +1094,8 @@ impl<'a> Codegen<'a> {
             self.local_get(amount);
             self.i64_const(0xffff_ffff_ffff_ffff);
             self.local_get(high);
-            self.op(0x50);
-            self.op(0x1b);
+            self.op(typed::I64_EQZ);
+            self.op(typed::SELECT);
             self.local_set(amount);
         } else {
             self.emit_operand_scalar(operand)?;
@@ -1128,13 +1128,13 @@ impl<'a> Codegen<'a> {
             Mode::Strict => {
                 self.local_get(n);
                 self.i64_const(128);
-                self.op(0x5a);
+                self.op(typed::I64_GE_U);
                 self.trap_if();
             }
             Mode::Wrapping => {
                 self.local_get(n);
                 self.i64_const(127);
-                self.op(0x83);
+                self.op(typed::I64_AND);
                 self.local_set(n);
             }
             _ => return Err(Refusal::lacks("saturating 128-bit shift")),
@@ -1152,45 +1152,45 @@ impl<'a> Codegen<'a> {
         // n < 64: r_to = to shifted, with the bits that `from` moves across.
         self.local_get(n);
         self.i64_const(64);
-        self.op(0x54);
-        self.op(0x04);
-        self.op(0x40);
+        self.op(typed::I64_LT_U);
+        self.op(typed::IF);
+        self.op(typed::VOID);
         self.local_get(to);
         self.local_get(n);
-        self.op(if left { 0x86 } else { 0x88 });
+        self.op(if left { typed::I64_SHL } else { typed::I64_SHR_U });
         // `from` moves 64 - n bits across; wasm takes a shift of 64 as 0, so n = 0 moves none.
         self.local_get(from);
         self.i64_const(64);
         self.local_get(n);
-        self.op(0x7d);
-        self.op(back);
+        self.op(typed::I64_SUB);
+        self.op(Instruction::Numeric(back));
         self.i64_const(0);
         self.local_get(n);
-        self.op(0xa7);
-        self.op(0x1b);
-        self.op(0x84);
+        self.op(typed::I32_WRAP_I64);
+        self.op(typed::SELECT);
+        self.op(typed::I64_OR);
         self.local_set(r_to);
         self.local_get(from);
         self.local_get(n);
-        self.op(shift);
+        self.op(Instruction::Numeric(shift));
         self.local_set(r_from);
-        self.op(0x05);
+        self.op(typed::ELSE);
         // n >= 64: r_to = from shifted by n - 64, and r_from is zero or `from`'s sign.
         self.local_get(from);
         self.local_get(n);
         self.i64_const(64);
-        self.op(0x7d);
-        self.op(shift);
+        self.op(typed::I64_SUB);
+        self.op(Instruction::Numeric(shift));
         self.local_set(r_to);
         if !left && signed {
             self.local_get(from);
             self.i64_const(63);
-            self.op(0x87);
+            self.op(typed::I64_SHR_S);
         } else {
             self.i64_const(0);
         }
         self.local_set(r_from);
-        self.op(0x0b);
+        self.op(typed::END);
         Ok(())
     }
 
@@ -1215,7 +1215,7 @@ impl<'a> Codegen<'a> {
         self.local_address(local);
         if offset != 0 {
             self.i64_const(offset);
-            self.op(0x7c);
+            self.op(typed::I64_ADD);
         }
         self.local_get(value);
         self.store_scalar_op(scalar, 1);
@@ -1284,10 +1284,10 @@ impl<'a> Codegen<'a> {
         self.local_address(local);
         if at != 0 {
             self.i64_const(at);
-            self.op(0x7c);
+            self.op(typed::I64_ADD);
         }
         self.local_get(from);
-        self.op(0x37);
+        self.op(typed::I64_STORE);
         self.uleb32(3);
         self.uleb64(0);
     }
@@ -1323,19 +1323,19 @@ impl<'a> Codegen<'a> {
         self.emit_widening_mul_head(false, x, y, cross_low, cross_high);
         self.local_get(rh);
         self.local_get(cross_low);
-        self.op(0x7c);
+        self.op(typed::I64_ADD);
         self.local_set(new_high);
         self.local_get(overflow);
         self.local_get(new_high);
         self.local_get(rh);
-        self.op(0x54);
-        self.op(0xad);
+        self.op(typed::I64_LT_U);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_get(cross_high);
         self.i64_const(0);
-        self.op(0x52);
-        self.op(0xad);
-        self.op(0x84);
-        self.op(0x84);
+        self.op(typed::I64_NE);
+        self.op(typed::I64_EXTEND_I32_U);
+        self.op(typed::I64_OR);
+        self.op(typed::I64_OR);
         self.local_set(overflow);
         self.local_get(new_high);
         self.local_set(rh);
@@ -1371,15 +1371,15 @@ impl<'a> Codegen<'a> {
         if signed {
             self.local_get(ah);
             self.i64_const(63);
-            self.op(0x87);
+            self.op(typed::I64_SHR_S);
             self.local_set(sign_a);
             self.local_get(bh);
             self.i64_const(63);
-            self.op(0x87);
+            self.op(typed::I64_SHR_S);
             self.local_set(sign_b);
             self.local_get(sign_a);
             self.local_get(sign_b);
-            self.op(0x85);
+            self.op(typed::I64_XOR);
             self.local_set(neg);
         }
         self.local_get(al);
@@ -1405,42 +1405,42 @@ impl<'a> Codegen<'a> {
         self.local_get(overflow);
         self.local_get(a_high);
         self.i64_const(0);
-        self.op(0x52);
+        self.op(typed::I64_NE);
         self.local_get(b_high);
         self.i64_const(0);
-        self.op(0x52);
-        self.op(0x71);
-        self.op(0xad);
-        self.op(0x84);
+        self.op(typed::I64_NE);
+        self.op(typed::I32_AND);
+        self.op(typed::I64_EXTEND_I32_U);
+        self.op(typed::I64_OR);
         self.local_set(overflow);
         if signed {
             // A negative product's magnitude fits up to 2^127, and a positive one only below it:
             // bit 127, the top bit of `rh`, is clear, or the magnitude is exactly 2^127.
             self.local_get(rh);
             self.i64_const(0x8000_0000_0000_0000);
-            self.op(0x83);
-            self.op(0x50);
+            self.op(typed::I64_AND);
+            self.op(typed::I64_EQZ);
             self.local_get(neg);
             self.i64_const(0);
-            self.op(0x52);
+            self.op(typed::I64_NE);
             self.local_get(rh);
             self.i64_const(0x8000_0000_0000_0000);
-            self.op(0x51);
+            self.op(typed::I64_EQ);
             self.local_get(rl);
-            self.op(0x50);
-            self.op(0x71);
-            self.op(0x71);
-            self.op(0x72);
-            self.op(0xad);
+            self.op(typed::I64_EQZ);
+            self.op(typed::I32_AND);
+            self.op(typed::I32_AND);
+            self.op(typed::I32_OR);
+            self.op(typed::I64_EXTEND_I32_U);
             self.local_set(fits);
             self.local_get(overflow);
             self.i64_const(0);
-            self.op(0x52);
-            self.op(0xad);
+            self.op(typed::I64_NE);
+            self.op(typed::I64_EXTEND_I32_U);
             self.local_get(fits);
-            self.op(0x50);
-            self.op(0xad);
-            self.op(0x84);
+            self.op(typed::I64_EQZ);
+            self.op(typed::I64_EXTEND_I32_U);
+            self.op(typed::I64_OR);
             self.local_set(overflow);
             self.wide_negate_if(neg, rl, rh, spare);
         }
@@ -1485,7 +1485,7 @@ impl<'a> Codegen<'a> {
         // Low half with its carry or borrow out in `low_carry`.
         self.local_get(al);
         self.local_get(bl);
-        self.op(opcode);
+        self.op(Instruction::Numeric(opcode));
         self.local_set(rl);
         if add {
             self.local_get(rl);
@@ -1494,14 +1494,14 @@ impl<'a> Codegen<'a> {
             self.local_get(al);
             self.local_get(bl);
         }
-        self.op(0x54);
-        self.op(0xad);
+        self.op(typed::I64_LT_U);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(low_carry);
         self.local_get(rl);
         self.local_set(before);
         self.local_get(before);
         self.local_get(carry);
-        self.op(opcode);
+        self.op(Instruction::Numeric(opcode));
         self.local_set(rl);
         if add {
             self.local_get(rl);
@@ -1510,15 +1510,15 @@ impl<'a> Codegen<'a> {
             self.local_get(before);
             self.local_get(carry);
         }
-        self.op(0x54);
-        self.op(0xad);
+        self.op(typed::I64_LT_U);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_get(low_carry);
-        self.op(0x84);
+        self.op(typed::I64_OR);
         self.local_set(low_carry);
         // High half with the low half's carry or borrow.
         self.local_get(ah);
         self.local_get(bh);
-        self.op(opcode);
+        self.op(Instruction::Numeric(opcode));
         self.local_set(rh);
         if add {
             self.local_get(rh);
@@ -1527,14 +1527,14 @@ impl<'a> Codegen<'a> {
             self.local_get(ah);
             self.local_get(bh);
         }
-        self.op(0x54);
-        self.op(0xad);
+        self.op(typed::I64_LT_U);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(overflow);
         self.local_get(rh);
         self.local_set(before);
         self.local_get(before);
         self.local_get(low_carry);
-        self.op(opcode);
+        self.op(Instruction::Numeric(opcode));
         self.local_set(rh);
         if add {
             self.local_get(rh);
@@ -1543,33 +1543,33 @@ impl<'a> Codegen<'a> {
             self.local_get(before);
             self.local_get(low_carry);
         }
-        self.op(0x54);
-        self.op(0xad);
+        self.op(typed::I64_LT_U);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_get(overflow);
-        self.op(0x84);
+        self.op(typed::I64_OR);
         if signed {
             // The unsigned carry out is not the signed overflow: drop it so the stack is as it was.
-            self.op(0x1a);
+            self.op(typed::DROP);
             if add {
                 self.local_get(ah);
                 self.local_get(rh);
-                self.op(0x85);
+                self.op(typed::I64_XOR);
                 self.local_get(bh);
                 self.local_get(rh);
-                self.op(0x85);
+                self.op(typed::I64_XOR);
             } else {
                 self.local_get(ah);
                 self.local_get(bh);
-                self.op(0x85);
+                self.op(typed::I64_XOR);
                 self.local_get(ah);
                 self.local_get(rh);
-                self.op(0x85);
+                self.op(typed::I64_XOR);
             }
-            self.op(0x83);
+            self.op(typed::I64_AND);
             self.i64_const(63);
-            self.op(0x87);
+            self.op(typed::I64_SHR_S);
             self.i64_const(1);
-            self.op(0x83);
+            self.op(typed::I64_AND);
         }
         self.local_set(overflow);
         Ok(())
@@ -1669,26 +1669,26 @@ impl<'a> Codegen<'a> {
         self.local_get(a);
         self.local_get(b);
         self.op(match op {
-            WideOp::OverflowingAdd => 0x7c,
-            WideOp::OverflowingSub => 0x7d,
-            _ => 0x7e,
+            WideOp::OverflowingAdd => typed::I64_ADD,
+            WideOp::OverflowingSub => typed::I64_SUB,
+            _ => typed::I64_MUL,
         });
         if let Some(extra) = third {
             self.emit_operand_scalar(extra)?;
-            self.op(if op == WideOp::OverflowingSub { 0x7d } else { 0x7c });
+            self.op(if op == WideOp::OverflowingSub { typed::I64_SUB } else { typed::I64_ADD });
         }
         if let Some(extra) = fourth {
             self.emit_operand_scalar(extra)?;
-            self.op(0x7c);
+            self.op(typed::I64_ADD);
         }
         self.local_tee(low);
         if op == WideOp::WideningMul {
             self.i64_const(width as u64);
-            self.op(if signed { 0x87 } else { 0x88 });
+            self.op(if signed { typed::I64_SHR_S } else { typed::I64_SHR_U });
         } else {
-            self.op(0x1a);
+            self.op(typed::DROP);
             self.push_out_of_range(scalar, low);
-            self.op(0xad);
+            self.op(typed::I64_EXTEND_I32_U);
         }
         self.local_set(high);
         Ok(())
@@ -1769,10 +1769,10 @@ impl<'a> Codegen<'a> {
                 WideOp::OverflowingMul => {
                     self.local_get(a);
                     self.local_get(b);
-                    self.op(0x7e);
+                    self.op(typed::I64_MUL);
                     self.local_set(low);
                     self.push_mul_overflows(signed, a, b, low);
-                    self.op(0xad);
+                    self.op(typed::I64_EXTEND_I32_U);
                     self.local_set(high);
                 }
                 _ => self.emit_widening_mul(signed, third, fourth, a, b, low, high)?,
@@ -1814,14 +1814,14 @@ impl<'a> Codegen<'a> {
         };
         self.local_get(a);
         self.local_get(b);
-        self.op(opcode);
+        self.op(Instruction::Numeric(opcode));
         self.local_set(low);
         // Unsigned: the first step overflows as `low <u a` or `a <u b`, the step with the carry
         // as `low <u carry` or `before <u carry`.
         self.local_get(first_overflows.0);
         self.local_get(first_overflows.1);
-        self.op(0x54);
-        self.op(0xad);
+        self.op(typed::I64_LT_U);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(high);
         if let Some(carry) = carry {
             let c = self.extra(0);
@@ -1831,7 +1831,7 @@ impl<'a> Codegen<'a> {
             self.local_get(low);
             self.local_tee(before);
             self.local_get(c);
-            self.op(opcode);
+            self.op(Instruction::Numeric(opcode));
             self.local_set(low);
             self.local_get(high);
             if add {
@@ -1841,9 +1841,9 @@ impl<'a> Codegen<'a> {
                 self.local_get(before);
                 self.local_get(c);
             }
-            self.op(0x54);
-            self.op(0xad);
-            self.op(0x84);
+            self.op(typed::I64_LT_U);
+            self.op(typed::I64_EXTEND_I32_U);
+            self.op(typed::I64_OR);
             self.local_set(high);
         }
         if signed {
@@ -1856,17 +1856,17 @@ impl<'a> Codegen<'a> {
             } else {
                 self.local_get(b);
             }
-            self.op(0x85);
+            self.op(typed::I64_XOR);
             if add {
                 self.local_get(b);
             } else {
                 self.local_get(a);
             }
             self.local_get(low);
-            self.op(0x85);
-            self.op(0x83);
+            self.op(typed::I64_XOR);
+            self.op(typed::I64_AND);
             self.i64_const(63);
-            self.op(0x88);
+            self.op(typed::I64_SHR_U);
             self.local_set(high);
         }
         Ok(())
@@ -1883,38 +1883,38 @@ impl<'a> Codegen<'a> {
             // `MIN * -1` overflows, and would also trap the division below.
             self.local_get(a);
             self.i64_const(min);
-            self.op(0x51);
+            self.op(typed::I64_EQ);
             self.local_get(b);
             self.i64_const(0xffff_ffff_ffff_ffff);
-            self.op(0x51);
-            self.op(0x71);
+            self.op(typed::I64_EQ);
+            self.op(typed::I32_AND);
             self.local_get(b);
             self.i64_const(min);
-            self.op(0x51);
+            self.op(typed::I64_EQ);
             self.local_get(a);
             self.i64_const(0xffff_ffff_ffff_ffff);
-            self.op(0x51);
-            self.op(0x71);
-            self.op(0x72);
-            self.op(0x04);
-            self.op(0x7f);
+            self.op(typed::I64_EQ);
+            self.op(typed::I32_AND);
+            self.op(typed::I32_OR);
+            self.op(typed::IF);
+            self.op(typed::I32_RESULT);
             self.i32_const(1);
-            self.op(0x05);
+            self.op(typed::ELSE);
         }
         self.local_get(b);
-        self.op(0x50);
-        self.op(0x04);
-        self.op(0x7f);
+        self.op(typed::I64_EQZ);
+        self.op(typed::IF);
+        self.op(typed::I32_RESULT);
         self.i32_const(0);
-        self.op(0x05);
+        self.op(typed::ELSE);
         self.local_get(r);
         self.local_get(b);
-        self.op(if signed { 0x7f } else { 0x80 });
+        self.op(if signed { typed::I64_DIV_S } else { typed::I64_DIV_U });
         self.local_get(a);
-        self.op(0x52);
-        self.op(0x0b);
+        self.op(typed::I64_NE);
+        self.op(typed::END);
         if signed {
-            self.op(0x0b);
+            self.op(typed::END);
         }
     }
 
@@ -1925,8 +1925,8 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(part);
         self.i64_const(32);
-        self.op(0x88);
-        self.op(0x7c);
+        self.op(typed::I64_SHR_U);
+        self.op(typed::I64_ADD);
     }
 
     pub(super) fn sub_sign_term(&mut self, sign: I64Local, other: I64Local)
@@ -1936,10 +1936,10 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(sign);
         self.i64_const(63);
-        self.op(0x87);
+        self.op(typed::I64_SHR_S);
         self.local_get(other);
-        self.op(0x83);
-        self.op(0x7d);
+        self.op(typed::I64_AND);
+        self.op(typed::I64_SUB);
     }
 
     pub(super) fn emit_widening_mul_head(
@@ -1971,23 +1971,23 @@ impl<'a> Codegen<'a> {
         // mid = (ll >> 32) + (lh & M) + (hl & M), at most three times M.
         self.local_get(ll);
         self.i64_const(32);
-        self.op(0x88);
+        self.op(typed::I64_SHR_U);
         self.local_get(lh);
         self.i64_const(mask);
-        self.op(0x83);
-        self.op(0x7c);
+        self.op(typed::I64_AND);
+        self.op(typed::I64_ADD);
         self.local_get(hl);
         self.i64_const(mask);
-        self.op(0x83);
-        self.op(0x7c);
+        self.op(typed::I64_AND);
+        self.op(typed::I64_ADD);
         self.local_set(mid);
         self.local_get(ll);
         self.i64_const(mask);
-        self.op(0x83);
+        self.op(typed::I64_AND);
         self.local_get(mid);
         self.i64_const(32);
-        self.op(0x86);
-        self.op(0x84);
+        self.op(typed::I64_SHL);
+        self.op(typed::I64_OR);
         self.local_set(low);
         self.local_get(high);
         self.add_shifted_high(lh);
@@ -2022,18 +2022,18 @@ impl<'a> Codegen<'a> {
         self.local_set(c);
         self.local_get(low);
         self.local_get(c);
-        self.op(0x7c);
+        self.op(typed::I64_ADD);
         self.local_tee(mid);
         self.local_get(low);
-        self.op(0x54);
-        self.op(0xad);
+        self.op(typed::I64_LT_U);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_get(high);
-        self.op(0x7c);
+        self.op(typed::I64_ADD);
         if signed {
             self.local_get(c);
             self.i64_const(63);
-            self.op(0x87);
-            self.op(0x7c);
+            self.op(typed::I64_SHR_S);
+            self.op(typed::I64_ADD);
         }
         self.local_set(high);
         self.local_get(mid);
@@ -2086,10 +2086,10 @@ impl<'a> Codegen<'a> {
         self.local_get(value);
         if upper {
             self.i64_const(32);
-            self.op(0x88);
+            self.op(typed::I64_SHR_U);
         } else {
             self.i64_const(0xffff_ffff);
-            self.op(0x83);
+            self.op(typed::I64_AND);
         }
     }
 
@@ -2106,7 +2106,7 @@ impl<'a> Codegen<'a> {
     {
         self.push_half(a, a_upper);
         self.push_half(b, b_upper);
-        self.op(0x7e);
+        self.op(typed::I64_MUL);
         self.local_set(into);
     }
 }

@@ -1,0 +1,567 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::abi::ValType;
+use crate::abi::ValType::{I32, I64, F32, F64};
+use crate::codegen::{Atomic, RMW_CMPXCHG};
+use crate::encode::Emit;
+use crate::{runtime, wasi};
+use base::ItemId;
+use mir::Format;
+use std::marker::Model;
+
+ghost { from RattleWasm.Encoding use sleb, uleb };
+ghost { from Rattle.core.specs.Numbers.Int use unsigned };
+
+#[derive(Clone, Copy)]
+enum Effect<'a> {
+    Numeric,
+    Memory,
+    Push(ValType),
+    Pop(ValType),
+    Tee(ValType),
+    DropValue,
+    Select,
+    Block,
+    If,
+    Result(Option<ValType>),
+    Else,
+    End,
+    Branch(u32, bool),
+    Return,
+    Unreachable,
+    Call(&'a [ValType], &'a [ValType], bool),
+    Routine(ItemId),
+    Host(wasi::WasiSpec),
+    CopyBytes,
+    FillBytes,
+    TruncSat(Format),
+    Atomic(Atomic),
+    Notify,
+    Wait32,
+    None,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Fixed {
+    code: u8,
+    effect: Effect<'static>,
+}
+
+impl Model for Fixed {
+    ghost Value = { ℕ };
+    ghost Fixed = { λ code _. code };
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Instruction<'a> {
+    Plain(Fixed),
+    Numeric(u8),
+    Memory(u8),
+    LocalGet(ValType),
+    LocalSet(ValType),
+    LocalTee(ValType),
+    Branch(u32),
+    BranchIf(u32),
+    Routine(ItemId),
+    Host(wasi::WasiSpec),
+    Call(&'a [ValType], &'a [ValType]),
+    Indirect(&'a [ValType], &'a [ValType]),
+    TruncSat(Format),
+    Atomic(Atomic),
+}
+
+impl<'a> Model for Instruction<'a> {
+    ghost Value = { ℕ };
+    ghost Plain = { λ op. op };
+    ghost Numeric = { λ code. code };
+    ghost Memory = { λ code. code };
+    ghost LocalGet = { λ _. 0x20 };
+    ghost LocalSet = { λ _. 0x21 };
+    ghost LocalTee = { λ _. 0x22 };
+    ghost Branch = { λ _. 0x0c };
+    ghost BranchIf = { λ _. 0x0d };
+    ghost Routine = { λ _. 0x10 };
+    ghost Host = { λ _. 0x10 };
+    ghost Call = { λ _ _. 0x10 };
+    ghost Indirect = { λ _ _. 0x11 };
+    ghost TruncSat = { λ _. 0xfc };
+    ghost Atomic = { λ _. 0xfe };
+}
+
+impl<'a> Instruction<'a> {
+    fn parts(self) -> (u8, Effect<'a>)
+        ensures { result.0 ≡ self }
+    {
+        match self {
+            Instruction::Plain(op) => (op.code, op.effect),
+            Instruction::Numeric(code) => (code, Effect::Numeric),
+            Instruction::Memory(code) => (code, Effect::Memory),
+            Instruction::LocalGet(ty) => (0x20, Effect::Push(ty)),
+            Instruction::LocalSet(ty) => (0x21, Effect::Pop(ty)),
+            Instruction::LocalTee(ty) => (0x22, Effect::Tee(ty)),
+            Instruction::Branch(depth) => (0x0c, Effect::Branch(depth, false)),
+            Instruction::BranchIf(depth) => (0x0d, Effect::Branch(depth, true)),
+            Instruction::Routine(id) => (0x10, Effect::Routine(id)),
+            Instruction::Host(spec) => (0x10, Effect::Host(spec)),
+            Instruction::Call(params, results) => (0x10, Effect::Call(params, results, false)),
+            Instruction::Indirect(params, results) => (0x11, Effect::Call(params, results, true)),
+            Instruction::TruncSat(format) => (0xfc, Effect::TruncSat(format)),
+            Instruction::Atomic(op) => (0xfe, Effect::Atomic(op)),
+        }
+    }
+}
+
+macro_rules! instructions {
+    ($($name:ident = $code:literal, $effect:expr;)*) => {$(
+        pub(crate) const $name: Instruction<'static> = Instruction::Plain(Fixed { code: $code, effect: $effect });
+    )*};
+}
+
+instructions! {
+    UNREACHABLE = 0x00, Effect::Unreachable;
+    ZERO = 0x00, Effect::None;
+    BLOCK = 0x02, Effect::Block;
+    LOOP = 0x03, Effect::Block;
+    IF = 0x04, Effect::If;
+    VOID = 0x40, Effect::Result(None);
+    I32_RESULT = 0x7f, Effect::Result(Some(I32));
+    ELSE = 0x05, Effect::Else;
+    END = 0x0b, Effect::End;
+    RETURN = 0x0f, Effect::Return;
+    DROP = 0x1a, Effect::DropValue;
+    SELECT = 0x1b, Effect::Select;
+    GLOBAL_GET = 0x23, Effect::Push(I64);
+    GLOBAL_SET = 0x24, Effect::Pop(I64);
+    I64_LOAD = 0x29, Effect::Memory;
+    I64_LOAD8_U = 0x31, Effect::Memory;
+    I64_STORE = 0x37, Effect::Memory;
+    I32_CONST = 0x41, Effect::Push(I32);
+    I64_CONST = 0x42, Effect::Push(I64);
+    F32_CONST = 0x43, Effect::Push(F32);
+    F64_CONST = 0x44, Effect::Push(F64);
+    I32_EQZ = 0x45, Effect::Numeric;
+    I64_EQZ = 0x50, Effect::Numeric;
+    I64_EQ = 0x51, Effect::Numeric;
+    I64_NE = 0x52, Effect::Numeric;
+    I64_LT_S = 0x53, Effect::Numeric;
+    I64_LT_U = 0x54, Effect::Numeric;
+    I64_GT_S = 0x55, Effect::Numeric;
+    I64_GT_U = 0x56, Effect::Numeric;
+    I64_GE_S = 0x59, Effect::Numeric;
+    I64_GE_U = 0x5a, Effect::Numeric;
+    F32_NE = 0x5c, Effect::Numeric;
+    F64_NE = 0x62, Effect::Numeric;
+    F64_GE = 0x66, Effect::Numeric;
+    I32_AND = 0x71, Effect::Numeric;
+    I32_OR = 0x72, Effect::Numeric;
+    I64_CLZ = 0x79, Effect::Numeric;
+    I64_CTZ = 0x7a, Effect::Numeric;
+    I64_POPCNT = 0x7b, Effect::Numeric;
+    I64_ADD = 0x7c, Effect::Numeric;
+    I64_SUB = 0x7d, Effect::Numeric;
+    I64_MUL = 0x7e, Effect::Numeric;
+    I64_DIV_S = 0x7f, Effect::Numeric;
+    I64_DIV_U = 0x80, Effect::Numeric;
+    I64_REM_U = 0x82, Effect::Numeric;
+    I64_AND = 0x83, Effect::Numeric;
+    I64_OR = 0x84, Effect::Numeric;
+    I64_XOR = 0x85, Effect::Numeric;
+    I64_SHL = 0x86, Effect::Numeric;
+    I64_SHR_S = 0x87, Effect::Numeric;
+    I64_SHR_U = 0x88, Effect::Numeric;
+    I64_ROTL = 0x89, Effect::Numeric;
+    F32_ABS = 0x8b, Effect::Numeric;
+    F32_NEG = 0x8c, Effect::Numeric;
+    F32_SQRT = 0x91, Effect::Numeric;
+    F32_ADD = 0x92, Effect::Numeric;
+    F32_MUL = 0x94, Effect::Numeric;
+    F64_ABS = 0x99, Effect::Numeric;
+    F64_NEG = 0x9a, Effect::Numeric;
+    F64_TRUNC = 0x9d, Effect::Numeric;
+    F64_SQRT = 0x9f, Effect::Numeric;
+    F64_ADD = 0xa0, Effect::Numeric;
+    F64_SUB = 0xa1, Effect::Numeric;
+    F64_MUL = 0xa2, Effect::Numeric;
+    F64_COPYSIGN = 0xa6, Effect::Numeric;
+    I32_WRAP_I64 = 0xa7, Effect::Numeric;
+    I64_EXTEND_I32_S = 0xac, Effect::Numeric;
+    I64_EXTEND_I32_U = 0xad, Effect::Numeric;
+    F32_DEMOTE_F64 = 0xb6, Effect::Numeric;
+    F64_PROMOTE_F32 = 0xbb, Effect::Numeric;
+    I32_REINTERPRET_F32 = 0xbc, Effect::Numeric;
+    I64_REINTERPRET_F64 = 0xbd, Effect::Numeric;
+    F32_REINTERPRET_I32 = 0xbe, Effect::Numeric;
+    F64_REINTERPRET_I64 = 0xbf, Effect::Numeric;
+    I64_EXTEND8_S = 0xc2, Effect::Numeric;
+    I64_EXTEND16_S = 0xc3, Effect::Numeric;
+    I64_EXTEND32_S = 0xc4, Effect::Numeric;
+    MEMORY_COPY = 0xfc, Effect::CopyBytes;
+    MEMORY_FILL = 0xfc, Effect::FillBytes;
+    NOTIFY = 0xfe, Effect::Notify;
+    WAIT32 = 0xfe, Effect::Wait32;
+    FENCE = 0xfe, Effect::None;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Function,
+    Block,
+    Then,
+    Else,
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    control: Control,
+    height: usize,
+    result: Option<ValType>,
+    unreachable: bool,
+}
+
+#[derive(Drop)]
+struct Stack {
+    values: Vec<Option<ValType>>,
+    parents: Vec<Frame>,
+    frame: Frame,
+    result: Option<ValType>,
+    valid: bool,
+    closed: bool,
+}
+
+impl Stack {
+    fn pop(&mut self) -> Option<ValType> {
+        if self.values.len() > self.frame.height {
+            if let Some(value) = self.values.pop() {
+                return value;
+            }
+        }
+        if !self.frame.unreachable {
+            self.valid = false;
+        }
+        None
+    }
+
+    fn expect(&mut self, ty: ValType) {
+        if let Some(actual) = self.pop() {
+            if actual != ty {
+                self.valid = false;
+            }
+        }
+    }
+
+    fn unary(&mut self, input: ValType, output: ValType) {
+        self.expect(input);
+        self.values.push(Some(output));
+    }
+
+    fn binary(&mut self, input: ValType, output: ValType) {
+        self.expect(input);
+        self.unary(input, output);
+    }
+
+    fn numeric(&mut self, code: u8) {
+        match code {
+            0x45 => self.unary(I32, I32),
+            0x46..=0x4f | 0x6a..=0x78 => self.binary(I32, I32),
+            0x50 => self.unary(I64, I32),
+            0x51..=0x5a => self.binary(I64, I32),
+            0x5b..=0x60 => self.binary(F32, I32),
+            0x61..=0x66 => self.binary(F64, I32),
+            0x79..=0x7b | 0xc2..=0xc4 => self.unary(I64, I64),
+            0x7c..=0x8a => self.binary(I64, I64),
+            0x8b..=0x91 => self.unary(F32, F32),
+            0x92..=0x98 => self.binary(F32, F32),
+            0x99..=0x9f => self.unary(F64, F64),
+            0xa0..=0xa6 => self.binary(F64, F64),
+            0xa7 => self.unary(I64, I32),
+            0xac | 0xad => self.unary(I32, I64),
+            0xae | 0xaf => self.unary(F32, I64),
+            0xb0 | 0xb1 | 0xbd => self.unary(F64, I64),
+            0xb4 | 0xb5 => self.unary(I64, F32),
+            0xb6 => self.unary(F64, F32),
+            0xb9 | 0xba | 0xbf => self.unary(I64, F64),
+            0xbb => self.unary(F32, F64),
+            0xbc => self.unary(F32, I32),
+            0xbe => self.unary(I32, F32),
+            _ => self.valid = false,
+        }
+    }
+
+    fn store(&mut self, ty: ValType) {
+        self.expect(ty);
+        self.expect(I64);
+    }
+
+    fn memory(&mut self, code: u8) {
+        match code {
+            0x29 | 0x30..=0x35 => self.unary(I64, I64),
+            0x2a => self.unary(I64, F32),
+            0x2b => self.unary(I64, F64),
+            0x37 | 0x3c..=0x3e => self.store(I64),
+            0x38 => self.store(F32),
+            0x39 => self.store(F64),
+            _ => self.valid = false,
+        }
+    }
+
+    fn call(&mut self, params: &[ValType], results: &[ValType]) {
+        for &ty in params.iter().rev() {
+            self.expect(ty);
+        }
+        for &ty in results {
+            self.values.push(Some(ty));
+        }
+    }
+
+    fn open(&mut self, control: Control) {
+        self.parents.push(self.frame);
+        self.frame = Frame { control, height: self.values.len(), result: None, unreachable: false };
+    }
+
+    fn unreachable(&mut self) {
+        self.values.truncate(self.frame.height);
+        self.frame.unreachable = true;
+    }
+
+    fn check_arm(&mut self) {
+        if let Some(ty) = self.frame.result {
+            self.expect(ty);
+        }
+        if self.values.len() != self.frame.height {
+            self.valid = false;
+        }
+    }
+
+    fn end(&mut self) {
+        self.check_arm();
+        if let Some(ty) = self.frame.result {
+            if self.frame.control == Control::Then {
+                self.valid = false;
+            }
+            self.values.push(Some(ty));
+        }
+        match self.parents.pop() {
+            Some(parent) => self.frame = parent,
+            None => self.closed = true,
+        }
+    }
+
+    fn branch(&mut self, depth: u32, conditional: bool) {
+        if conditional {
+            self.expect(I32);
+        }
+        let target = if depth == 0 {
+            self.frame
+        } else {
+            let Some(&outer) = self.parents.iter().rev().nth((depth - 1) as usize) else {
+                self.valid = false;
+                return;
+            };
+            outer
+        };
+        if let Some(ty) = target.result {
+            self.expect(ty);
+            if conditional {
+                self.values.push(Some(ty));
+            }
+        }
+        if !conditional {
+            self.unreachable();
+        }
+    }
+
+    fn apply(&mut self, code: u8, effect: Effect<'_>) {
+        if !self.valid || self.closed {
+            self.valid = false;
+            return;
+        }
+        match effect {
+            Effect::Numeric => self.numeric(code),
+            Effect::Memory => self.memory(code),
+            Effect::Push(ty) => self.values.push(Some(ty)),
+            Effect::Pop(ty) => self.expect(ty),
+            Effect::Tee(ty) => self.unary(ty, ty),
+            Effect::DropValue => { let _ = self.pop(); }
+            Effect::Select => {
+                self.expect(I32);
+                let right = self.pop();
+                let left = self.pop();
+                if left.is_some() && right.is_some() && left != right {
+                    self.valid = false;
+                }
+                self.values.push(left.or(right));
+            }
+            Effect::Block => self.open(Control::Block),
+            Effect::If => {
+                self.expect(I32);
+                self.open(Control::Then);
+            }
+            Effect::Result(ty) => self.frame.result = ty,
+            Effect::Else => {
+                self.check_arm();
+                if self.frame.control != Control::Then {
+                    self.valid = false;
+                }
+                self.frame.control = Control::Else;
+                self.frame.unreachable = false;
+            }
+            Effect::End => self.end(),
+            Effect::Branch(depth, conditional) => self.branch(depth, conditional),
+            Effect::Return => {
+                if let Some(ty) = self.result {
+                    self.expect(ty);
+                }
+                self.unreachable();
+            }
+            Effect::Unreachable => self.unreachable(),
+            Effect::Call(params, results, indirect) => {
+                if indirect {
+                    self.expect(I32);
+                }
+                self.call(params, results);
+            }
+            Effect::Routine(id) => match runtime::routine_import(id) {
+                Some(import) => self.call(&import.params, &import.results),
+                None => self.valid = false,
+            },
+            Effect::Host(spec) => self.call(&wasi::param_types(spec), &wasi::result_types(spec)),
+            Effect::CopyBytes => {
+                self.expect(I64);
+                self.store(I64);
+            }
+            Effect::FillBytes => {
+                self.expect(I64);
+                self.store(I32);
+            }
+            Effect::TruncSat(format) => match format {
+                Format::Binary32 => self.unary(F32, I64),
+                Format::Binary64 => self.unary(F64, I64),
+            },
+            Effect::Atomic(atomic) => match atomic {
+                Atomic::Load => self.unary(I64, I64),
+                Atomic::Store => self.store(I64),
+                Atomic::Rmw(group) => {
+                    if group == RMW_CMPXCHG {
+                        self.expect(I64);
+                    }
+                    self.binary(I64, I64);
+                }
+            },
+            Effect::Notify => {
+                self.store(I32);
+                self.values.push(Some(I32));
+            }
+            Effect::Wait32 => {
+                self.expect(I64);
+                self.store(I32);
+                self.values.push(Some(I32));
+            }
+            Effect::None => {}
+        }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct TypedEmit {
+    emit: Emit,
+    stack: Stack,
+}
+
+impl Model for TypedEmit {
+    ghost Value = { List ℕ };
+    ghost TypedEmit = { λ emit stack. emit };
+}
+
+impl TypedEmit {
+    pub(crate) fn new(results: &[ValType]) -> TypedEmit
+        ensures { result ≡ [] }
+    {
+        let result = results.first().copied();
+        TypedEmit {
+            emit: Emit::new(),
+            stack: Stack {
+                values: Vec::new(),
+                parents: Vec::new(),
+                frame: Frame { control: Control::Function, height: 0, result, unreachable: false },
+                result,
+                valid: results.len() <= 1,
+                closed: false,
+            },
+        }
+    }
+
+    pub(crate) fn instruction(&mut self, op: Instruction<'_>)
+        ensures { self.new ≡ self.old ++ [ op ] }
+    {
+        let (code, effect) = op.parts();
+        self.stack.apply(code, effect);
+        self.emit.byte(code);
+    }
+
+    pub(crate) fn depth(&self) -> usize {
+        self.stack.parents.len()
+    }
+
+    pub(crate) fn balanced(&self, depth: usize) -> bool {
+        self.stack.valid && !self.stack.closed && self.depth() == depth && self.stack.values.is_empty()
+    }
+
+    pub(crate) fn complete(&self) -> bool {
+        self.stack.valid && self.stack.closed
+    }
+
+    pub(crate) fn byte(&mut self, value: u8)
+        ensures { self.new ≡ self.old ++ [ value ] }
+    {
+        self.emit.byte(value);
+    }
+
+    pub(crate) fn u32(&mut self, value: u32)
+        ensures { self.new ≡ self.old ++ uleb value }
+    {
+        self.emit.u32(value);
+    }
+
+    pub(crate) fn u64(&mut self, value: u64)
+        ensures { self.new ≡ self.old ++ uleb value }
+    {
+        self.emit.u64(value);
+    }
+
+    pub(crate) fn i64_bits(&mut self, bits: u64)
+        ensures { self.new ≡ self.old ++ sleb bits }
+    {
+        self.emit.i64_bits(bits);
+    }
+
+    pub(crate) fn i64(&mut self, value: i64)
+        ensures { self.new ≡ self.old ++ sleb (unsigned 64 value) }
+    {
+        self.emit.i64(value);
+    }
+
+    pub(crate) fn raw(&mut self, values: &[u8])
+        ensures { self.new ≡ self.old ++ values.now }
+    {
+        self.emit.raw(values);
+    }
+
+    pub(crate) fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.emit.len()
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8]
+        ensures { result.now ≡ self.now }
+    {
+        self.emit.bytes()
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8>
+        ensures { result ≡ self }
+    {
+        self.emit.into_bytes()
+    }
+}

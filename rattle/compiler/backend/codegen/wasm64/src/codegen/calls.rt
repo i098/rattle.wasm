@@ -88,7 +88,7 @@ impl<'a> Codegen<'a> {
             self.local_get(address);
             self.i64_const(tables::PARTS_AT + 8 * at as u64);
             // i64.add
-            self.op(0x7c);
+            self.op(typed::I64_ADD);
             let arg = args[at];
             self.emit_term_table(arg)?;
             self.store_scalar_op(Scalar::Unsigned(IntTy::U64), 8);
@@ -191,7 +191,7 @@ impl<'a> Codegen<'a> {
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         // i64.load, aligned to 8.
-        self.op(0x29);
+        self.op(typed::I64_LOAD);
         self.uleb32(3);
         self.uleb64(offset);
     }
@@ -212,7 +212,7 @@ impl<'a> Codegen<'a> {
         self.emit_table_arg(witness)?;
         self.i64_const(8 * (index as u64 + 1));
         // i64.sub
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.load_table_word(0);
         Ok(())
     }
@@ -240,7 +240,7 @@ impl<'a> Codegen<'a> {
         ensures grows { specs.Grows self.old.out self.new.out }
         ensures keeps { OnOk result ((self.new.frame_local ≡ self.old.frame_local) × (self.new.locals ≡ self.old.locals) × (self.new.tmp_i64 ≡ self.old.tmp_i64) × (self.new.tmp_f64 ≡ self.old.tmp_f64) × (self.new.control ≡ self.old.control)) }
     {
-        self.op(0x10);
+        self.op(Instruction::Routine(target));
         let (offset, length) = self.site_index(0)?;
         self.calls.push(CallSite {
             offset,
@@ -288,14 +288,14 @@ impl<'a> Codegen<'a> {
                 Ok(())
             }
             Intrinsic::Fence => {
-                self.op(0xfe);
+                self.op(typed::FENCE);
                 self.uleb32(0x03);
-                self.op(0x00);
+                self.op(typed::ZERO);
                 Ok(())
             }
             Intrinsic::SystemCall(call) => {
                 self.emit_wasi_call(call.name(), operands, None)?;
-                self.op(0x1a);
+                self.op(typed::DROP);
                 Ok(())
             }
             // A program that starts no threads has no other thread to change the word or wake it,
@@ -317,7 +317,7 @@ impl<'a> Codegen<'a> {
                 match iter.next() {
                     Some(count) => {
                         self.emit_operand_scalar(count)?;
-                        self.op(0xa7);
+                        self.op(typed::I32_WRAP_I64);
                     }
                     None => self.i32_const(-1),
                 }
@@ -325,11 +325,11 @@ impl<'a> Codegen<'a> {
                     return Err(Refusal::IllTyped);
                 }
                 // memory.atomic.notify, with a 4-byte alignment.
-                self.op(0xfe);
+                self.op(typed::NOTIFY);
                 self.uleb32(0x00);
                 self.uleb32(2);
                 self.uleb64(0);
-                self.op(0x1a);
+                self.op(typed::DROP);
                 Ok(())
             }
             Intrinsic::BlackBox(_) => Ok(()),
@@ -361,13 +361,13 @@ impl<'a> Codegen<'a> {
             self.emit_operand_scalar(argument)?;
             // WASI preview 1 takes i32 pointers and counts even in a memory64 module.
             if *code != b'l' {
-                self.op(0xa7);
+                self.op(typed::I32_WRAP_I64);
             }
         }
         if iter.next().is_some() {
             return Err(Refusal::IllTyped);
         }
-        self.op(0x10);
+        self.op(Instruction::Host(spec));
         let (offset, length) = self.site_index(0)?;
         self.calls.push(CallSite {
             offset,
@@ -377,10 +377,10 @@ impl<'a> Codegen<'a> {
         if spec.returns_i32 {
             if spec.name == crate::wasi::THREAD_SPAWN_NAME {
                 // thread-spawn returns a positive thread id or a negative errno.
-                self.op(0xac);
+                self.op(typed::I64_EXTEND_I32_S);
             } else {
                 // Every other WASI call returns a nonnegative errno as i32.
-                self.op(0xad);
+                self.op(typed::I64_EXTEND_I32_U);
             }
             if let Some(scalar) = dest {
                 self.canonicalize(scalar);
@@ -405,7 +405,7 @@ impl<'a> Codegen<'a> {
         };
         self.emit_operand_scalar(word)?;
         self.emit_operand_scalar(expected)?;
-        self.op(0xa7);
+        self.op(typed::I32_WRAP_I64);
         match iter.next() {
             Some(nanoseconds) => self.emit_operand_scalar(nanoseconds)?,
             None => self.i64_const(0xffff_ffff_ffff_ffff),
@@ -414,11 +414,11 @@ impl<'a> Codegen<'a> {
             return Err(Refusal::IllTyped);
         }
         // memory.atomic.wait32, with a 4-byte alignment.
-        self.op(0xfe);
+        self.op(typed::WAIT32);
         self.uleb32(0x01);
         self.uleb32(2);
         self.uleb64(0);
-        self.op(0x1a);
+        self.op(typed::DROP);
         Ok(())
     }
 
@@ -448,15 +448,15 @@ impl<'a> Codegen<'a> {
         self.emit_operand_scalar(word)?;
         self.load_scalar_at(word_scalar, 4, 0);
         self.emit_operand_scalar(expected)?;
-        self.op(0x51);
-        self.op(0x04);
-        self.op(0x40);
+        self.op(typed::I64_EQ);
+        self.op(typed::IF);
+        self.op(typed::VOID);
         // The clock subscription (48 bytes at 0), its event (32 bytes at 48) and the event count
         // (4 bytes at 80) take the 96 bytes under the frame, as `emit_report`'s iovec does. The
         // host reads only the tag, clock id, timeout, precision and flags, so those are written.
         self.local_get(self.frame_local);
         self.i64_const(96);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_tee(block);
         self.i64_const(0);
         self.store_scalar_at(byte, 1, 8);
@@ -474,17 +474,17 @@ impl<'a> Codegen<'a> {
         self.i64_const(0);
         self.store_scalar_at(half, 2, 40);
         self.local_get(block);
-        self.op(0xa7);
+        self.op(typed::I32_WRAP_I64);
         self.local_get(block);
         self.i64_const(48);
-        self.op(0x7c);
-        self.op(0xa7);
+        self.op(typed::I64_ADD);
+        self.op(typed::I32_WRAP_I64);
         self.i32_const(1);
         self.local_get(block);
         self.i64_const(80);
-        self.op(0x7c);
-        self.op(0xa7);
-        self.op(0x10);
+        self.op(typed::I64_ADD);
+        self.op(typed::I32_WRAP_I64);
+        self.op(Instruction::Host(poll_oneoff));
         let (offset, length) = self.site_index(0)?;
         self.calls.push(CallSite {
             offset,
@@ -492,8 +492,8 @@ impl<'a> Codegen<'a> {
             target: poll_oneoff.id,
         });
         // An error only ends the wait early, which the semantics allows.
-        self.op(0x1a);
-        self.op(0x0b);
+        self.op(typed::DROP);
+        self.op(typed::END);
         Ok(())
     }
 
@@ -520,7 +520,7 @@ impl<'a> Codegen<'a> {
         // them. The frame is 16-aligned, so the iovec's two i32 words are aligned.
         self.local_get(self.frame_local);
         self.i64_const(16);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_tee(iovec);
         self.emit_operand_scalar(text)?;
         self.store_scalar_at(word, 4, 0);
@@ -529,30 +529,30 @@ impl<'a> Codegen<'a> {
         self.store_scalar_at(word, 4, 4);
         self.i32_const(2);
         self.local_get(iovec);
-        self.op(0xa7);
+        self.op(typed::I32_WRAP_I64);
         self.i32_const(1);
         self.local_get(iovec);
         self.i64_const(8);
-        self.op(0x7c);
-        self.op(0xa7);
-        self.op(0x10);
+        self.op(typed::I64_ADD);
+        self.op(typed::I32_WRAP_I64);
+        self.op(Instruction::Host(fd_write));
         let (offset, length) = self.site_index(0)?;
         self.calls.push(CallSite {
             offset,
             length,
             target: fd_write.id,
         });
-        self.op(0xad);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(errno);
         // The count written if the errno is 0, else the negated errno.
         self.local_get(iovec);
         self.load_scalar_at(word, 4, 8);
         self.i64_const(0);
         self.local_get(errno);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_get(errno);
-        self.op(0x50);
-        self.op(0x1b);
+        self.op(typed::I64_EQZ);
+        self.op(typed::SELECT);
         Ok(())
     }
 
@@ -589,11 +589,11 @@ impl<'a> Codegen<'a> {
         self.local_set(tmp);
         self.local_get(tmp);
         self.i64_const(0);
-        self.op(0x51);
-        self.op(0x04);
-        self.op(0x40);
-        self.op(0x00);
-        self.op(0x0b);
+        self.op(typed::I64_EQ);
+        self.op(typed::IF);
+        self.op(typed::VOID);
+        self.op(typed::UNREACHABLE);
+        self.op(typed::END);
         self.local_address(dest);
         self.local_get(tmp);
         self.i64_const(info.size);
@@ -661,7 +661,7 @@ impl<'a> Codegen<'a> {
         if signature.hidden_result {
             self.emit_result_address(dest)?;
         }
-        self.op(0x10);
+        self.op(Instruction::Call(&signature.wasm_params, &signature.wasm_results));
         let (offset, length) = self.site_index(callee)?;
         self.calls.push(CallSite {
             offset,
@@ -718,8 +718,8 @@ impl<'a> Codegen<'a> {
             Slot::Method(witness, index) => self.emit_method_slot(witness, index)?,
         }
         // i32.wrap_i64: the table is indexed by an `i32`.
-        self.op(0xa7);
-        self.op(0x11);
+        self.op(typed::I32_WRAP_I64);
+        self.op(Instruction::Indirect(&params, &results));
         let (offset, length) = self.site_index(0)?;
         // Table 0, the function table.
         self.uleb32(0);
@@ -773,16 +773,16 @@ impl<'a> Codegen<'a> {
                 // below it. The callee copies it into its frame before anything else can write there.
                 Operand::Constant(ty, _) | Operand::WideConstant(ty, _) => {
                     let size = self.ty_info_active(ty)?.size;
-                    self.op(0x23);
+                    self.op(typed::GLOBAL_GET);
                     self.uleb32(0);
                     self.i64_const(16);
-                    self.op(0x7d);
-                    self.op(0x24);
+                    self.op(typed::I64_SUB);
+                    self.op(typed::GLOBAL_SET);
                     self.uleb32(0);
-                    self.op(0x23);
+                    self.op(typed::GLOBAL_GET);
                     self.uleb32(0);
                     self.store_wide_constant(argument, size)?;
-                    self.op(0x23);
+                    self.op(typed::GLOBAL_GET);
                     self.uleb32(0);
                     Ok(16)
                 }
@@ -801,11 +801,11 @@ impl<'a> Codegen<'a> {
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         if bytes != 0 {
-            self.op(0x23);
+            self.op(typed::GLOBAL_GET);
             self.uleb32(0);
             self.i64_const(bytes);
-            self.op(0x7c);
-            self.op(0x24);
+            self.op(typed::I64_ADD);
+            self.op(typed::GLOBAL_SET);
             self.uleb32(0);
         }
     }
@@ -875,16 +875,16 @@ impl<'a> Codegen<'a> {
         let passing = self.signature.result_passing;
         let result_info = self.signature.result_info;
         self.local_get(self.sp_local);
-        self.op(0x24);
+        self.op(typed::GLOBAL_SET);
         self.uleb32(0);
         match passing {
             Passing::Nothing => {
-                self.op(0x0f);
+                self.op(typed::RETURN);
                 Ok(())
             }
             Passing::Word | Passing::Float(_) => {
                 self.emit_operand_scalar(value)?;
-                self.op(0x0f);
+                self.op(typed::RETURN);
                 Ok(())
             }
             Passing::Address => {
@@ -896,7 +896,7 @@ impl<'a> Codegen<'a> {
                         self.local_get(hidden);
                         self.store_wide_constant(value, result_info.size)?;
                     }
-                    self.op(0x0f);
+                    self.op(typed::RETURN);
                     return Ok(());
                 };
                 let src_info = self.local_info(src_local)?;
@@ -910,7 +910,7 @@ impl<'a> Codegen<'a> {
                     self.i64_const(result_info.size);
                     self.memory_copy();
                 }
-                self.op(0x0f);
+                self.op(typed::RETURN);
                 Ok(())
             }
         }
@@ -1092,7 +1092,7 @@ impl<'a> Codegen<'a> {
         self.local_get(self.frame_local);
         if offset != 0 {
             self.i64_const(offset);
-            self.op(0x7c);
+            self.op(typed::I64_ADD);
         }
         self.store_scalar_op(scalar, info.align);
         self.storage_top = offset.checked_add(size).ok_or(Refusal::TooLarge)?;
