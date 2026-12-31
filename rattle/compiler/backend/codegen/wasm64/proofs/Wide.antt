@@ -25,6 +25,7 @@ from std.Option use Option, none, some
 from RattleLemmas.Options use IfSome
 from Rattle.core.specs.Traits.Iterator use YieldsFirst
 from RattleWasm.Values use vi32, vi64
+from RattleWasm.WideShifts use arms_code, count_code, far_code, fill_code, near_code, shl_code, shr_code
 from RattleGenerated.Prelude use inl, inr, ◌⊎◌
 from RattleWasm.Encoding use Encodes, uleb
 from std.Bool use Bool, cond, false, not, true, true≢false, ◌&&◌
@@ -625,8 +626,19 @@ codegen-wide-impl-Codegen-a-emit_wide_add_sub-returns-clause-out known =
               emits_append _ (rw (sym (ap (λ it. it.out) w.self-is)) at first) tail,
               refl)) ]
 
+-- `emit_wide_shift` picks each operator and local by direction; the shared shift lists branch once.
+shift_regroup : (left signed checked : Bool) (al ah n rl rh : ℕ)
+    → count_code checked n
+        ++ arms_code (cond left b_shl b_shr_u) (cond left b_shr_u b_shl) (cond left b_shl (cond signed b_shr_s b_shr_u))
+             (not left && signed) (cond left ah al) (cond left al ah) n (cond left rh rl) (cond left rl rh)
+      ≡ cond left (shl_code checked al ah n rl rh) (shr_code checked signed al ah n rl rh)
+shift_regroup true signed checked al ah n rl rh = refl
+shift_regroup false true checked al ah n rl rh = refl
+shift_regroup false false checked al ah n rl rh = refl
+
 pub codegen-wide-impl-Codegen-a-emit_wide_shift-returns-clause-out {𝓁}
     : goal.codegen-wide-impl-Codegen-a-emit_wide_shift-returns-clause-out-goal {𝓁}
+unfolding arms_code near_code far_code fill_code
 codegen-wide-impl-Codegen-a-emit_wide_shift-returns-clause-out known =
     let left = known.args.left in
     let signed = known.args.signed in
@@ -680,9 +692,7 @@ codegen-wide-impl-Codegen-a-emit_wide_shift-returns-clause-out known =
                                       (by_op _ known.op-11.ensures.out shift_enc
                                         (emits_cons (rw r_from at known.local_set-3.ensures.out) (emits_nil _)))))))))))))))))) in
     let fill : Emits known.borrow-local_set-4.new.out known.after-if-not-left.self.out
-        (cond (not left && signed)
-          [ local_get (cond left known.args.al.field-0 known.args.ah.field-0), const (vi64 63), i64_binop b_shr_s ]
-          [ const (vi64 0) ]) =
+        (fill_code (not left && signed) (cond left known.args.al.field-0 known.args.ah.field-0)) =
       elim known.after-if-not-left.branch [
       | inl w ↦
           let f : (not left && signed) ≡ true = grind_qf only (w.if-not-left.is, w.if-signed-then-not-left.is) in
@@ -704,26 +714,10 @@ codegen-wide-impl-Codegen-a-emit_wide_shift-returns-clause-out known =
                 (emits_cons (rw r_to at known.local_set-4.ensures.out)
                   (emits_append _ fill (emits_cons (rw r_from at known.local_set-5.ensures.out) (emits_nil _)))))))) in
     let body : Emits known.match-mode.self.out known.args.self.new.out
-        [ local_get known.args.n.field-0, const (vi64 64), i64_binop b_lt_u,
-          if_else
-            (code_of [ local_get (cond left known.args.ah.field-0 known.args.al.field-0), local_get known.args.n.field-0,
-                       i64_binop (cond left b_shl b_shr_u),
-                       local_get (cond left known.args.al.field-0 known.args.ah.field-0),
-                       const (vi64 64), local_get known.args.n.field-0, i64_binop b_sub,
-                       i64_binop (cond left b_shr_u b_shl),
-                       const (vi64 0), local_get known.args.n.field-0, i32_wrap_i64, select, i64_binop b_or,
-                       local_set (cond left known.args.rh.field-0 known.args.rl.field-0),
-                       local_get (cond left known.args.al.field-0 known.args.ah.field-0), local_get known.args.n.field-0,
-                       i64_binop (cond left b_shl (cond signed b_shr_s b_shr_u)),
-                       local_set (cond left known.args.rl.field-0 known.args.rh.field-0) ])
-            (code_of ([ local_get (cond left known.args.al.field-0 known.args.ah.field-0),
-                        local_get known.args.n.field-0, const (vi64 64), i64_binop b_sub,
-                        i64_binop (cond left b_shl (cond signed b_shr_s b_shr_u)),
-                        local_set (cond left known.args.rh.field-0 known.args.rl.field-0) ]
-                      ++ cond (not left && signed)
-                          [ local_get (cond left known.args.al.field-0 known.args.ah.field-0), const (vi64 63), i64_binop b_shr_s ]
-                          [ const (vi64 0) ]
-                      ++ [ local_set (cond left known.args.rl.field-0 known.args.rh.field-0) ])) ] =
+        (arms_code (cond left b_shl b_shr_u) (cond left b_shr_u b_shl) (cond left b_shl (cond signed b_shr_s b_shr_u))
+          (not left && signed) (cond left known.args.ah.field-0 known.args.al.field-0)
+          (cond left known.args.al.field-0 known.args.ah.field-0) known.args.n.field-0
+          (cond left known.args.rh.field-0 known.args.rl.field-0) (cond left known.args.rl.field-0 known.args.rh.field-0)) =
       emits_cons known.local_get-2.ensures.out
         (emits_cons known.i64_const-2.ensures.out
           (by_op (i64_binop b_lt_u) known.op-2.ensures.out refl
@@ -731,18 +725,20 @@ codegen-wide-impl-Codegen-a-emit_wide_shift-returns-clause-out known =
               taken known.op-12.ensures.out other known.op-15.ensures.out))) in
     elim known.match-mode.branch [
       | inl w ↦ rw w.in-Strict.is (_, refl,
-          emits_append _
+          rw (sym (shift_regroup left signed true known.args.al.field-0 known.args.ah.field-0 known.args.n.field-0
+                known.args.rl.field-0 known.args.rh.field-0)) (emits_append _
             (emits_cons w.local_get.ensures.out
               (emits_cons w.i64_const.ensures.out
                 (by_op (i64_binop b_ge_u) w.op.ensures.out refl w.trap_if.ensures.out)))
-            (rw (ap (λ it. it.out) w.self-is) at body))
+            (rw (ap (λ it. it.out) w.self-is) at body)))
       | inr w ↦ rw w.in-Wrapping.is (_, refl,
-          emits_append _
+          rw (sym (shift_regroup left signed false known.args.al.field-0 known.args.ah.field-0 known.args.n.field-0
+                known.args.rl.field-0 known.args.rh.field-0)) (emits_append _
             (emits_cons w.local_get-in-Wrapping.ensures.out
               (emits_cons w.i64_const-in-Wrapping.ensures.out
                 (by_op (i64_binop b_and) w.op-in-Wrapping.ensures.out refl
                   (emits_cons w.local_set.ensures.out (emits_nil _)))))
-            (rw (ap (λ it. it.out) w.self-is) at body)) ]
+            (rw (ap (λ it. it.out) w.self-is) at body))) ]
 
 pub codegen-wide-impl-Codegen-a-add_shifted_high-returns-clause-out {𝓁}
     : goal.codegen-wide-impl-Codegen-a-add_shifted_high-returns-clause-out-goal {𝓁}
@@ -1167,8 +1163,20 @@ codegen-wide-impl-Codegen-a-emit_natural_div_rem-returns-clause-out known =
                 (emits_if_else (appends_then _ [ 0x04 ] [ 0x40 ] known.op-3.ensures.out known.op-4.ensures.out)
                   taken known.op-7.ensures.out other known.op-19.ensures.out))))))
 
+-- The shared division list tests for `MIN / -1` outside its signed branch.
+emits_checked_sign : (signed strict : Bool) {a b c : List ℕ} {check negate rest : List Instr}
+    → Emits a b (cond signed (cond strict check [] ++ negate) [])
+    → Emits b c rest
+    → Emits a c (cond (signed && strict) check [] ++ (cond signed negate [] ++ rest))
+emits_checked_sign true true {check = check} {negate = negate} {rest = rest} first next =
+    rw (append_assoc check negate rest) at (emits_append _ first next)
+emits_checked_sign true false first next = emits_append _ first next
+emits_checked_sign false true first next = emits_append _ first next
+emits_checked_sign false false first next = emits_append _ first next
+
 pub codegen-wide-impl-Codegen-a-emit_wide_div_rem-returns-clause-out {𝓁}
     : goal.codegen-wide-impl-Codegen-a-emit_wide_div_rem-returns-clause-out-goal {𝓁}
+unfolding wide_negate_if_code
 codegen-wide-impl-Codegen-a-emit_wide_div_rem-returns-clause-out known =
     let tf1 = ap (λ it. it.tmp_f64.field-0) known.extra.ensures.same in
     let tf2 = ap (λ it. it.tmp_f64.field-0) known.extra-2.ensures.same ∙ tf1 in
@@ -1234,8 +1242,8 @@ codegen-wide-impl-Codegen-a-emit_wide_div_rem-returns-clause-out known =
         (cond known.args.signed
           (cond known.args.divides
             ([ local_get (extra_at base 10), local_get (extra_at base 11), i64_binop b_xor, local_set (extra_at base 11) ]
-              ++ wide_negate_if_code (extra_at base 11) (cond known.args.divides known.args.al.field-0 (extra_at base 6)) (cond known.args.divides known.args.ah.field-0 (extra_at base 7)) (extra_at base 9))
-            (wide_negate_if_code (extra_at base 10) (cond known.args.divides known.args.al.field-0 (extra_at base 6)) (cond known.args.divides known.args.ah.field-0 (extra_at base 7)) (extra_at base 9))) []) =
+              ++ wide_negate_if_code (extra_at base 11) known.args.al.field-0 known.args.ah.field-0 (extra_at base 9))
+            (wide_negate_if_code (extra_at base 10) (extra_at base 6) (extra_at base 7) (extra_at base 9))) []) =
       elim known.if-signed-2.branch [
         | inl w ↦ rw (w.if-signed-2.is, ap (λ it. it.out) w.self-is)
             (elim w.if-divides-then-signed.branch [
@@ -1254,7 +1262,7 @@ codegen-wide-impl-Codegen-a-emit_wide_div_rem-returns-clause-out known =
           (by_op (i64_binop b_or) known.op.ensures.out refl
             (by_op i64_eqz known.op-2.ensures.out refl
               (emits_append _ known.trap_if.ensures.out
-                (emits_append _ p_sign
+                (emits_checked_sign known.args.signed known.args.strict p_sign
                   (emits_append _ (rw (t6, t7, t8) at known.emit_natural_div_rem.ensures.out)
                     (emits_append _ p_post
                       (emits_cons (rw lo at known.local_get-3.ensures.out)
