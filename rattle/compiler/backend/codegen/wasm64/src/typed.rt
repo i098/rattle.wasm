@@ -43,19 +43,78 @@ enum Effect<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Instruction<'a> {
+pub(crate) struct Fixed {
     code: u8,
-    effect: Effect<'a>,
+    effect: Effect<'static>,
+}
+
+impl Model for Fixed {
+    ghost Value = { ℕ };
+    ghost Fixed = { λ code _. code };
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Instruction<'a> {
+    Plain(Fixed),
+    Numeric(u8),
+    Memory(u8),
+    LocalGet(ValType),
+    LocalSet(ValType),
+    LocalTee(ValType),
+    Branch(u32),
+    BranchIf(u32),
+    Routine(ItemId),
+    Host(wasi::WasiSpec),
+    Call(&'a [ValType], &'a [ValType]),
+    Indirect(&'a [ValType], &'a [ValType]),
+    TruncSat(Format),
+    Atomic(Atomic),
 }
 
 impl<'a> Model for Instruction<'a> {
     ghost Value = { ℕ };
-    ghost Instruction = { λ code effect. code };
+    ghost Plain = { λ op. op };
+    ghost Numeric = { λ code. code };
+    ghost Memory = { λ code. code };
+    ghost LocalGet = { λ _. 0x20 };
+    ghost LocalSet = { λ _. 0x21 };
+    ghost LocalTee = { λ _. 0x22 };
+    ghost Branch = { λ _. 0x0c };
+    ghost BranchIf = { λ _. 0x0d };
+    ghost Routine = { λ _. 0x10 };
+    ghost Host = { λ _. 0x10 };
+    ghost Call = { λ _ _. 0x10 };
+    ghost Indirect = { λ _ _. 0x11 };
+    ghost TruncSat = { λ _. 0xfc };
+    ghost Atomic = { λ _. 0xfe };
+}
+
+impl<'a> Instruction<'a> {
+    fn parts(self) -> (u8, Effect<'a>)
+        ensures { result.0 ≡ self }
+    {
+        match self {
+            Instruction::Plain(op) => (op.code, op.effect),
+            Instruction::Numeric(code) => (code, Effect::Numeric),
+            Instruction::Memory(code) => (code, Effect::Memory),
+            Instruction::LocalGet(ty) => (0x20, Effect::Push(ty)),
+            Instruction::LocalSet(ty) => (0x21, Effect::Pop(ty)),
+            Instruction::LocalTee(ty) => (0x22, Effect::Tee(ty)),
+            Instruction::Branch(depth) => (0x0c, Effect::Branch(depth, false)),
+            Instruction::BranchIf(depth) => (0x0d, Effect::Branch(depth, true)),
+            Instruction::Routine(id) => (0x10, Effect::Routine(id)),
+            Instruction::Host(spec) => (0x10, Effect::Host(spec)),
+            Instruction::Call(params, results) => (0x10, Effect::Call(params, results, false)),
+            Instruction::Indirect(params, results) => (0x11, Effect::Call(params, results, true)),
+            Instruction::TruncSat(format) => (0xfc, Effect::TruncSat(format)),
+            Instruction::Atomic(op) => (0xfe, Effect::Atomic(op)),
+        }
+    }
 }
 
 macro_rules! instructions {
     ($($name:ident = $code:literal, $effect:expr;)*) => {$(
-        pub(crate) const $name: Instruction<'static> = Instruction { code: $code, effect: $effect };
+        pub(crate) const $name: Instruction<'static> = Instruction::Plain(Fixed { code: $code, effect: $effect });
     )*};
 }
 
@@ -142,52 +201,6 @@ instructions! {
     NOTIFY = 0xfe, Effect::Notify;
     WAIT32 = 0xfe, Effect::Wait32;
     FENCE = 0xfe, Effect::None;
-}
-
-macro_rules! operand {
-    ($($name:ident($arg:ident: $ty:ty) = $code:literal, $effect:expr;)*) => {$(
-        pub(crate) fn $name($arg: $ty) -> Instruction<'static>
-            ensures { result ≡ $code }
-        {
-            Instruction { code: $code, effect: $effect }
-        }
-    )*};
-}
-
-operand! {
-    local_get(ty: ValType) = 0x20, Effect::Push(ty);
-    local_set(ty: ValType) = 0x21, Effect::Pop(ty);
-    local_tee(ty: ValType) = 0x22, Effect::Tee(ty);
-    branch(depth: u32) = 0x0c, Effect::Branch(depth, false);
-    branch_if(depth: u32) = 0x0d, Effect::Branch(depth, true);
-    routine(id: ItemId) = 0x10, Effect::Routine(id);
-    host(spec: wasi::WasiSpec) = 0x10, Effect::Host(spec);
-    trunc_sat(format: Format) = 0xfc, Effect::TruncSat(format);
-    atomic(op: Atomic) = 0xfe, Effect::Atomic(op);
-}
-
-pub(crate) fn call<'a>(params: &'a [ValType], results: &'a [ValType]) -> Instruction<'a>
-    ensures { result ≡ 0x10 }
-{
-    Instruction { code: 0x10, effect: Effect::Call(params, results, false) }
-}
-
-pub(crate) fn indirect<'a>(params: &'a [ValType], results: &'a [ValType]) -> Instruction<'a>
-    ensures { result ≡ 0x11 }
-{
-    Instruction { code: 0x11, effect: Effect::Call(params, results, true) }
-}
-
-pub(crate) fn numeric(code: u8) -> Instruction<'static>
-    ensures { result ≡ code }
-{
-    Instruction { code, effect: Effect::Numeric }
-}
-
-pub(crate) fn memory(code: u8) -> Instruction<'static>
-    ensures { result ≡ code }
-{
-    Instruction { code, effect: Effect::Memory }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -358,14 +371,14 @@ impl Stack {
         }
     }
 
-    fn apply(&mut self, op: Instruction<'_>) {
+    fn apply(&mut self, code: u8, effect: Effect<'_>) {
         if !self.valid || self.closed {
             self.valid = false;
             return;
         }
-        match op.effect {
-            Effect::Numeric => self.numeric(op.code),
-            Effect::Memory => self.memory(op.code),
+        match effect {
+            Effect::Numeric => self.numeric(code),
+            Effect::Memory => self.memory(code),
             Effect::Push(ty) => self.values.push(Some(ty)),
             Effect::Pop(ty) => self.expect(ty),
             Effect::Tee(ty) => self.unary(ty, ty),
@@ -481,8 +494,9 @@ impl TypedEmit {
     pub(crate) fn instruction(&mut self, op: Instruction<'_>)
         ensures { self.new ≡ self.old ++ [ op ] }
     {
-        self.stack.apply(op);
-        self.emit.byte(op.code);
+        let (code, effect) = op.parts();
+        self.stack.apply(code, effect);
+        self.emit.byte(code);
     }
 
     pub(crate) fn depth(&self) -> usize {
