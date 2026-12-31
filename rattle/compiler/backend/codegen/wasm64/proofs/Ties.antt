@@ -22,7 +22,9 @@ use RattleWasm.Swaps as swaps
 use RattleWasm.FloatSimulation as fsim
 use RattleWasm.WideSimulation as wsim
 use RattleWasm.WideMore as wm
-use RattleWasm.WideArith as wa
+use RattleWasm.WideShifts as wsh
+use RattleWasm.WideDivision as wdiv
+use RattleWasm.WideMultiplication as wmul
 use RattleWasm.WideOverflowing as wo
 from Rattle.wasm64_backend.specs use
     Piece, binary_code, frame_address, load_half, on_both, piece_code, piece_halves, piece_operand,
@@ -884,13 +886,13 @@ wide_compare_tie BinaryOp.Le signed al ah bl bh c = refl
 wide_compare_tie BinaryOp.Ge signed al ah bl bh c = refl
 wide_compare_tie op signed al ah bl bh c = absurd (false≢true c)
 
--- A shift's code: `WideArith`'s count check (strict traps at 128 or more, wrapping masks by 127)
+-- A shift's code: `WideShifts`'s count check (strict traps at 128 or more, wrapping masks by 127)
 -- and its two arms, `<<` when `left`, `>>` (arithmetic when `signed`) otherwise. Saturating and
 -- `any_nan` shifts have no code.
 pub wide_shift_tie : (left signed : Bool) (mode : Mode) (al ah n rl rh : ℕ) (code : List Instr)
     → specs.wide_shift_code left signed mode al ah n rl rh ≡ some code
-    → code ≡ cond left (wa.shl_code (specs.is_strict_mode mode) al ah n rl rh)
-               (wa.shr_code (specs.is_strict_mode mode) signed al ah n rl rh)
+    → code ≡ cond left (wsh.shl_code (specs.is_strict_mode mode) al ah n rl rh)
+               (wsh.shr_code (specs.is_strict_mode mode) signed al ah n rl rh)
 wide_shift_tie true signed Mode.Strict al ah n rl rh code picks = sym (some-injective _ _ picks)
 wide_shift_tie true signed Mode.Wrapping al ah n rl rh code picks = sym (some-injective _ _ picks)
 wide_shift_tie false true Mode.Strict al ah n rl rh code picks = sym (some-injective _ _ picks)
@@ -902,7 +904,7 @@ wide_shift_tie left signed mode al ah n rl rh code picks = absurd (none-ne-some 
 -- In strict mode a 128-bit count's low half becomes all ones when its high half is not zero.
 pub shift_amount_tie : (amount high : ℕ)
     → [ local_get amount, const (vi64 0xffff_ffff_ffff_ffff), local_get high, i64_eqz, select, local_set amount ]
-      ≡ wa.saturate_count_code amount high
+      ≡ wsh.saturate_count_code amount high
 shift_amount_tie amount high = refl
 
 -- `extra(k)` past the frame's float temporaries, as `wide.rt` numbers its scratch locals.
@@ -912,13 +914,13 @@ extra base k = specs.extra_at base k
 pub wide_mul_wrapping_tie : (signed : Bool) (al ah bl bh rl rh base : ℕ)
     → wide_binary_code (BinaryOp.Mul Mode.Wrapping) signed al ah bl bh rl rh base
       ≡ some (around_halves al ah bl bh rl rh
-          (wa.mul_wrapping_code al ah bl bh rl rh (extra base 0) (extra base 1) (extra base 2) (extra base 3)))
+          (wmul.mul_wrapping_code al ah bl bh rl rh (extra base 0) (extra base 1) (extra base 2) (extra base 3)))
 wide_mul_wrapping_tie signed al ah bl bh rl rh base = refl
 
 pub wide_mul_strict_tie : (signed : Bool) (al ah bl bh rl rh base : ℕ)
     → wide_binary_code (BinaryOp.Mul Mode.Strict) signed al ah bl bh rl rh base
       ≡ some (around_halves al ah bl bh rl rh
-          (wa.mul_strict_code signed al ah bl bh rl rh (extra base 6) (extra base 7) (extra base 8) (extra base 9)
+          (wmul.mul_strict_code signed al ah bl bh rl rh (extra base 6) (extra base 7) (extra base 8) (extra base 9)
             (extra base 0) (extra base 1) (extra base 2) (extra base 3)))
 wide_mul_strict_tie true al ah bl bh rl rh base = refl
 wide_mul_strict_tie false al ah bl bh rl rh base = refl
@@ -926,13 +928,13 @@ wide_mul_strict_tie false al ah bl bh rl rh base = refl
 -- `emit_wide_mul_128`, unsigned and signed: the code of saturating multiplication and of `OverflowingMul`.
 pub wide_mul_128_unsigned_tie : (al ah bl bh rl rh overflow base : ℕ)
     → specs.wide_mul_128_code false al ah bl bh rl rh overflow base
-      ≡ wa.mul_128_u_code al ah bl bh rl rh overflow (extra base 0) (extra base 1) (extra base 2) (extra base 3)
+      ≡ wmul.mul_128_u_code al ah bl bh rl rh overflow (extra base 0) (extra base 1) (extra base 2) (extra base 3)
           (extra base 4) (extra base 5) (extra base 6) (extra base 7) (extra base 8) (extra base 9) (extra base 10)
 wide_mul_128_unsigned_tie al ah bl bh rl rh overflow base = refl
 
 pub wide_mul_128_signed_tie : (al ah bl bh rl rh overflow base : ℕ)
     → specs.wide_mul_128_code true al ah bl bh rl rh overflow base
-      ≡ wa.mul_128_s_code al ah bl bh rl rh overflow (extra base 0) (extra base 1) (extra base 2) (extra base 3)
+      ≡ wmul.mul_128_s_code al ah bl bh rl rh overflow (extra base 0) (extra base 1) (extra base 2) (extra base 3)
           (extra base 4) (extra base 5) (extra base 6) (extra base 7) (extra base 8) (extra base 9) (extra base 10)
           (extra base 11) (extra base 12) (extra base 13) (extra base 14) (extra base 15)
 wide_mul_128_signed_tie al ah bl bh rl rh overflow base = refl
@@ -940,25 +942,25 @@ wide_mul_128_signed_tie al ah bl bh rl rh overflow base = refl
 pub wide_mul_saturating_unsigned_tie : (al ah bl bh rl rh base : ℕ)
     → wide_binary_code (BinaryOp.Mul Mode.Saturating) false al ah bl bh rl rh base
       ≡ some (around_halves al ah bl bh rl rh
-          (wa.mul_128_u_code al ah bl bh (extra base 23) (extra base 24) (extra base 22) (extra base 0) (extra base 1)
+          (wmul.mul_128_u_code al ah bl bh (extra base 23) (extra base 24) (extra base 22) (extra base 0) (extra base 1)
               (extra base 2) (extra base 3) (extra base 4) (extra base 5) (extra base 6) (extra base 7) (extra base 8) (extra base 9)
               (extra base 10)
-            ++ wa.sat_u128_clamp_code (extra base 23) (extra base 24) (extra base 22) rl rh))
+            ++ wmul.sat_u128_clamp_code (extra base 23) (extra base 24) (extra base 22) rl rh))
 wide_mul_saturating_unsigned_tie al ah bl bh rl rh base = refl
 
 pub wide_mul_saturating_signed_tie : (al ah bl bh rl rh base : ℕ)
     → wide_binary_code (BinaryOp.Mul Mode.Saturating) true al ah bl bh rl rh base
       ≡ some (around_halves al ah bl bh rl rh
-          (wa.mul_128_s_code al ah bl bh (extra base 23) (extra base 24) (extra base 22) (extra base 0) (extra base 1)
+          (wmul.mul_128_s_code al ah bl bh (extra base 23) (extra base 24) (extra base 22) (extra base 0) (extra base 1)
               (extra base 2) (extra base 3) (extra base 4) (extra base 5) (extra base 6) (extra base 7) (extra base 8) (extra base 9)
               (extra base 10) (extra base 11) (extra base 12) (extra base 13) (extra base 14) (extra base 15)
-            ++ wa.sat_i128_clamp_code ah bh (extra base 23) (extra base 24) (extra base 22) rl rh))
+            ++ wmul.sat_i128_clamp_code ah bh (extra base 23) (extra base 24) (extra base 22) rl rh))
 wide_mul_saturating_signed_tie al ah bl bh rl rh base = refl
 
 -- `emit_wide_div_rem` for each of `/` and `%`, wrapping or strict, signed or not.
 pub div_rem_code_tie : (divides strict signed : Bool) (al ah bl bh rl rh base : ℕ)
     → specs.wide_div_rem_code divides strict signed al ah bl bh rl rh base
-      ≡ wa.wide_div_rem_code divides strict signed al ah bl bh rl rh
+      ≡ wdiv.wide_div_rem_code divides strict signed al ah bl bh rl rh
           (extra base 6) (extra base 7) (extra base 8) (extra base 9) (extra base 10) (extra base 11)
 div_rem_code_tie true true true al ah bl bh rl rh base = refl
 div_rem_code_tie true true false al ah bl bh rl rh base = refl
@@ -979,7 +981,7 @@ wide_div_rem_op false false = BinaryOp.Rem Mode.Wrapping
 pub wide_div_rem_tie : (divides strict signed : Bool) (al ah bl bh rl rh base : ℕ)
     → wide_binary_code (wide_div_rem_op divides strict) signed al ah bl bh rl rh base
       ≡ some (around_halves al ah bl bh rl rh
-          (wa.wide_div_rem_code divides strict signed al ah bl bh rl rh
+          (wdiv.wide_div_rem_code divides strict signed al ah bl bh rl rh
             (extra base 6) (extra base 7) (extra base 8) (extra base 9) (extra base 10) (extra base 11)))
 wide_div_rem_tie true true signed al ah bl bh rl rh base =
     ap (λ c. some (around_halves al ah bl bh rl rh c)) (div_rem_code_tie true true signed al ah bl bh rl rh base)
@@ -1073,7 +1075,7 @@ widen_tie (Scalar.Unsigned t) low high = refl
 widen_tie (Scalar.Float f) low high = refl
 
 -- The load `PushesOperand` gives a copied integer scalar of at most 64 bits is the one
--- `load_local` runs (`wa.int_local_pushes`) for a home `int_bytes` wide, signed by its kind.
+-- `load_local` runs (`wsh.int_local_pushes`) for a home `int_bytes` wide, signed by its kind.
 -- 128-bit integers have no scalar load.
 pub int_operand_load_tie : (t : IntTy) → leb (specs.int_bytes t) 8 ≡ true
     → scalar_load (int_scalar t) 0 ≡ some (load_i64 (specs.int_bytes t) (specs.signed_scalar (int_scalar t)) 0)

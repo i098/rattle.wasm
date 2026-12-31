@@ -12,6 +12,16 @@ pub mod Source
 -- that stand for those instructions in RattleWasm, and it changes nothing else.
 
 from Prim.Native.Nat use min, suc, zero as nat-zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+use RattleWasm.Lowerings as lw
+use RattleWasm.WideDivision as wdiv
+use RattleWasm.Swaps as swaps
+use RattleWasm.WideSimulation as wsim
+use RattleWasm.WideMore as wm
+use RattleWasm.WideShifts as wsh
+use RattleWasm.WideMultiplication as wmul
+use RattleWasm.TiesAway as ta
+use RattleWasm.Counts as counts
+from RattleWasm.Simulation use address_code
 from RattleWasm.Binary use
     Body, Export, FuncType, Import, export_func, export_memory, import_func, import_shared_memory,
     valtype_code
@@ -289,25 +299,12 @@ compare_instr op (Scalar.Unsigned _) = option_map i64_binop (int_compare false o
 abbrev pub half_of : Bool → List Instr
 half_of upper = cond upper [ const (vi64 32), i64_binop b_shr_u ] [ const (vi64 0xffff_ffff), i64_binop b_and ]
 
--- The low and high halves of the 128-bit minimum or maximum, signed or not.
-abbrev pub wide_low : (signed minimum : Bool) → ℕ
-wide_low _ true = 0
-wide_low _ false = 0xffff_ffff_ffff_ffff
-
-abbrev pub wide_high : (signed minimum : Bool) → ℕ
-wide_high false _ = 0xffff_ffff_ffff_ffff
-wide_high true true = 0x8000_0000_0000_0000
-wide_high true false = 0x7fff_ffff_ffff_ffff
-
 -- ## Bit reversal
 
 -- `x = ((x >> shift) & mask) | ((x & mask) << shift)` on the i64 on the stack, with `scratch` as a
 -- copy of `x`.
 abbrev pub swap_step : (scratch shift mask : ℕ) → List Instr
-swap_step scratch shift mask =
-    [ local_tee scratch, const (vi64 shift), i64_binop b_shr_u, const (vi64 mask), i64_binop b_and,
-      local_get scratch, const (vi64 mask), i64_binop b_and, const (vi64 shift), i64_binop b_shl,
-      i64_binop b_or ]
+swap_step = swaps.swap_step
 
 -- The bytes added stand for the instructions of `instrs`, one after another. Each step names the
 -- bytes written so far, so a lowering's contract chains those of the helpers it calls.
@@ -466,8 +463,7 @@ canonical_code (Scalar.Float _) = []
 
 -- The code that pushes the address `offset` bytes past the frame pointer in local `frame`.
 abbrev pub frame_address : (frame offset : ℕ) → List Instr
-frame_address frame offset =
-    local_get frame ∷ cond (eqb offset 0) [] [ const (vi64 offset), i64_binop b_add ]
+frame_address = address_code
 
 -- The operands an optional MIR operand gives: none or one.
 abbrev pub option_operands : Option Operand → List Operand
@@ -504,17 +500,16 @@ PushesOperands frame locals (operand ∷ rest) old new =
 
 -- The code that sets `into` to the 8 bytes `at` bytes into the frame slot at `offset`.
 abbrev pub load_half : (frame offset at into : ℕ) → List Instr
-load_half frame offset at into = frame_address frame offset ++ [ load_i64 8 false at, local_set into ]
+load_half = wsim.load_half_code
 
 -- The code that stores `from` to the 8 bytes `at` bytes into the frame slot at `offset`.
 abbrev pub store_half : (frame offset at from : ℕ) → List Instr
-store_half frame offset at from = frame_address frame offset ++ [ local_get from, store_i64 8 at ]
+store_half = wsim.store_half_code
 
 -- The code that sets `low` and `high` to the halves of a constant's bits: the low 64 bits and the
 -- rest.
 abbrev pub constant_halves : (bits low high : ℕ) → List Instr
-constant_halves bits low high =
-    [ const (vi64 (bits % 2 ^ 64)), local_set low, const (vi64 (bits / 2 ^ 64)), local_set high ]
+constant_halves = wm.constant_halves_code
 
 -- A 128-bit operand's halves set into `low` and `high`: loaded from the copied local's own home,
 -- which `locals` gives, or the halves of the constant's bits.
@@ -646,7 +641,7 @@ max_value signed width = cond (leb 64 width) (cond signed 0x7fff_ffff_ffff_ffff 
 -- The code of `trap_if`: when the i32 on the stack is not zero, a load from the last address
 -- traps.
 abbrev pub trap_code : List Instr
-trap_code = [ if_else (code_of [ const (vi64 0xffff_ffff_ffff_ffff), load_i64 8 false 0, drop ]) cnil ]
+trap_code = lw.trap_code
 
 -- The code that pushes, as an i32, whether `local` is outside the range of `scalar`.
 abbrev pub out_of_range : Scalar → (local : ℕ) → List Instr
@@ -872,8 +867,7 @@ abbrev pub count_tail : UnaryOp → (width a : ℕ) → Option (List Instr)
 count_tail UnaryOp.CountOnes _ a = some [ local_get a, i64_popcnt ]
 count_tail UnaryOp.LeadingZeros width a =
     some (local_get a ∷ i64_clz ∷ cond (ltb width 64) [ const (vi64 (64 - width)), i64_binop b_sub ] [])
-count_tail UnaryOp.TrailingZeros width a = some (cond (eqb width 64) [ local_get a, i64_ctz ]
-    [ const (vi64 width), local_get a, i64_ctz, local_get a, i64_eqz, select ])
+count_tail UnaryOp.TrailingZeros width a = some (counts.trailing_width_tail width a)
 count_tail _ _ _ = none
 
 -- `emit_count_int` with temporary `a`: the operand keeps only its low `width` bits first.
@@ -891,13 +885,7 @@ count_code op (Scalar.Unsigned int) a = count_int op (Scalar.Unsigned int) a
 -- `emit_reverse`'s code with scratch local `scratch`, reversing the bits of each byte too when
 -- `bits` holds.
 abbrev pub reverse_code : (scratch : ℕ) (bits : Bool) → List Instr
-reverse_code scratch bits =
-    cond bits
-      (swap_step scratch 1 0x5555_5555_5555_5555
-        ++ (swap_step scratch 2 0x3333_3333_3333_3333 ++ swap_step scratch 4 0x0f0f_0f0f_0f0f_0f0f))
-      []
-    ++ (swap_step scratch 8 0x00ff_00ff_00ff_00ff
-      ++ (swap_step scratch 16 0x0000_ffff_0000_ffff ++ [ const (vi64 32), i64_binop b_rotl ]))
+reverse_code = swaps.reverse_code
 
 -- `emit_swap_int` with scratch local `a`: the value moves to the top of the word first, so that
 -- its reversal lands in the low bits.
@@ -924,11 +912,7 @@ sqrt_code _ = none
 
 -- `emit_round_ties_away` with scratch local `x`: `trunc(x) + copysign(|x - trunc(x)| >= 0.5 ? 1 : 0, x)`.
 abbrev pub ties_away_code : (x : ℕ) → List Instr
-ties_away_code x =
-    [ local_tee x, f_unop binary64 fu_trunc, const (vf64 0x3ff0_0000_0000_0000), const (vf64 0),
-      local_get x, local_get x, f_unop binary64 fu_trunc, f_binop binary64 fb_sub, f_unop binary64 fu_abs,
-      const (vf64 0x3fe0_0000_0000_0000), f_compare binary64 fr_ge, select, local_get x,
-      f_binop binary64 fb_copysign, f_binop binary64 fb_add ]
+ties_away_code = ta.ties_away_code
 
 -- The float instruction that rounds to a whole number this way; wasm has none for ties away.
 abbrev pub rounding_unop : Rounding → FUnOp
@@ -1058,10 +1042,7 @@ add_sub_mul_code mode op scalar a b r =
 abbrev pub wrapping_div_s : Scalar → (a b : ℕ) → List Piece
 wrapping_div_s scalar a b =
     [ piece_operand, piece_code [ local_set a ], piece_operand,
-      piece_code (local_set b ∷ local_get a ∷ local_get b ∷ i64_binop b_mul ∷ local_get a ∷ const (vi64 1)
-        ∷ local_get b ∷ local_get b ∷ const (vi64 0xffff_ffff_ffff_ffff) ∷ i64_binop b_eq ∷ select
-        ∷ i64_binop b_div_s ∷ local_get b ∷ const (vi64 0xffff_ffff_ffff_ffff) ∷ i64_binop b_eq ∷ select
-        ∷ canonical_code scalar) ]
+      piece_code (local_set b ∷ (lw.wrapping_quotient a b ++ canonical_code scalar)) ]
 
 abbrev pub int_div_rem : Mode → BinaryOp → Scalar → (a b : ℕ) → Option (List Piece)
 int_div_rem Mode.Strict op scalar a b =
@@ -1265,9 +1246,7 @@ wide_unary_code _ _ _ _ _ _ = none
 
 -- A scalar in `low`, widened by its sign into `(low, high)`.
 abbrev pub widen_code : Scalar → (low high : ℕ) → List Instr
-widen_code scalar low high =
-    local_tee low ∷ (cond (signed_scalar scalar) [ const (vi64 63), i64_binop b_shr_s ] [ drop, const (vi64 0) ]
-      ++ [ local_set high ])
+widen_code scalar low high = wm.widen_code (signed_scalar scalar) low high
 
 -- The fixed wasm locals `Codegen::new` numbers after the function's fewer than 2^28 parameters:
 -- the frame pointer's first, the four `i64` temporaries from the next one, and `tmp_f64` 7 past the first.
@@ -1351,28 +1330,22 @@ Widens frame locals ty value low high old new =
 
 -- Whether `(al, ah) < (bl, bh)` as an `i32`.
 abbrev pub wide_less_code : (signed : Bool) (al ah bl bh : ℕ) → List Instr
-wide_less_code signed al ah bl bh =
-    [ local_get ah, local_get bh, i64_binop (cond signed b_lt_s b_lt_u),
-      local_get ah, local_get bh, i64_binop b_eq,
-      local_get al, local_get bl, i64_binop b_lt_u,
-      i32_binop b_and, i32_binop b_or ]
+wide_less_code = wm.less_code
 
 -- The comparison tail of a 128-bit compare after both operands are loaded into `(al, ah)` and `(bl, bh)`.
 abbrev pub wide_compare_tail : BinaryOp → (signed : Bool) (al ah bl bh : ℕ) → Option (List Instr)
-wide_compare_tail BinaryOp.Eq _ al ah bl bh =
-    some [ local_get al, local_get bl, i64_binop b_eq, local_get ah, local_get bh, i64_binop b_eq,
-           i32_binop b_and, i64_extend_i32_u ]
-wide_compare_tail BinaryOp.Ne _ al ah bl bh =
-    some [ local_get al, local_get bl, i64_binop b_ne, local_get ah, local_get bh, i64_binop b_ne,
-           i32_binop b_or, i64_extend_i32_u ]
+wide_compare_tail BinaryOp.Eq signed al ah bl bh =
+    some (wm.compare_body Mir.eq signed al ah bl bh ++ [ i64_extend_i32_u ])
+wide_compare_tail BinaryOp.Ne signed al ah bl bh =
+    some (wm.compare_body Mir.ne signed al ah bl bh ++ [ i64_extend_i32_u ])
 wide_compare_tail BinaryOp.Lt signed al ah bl bh =
-    some (wide_less_code signed al ah bl bh ++ [ i64_extend_i32_u ])
+    some (wm.compare_body Mir.lt signed al ah bl bh ++ [ i64_extend_i32_u ])
 wide_compare_tail BinaryOp.Gt signed al ah bl bh =
-    some (wide_less_code signed bl bh al ah ++ [ i64_extend_i32_u ])
+    some (wm.compare_body Mir.gt signed al ah bl bh ++ [ i64_extend_i32_u ])
 wide_compare_tail BinaryOp.Le signed al ah bl bh =
-    some (wide_less_code signed bl bh al ah ++ [ i32_eqz, i64_extend_i32_u ])
+    some (wm.compare_body Mir.le signed al ah bl bh ++ [ i64_extend_i32_u ])
 wide_compare_tail BinaryOp.Ge signed al ah bl bh =
-    some (wide_less_code signed al ah bl bh ++ [ i32_eqz, i64_extend_i32_u ])
+    some (wm.compare_body Mir.ge signed al ah bl bh ++ [ i64_extend_i32_u ])
 wide_compare_tail _ _ _ _ _ _ = none
 
 abbrev pub wide_compare_code : BinaryOp → (signed : Bool) (al ah bl bh : ℕ) → Option (List Piece)
@@ -1455,33 +1428,13 @@ LoadsShiftAmount frame locals operand amount high strict old new =
           [ piece_code [ local_get amount, const (vi64 0xffff_ffff_ffff_ffff), local_get high, i64_eqz, select, local_set amount ] ]
           [])
 
-abbrev pub wide_shift_guard : Mode → (n : ℕ) → List Instr → Option (List Instr)
-wide_shift_guard Mode.Strict n rest = some ([ local_get n, const (vi64 128), i64_binop b_ge_u ] ++ trap_code ++ rest)
-wide_shift_guard Mode.Wrapping n rest = some ([ local_get n, const (vi64 127), i64_binop b_and, local_set n ] ++ rest)
-wide_shift_guard _ _ _ = none
-
 -- A 128-bit shift of `(al, ah)` by `n` into `(rl, rh)`.
 abbrev pub wide_shift_code : (left signed : Bool) → Mode → (al ah n rl rh : ℕ) → Option (List Instr)
-wide_shift_code left signed mode al ah n rl rh =
-    let from = cond left al ah in
-    let to = cond left ah al in
-    let r_from = cond left rl rh in
-    let r_to = cond left rh rl in
-    let shift = cond left b_shl (cond signed b_shr_s b_shr_u) in
-    let back = cond left b_shr_u b_shl in
-    let to_shift = cond left b_shl b_shr_u in
-    let body =
-        [ local_get n, const (vi64 64), i64_binop b_lt_u,
-          if_else
-            (code_of [ local_get to, local_get n, i64_binop to_shift,
-                       local_get from, const (vi64 64), local_get n, i64_binop b_sub, i64_binop back,
-                       const (vi64 0), local_get n, i32_wrap_i64, select, i64_binop b_or, local_set r_to,
-                       local_get from, local_get n, i64_binop shift, local_set r_from ])
-            (code_of ([ local_get from, local_get n, const (vi64 64), i64_binop b_sub, i64_binop shift,
-                        local_set r_to ]
-                      ++ cond (not left && signed) [ local_get from, const (vi64 63), i64_binop b_shr_s ] [ const (vi64 0) ]
-                      ++ [ local_set r_from ])) ] in
-    wide_shift_guard mode n body
+wide_shift_code left signed Mode.Strict al ah n rl rh =
+    some (cond left (wsh.shl_code true al ah n rl rh) (wsh.shr_code true signed al ah n rl rh))
+wide_shift_code left signed Mode.Wrapping al ah n rl rh =
+    some (cond left (wsh.shl_code false al ah n rl rh) (wsh.shr_code false signed al ah n rl rh))
+wide_shift_code _ _ _ _ _ _ _ _ = none
 
 -- ## 128-bit multiplication and division
 
@@ -1490,17 +1443,10 @@ half_product_code a a_upper b b_upper into =
     local_get a ∷ half_of a_upper ++ (local_get b ∷ half_of b_upper ++ [ i64_binop b_mul, local_set into ])
 
 abbrev pub wide_negate_if_code : (sign low high spare : ℕ) → List Instr
-wide_negate_if_code sign low high spare =
-    [ local_get low, local_get sign, i64_binop b_xor, local_tee spare,
-      local_get sign, i64_binop b_sub, local_set low,
-      local_get high, local_get sign, i64_binop b_xor,
-      local_get low, local_get spare, i64_binop b_lt_u, i64_extend_i32_u,
-      i64_binop b_add, local_set high ]
+wide_negate_if_code = wdiv.wide_negate_if_code
 
 abbrev pub negate_if_negative_code : (low high sign spare : ℕ) → List Instr
-negate_if_negative_code low high sign spare =
-    [ local_get high, const (vi64 63), i64_binop b_shr_s, local_set sign ]
-      ++ wide_negate_if_code sign low high spare
+negate_if_negative_code low high sign spare = wdiv.sign_neg_code low high spare sign
 
 abbrev pub add_shifted_high_code : (part : ℕ) → List Instr
 add_shifted_high_code part = [ local_get part, const (vi64 32), i64_binop b_shr_u, i64_binop b_add ]
@@ -1546,11 +1492,7 @@ widening_mul_pieces signed has_third has_fourth a b low high base =
 
 abbrev pub strict_mul_cross_code : (a b rh overflow cl ch base : ℕ) → List Instr
 strict_mul_cross_code a b rh overflow cl ch base =
-    widening_mul_head_code false a b cl ch (extra_at base 0) (extra_at base 1) (extra_at base 2) (extra_at base 3)
-      ++ [ local_get overflow, local_get ch, i64_binop b_or,
-           local_get rh, local_get cl, i64_binop b_add, local_tee ch,
-           local_get rh, i64_binop b_lt_u, i64_extend_i32_u, i64_binop b_or,
-           local_set overflow, local_get ch, local_set rh ]
+    wmul.strict_cross_code a b (extra_at base 0) (extra_at base 1) (extra_at base 2) (extra_at base 3) cl ch rh overflow
 
 abbrev pub strict_wide_mul_code : (signed : Bool) (al ah bl bh rl rh base : ℕ) → List Instr
 strict_wide_mul_code signed al ah bl bh rl rh base =
@@ -1578,11 +1520,8 @@ strict_wide_mul_code signed al ah bl bh rl rh base =
 
 abbrev pub wide_mul_cross_code : (x y rh overflow cross_low cross_high new_high base : ℕ) → List Instr
 wide_mul_cross_code x y rh overflow cross_low cross_high new_high base =
-    widening_mul_head_code false x y cross_low cross_high (extra_at base 0) (extra_at base 1) (extra_at base 2) (extra_at base 3)
-      ++ [ local_get rh, local_get cross_low, i64_binop b_add, local_set new_high,
-           local_get overflow, local_get new_high, local_get rh, i64_binop b_lt_u, i64_extend_i32_u,
-           local_get cross_high, const (vi64 0), i64_binop b_ne, i64_extend_i32_u,
-           i64_binop b_or, i64_binop b_or, local_set overflow, local_get new_high, local_set rh ]
+    wmul.mul_128_u_cross_code x y (extra_at base 0) (extra_at base 1) (extra_at base 2) (extra_at base 3) cross_low
+      cross_high new_high rh overflow
 
 abbrev pub wide_mul_128_code : (signed : Bool) (al ah bl bh rl rh overflow base : ℕ) → List Instr
 wide_mul_128_code signed al ah bl bh rl rh overflow base =
@@ -1623,63 +1562,20 @@ wide_mul_128_code signed al ah bl bh rl rh overflow base =
             ++ wide_negate_if_code neg rl rh spare) []
 
 abbrev pub shift_bit_in_code : (into from : ℕ) → List Instr
-shift_bit_in_code into from =
-    [ local_get into, const (vi64 1), i64_binop b_shl,
-      local_get from, const (vi64 63), i64_binop b_shr_u, i64_binop b_or, local_set into ]
+shift_bit_in_code = wdiv.shift_in_code
 
 abbrev pub natural_div_rem_code : (al ah bl bh r0 r1 count : ℕ) → List Instr
-natural_div_rem_code al ah bl bh r0 r1 count =
-    let step =
-      shift_bit_in_code r1 r0 ++ shift_bit_in_code r0 ah ++ shift_bit_in_code ah al
-        ++ [ local_get al, const (vi64 1), i64_binop b_shl, local_set al ]
-        ++ wide_less_code false r0 r1 bl bh
-        ++ [ i32_eqz,
-             if_else
-               (code_of [ local_get r1, local_get bh, i64_binop b_sub,
-                          local_get r0, local_get bl, i64_binop b_lt_u, i64_extend_i32_u, i64_binop b_sub, local_set r1,
-                          local_get r0, local_get bl, i64_binop b_sub, local_set r0,
-                          local_get al, const (vi64 1), i64_binop b_or, local_set al ])
-               cnil,
-             local_get count, const (vi64 1), i64_binop b_add, local_tee count,
-             const (vi64 128), i64_binop b_lt_u, br_if 0 ] in
-    [ const (vi64 0), local_set r1, local_get ah, local_get bh, i64_binop b_or, i64_eqz,
-      if_else
-        (code_of [ local_get al, local_get bl, i64_binop b_rem_u, local_set r0,
-                   local_get al, local_get bl, i64_binop b_div_u, local_set al ])
-        (code_of [ const (vi64 0), local_set r0, const (vi64 0), local_set count, loop (code_of step) ]) ]
+natural_div_rem_code = wdiv.nat_div_rem_code
 
 abbrev pub wide_div_rem_code : (divides strict signed : Bool) (al ah bl bh rl rh base : ℕ) → List Instr
 wide_div_rem_code divides strict signed al ah bl bh rl rh base =
-    let r0 = extra_at base 6 in
-    let r1 = extra_at base 7 in
-    let count = extra_at base 8 in
-    let spare = extra_at base 9 in
-    let sign_a = extra_at base 10 in
-    let sign_b = extra_at base 11 in
-    let low = cond divides al r0 in
-    let high = cond divides ah r1 in
-    [ local_get bl, local_get bh, i64_binop b_or, i64_eqz ] ++ trap_code
-      ++ cond signed
-          (cond strict
-            ([ local_get al, i64_eqz, local_get ah, const (vi64 0x8000_0000_0000_0000), i64_binop b_eq, i32_binop b_and,
-               local_get bl, local_get bh, i64_binop b_and, const (vi64 0xffff_ffff_ffff_ffff), i64_binop b_eq, i32_binop b_and ]
-              ++ trap_code) []
-            ++ negate_if_negative_code al ah sign_a spare
-            ++ negate_if_negative_code bl bh sign_b spare) []
-      ++ natural_div_rem_code al ah bl bh r0 r1 count
-      ++ cond signed
-          (cond divides
-            ([ local_get sign_a, local_get sign_b, i64_binop b_xor, local_set sign_b ]
-              ++ wide_negate_if_code sign_b low high spare)
-            (wide_negate_if_code sign_a low high spare)) []
-      ++ [ local_get low, local_set rl, local_get high, local_set rh ]
+    wdiv.wide_div_rem_code divides strict signed al ah bl bh rl rh (extra_at base 6) (extra_at base 7)
+      (extra_at base 8) (extra_at base 9) (extra_at base 10) (extra_at base 11)
 
 -- ## Top-level `assign_wide_*` lowerings
 
 abbrev pub wide_bitop_code : (opcode : Instr) (al ah bl bh rl rh : ℕ) → List Instr
-wide_bitop_code instr al ah bl bh rl rh =
-    [ local_get al, local_get bl, instr, local_set rl,
-      local_get ah, local_get bh, instr, local_set rh ]
+wide_bitop_code = wsim.wide_apply_code
 
 abbrev pub wide_bitop_instr : BinaryOp → Option Instr
 wide_bitop_instr BinaryOp.BitAnd = some (i64_binop b_and)
@@ -1711,13 +1607,13 @@ wide_add_sub_128_code add mode signed al ah bl bh rl rh base =
         cond signed
           [ local_get ah, const (vi64 0), i64_binop b_lt_s,
             if_else
-              (code_of [ const (vi64 (wide_low true true)), local_set rl,
-                         const (vi64 (wide_high true true)), local_set rh ])
-              (code_of [ const (vi64 (wide_low true false)), local_set rl,
-                         const (vi64 (wide_high true false)), local_set rh ]) ]
+              (code_of [ const (vi64 (wm.wide_low true true)), local_set rl,
+                         const (vi64 (wm.wide_high true true)), local_set rh ])
+              (code_of [ const (vi64 (wm.wide_low true false)), local_set rl,
+                         const (vi64 (wm.wide_high true false)), local_set rh ]) ]
           (cond add
-            [ const (vi64 (wide_low false false)), local_set rl,
-              const (vi64 (wide_high false false)), local_set rh ]
+            [ const (vi64 (wm.wide_low false false)), local_set rl,
+              const (vi64 (wm.wide_high false false)), local_set rh ]
             [ const (vi64 0), local_set rl, const (vi64 0), local_set rh ]) in
     let sat_tail =
         let overflow = extra_at base 20 in
@@ -1741,12 +1637,12 @@ wide_mul_saturating_code signed al ah bl bh rl rh base =
         cond signed
           [ local_get ah, local_get bh, i64_binop b_xor, const (vi64 0), i64_binop b_lt_s,
             if_else
-              (code_of [ const (vi64 (wide_low true true)), local_set sat_low,
-                         const (vi64 (wide_high true true)), local_set sat_high ])
-              (code_of [ const (vi64 (wide_low true false)), local_set sat_low,
-                         const (vi64 (wide_high true false)), local_set sat_high ]) ]
-          [ const (vi64 (wide_low false false)), local_set sat_low,
-            const (vi64 (wide_high false false)), local_set sat_high ] in
+              (code_of [ const (vi64 (wm.wide_low true true)), local_set sat_low,
+                         const (vi64 (wm.wide_high true true)), local_set sat_high ])
+              (code_of [ const (vi64 (wm.wide_low true false)), local_set sat_low,
+                         const (vi64 (wm.wide_high true false)), local_set sat_high ]) ]
+          [ const (vi64 (wm.wide_low false false)), local_set sat_low,
+            const (vi64 (wm.wide_high false false)), local_set sat_high ] in
     wide_mul_128_code signed al ah bl bh sat_low sat_high overflow base
       ++ [ local_get overflow, const (vi64 0), i64_binop b_ne, if_else (code_of sat_body) cnil,
            local_get sat_low, local_set rl, local_get sat_high, local_set rh ]

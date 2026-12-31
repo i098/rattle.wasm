@@ -12,7 +12,7 @@
 -- pointer, not the bytes behind it, and no row loads or fills a buffer. Only `report` sends bytes.
 
 from Prim.Native.Nat use eq, ℕ, ◌-◌
-from Prim.Native.String use String, compare
+from Prim.Native.String use String, compare, ◌++◌ as ◌++ˢ◌
 from RattleDenotation.Intrinsics use null
 from RattleDenotation.Platform use Buffer, Exchange, Footprint, SystemCall
 from RattleIntegers.Integer use negsuc, pos, ℤ
@@ -20,82 +20,57 @@ from RattleLanguage.Options use bind, find, only_if
 from RattleLanguage.Syntax use i32, i64, u32, u64
 from RattleLanguage.Target use is_report
 from RattleLanguage.Value use Value, fits, int, ptr
+from RattleWasm.Syntax use HostCall, proc_exit, thread_spawn
+from RattleWasm.Values use ValType, t_i32, t_i64
+from RattleWasm.Wasi use params_of, wasi_imports
 from native.Bool use eqb, leb, ltb
 from native.List use get_or, length
 from std.Bool use Bool, cond, false, true, ◌||◌
-from std.List use List, [], ◌∷◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
--- The wasm type of one operand of a host call.
-pub data Param : Type 0 where
-  w32 w64 : Param
-
 pub record Row : Type 0 where
   pub name : String
-  pub params : List Param
+  pub params : List ValType
   -- `proc_exit` ends the program and returns nothing.
   pub exits : Bool
   -- `thread_spawn` returns a signed thread id or a negative errno; every other call an errno.
   pub signed : Bool
 
-abbrev pub errno_call : String → List Param → Row
-errno_call name params = record { name = name; params = params; exits = false; signed = false }
+abbrev pub ends_program : HostCall → Bool
+ends_program proc_exit = true
+ends_program _ = false
 
--- The order and parameters are the backend's `wasi::all`, which the names after `wasi::` follow.
+-- MIR names each import `wasi::` and its name in the module.
+abbrev pub row_of : String × HostCall → Row
+row_of entry =
+    record {
+      name = "wasi::" ++ˢ entry.0;
+      params = params_of entry.1;
+      exits = ends_program entry.1;
+      signed = false;
+    }
+
 abbrev pub rows : List Row
-rows = [ errno_call "wasi::args_get" [ w32, w32 ], errno_call "wasi::args_sizes_get" [ w32, w32 ],
-    errno_call "wasi::environ_get" [ w32, w32 ], errno_call "wasi::environ_sizes_get" [ w32, w32 ],
-    errno_call "wasi::clock_res_get" [ w32, w32 ],
-    errno_call "wasi::clock_time_get" [ w32, w64, w32 ],
-    errno_call "wasi::fd_advise" [ w32, w64, w64, w32 ],
-    errno_call "wasi::fd_allocate" [ w32, w64, w64 ], errno_call "wasi::fd_close" [ w32 ],
-    errno_call "wasi::fd_datasync" [ w32 ], errno_call "wasi::fd_fdstat_get" [ w32, w32 ],
-    errno_call "wasi::fd_fdstat_set_flags" [ w32, w32 ],
-    errno_call "wasi::fd_fdstat_set_rights" [ w32, w64, w64 ],
-    errno_call "wasi::fd_filestat_get" [ w32, w32 ],
-    errno_call "wasi::fd_filestat_set_size" [ w32, w64 ],
-    errno_call "wasi::fd_filestat_set_times" [ w32, w64, w64, w32 ],
-    errno_call "wasi::fd_pread" [ w32, w32, w32, w64, w32 ],
-    errno_call "wasi::fd_prestat_get" [ w32, w32 ],
-    errno_call "wasi::fd_prestat_dir_name" [ w32, w32, w32 ],
-    errno_call "wasi::fd_pwrite" [ w32, w32, w32, w64, w32 ],
-    errno_call "wasi::fd_read" [ w32, w32, w32, w32 ],
-    errno_call "wasi::fd_readdir" [ w32, w32, w32, w64, w32 ],
-    errno_call "wasi::fd_renumber" [ w32, w32 ], errno_call "wasi::fd_seek" [ w32, w64, w32, w32 ],
-    errno_call "wasi::fd_sync" [ w32 ], errno_call "wasi::fd_tell" [ w32, w32 ],
-    errno_call "wasi::fd_write" [ w32, w32, w32, w32 ],
-    errno_call "wasi::path_create_directory" [ w32, w32, w32 ],
-    errno_call "wasi::path_filestat_get" [ w32, w32, w32, w32, w32 ],
-    errno_call "wasi::path_filestat_set_times" [ w32, w32, w32, w32, w64, w64, w32 ],
-    errno_call "wasi::path_link" [ w32, w32, w32, w32, w32, w32, w32 ],
-    errno_call "wasi::path_open" [ w32, w32, w32, w32, w32, w64, w64, w32, w32 ],
-    errno_call "wasi::path_readlink" [ w32, w32, w32, w32, w32, w32 ],
-    errno_call "wasi::path_remove_directory" [ w32, w32, w32 ],
-    errno_call "wasi::path_rename" [ w32, w32, w32, w32, w32, w32 ],
-    errno_call "wasi::path_symlink" [ w32, w32, w32, w32, w32 ],
-    errno_call "wasi::path_unlink_file" [ w32, w32, w32 ],
-    errno_call "wasi::poll_oneoff" [ w32, w32, w32, w32 ],
-    record { name = "wasi::proc_exit"; params = [ w32 ]; exits = true; signed = false },
-    errno_call "wasi::proc_raise" [ w32 ], errno_call "wasi::random_get" [ w32, w32 ],
-    errno_call "wasi::sched_yield" [], errno_call "wasi::sock_accept" [ w32, w32, w32 ],
-    errno_call "wasi::sock_recv" [ w32, w32, w32, w32, w32, w32 ],
-    errno_call "wasi::sock_send" [ w32, w32, w32, w32, w32 ],
-    errno_call "wasi::sock_shutdown" [ w32, w32 ],
-    record { name = "wasi::thread_spawn"; params = [ w32 ]; exits = false; signed = true } ]
+rows =
+    map row_of wasi_imports
+      ++ [ record {
+        name = "wasi::thread_spawn"; params = params_of thread_spawn; exits = false; signed = true
+      } ]
 
 abbrev pub same_name : String → String → Bool
 same_name a b = elim (compare a b) [ eq ↦ true | _ ↦ false ]
 
 -- Each operand shows as its number. A `u32` is what `wasi.rt` passes for a host `i32`, and an
 -- `i64` for a host `i64`, which shows wrapped to 64 bits as Linux's wide arguments do.
-abbrev pub arguments_of : List Param → List Value → Option (List ℕ)
+abbrev pub arguments_of : List ValType → List Value → Option (List ℕ)
 arguments_of [] [] = some []
-arguments_of (w32 ∷ params) (int u32 (pos n) ∷ operands) =
+arguments_of (t_i32 ∷ params) (int u32 (pos n) ∷ operands) =
     bind (arguments_of params operands) λ rest. some (n ∷ rest)
-arguments_of (w64 ∷ params) (int i64 (pos n) ∷ operands) =
+arguments_of (t_i64 ∷ params) (int i64 (pos n) ∷ operands) =
     bind (arguments_of params operands) λ rest. some (n ∷ rest)
-arguments_of (w64 ∷ params) (int i64 (negsuc n) ∷ operands) =
+arguments_of (t_i64 ∷ params) (int i64 (negsuc n) ∷ operands) =
     bind (arguments_of params operands) λ rest. some ((0xffff_ffff_ffff_ffff - n) ∷ rest)
 arguments_of _ _ = none
 

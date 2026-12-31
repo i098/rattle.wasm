@@ -6,410 +6,187 @@ and the x86-64 and Linux layers.
 
 ## What is in the library
 
-- `Values`: i32, i64, f32 and f64 bit patterns; wrapped integer arithmetic, comparisons, shifts
-  and the i64 bit-count operations.
-- `Memory`: linear memory64 as pages of 64 KiB, little-endian loads and stores, fill, copy and
-  grow. The address type of every memory instruction is i64. `f32` and `f64` loads and stores
-  move the format's whole bit pattern.
-- `Syntax`: the structured instructions, functions, modules, traps, outcomes, WASI host calls
-  and the external events `wrote` (an fd_write's four operands and the bytes its iovecs held)
-  and `proc_exit_event`. `HostCall` names nine WASI calls and `thread_spawn`, and `other_call`
-  stands for each other call the backend imports, by its parameter types. The host calls use
-  the WASI preview 1 signatures from `library/std/src/os/wasi.rt`: `i32` pointers even on
-  wasm64, an `i32` errno return, and no return for `proc_exit`.
-- `Encoding`: the binary form of the modeled instructions. `uleb` and `sleb` are LEB128 with
-  no padding, `Encodes bytes instr` and `EncodesCode bytes code` relate an instruction or a list
-  of them to its bytes, and nested blocks, loops and if/else end with `0x0b`.
-- `Machine`: deterministic small-step execution with locals, operand stack, call/block/loop/if
-  frames, globals, events, passive data segments and an outcome. A `Module` also holds the
-  function types and table 0, slot by slot. `memory.init` copies part of a data segment to
-  memory and traps if the range is outside the segment or memory; `data.drop` empties a
-  segment. `call_indirect` reads its slot as an i32 and calls the function there as `call`
-  does; an empty slot, a slot past the table or a function of another type traps with
-  `trap_indirect_call`, which maps to `crashed`. `run_for` evaluates a concrete module for a given
-  number of steps, and `Run` is the time-indexed sequence of states. `step_host` pops each
-  host call's declared parameters before pushing its result; `fd_write(fd, iovs, iovs_len,
-  nwritten)` reads the iovec array, writes the byte count to `nwritten`, records `wrote` with
-  its operands and bytes, and pushes errno 0.
-- Atomics: `atomic op lane offset` is each 0xfe load, store, read-modify-write (add, sub, and,
-  or, xor, xchg) and cmpxchg, in its i32, i64 and zero-extended narrow forms;
-  `atomic_notify`, `atomic_wait32` and `atomic_fence` are the others the backend emits. The
-  model runs one thread, so an atomic access is a plain access that also traps with
-  `trap_unaligned_atomic` (mapped to `crashed`) at an address that is not a multiple of its
-  width. `notify` wakes none; `wait32` gives 1 when the word differs, 2 when a time-out is
-  given, and with no time-out stays at the instruction for ever.
-- `Refinement`: `IsCompiledFrom source m` states that `source` was compiled for `wasm64` with
-  `wasi_calls` as its system calls, that
-  its `main` has the expected signature, and that `m` is executable for it. `RunsAs` requires
-  every snapshot of a wasm run to be matched by some MIR run (`is_explained`), and every run to
-  be allowed by one fair MIR run (`is_allowed`), using `RattleBehavior.Behavior`'s status,
-  trace and fairness vocabulary. Traps map to `panicked`, `overflowed` or `crashed`; normal
-  returns and `proc_exit` map to `exited`. Observed events must be a subset of the MIR system
-  calls the run shows; a `proc_exit` event is matched by the exit status, since MIR's
-  `Shows.has_exited` leaves the final exit request out of its shown trace. `RequestOf` reads
-  each event as the request `wasi_calls` makes for the same operands: an `fd_write` shows its
-  four operands and sends no bytes.
-- `SystemCalls`: `wasi_calls`, the WASI preview 1 system call table that a wasm64-wasi
-  program's `system_calls` is, as `linux_calls` is for Linux. It lists the 47 `wasi::` names
-  that `library/std/src/os/wasi.rt` declares and the backend's `wasi.rt` lowers, with the same
-  `i32` and `i64` parameters, and `report` for a panic's message. A call's operands show as its
-  arguments; `i64` ones wrap to 64 bits. Only `wasi::proc_exit` exits. Every other call returns
-  a WASI errno below 2^16, or for `wasi::thread_spawn` a thread id or a negative errno, and may
-  always refuse with ENOSYS (52). `report` sends its message as one buffer.
-- `Binary`: a module's sections as bytes. `Binary` holds each section's contents, with function
-  bodies still as bytes, and `binary_bytes` writes them in the order the format requires, as the
-  backend's `module.rt` does.
-- `Decoding`: reads bytes back. `read_binary` reads a `Binary`. `decode` reads a `Module`: it reads
-  each body's instructions, maps calls to a host import to `host` and other calls past
-  the imports, and takes `start` from the `_start` export. It also reads `memory.init`, `data.drop` and
-  `call_indirect`, the types, the passive data segment, and the table with the element
-  segment's functions from slot 1 on. `host_of` maps each of the 47 imports in the backend's
-  `wasi.rt` table (`wasi_imports` and `wasi`'s `thread-spawn`). It gives `none` for any other
-  import, a module with no `_start` export, a table that holds a host import or is too
-  small for its elements, or an instruction that `Syntax` does not model.
-- `Proofs/Decoding`: `read_binary-binary_bytes`, that `read_binary` reads back each `Binary`
-  whose counts and sizes fit a u64, and `decode-binary_bytes`, that `decode` then gives its
-  `module_of`. `small-fits` gives that `Fits` from what a writer knows: that all the bytes are
-  fewer than 2^64, and `Values`, that each number in the `Binary` is below 2^64.
-- `Proofs/Code`: `code-reads`, that `read_code` reads back each code that `EncodesCode` writes,
-  atomics included,
-  up to the end byte after it, with fuel twice its length. It needs each LEB128 number below
-  2^64, an opcode for each load and store width, and a callee for each `call` index.
-- `Proofs/Modules`: `module_of-some`, that `module_of` gives a module for a `Binary` with
-  `Decodes`: each function import is a modeled host call, each body is encoded code and then
-  `end`, `_start` names a defined function, and the table holds the element segment.
-  `decode-some` joins it to `decode-binary_bytes`.
-- `Proofs/Encoding`: the steps of LEB128 that a loop writing one byte at a time needs, and
-  the bit identities that connect the backend's masks and shifts to them.
-- `Proofs/Values`, `Proofs/Memory`, `Proofs/Machine`: proved properties of the model (wrapped
-  values stay in range, stores read back, unrelated bytes stay put, a state has one
-  next state, halted and trapped states stay put, and the start state carries the start
-  function's code, empty stack and zeroed locals).
-- `Proofs/RuntimeCalls`: `_start`'s tail and runtime call events against MIR. `start_calls_main`
-  runs a module's `_start` whose body is `call main; i32.wrap_i64; call proc_exit`, given
-  `main`'s `ReturnsUnder` run: it yields `some (exited (wrap32 word))` and a trace ending in
-  `proc_exit_event (wrap32 word)`. `i32_wrap_step` and `proc_exit_step` are the two single
-  instruction steps; `wrap32-mod-256` and `start_status_of_word` show the exit status is the
-  returned word modulo 256. `wrote_event_matches_row`, `proc_exit_event_matches_row` and
-  `fd_write_step` tie the `fd_write` and `proc_exit` events to their `wasi_calls` rows and
-  requests; `map_refused_not_shown` shows MIR's allocator refusals add no shown event, and
-  `RuntimeOps`' `host_args_sizes_get_step`, `host_args_get_step`, `host_environ_sizes_get_step`
-  and `host_environ_get_step` show the runtime's argument-prep WASI calls pop their two i32
-  parameters, push ENOSYS and leave the state otherwise unchanged.
-  `matched_events_exited`, `mir_explains_at_exit` and `mir_explains_unchanged` build
-  `MirExplains` for an exit or non-exit snapshot from those facts.
-- `Execution`: `Executes m instrs s t`, which says that running `instrs` from `s` reaches `t`
-  whatever code follows, with one lemma per instruction the backend's lowerings emit and the
-  lemmas that chain them.
-- `Matching`: `Matches`, how a MIR state (locals and memory) matches a RattleWasm state. Each
-  scalar MIR local has a home in linear memory at a fixed offset from the frame pointer, which a
-  wasm local holds and global 0 (the stack pointer) equals. The home's low bytes hold the i64
-  that the value lives in. MIR blocks keep their addresses and bytes, and no block reaches into
-  a home. A store into a home matches the MIR state with that local updated. A strict float
-  value's IEEE bits have a home of its format's width.
-- `Simulation`: the code that the backend's lowerings emit steps a matching state to a matching
-  state: a frame address, a scalar local's load and store, a scalar assignment around any
-  rvalue code that pushes the MIR value, wrapping add, subtract and multiply and `==` on two
-  64-bit integer locals, and the whole statement `target = left + right` with wrapping add.
-- `Words`: facts on i64 words that the lowerings below rest on: compares, divisions, masks and
-  sign extensions on the i64 of an integer, the sign tests and range tests of overflow checks,
-  and the clamps of saturating results.
-- `Lowerings`: the code that the backend's integer lowerings emit, from operands in wasm locals,
-  pushes the i64 of MIR's value and does not trap wherever MIR defines it: the six comparisons,
-  canonicalizing an i64 to a narrow or signed type, strict `/` and `%` with their zero and
-  `MIN / -1` checks, wrapping `/` and `%` with `MIN / -1` giving `MIN`, strict `+`, `-` and `*`
-  with their range, carry, sign and product checks at every width up to 64 bits, and saturating
-  `+`, `-` and `*` at every width up to 64 bits. A 64-bit saturating `*` tests its product with
-  an `if` with an i32 result, so it divides only where `b` is not 0 and the product is not
-  `MIN * -1`.
-- `IntOps`, `Counts` and `Swaps`: the other scalar integer lowerings at every width up to 64
-  bits, on the operand's i64: `!x`, `-x` with its overflow trap, wrapping, strict and saturating `abs`, `min` and
-  `max`, bitwise `&`, `|` and `^`, wrapping and strict shifts, 64-bit and narrow rotates (a
-  narrow operand is first copied across the i64), `count_ones`, `leading_zeros` and
-  `trailing_zeros` (`i64.popcnt`, `i64.clz` and `i64.ctz` on the masked operand), and
-  `swap_bytes` and `reverse_bits` (a shift to the top of the i64, the masked shift steps and a
-  rotate by 32). Each pushes the i64 of MIR's value. The counting and bit-group lemmas follow
-  the compiler's own in `codegen/common/words/lemmas`, which this library cannot import.
-- `FloatSimulation`: strict float lowerings on `binary32` and `binary64` locals: a float local's
-  load and store, add, subtract, multiply, divide, the six comparisons, square root and the four
-  roundings to a whole number, and the whole statement `target = left op right`.
-- `WideSimulation`: `WideMatches`, the homes of 128-bit integer locals, each in 16 bytes at its
-  offset as two little-endian i64 halves, low half first. It proves `load_halves` and
-  `store_halves`, the code `assign_wide_binary` emits for wrapping add and subtract (with the
-  carry or borrow) and for `&`, `|` and `^`, that these give MIR's 128-bit results, and the whole
-  statement `target = left + right` or `left - right` with wrapping on 128-bit locals.
-- `FloatOps`: more float lowerings. Negation, absolute value and `copysign` give MIR's bits, and
-  their statements step a matching state to a matching state. The casts from a float to an
-  integer (truncating, and saturating with its clamps), from an integer to a float, and between
-  `binary32` and `binary64` push or store MIR's value. `NanMatches` gives a home to a value that
-  may be a NaN (`maybe_nan`): a known value lives as its bits, an unknown one as any NaN pattern.
-  On such homes, `any_nan` add, subtract, multiply, divide, square root and the four roundings to
-  a whole number simulate MIR, and so do their strict forms on `maybe_nan` operands. A cast within
-  one float format emits no code and keeps the pattern, which is MIR's value. The rounding casts
-  to `maybe_nan` from an integer, from a float of the same format and from a float or `maybe_nan`
-  of the other format store MIR's value. The NaN check of a strict rounding cast to a `float`
-  traps on a NaN's pattern and passes any other. The whole strict rounding cast from a
-  `maybe_nan` to a `float`, of either format, stores MIR's value when MIR gives one, and runs to
-  the out-of-bounds trap when MIR gives none.
-- `TiesAway`: rounding to a whole number with ties away from zero, which wasm lacks. The backend
-  computes `trunc(x) + copysign(|x - trunc(x)| >= 0.5 ? 1 : 0, x)` in f64, and an f32 by way of
-  f64. `ties_away_runs` and `ties_away_runs32` run that code to the pattern of `to_whole
-  ties_away` for every input pattern, NaNs and infinities included. The value lemmas under it:
-  add, subtract and compare see only the value of a finite float (`add_same`, `sub_value`,
-  `le_value`), `round` sees only the value of its fraction (`round_same`), and a value that the
-  format holds exactly reads back from its pattern (`reread`). The whole statement, as
-  `to_whole_code` writes it (`ties_away_whole`): MIR's strict rounding of a `float`
-  (`strict_ties_away_assign`), its `any_nan` rounding of a `float` or a `maybe_nan`
-  (`any_nan_ties_away_assign`), and its strict rounding of a `maybe_nan`, which gives what
-  `any_nan` gives (`strict_nan_ties_away_assign`), each store MIR's value and leave a matching state.
-- `WideMore`: more 128-bit lowerings on `WideMatches` homes. A 128-bit constant's four
-  instructions store its 16 bytes; the whole bitwise statement; the six comparisons, signed and
-  unsigned; strict add and subtract, which do not trap where MIR defines the result, and
-  saturating add and subtract with their overflow tests and bounds; strict add and subtract of an
-  input whose result does not fit, which run to the out-of-bounds trap; and the casts from a 128-bit
-  integer to one of at most 64 bits, between two 128-bit types, and to 128 bits from a narrower
-  integer.
-- `WideArith`: 128-bit shifts, multiplication and division. Left and right shifts, signed and
-  unsigned, wrapping (the count masked by 127) and strict (a trap for a count of 128 or more);
-  wrapping multiplication from 64 by 64 to 128-bit products, strict multiplication where the
-  product fits, saturating `u128` and `i128` multiplication, and signed `emit_wide_mul_128`'s
-  wrapped product and overflow flag, the two fields of `i128` `OverflowingMul`; a 128-pass
-  long division on 64-bit halves that gives the quotient and remainder, with the zero-divisor
-  and `MIN / -1` checks, for wrapping and strict `/` and `%`. `u128` `OverflowingMul` has its own
-  lemma for the wrapped product and the overflow flag. Strict shifts and strict multiplication
-  of an input that MIR leaves undefined run to the out-of-bounds trap. A shift by a scalar count
-  (`wide_shl_scalar_assign`, `wide_shr_scalar_assign`) takes the count from the operand's push,
-  and `int_local_pushes` and `exec_const` give that push for a copied integer local and for a
-  constant. `Execution` gains `exec_loop`, a
-  loop whose body ends in `br_if 0`, and step counts for the instruction lemmas that an `if` or
-  a loop body needs.
-- `Control`: terminators. `unreachable` and the overflow trap (a load from the last address)
-  give the exit status of a user abort and of each other abort kind; entering and leaving
-  blocks and loops; `br` to a block's end or a loop's start through frames that hold no
-  function frame; the condition test of `Cond` and the key test of a switch arm. It joins these
-  into one step of a whole MIR `block`, one that runs to its end (`exec_block_run`) or leaves by
-  `exit 0` (`exec_block_exit`), and one pass of a `loop` body that goes round again (`loop_pass`).
-- `Pointers`: places through a pointer. A field or element projection adds its offset to the
-  address on the stack. A scalar integer load through a pointer reads the value that MIR's
-  `load_bytes` reads, and a store writes linear memory so that it matches MIR's memory after
-  MIR's `store_bytes`, given that MIR's blocks do not overlap (`Disjoint`). `Matches` now also
-  says that each address of a MIR block is inside linear memory, so such a load cannot trap. An
-  aggregate copy through pointers (`copy_through`), `memory.copy` with the destination, source and
-  size on the stack, matches MIR's load of the source's bytes and store of them at the destination,
-  even where the two overlap. Each store rests on `WritesAs`, how a wasm write holds the bytes MIR
-  wrote.
-- `Calls`: `call` enters the callee with its arguments in order as its first locals and a
-  function frame that keeps the caller's locals, stack and code; the prologue saves the stack
-  pointer and moves it down by the frame size, and `aligned_prologue` also rounds it down to the
-  frame alignment with the backend's mask, as `emit_prologue` does; `return` goes through the open
-  blocks and loops, puts back the saved stack pointer and gives the result word to the caller; a
-  result passed by a hidden address is copied there before a `return` with no word
-  (`copy_result`, `return_nothing`); and the caller's match comes back when the callee kept the
-  caller's homes and MIR's blocks, which holds for a callee that writes linear memory only below
-  the caller's frame pointer and outside MIR's blocks (`callee_keeps`), or also inside live bytes
-  of MIR's memory when the updated memory's bytes match and came from the entry memory
-  (`callee_keeps_blocks`).
-- `PointerValues`: float and 128-bit values through a pointer. `f32.load`/`f64.load` with the
-  pointer's address on the stack pushes the pattern that MIR's load reads (`load_float`), and
-  `f32.store`/`f64.store` matches MIR's store of the pattern's bytes (`store_float`). A 128-bit
-  load through a pointer is a `memory.copy` from the place into the local's 16-byte home
-  (`load_wide`); a store is a `memory.copy` from the home (`store_wide`) or, for a constant, the
-  two i64 stores of `store_wide_constant` (`store_wide_constant_through`). Each keeps
-  `WideMatches` (`wide_write_through`).
-- `Frames`: call frames on the wasm stack. `FrameWrites low high` says that linear memory changed
-  only in `[low, high)`; it composes, widens, and holds for a store or a `memory.copy` inside the
-  range. `FrameOrBlockWrites low high base` also allows writes in live bytes of `base`, with
-  `BlocksWithin` tracking that every live byte of an updated MIR memory came from `base` or
-  `[low, high)` across stores, stack allocations inside the frame, and frees;
-  `callee_frame_keeps_blocks` recovers the caller's match for the updated memory.
-  `callee_home_below` puts every home of a callee's frame, which `aligned_prologue` makes
-  from the caller's frame pointer, at or below that pointer. `callee_frame_keeps` is
-  `callee_keeps` with these premises. `ClearBelow` says that no MIR block has a byte in
-  `[low, frame)`; it holds for a smaller range (`clear_narrow`) and after a block is added
-  outside the range (`clear_append`). A defined `allocate_stack` adds one block at the address
-  the machine chose (`allocated`). `FreeSlot` is what MIR's tests ask of that choice: not null,
-  aligned, inside the address space, and inside a range that no block has a byte in.
-  `slot_aligned` and `frame_slot` give a `FreeSlot` for the slot of `emit_with_storage`, from the
-  frame pointer's alignment, the offset's alignment from `align_up` and a clear range of the
-  frame. `stack_slot` gives it for a slot in wasm64's stack below `stack_top` (8 MiB), past the
-  frame pointer that `aligned_prologue` makes, from a type's alignment that is a power of two no
-  larger than the frame's `2 ^ k`, as `emit_prologue`'s contract states for each local and
-  `emit_with_storage`'s `slot` contract states for the slot (the type's alignment in the active
-  layouts, `active_align`), with its offset a multiple of it. At a free slot, MIR's tests pass and the allocation is defined (`slot_allocates`), it
-  keeps the match (`matches_allocate`), and the space above the slot stays clear for a nested
-  slot (`slot_clear_above`). The new block keeps the blocks clear below the frame
-  (`allocate_keeps_clear`); a store through a pointer (`store_keeps_clear`) and a free
-  (`free_keeps_clear`) keep them clear too. `copy_argument` runs the prologue's copy of an argument passed by
-  address into its home, `argument_reads` gives the bytes it reads back, and `wide_argument`
-  gives the callee's `WideMatches` for a 128-bit argument.
-- `FirstFrame`: the first frame. When the placement puts each static at or above the stack's
-  top, as the backend does with its data above the 8 MiB stack, no block of MIR's first memory
-  has a byte below that top (`first_clear`), and a mapping of pages from `_map_pages` keeps the
-  range clear (`map_keeps_clear`). `map_keeps_clear` no longer takes `top ≤ address` directly: it
-  takes `MapRetCap` from `RattleWasm.Allocator` with a non-zero return value and derives
-  `top ≤ address` through `map_pages_returns_above`. `placed_first_clear` gives `first_clear` for
-  a placement read from a list of addresses at or above the top (`place_of`), which `data::place`
-  gives from its base (its `above` contract).
-- `BodyWrites`: a body's writes. `RunsWithin` is a `RunsUnder` run with its `FrameWrites`, beside
-  `ExitsWithin` and `ReturnsWithin`. Each
-  join of `Bodies` carries the writes of its parts (`within_then`, `within_block`,
-  `within_exit`, `within_cond`, `within_misses`, `within_switch`, `passes_within`), and a leaf
-  run gives them from what it did to linear memory (`within_same`, `within_store`,
-  `within_copy`, `within_widen` for a nested callee). `callee_run_keeps` gives
-  `callee_frame_keeps` its `FrameWrites` from such a run of the callee's body, and
-  `callee_run_keeps_blocks` recovers the caller's match after a callee that also wrote into live
-  caller blocks and freed its own stack blocks. `WithinStatement`, `WithinBody`, `WithinArms`,
-  `statement_ends_in`, `body_ends_in` and `arms_ends_in` carry any reflexive, transitive write
-  relation over `Induction`'s body induction (with `to_lowers_body` and `to_ends` forgetting it);
-  `body_ends_within` instantiates it at `FrameWrites` (`finishes_runs_within` gives `RunsWithin`),
-  and `body_ends_or_blocks` at `FrameOrBlockWrites`.
-- `Aggregates`: aggregate locals in their homes. `AggregateMatches` adds to `WideMatches` the
-  homes of locals that are neither scalars nor 128-bit integers: each home holds bytes that the
-  local's MIR layout encodes its value to (`Stored`). A run that keeps linear memory keeps the
-  match (`aggregate_matches_keep`), and a write only inside a home of bytes that encode a new
-  value gives the MIR state with that value (`aggregate_matches_write`). The prologue's copy of
-  an argument passed by address gives the callee's local its value (`aggregate_argument`). A
-  call's aggregate argument meets that lemma's premises (`call_argument`): the caller pushes the
-  address of its own home of the copied local (`argument_home`), the callee's parameter holds it
-  after `call` (`entered_argument`), and the callee's writes below the caller's frame pointer
-  leave those bytes as they were. The stores of a 128-bit overflowing result's two fields give the local MIR's pair
-  (`overflowing_fields_matches`).
-- `Bodies`: whole bodies. `RunsUnder` is a code run that holds under every list of outer
-  control frames, with one count of steps, and that leaves a list of inner frames open (none for
-  code that runs to its end, the frames inside the target for code that stops at an exit). Runs
-  compose in sequence (`runs_then`). A `block` around a body that ends or leaves by `exit 0`
-  keeps such a run (`block_runs`, `block_exits`). `cond_runs` joins the condition test with the
-  chosen body. A switch's key test that misses changes nothing (`key_misses`), and the first key
-  that hits runs its arm and branches to the end of the switch (`switch_hits`). A body that ends in
-  the backend's return code leaves through the function frame to the caller
-  (`body_returns_word`), and one that returns an aggregate copies it to the caller's hidden
-  address first (`body_returns_hidden`). `loop_passes` runs `n` passes of a loop body, each
-  followed by the closing `br 0`. `ExitsUnder` is code that leaves by a branch `depth` frames
-  past it: MIR's `exit` (`exits_at`), a `block` whose body exits past it (`block_exits_past`),
-  and a loop whose last pass exits past the loop after `n` passes (`loop_exits_past`).
-- `Induction`: a whole body's run, by induction over its statements. `Reaches goal t` is a path
-  through a MIR tree's choices and answers to a `ret` (or, for `none`, a fault); `Spins n t` is a
-  path through at least `n` silent steps that has not ended. `reaches_bind`, `faults_bind`,
-  `spins_bind` and `spins_after` carry them through `>>=`. `LowersBody`, `LowersStatement`,
-  `LowersArms` and `LowersKeys` state the code that `emit_body` writes, under the backend's control
-  stack, for a sequence, a `block`, a `loop`, a `Cond`, an `exit` (its `br` at `wasm_depth`) and a
-  switch, whose every matching key runs its own copy of the arm's body, with a `return` and every
-  other statement a leaf. `body_ends` and `statement_ends` then show that,
-  from any state that `Holds` the MIR locals and for every `fuel`, the code ends as MIR's
-  `run_body` does: `run_body` reaches a fault; or the code runs to its end, exits by its `br`
-  (`ExitsUnder`) or returns (`ReturnsUnder`), in a state related to the flow that `run_body`
-  reaches; or the code has not stopped after `fuel` steps while `run_body` spins at least `fuel`
-  steps, as a loop that MIR repeats without end. Each leaf's run, each condition's push, each
-  switch subject's store and each return's run are premises.
-- `WholeRun`: whole function and call runs. `plain_prologue_code` and `aligned_prologue_code` are
-  the stack-pointer save and frame-pointer setup with and without the backend's alignment mask,
-  and `plain_prologue_runs` and `aligned_prologue_runs` run them under any outer frames to the
-  state `enter_call` and `aligned_prologue` give. `call_argument_runs` lifts `call_argument`'s
-  copy run and its `AggregateMatches` result over any outer frames. `call_run` runs `call`, the
-  callee's prologue, a copy and a body that returns through the function frame, ending in the
-  caller state; a tail after the returning body statement is never run.
-- `Shapes`: the bytes `emit_body` writes, by the shape of the code they encode. `BodyBytes`,
-  `StatementBytes`, `ArmsBytes` and `KeysBytes` give the exact bytes around each control
-  statement's bodies and leave a leaf's bytes, a condition's push and a switch subject's store
-  open as parameters; `lowers_body` turns them into `LowersBody`, given that each open part
-  encodes code with its premise. `BodySoFar`, `ArmsSoFar` and `KeysSoFar` state a body, a switch's
-  arms and an arm's keys part way through, as the backend's loops emit them. The backend's
-  `emit_body`, `emit_statement`, `emit_switch`, `emit_arms` and `emit_keys` ensure their output
-  is such bytes (`BodyShape`, `StatementShape`, `ArmsShape`, `KeysShape`).
-- `Invariant`: unbounded run invariants that need no step count known up front. `RunInvariant m I`
-  states a fact preserved by every `step m`, lifted to `run_for` and every `Run m` by
-  `run_for_keeps` and `run_keeps`; `AtMem P` lifts a memory fact and `exec_ins_pure_mem` handles
-  every non-writing instruction. `Keeps m P Post Exit Ret code s` states that running `code` from
-  `s` keeps `P` on linear memory at every step across sequences, `block`, `if_else`, unbounded or
-  non-terminating `loop`, `br`, `br_if`, `call`, `return`, traps, `store_i64`, `memory_fill`,
-  `memory_grow` (both outcomes), `atomic a_store` and `atomic a_cmpxchg` (hit and miss).
-  `keeps_adequacy` lifts a `Keeps` proof of a module's start function to `(r : Run m) (t : ℕ) →
-  P (r.state t).mem`.
-- `InvariantExamples`: concrete proofs using `Invariant` on the instruction and control shapes of
-  `_map_pages` and `_free_pages`: an atomic spin-lock loop (`lock_keeps_below`), an unbounded
-  free-list walk that links a node while keeping aligned next-pointers above `top`
-  (`walk_and_link_keeps`), a module combining the spin lock, `call`, `memory.grow`, `memory.fill`,
-  atomic unlock and `return` (`alloc_demo_keeps_below`), and a `RunInvariant` example
-  (`nop_keeps_below`).
-- `FreeList`: sorted, non-overlapping, page-aligned free-list invariants (`FreeListAt`,
-  `FreeListOk`, `FreeListStepOk`, `AllocInv`) and single-operation preservation lemmas for
-  `_free_pages` (insertion, right/left coalescing) and `_map_pages` (take-whole, take-front,
-  take-middle-split, take-middle-end, raw pre-fill variants, `memory.fill` and `memory.grow`).
-- `Allocator`: unbounded `RattleWasm.Invariant` run proofs for `_free_pages` (`free_pages_keeps`),
-  `_unmap_pages` (`unmap_wrapper_keeps`) and `_map_pages` (`map_pages_keeps`,
-  `map_pages_keeps_all_steps`, `map_pages_returns_above`). Parameterized by headroom `cap`
-  (`AllocInvCap` / `BigMemCap`), with `cap = huge_align` for all three routines. `_map_pages`
-  refuses a size above `map_limit` (4 MiB below `2 ^ 64`), and before each walk its `room_code`
-  returns 0 unless the memory, 2 MiB and `need` fit below `2 ^ 64` (`room_keeps`), so neither
-  the aligned start nor `start + need` wraps.
-- `Startup`: `_start`'s data-segment prefix. `data_prefix_instrs address count` is
-  `[ const (vi64 address), const (vi32 0), const (vi32 count), memory_init 0, data_drop 0 ]`;
-  `start_data_executes` runs it from a state whose segment 0 has `count` bytes and whose memory
-  has room, and `start_with_data_calls_main` joins that run to `Proofs/RuntimeCalls`'
-  `start_tail_runs` so a module whose `_start` is the data prefix followed by
-  `call main; i32.wrap_i64; call proc_exit` exits with `main`'s returned word modulo 256.
-  `start_with_prefix_calls_main` takes any extra prefix run that keeps the stack and frame list
-  empty between the data prefix and the call-main tail, giving the hook for argument preparation,
-  and `start_with_size_queries_calls_main` uses it for the two WASI size queries
-  `prep_arguments` emits first (`args_sizes_get` at `bounds + 48` and `environ_sizes_get` at
-  `bounds + 56`, through `RuntimeOps.exec_prep_size_queries`).
-- `RuntimeOps`: how the runtime's page routines and `_start`'s argument preparation meet MIR's
-  memory operations. `map_pages_performed` shows `perform_memory wasm64 (map_pages size) (some
-  address) memory` adds one zeroed `pages_block address size` and returns a pointer into it when
-  `allocate`'s alignment, bounds and clearance tests hold; `map_pages_allocates` derives those
-  tests from `Allocator.map_pages_returns_above` for a non-zero return; `map_pages_refused` shows
-  the `none` choice leaves memory alone. `unmap_pages_performed` runs `perform_memory wasm64
-  (unmap_pages pointer size) tt memory` to a holes update when `access` finds a live pages block
-  and the range starts and ends on pages; `free_valid_hole_aligned` extracts that alignment from
-  `Allocator.FreeValid`. `exec_prep_size_queries` runs the two WASI size-query instruction
-  sequences, `exec_args_get`, `exec_environ_get` and `exec_prep_host_gets` run the runtime's two
-  host pointer calls on its i64 pointer and buffer locals with `host_get_instrs`, and
-  `exec_store_bound_zero` and `exec_store_bound_pair` run the `store_bound` writes.
-- `RunsAs`: the lift from a simulation (`Simulation`) of the compiled function's wasm run to
-  `RunsAs`. A clean step advances thread 0 while it is awake and passes over no pending write.
-  `Simulation` is time-indexed: at every wasm time it gives a related MIR state, the segment of
-  the walk to the next time (`CleanWalk` wrapped as a `Segment`, empty for a pause), and a finite
-  `rank` that falls on every empty walk while the MIR state is running (`stays_drop`). An earlier
-  draft demanded that an empty walk at a related state have no runnable thread (`no_idle`), which
-  a wasm step that stays inside one MIR statement would refute; the finite rank replaces it, and
-  `no_idle_within_rank` recovers the finite form: no run of stays outlasts the start rank.
-  `runs_as_of_simulation` follows each wasm step's clean walk one MIR step at a time: every cursor
-  is at a segment start or part-way through a real path (`CursorPlace`), so every runnable thread
-  moves (`turn_at`, `fair`) and every checkpoint explains the wasm snapshot (`explains`) at a
-  nondecreasing clock that reaches every target (`arrival_is_late`).
-- `StepSimulation`: what statement-run proofs supply at each wasm step (`StepRuns`: related MIR
-  state, clean walk, and the rank that drops on empty walks), its lift to `Simulation`
-  (`simulation_of_step_runs`) and to `RunsAs` (`runs_as_of_step_runs`), related-state builders for
-  a running or halted MIR state (`related_running`, `related_halted`) and for every mid-statement
-  state of a big-step `Executes` run whose snapshot stays quiet (`related_at_time`, `related_at_end`).
-  A wasm step only puts events in front of the state's event list (`EventsSince`, `step_events` in
-  `Machine`), so an `Executes` run whose end has the start's event list keeps the start snapshot at
-  every step (`quiet_of_executes`) and is a quiet stretch (`quiet_steps_of_executes`). A quiet wasm
-  run that halts after `suc n` steps has `StepRuns` (`step_runs_of_quiet_halt`): the clean walk to a
-  matching halted MIR state is taken at the halting step, and `suc n - k` drops at each quiet step
-  before it.
-- `StepJoin`: the per-step join for runs with non-quiet steps. A finite `Plan` is a chain of
-  quiet big-step `Executes` stretches, each followed by one snapshot-changing step with a clean
-  MIR walk, ending either in a halt (`plan_stop_halted`) or a stable related state. Building from
-  the end, `plan_prepend_executes` and the argument-preparation wrappers
-  (`plan_prepend_prep_size_queries`, `plan_prepend_prep_host_gets`) add quiet prefixes; every
-  intermediate state of a quiet run, at any call stack or mid-statement point, relates to the
-  same MIR state (`related_of_executes`). Related-state builders cover traps (`related_trapped_aborted`,
-  `related_trap_panicked`, `related_trap_overflowed`), exits (`related_exited`), returns
-  (`related_returned`), and an event step that keeps the same MIR running state
-  (`related_running_after_event`, `related_running_after_wrote`). A plan at time zero gives
-  `StepRuns` (`step_runs_of_plan`). Endless loops are handled by `LoopRuns`, a finite cycle with a
-  rank that drops on quiet phases and a non-empty walk at every wrap when running, so
-  `step_runs_of_loop` gives `StepRuns` without a halt. `keeps_at_step_runs` projects any `Keeps`
-  proof to every time of a `StepRuns`, and `map_pages_at_step_runs`, `free_pages_at_step_runs`
-  and `unmap_wrapper_at_step_runs` specialize it to the runtime page routines.
-- `Examples`: executable tests that concrete modules step to expected outcomes, events and
-  traps, including arithmetic, division by zero, memory load/store, block branches, if/else,
-  loops with br_if, calls, fd_write iovecs and nwritten, placeholder WASI stack effects,
-  memory64 addresses above 4 GiB, signed extension, stack order across calls, stack
-  restoration at block exit, and a decoded module that runs `memory.init`, `data.drop` and
-  `call_indirect` as the backend's start code and function pointer calls write them, with the
-  traps for an empty slot, a slot past the table, a wrong type and a dropped segment.
+<!-- generated by gen_readme.sh from module headers -->
+- `Values`: WebAssembly values: the bit patterns of i32, i64, f32 and f64, and the integer operations
+  on their bits that the wasm64 backend emits.
+- `Memory`: WebAssembly linear memory for wasm64 (memory64): a byte at each 64-bit address, in pages of
+  64 KiB, read and written little-endian.
+- `Syntax`: The WebAssembly syntax that the wasm64-wasi backend emits: instructions, function and module
+  shapes, WASI host calls, traps, outcomes and external events.
+- `Wasi`: WASI preview 1's host calls: the one table that the decoder, the machine and MIR's
+  `system_calls` read, and that the backend's `wasi.rt` has to agree with.
+- `Floats`: Float instructions on bit patterns, by RattleIeee's operations. Where wasm lets a NaN result be
+  any NaN, this model gives the canonical NaN; wasm allows that choice for every operation here.
+- `Encoding`: The WebAssembly binary format of the instructions in `Syntax`: LEB128 numbers, opcodes and
+  memory arguments. `Encodes` says which byte lists stand for an instruction, so a statement about
+  the bytes that the backend writes becomes one about the code that the machine runs.
+- `Binary`: The sections of a binary module as the wasm64 backend writes them, and their bytes. Function
+  bodies stay bytes here; `Decoding` reads them as instructions.
+- `Decoding`: Reading the WebAssembly binary format back: a reader takes bytes and gives a value and the
+  bytes after it, or none.
+- `Machine`: The WebAssembly (wasm64) small-step machine: frames, operand stack, locals, globals, linear
+  memory, host calls and observations. It is a deterministic function from a state to its next
+  state; a halted state steps to itself.
+- `SystemCalls`: WASI preview 1's host calls, as MIR sees them: the table that a wasm64-wasi program's
+  `system_calls` is. Each name is the one that `library/std/src/os/wasi.rt` declares, such as
+  `wasi::fd_write`, and its operands are the ones that file's raw function takes: `u32` for an
+  `i32` of the host signature and `i64` for its `i64`. The backend's `wasi.rt` lowers the same
+  names, so a call that is not here is one the backend refuses. `report`, a panic's message, is
+  here too, since `core` calls it on every target.
+- `Refinement`: What the wasm64-wasi backend must establish: every observation of a running wasm module is
+  explained by a fair run of the MIR program it was compiled from.
+- `Proofs`: Lemmas about the WebAssembly machine model.
+- `Proofs/Values`: Properties of wasm values: wrapped arithmetic stays within its width, and the bit-count
+  instructions compute concrete counts.
+- `Proofs/Memory`: Properties of the linear memory: writes read back, and a store changes only its own byte.
+- `Proofs/Machine`: Determinism of the WebAssembly small-step machine: a state has one next state, and all runs
+  that start from the module's start state are the same run.
+- `Proofs/Encoding`: What a loop that writes LEB128 one byte at a time needs: each pass is one step of `uleb` or
+  `sleb`, as long as the value still fits the fuel that is left.
+- `Proofs/Decoding`: Reading gives back what was written: each reader of `Decoding` takes the bytes of `Binary`'s
+  writers, followed by anything, to the value and what follows.
+- `Proofs/SystemCalls`: What the WASI call table computes for calls as `library/std/src/os/wasi.rt` makes them.
+- `Proofs/Code`: `read_code` reads back every code that `EncodesCode` writes, up to its end byte, with enough
+  fuel and with each number small enough for its LEB128 reader. What it gives for `call` is what
+  `callee` says, so the lemmas say that some code is read, not which.
+- `Proofs/Modules`: When `module_of` gives a module: each body is code that `EncodesCode` writes followed by
+  `end`, each function import is a modeled host call, `_start` names a defined function and
+  the table holds the element segment.
+- `Proofs/RuntimeCalls`: What the wasm64 runtime's calls show in a MIR trace: `_start`'s call of `main`, the narrowing
+  of its status word and its `proc_exit`, and the requests `wasi_calls` makes for `fd_write` and
+  `proc_exit`. The allocator's calls are ordinary `call` instructions and record no event, as
+  MIR's `map_pages` and `unmap_pages` are memory operations, not system calls.
+- `Examples`: Executable tests of the WebAssembly machine model: concrete modules step to their expected
+  outcomes and visible events.
+- `Execution`: What a straight run of instructions does to a running state. `Executes m instrs s t` says that
+  with `instrs` in front of any code `c`, the machine reaches `t` with `c` left to run. A
+  lowering's `Emits` contract names such a run, so its step proof is one `Executes` fact, and
+  runs chain with `executes_append`.
+- `Matching`: How a MIR state matches a RattleWasm state under the wasm64 backend's ABI.
+- `Words`: MIR's integer operators against the i64 operations that the wasm64 backend's lowerings run on
+  the i64s that MIR values live in (`word_of`).
+- `Simulation`: Simulation: the code that the wasm64 backend's lowerings emit steps a matching state to a
+  matching state, as the MIR statement steps the MIR state.
+- `Lowerings`: Simulation for the wasm64 backend's integer comparison, canonicalizing, division, strict and
+  saturating lowerings: on the i64s of MIR's operands, the code each one emits computes the i64 of MIR's result.
+- `FloatSimulation`: Simulation for floats: a float local lives in its home as its format's bit pattern, and the code
+  that the backend's lowerings emit for float operands, arithmetic and comparisons steps a
+  matching state to a matching state, as the MIR operation steps the MIR state.
+- `WideSimulation`: Simulation for 128-bit integers: a 128-bit local lives in 16 bytes at its offset past the frame
+  pointer, as two little-endian i64 halves, low first. The backend's `load_halves` and
+  `store_halves` move the halves through wasm locals, and its add, subtract and bitwise lowerings
+  compute each half with i64 operations.
+- `Control`: Simulation of the backend's control lowerings: `cond`, `block`, `loop`, `exit`, a `switch` arm's
+  test, `abort` and `unreachable`. Each lowering keeps the frame pointer, the stack pointer and
+  linear memory, so a matching state stays matching (`matches_keep`); what each lemma shows is the
+  code and control frames that the run reaches, which is where the MIR statement's flow goes.
+- `Pointers`: Simulation of places through pointers: the address that a place's projections compute, and a
+  scalar load or store at that address. A MIR load reads its bytes from a block, which `Matches`
+  keeps byte for byte in linear memory, so wasm's little-endian load reads the same number. A
+  store writes the same number into both.
+- `IntOps`: Simulation for the wasm64 backend's integer bit operations, shifts, rotates, negation, absolute
+  values, minimum and maximum, bit counts and bit swaps: on the i64s of MIR's operands, the code
+  each one emits computes the i64 of MIR's result.
+- `Counts`: Simulation for the wasm64 backend's bit counts: on the i64 of MIR's operand, the masked value
+  and `i64.popcnt`, `i64.clz` or `i64.ctz` push the i64 of MIR's count of ones, leading zeros or
+  trailing zeros. The counting lemmas follow `codegen/common/words/lemmas/Counts.antt`, which
+  RattleWasm cannot import: its counts are Wasm's, by halving, against MIR's `count_places`.
+- `Swaps`: Simulation for the wasm64 backend's byte swap and bit reversal: the operand moves to the top of
+  the i64, the steps of `emit_reverse` swap its bit groups, a rotate by 32 swaps its halves, and
+  the canonical code pushes the i64 of MIR's value. The group lemmas follow
+  `codegen/common/words/lemmas/Long/Shuffles.antt`, which RattleWasm cannot import.
+- `Calls`: Simulation of calls and returns. A call pushes the arguments' i64s and enters the callee with
+  those words as its first locals and a function frame that keeps the caller's locals, stack and
+  code. The callee's prologue moves the stack pointer down to a fresh frame; its return puts the
+  saved stack pointer back in global 0 and gives its result word to the caller. Global 0 is then
+  the caller's frame pointer again, and the caller's locals are back, so the caller's match
+  holds for every home that the callee's frame did not touch.
+- `FloatOps`: Simulation for the float operations that change only a sign, for casts between floats and
+  integers, and for the NaNs of `maybe_nan` values: the code that `emit_unary`, `emit_binary`,
+  `emit_cast`, `emit_rounding_cast` and `emit_saturating_cast` emit steps a matching state to a
+  matching state, as the MIR operation steps the MIR state.
+- `WideMore`: More simulation for 128-bit integers, on the relation of `WideSimulation`: constant loads, the
+  whole bitwise statement, the six comparisons, strict and saturating add and subtract, and casts
+  from and to a 128-bit integer. Each code list is the one the backend's `wide.rt` and `arith.rt`
+  emit, and each result is MIR's value from `Operators.antt`.
+- `WideDivision`: Simulation for 128-bit division and remainder.
+- `WideMultiplication`: Simulation for 128-bit multiplication.
+- `WideShifts`: Simulation for 128-bit shifts.
+- `WideOverflowing`: 128-bit `overflowing_add` and `overflowing_sub` (`OverflowingAdd`, `OverflowingSub`): the code
+  that `emit_wide_128_overflowing_add_sub` emits after its carry or borrow operand is pushed, as
+  `wide_128_overflowing_pieces` states it, gives MIR's wrapped result and overflow flag; and the
+  stores of `assign_wide_128` put them into the aggregate's two fields.
+- `PointerValues`: Float and 128-bit loads and stores through pointers. A float goes through a pointer with one
+  `f32.load`/`f64.load` or `f32.store`/`f64.store` of its pattern. A 128-bit integer has no wasm
+  scalar: the backend loads one into its local's 16-byte home with `memory.copy` from the place's
+  address, and stores one with `memory.copy` from the home or, for a constant, with the two i64
+  stores of `store_wide_constant`. Each simulates MIR's load or store of the same bytes.
+- `Frames`: Call frames on the wasm stack. The stack grows down from global 0: a callee's prologue puts its
+  frame below the caller's frame pointer, writes its homes and its arguments' copies only there,
+  and MIR's stack blocks are slots of the frame that allocates them. These lemmas give the two
+  premises of `callee_keeps`, and the prologue's copy of an argument passed by address.
+- `Bodies`: Whole bodies: the runs of a body's statements put together, and the joins of `block`.
+- `Induction`: A whole MIR body's run, by induction over its statements.
+- `FirstFrame`: The first frame: MIR's memory at the start holds only the statics' blocks, and the backend
+  places each static's data above the wasm stack. So no block of the first memory has a byte below
+  the stack's top, where `main`'s frame and every callee's frame go, and blocks that a mapping
+  adds above the stack's top keep it so.
+- `BodyWrites`: A body's writes to linear memory: a run of a body's code together with where it wrote. Each join
+  of `Bodies` carries the writes of its parts, so the run of a whole callee body that the joins
+  build changes linear memory only inside `[low, high)` when each of its leaves does. With the
+  caller's frame pointer as `high`, such a run keeps the caller's match.
+- `Aggregates`: Aggregate locals in their wasm homes. The backend keeps a MIR local that is neither a scalar nor
+  a 128-bit integer (`ValueKind::Fixed`) in `size` bytes of linear memory at a fixed offset from
+  the frame pointer, as it keeps the other two kinds. `AggregateMatches` adds these homes to
+  `WideMatches`: each home holds the bytes that MIR's layout encodes the local's value to. With it,
+  the prologue's copy of an argument passed by address (`copy_argument`) and the stores of a
+  128-bit overflowing operation's two fields (`overflowing_fields_join`, `result_fields_join`)
+  give the MIR state where the aggregate local holds its value.
+- `Shapes`: The bytes the backend's `emit_body` writes, by the shape of the code they encode.
+- `Invariant`: Unbounded run invariants for the wasm64 machine model.
+- `InvariantExamples`: Concrete checks that `RattleWasm.Invariant` works on the instruction and control shapes of
+  `_map_pages` and `_free_pages`: an atomic spin-lock loop, an unbounded free-list walk that
+  links a node (preserving aligned next-pointers above `top`), `memory.grow` (both succeeding and
+  failing), `memory.fill`, an atomic unlock store, a `call` to a helper routine, `return`, and
+  adequacy over every `Run m`.
+- `WholeRun`: Whole function and call runs that `Induction`, `BodyWrites`, `Calls` and `Aggregates` leave as
+  premises.
+- `FreeList`: Free-list invariant and memory preservation lemmas for the wasm64 page allocator (`_map_pages`,
+  `_free_pages` and `_unmap_pages`).
+- `Allocator`: Unbounded run-invariant proofs for the wasm64 runtime allocator routines (`_free_pages`,
+  `_unmap_pages` and `_map_pages`) built on `RattleWasm.Invariant`.
+- `RuntimeOps`: How the wasm64 runtime's page routines and `_start`'s argument preparation meet MIR's memory
+  operations and startup: `_map_pages` gives an address that MIR's `map_pages` operation can
+  allocate as a zeroed pages block, `_unmap_pages` gives back a range that MIR's `unmap_pages`
+  operation removes, and argument preparation's WASI size queries and bounds stores run as the
+  host-call errno steps and eight-byte writes the runtime emits.
+- `Startup`: `_start`'s data-segment prefix: the backend's `memory.init` copy of the module's data segment
+  and `data.drop`, run as MIR's startup. The state after the prefix has the segment's bytes in
+  linear memory and an empty passive segment, as MIR's first memory does.
+- `RunsAs`: From a simulation of each compiled function's run, lift every wasm run to a fair MIR run
+  that explains it at every time.
+- `StepSimulation`: From statement runs to a timing of the MIR run: the clean walk each wasm step takes, the
+  related MIR state at every single wasm step, and the finite rank that bounds quiet steps
+  while a thread is runnable.
+- `TiesAway`: Rounding to a whole number with ties away from zero. Wasm has no instruction for it, so the
+  backend computes `trunc(x) + copysign(|x - trunc(x)| >= 0.5 ? 1 : 0, x)` in f64, and an f32 by
+  way of f64. This module proves that the code gives the pattern of `to_whole ties_away` for
+  every input pattern, NaNs and infinities included, and that the whole statement, strict or
+  `any_nan`, stores MIR's value.
+- `PrepArguments`: The whole argument-preparation sequence `prep_arguments` that `_start` runs after its data
+  prefix: the two WASI size queries, the four scratch loads, the pointer byte and total byte
+  counts, the `_map_pages` call, the pointer and buffer addresses, the two WASI pointer writes,
+  the two `widen_pointers` loops and the six bounds stores, joined into one run.
+- `RuntimeLift`: Lift the runtime routines' `Keeps` proofs from `Startup` and `RuntimeOps` (through the
+  `Allocator` proofs they rest on) to the states `RunsAs.Simulation` relates at every wasm time.
+  A module whose start function is a runtime routine keeps its memory invariant at every time
+  `run_for t m (starting m)`, which is the wasm state `Simulation.related t` explains.
+- `StepJoin`: Non-quiet `StepRuns` joins: finite plans of quiet `Executes` stretches and one clean MIR walk
+  per snapshot-changing wasm step, related states for traps, exits, returns and event steps,
+  endless loops with a rank over a finite phase cycle, and the runtime `Keeps` invariant lifted
+  to every wasm step. From a plan, `tail_runs_of_plan` builds the time-indexed `TailRuns` at its
+  start time, and `step_runs_of_plan` gives `StepRuns` for a plan that starts at time zero.
+<!-- end generated -->
 
 ## What is not proved yet
 
@@ -520,7 +297,7 @@ that the wasm64-wasi backend satisfies `IsCompiledFrom`:
   frame pointer's from `FixedLocals`, the layout `Codegen::new` gives. `shl_count_assign`,
   `shr_count_assign` and `cast_up_assign` feed both into the shift and cast lemmas.
   `proofs/Ties.antt`
-  ties `WideArith`'s instruction lists, the overflowing add, subtract and multiply pieces, and
+  ties the instruction lists of `WideShifts`, `WideMultiplication` and `WideDivision`, the overflowing add, subtract and multiply pieces, and
   their field stores to what the specs say `wide.rt` emits.
 - `Lowerings`, `FloatSimulation` and `WideSimulation` state their own instruction lists. The
   backend's `proofs/Ties.antt` proves each list equal to the code that the backend's specs say
