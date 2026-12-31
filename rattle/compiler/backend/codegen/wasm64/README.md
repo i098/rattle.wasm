@@ -268,10 +268,16 @@ argument's term key.
 `src/runtime.rt` is the wasm64 runtime object. It imports the program's `main` as `[] -> [i64]` and
 WASI's `proc_exit` as `[i32] -> []`, and defines `_start`, `_panic` and `_overflow`. The object of
 a program also defines `_map_pages` and `_unmap_pages`, which `MapPages` and `UnmapPages` call.
-They keep a list of the free ranges of the heap in address order. Each range starts and ends at a
+The object builders return `Refusal::TooLarge` if a segment length or a call offset exceeds
+`u32::MAX`. Module assembly checks import, export and table counts after including the memory
+entry or reserved slot. Writing a table also checks the address of each inline constant.
+
+The page routines keep a list of the free ranges of the heap in address order. Each range starts and ends at a
 multiple of 4096 bytes, the page size of the semantics. A range holds the address of the next
 range at its offset 0, and its end at offset 8. `_unmap_pages` adds the pages a program gives back
-to the list, and joins them to the free ranges next to them. `_map_pages` takes the first range
+to the list, and joins them to the free ranges next to them. It ignores zero bytes and any size
+larger than the whole pages that fit between the start and `u64::MAX`. This check precedes both
+rounding up the size and adding it to the start. `_map_pages` takes the first range
 that is large enough, from its start, and fills the pages with zeros. It grows the memory only
 when no range is large enough, and adds the new pages to the list first, so that they join a free
 range at the end of the heap. A size of 0, or one within 4 MiB of `u64::MAX`, gives a null
@@ -392,11 +398,13 @@ calls before code generation, including calls inside functions with a `WithWitne
 
 ```sh
 bazel --output_base=<base> test --define checked=off \
-  //compiler/backend/codegen/wasm64:wasm64_backend_tests_run \
-  //compiler/backend/codegen/wasm64:wasm64_modules_validate \
+  //compiler/backend/codegen/wasm64:all \
   //tests/runner/wasm:wasm_test
 ```
 
+Building `wasm64_backend` checks its theorem. The package test selection also includes
+`wasm64_backend_test`, which checks that same theorem. The separate test harness runs
+as before; the build does not try to prove the harness itself.
 The unit tests check LEB128 encoding, ABI scalar and aggregate layouts, function signatures and
 passing classes, the exact lowering of the `add` function, memory64 module sections and exports,
 internal calls, switch lowerings, strict overflow checks, panic and overflow trap bytes, the runtime
@@ -416,7 +424,8 @@ exports and memory64 sections, host import linking and each `LinkError` variant.
 the shared memory64 import encoding and the refusal of a shared import without a maximum. The
 runner test links wasm64 fixtures with the runtime and runs them under wasmtime: a returning `main`
 succeeds, a panic traps with status 132, and overflow, division by zero and stack exhaustion trap
-with status 133. The threads runner test links a wasm64 fixture that imports a shared memory64
+with status 133. A release that would overflow during page rounding or addition leaves the
+free list unchanged. The threads runner test links a wasm64 fixture that imports a shared memory64
 memory, calls `wasi::thread-spawn`, waits for `wasi_thread_start` to write to the shared memory,
 and passes through the Bazel runner under wasmtime with `-S threads=y -W shared-memory=y`.
 The pages runner test maps pages, gives them back and maps them again. It checks that a mapping

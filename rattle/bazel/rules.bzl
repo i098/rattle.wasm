@@ -12,7 +12,7 @@ An unproved binary links the standard library's code at O3, whatever the level o
 A binary gets a dev build, or with `o3 = True` the fastest code (compiler/backend). A proved one is compiled whole,
 by its verdict. In an unproved dev build, each object also reads the generic and inline bodies of every crate below.
 
-NAME.tests is the same crate as a library, with its tests. Building a proved crate proves that too, and every crate below.
+NAME.tests is the same crate as a library, with its tests. By default, building a proved crate proves that too, and every crate below.
 Building an unproved one proves nothing, and nor does building a library with `--output_groups=code`.
 
 A crate is identified by its target's name alone, so two crates in one program can't share one.
@@ -449,7 +449,7 @@ def _add_dev(name, attributes):
 def _among(attributes, keys):
     return {key: it for key, it in attributes.items() if key in keys}
 
-def _with_tests(name, test_deps, unproved_tests, attributes):
+def _with_tests(name, test_deps, unproved_tests, attributes, tests_prove_on_build = None):
     """Declares NAME.tests, and returns the crate's attributes with it."""
     own = _among(attributes, _ATTRIBUTES.keys() + ["testonly", "visibility"]) | {
         "deps": attributes["deps"] + test_deps,
@@ -458,6 +458,8 @@ def _with_tests(name, test_deps, unproved_tests, attributes):
         "tags": ["manual"],
         "unproved": attributes.get("unproved", []) + unproved_tests,
     }
+    if tests_prove_on_build != None:
+        own["proves_on_build"] = tests_prove_on_build
     _library(name = name + ".tests", **own)
     _add_dev(name + ".tests", own)
     return attributes | {"keeps_tests": False, "with_tests": name + ".tests"}
@@ -482,18 +484,20 @@ def _sizes(stack_size, table_space, foreign_stack):
         "table_space": str(table_space) if table_space else None,
     }
 
-def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core = True, test_deps = [], unproved_tests = [], **kwargs):
+def rattle_library(name, deps = [], cc_deps = None, rust_deps = None, uses_core = True, test_deps = [], unproved_tests = [], tests_prove_on_build = None, **kwargs):
     """A crate that others can depend on, made of its package's src/, specs/, lemmas/ and proofs/.
 
     A crate with `extern` blocks gives the libraries that define their items, in `cc_deps` or `rust_deps`.
     An empty list is enough for libc, and for a `rust_path` in `std`.
 
     `test_deps` has the crates that only its tests name, and `unproved_tests` is like `unproved`, for modules that only tests have.
+    `tests_prove_on_build` overrides `proves_on_build` for NAME.tests alone, not the library or its dependencies.
     """
     _export_files(name)
     attributes = _defaults(_root("src/lib", kwargs), deps, uses_core) | kwargs
     _add_dev(name, attributes)
-    _library(name = name, **_with_tests(name, test_deps, unproved_tests, _with_shims(name, cc_deps, rust_deps, attributes)))
+    linked = _with_shims(name, cc_deps, rust_deps, attributes)
+    _library(name = name, **_with_tests(name, test_deps, unproved_tests, linked, tests_prove_on_build))
 
 # `rattle_wasm` is a `rattle_binary` too, so a program names it only when it is built for wasm64-wasi.
 # Otherwise the tool would depend on itself, and the transition builds it for x86-64 in any case.

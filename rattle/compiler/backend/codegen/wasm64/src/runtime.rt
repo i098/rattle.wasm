@@ -34,10 +34,12 @@ use crate::codegen::{CallSite, IndirectSite};
 use crate::encode::Emit;
 use crate::module::{Export, HostImport, Options, Segment};
 use crate::object::{FunctionObject, Import, Object};
+use crate::refusal::{Refusal, to_index};
 use crate::target::{self, HUGE, PAGE};
 use crate::wasi;
 use base::ItemId;
 
+ghost { from RattleLemmas.Results use IfOk };
 ghost { from RattleWasm.Decoding use ascii };
 ghost { from RattleWasm.Encoding use sleb, uleb };
 ghost {
@@ -47,7 +49,7 @@ ghost {
 };
 ghost {
     from RattleWasm.Allocator use
-        lock_code, room_code, round_up_code, search_code, take_code, unlock_code, when_locked
+        free_room_code, lock_code, room_code, round_up_code, search_code, take_code, unlock_code, when_locked
 };
 
 const START_ID: u64 = 2003;
@@ -164,7 +166,7 @@ pub fn routine_import(id: ItemId) -> Option<Import> {
 /// The object imports `main` as `[] -> [i64]` and `proc_exit` as `[i32] -> []`. It defines
 /// `_start`, `_panic` and `_overflow`, but not `_map_pages` or `_unmap_pages`, so a program that
 /// maps pages does not link with it. Link it with `link_with_host` and `host_imports`.
-pub fn object(main: ItemId) -> Object {
+pub fn object(main: ItemId) -> Result<Object, Refusal> {
     build(main, None, None, None, None)
 }
 
@@ -176,8 +178,8 @@ pub fn object_with_data(
     segment: Option<Segment<'_>>,
     free_pages: u64,
     input_bounds: Option<u64>,
-) -> Object
-    ensures { ObjectStartsWith segment input_bounds result }
+) -> Result<Object, Refusal>
+    ensures { IfOk result (ObjectStartsWith segment input_bounds) }
 {
     build(main, segment, Some(free_pages), input_bounds, None)
 }
@@ -191,8 +193,8 @@ pub fn object_with_threads(
     free_pages: u64,
     input_bounds: Option<u64>,
     threads: ThreadConfig,
-) -> Object
-    ensures { ObjectStartsWith segment input_bounds result }
+) -> Result<Object, Refusal>
+    ensures { IfOk result (ObjectStartsWith segment input_bounds) }
 {
     build(main, segment, Some(free_pages), input_bounds, Some(threads))
 }
@@ -202,12 +204,12 @@ pub fn object_with_threads(
 // the function's end.
 fn start_body(
     out: &mut Emit,
-    calls: &mut Vec<CallSite>,
+    calls: &mut Calls,
     main: ItemId,
     segment: Option<Segment<'_>>,
     input_bounds: Option<u64>,
-)
-    ensures { out.new ≡ out.old ++ start_body_bytes segment input_bounds }
+) -> Result<(), Refusal>
+    ensures { IfOk result λ _. out.new ≡ out.old ++ start_body_bytes segment input_bounds }
 {
     if let Some(segment) = segment {
         // memory.init of segment 0 into memory 0: the address, the offset in the segment and the
@@ -217,7 +219,8 @@ fn start_body(
         out.byte(0x41);
         out.i64(0);
         out.byte(0x41);
-        out.i64((((segment.bytes.len() as u64 & 0xffff_ffff) as u32).cast_signed()) as i64);
+        let count = to_index(segment.bytes.len())?;
+        out.i64(count.cast_signed() as i64);
         out.byte(0xfc);
         out.u32(8);
         out.u32(0);
@@ -234,6 +237,7 @@ fn start_body(
     out.byte(0xa7);
     call(out, calls, proc_exit_id());
     out.byte(0x0b);
+    Ok(())
 }
 
 fn build(
@@ -242,12 +246,12 @@ fn build(
     free_pages: Option<u64>,
     input_bounds: Option<u64>,
     threads: Option<ThreadConfig>,
-) -> Object
-    ensures { ObjectStartsWith segment input_bounds result }
+) -> Result<Object, Refusal>
+    ensures { IfOk result (ObjectStartsWith segment input_bounds) }
 {
     let mut start_code = Emit::new();
-    let mut start_calls: Vec<CallSite> = Vec::new();
-    start_body(&mut start_code, &mut start_calls, main, segment, input_bounds);
+    let mut start_calls: Calls = Ok(Vec::new());
+    start_body(&mut start_code, &mut start_calls, main, segment, input_bounds)?;
 
     let mut imports: Vec<Import> = Vec::new();
     imports.push(Import {
@@ -290,7 +294,7 @@ fn build(
         results: Vec::new(),
         locals: if input_bounds.is_some() { vec![ValType::I64; 12] } else { Vec::new() },
         code: start_code.into_bytes(),
-        calls: start_calls,
+        calls: start_calls?,
         indirect: Vec::new(),
     });
     let mut rest: Vec<FunctionObject> = Vec::new();
@@ -313,14 +317,14 @@ fn build(
         indirect: Vec::new(),
     });
     if let Some(head) = free_pages {
-        let mut map_calls: Vec<CallSite> = Vec::new();
+        let mut map_calls: Calls = Ok(Vec::new());
         rest.push(FunctionObject {
             id: map_pages_id(),
             params: vec![ValType::I64],
             results: vec![ValType::I64],
             locals: vec![ValType::I64; 8],
             code: map_pages_code(head, &mut map_calls, locked),
-            calls: map_calls,
+            calls: map_calls?,
             indirect: Vec::new(),
         });
         if locked {
@@ -333,14 +337,14 @@ fn build(
                 calls: Vec::new(),
                 indirect: Vec::new(),
             });
-            let mut unmap_calls: Vec<CallSite> = Vec::new();
+            let mut unmap_calls: Calls = Ok(Vec::new());
             rest.push(FunctionObject {
                 id: unmap_pages_id(),
                 params: vec![ValType::I64, ValType::I64],
                 results: Vec::new(),
                 locals: Vec::new(),
                 code: unmap_wrapper_code(head, &mut unmap_calls),
-                calls: unmap_calls,
+                calls: unmap_calls?,
                 indirect: Vec::new(),
             });
         } else {
@@ -355,35 +359,35 @@ fn build(
             });
         }
         if let Some(config) = threads {
-            let mut spawn_calls: Vec<CallSite> = Vec::new();
+            let mut spawn_calls: Calls = Ok(Vec::new());
             rest.push(FunctionObject {
                 id: spawn_id(),
                 params: vec![ValType::I64, ValType::I64, ValType::I64],
                 results: vec![ValType::I64],
                 locals: vec![ValType::I64; 5],
                 code: spawn_code(config, &mut spawn_calls),
-                calls: spawn_calls,
+                calls: spawn_calls?,
                 indirect: Vec::new(),
             });
-            let mut start_calls: Vec<CallSite> = Vec::new();
+            let mut start_calls: Calls = Ok(Vec::new());
             let mut start_indirect: Vec<IndirectSite> = Vec::new();
             rest.push(FunctionObject {
                 id: thread_start_id(),
                 params: vec![ValType::I32, ValType::I32],
                 results: Vec::new(),
                 locals: vec![ValType::I64; 6],
-                code: thread_start_code(config, &mut start_calls, &mut start_indirect),
-                calls: start_calls,
+                code: thread_start_code(config, &mut start_calls, &mut start_indirect)?,
+                calls: start_calls?,
                 indirect: start_indirect,
             });
         }
     }
 
     definitions.append(&mut rest);
-    Object {
+    Ok(Object {
         imports,
         definitions,
-    }
+    })
 }
 
 /// The host imports the runtime needs: WASI's `proc_exit`.
@@ -434,7 +438,7 @@ pub fn thread_start_export<'a>() -> Export<'a> {
 /// array, the envp array and the end of those arrays. Each array ends with a null pointer. The
 /// pointers and strings live in one mapping that `_map_pages` gives; the sizes come first into
 /// scratch words at `bounds + 48`.
-fn prep_arguments(out: &mut Emit, calls: &mut Vec<CallSite>, bounds: u64)
+fn prep_arguments(out: &mut Emit, calls: &mut Calls, bounds: u64)
     ensures { out.new ≡ out.old ++ prep_arguments_bytes bounds }
 {
     let scratch = bounds.wrapping_add(48);
@@ -611,23 +615,22 @@ fn store_bound(out: &mut Emit, bounds: u64, offset: u64, source: u32)
     out.u64(0);
 }
 
-/// Where the next byte of a runtime routine's body goes. Each routine is a few hundred bytes, so
-/// an offset always fits a `u32`.
-fn code_offset(out: &Emit) -> u32 {
-    (out.len() as u64 & 0xffff_ffff) as u32
-}
+type Calls = Result<Vec<CallSite>, Refusal>;
 
-fn call(out: &mut Emit, calls: &mut Vec<CallSite>, target: ItemId)
+fn call(out: &mut Emit, calls: &mut Calls, target: ItemId)
     ensures { out.new ≡ out.old ++ 0x10 ∷ uleb 0 }
 {
     out.byte(0x10);
-    let offset = code_offset(out);
+    let offset = to_index(out.len());
     out.u32(0);
-    calls.push(CallSite {
-        offset,
-        length: 1,
-        target,
-    });
+    match offset {
+        Ok(offset) => {
+            if let Ok(sites) = calls {
+                sites.push(CallSite { offset, length: 1, target });
+            }
+        }
+        Err(error) => *calls = Err(error),
+    }
 }
 
 fn overflow_code() -> Vec<u8> {
@@ -771,7 +774,7 @@ fn round_up(out: &mut Emit)
 /// end, 6 the bytes that the memory grows by, 7 the alignment of the mapping, 8 its start. Each pass of
 /// its outer loop walks the list for a range of `need` bytes, then grows the memory and gives the new
 /// pages back, so that the next pass finds them.
-fn map_pages_code(head: u64, calls: &mut Vec<CallSite>, locked: bool) -> Vec<u8>
+fn map_pages_code(head: u64, calls: &mut Calls, locked: bool) -> Vec<u8>
     ensures { IsMapPages head locked result }
 {
     let mut out = Emit::new();
@@ -991,7 +994,7 @@ fn search_step(out: &mut Emit, head: u64, locked: bool)
 /// range may start before that address. Any other grows the memory by the bytes that the last range
 /// lacks if it ends where the memory does, else by `need`. The new pages go back to the list through
 /// `_free_pages`, or `_unmap_pages` without threads, and the walk starts again.
-fn grow_memory(out: &mut Emit, calls: &mut Vec<CallSite>, head: u64, locked: bool)
+fn grow_memory(out: &mut Emit, calls: &mut Calls, head: u64, locked: bool)
     ensures { specs.Emits out.old out.new (grow_code head locked) }
 {
     let target = if locked { free_pages_id() } else { unmap_pages_id() };
@@ -1097,7 +1100,7 @@ fn atomic_i64_store(out: &mut Emit, offset: u64) {
 
 /// The locking `_unmap_pages`: takes the lock, gives the pages back through `_free_pages`, and
 /// releases it.
-fn unmap_wrapper_code(head: u64, calls: &mut Vec<CallSite>) -> Vec<u8>
+fn unmap_wrapper_code(head: u64, calls: &mut Calls) -> Vec<u8>
     ensures { IsUnmapWrapper head result }
 {
     let mut out = Emit::new();
@@ -1112,7 +1115,7 @@ fn unmap_wrapper_code(head: u64, calls: &mut Vec<CallSite>) -> Vec<u8>
 
 /// `_spawn(entry, argument, stack_size)`. Locals: 0 `entry`, 1 `argument`, 2 `stack_size`, 3
 /// `stack_bytes`, 4 `region`, 5 `total`, 6 `thread_id`, 7 scratch.
-fn spawn_code(config: ThreadConfig, calls: &mut Vec<CallSite>) -> Vec<u8> {
+fn spawn_code(config: ThreadConfig, calls: &mut Calls) -> Vec<u8> {
     let mut out = Emit::new();
     let align = config.locals_align.max(1);
     let overhead = 64u64
@@ -1238,9 +1241,9 @@ fn spawn_code(config: ThreadConfig, calls: &mut Vec<CallSite>) -> Vec<u8> {
 /// `entry`, 4 `argument`, 5 `stack_top`, 6 `locals`, 7 `size`.
 fn thread_start_code(
     config: ThreadConfig,
-    calls: &mut Vec<CallSite>,
+    calls: &mut Calls,
     indirect: &mut Vec<IndirectSite>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Refusal> {
     let mut out = Emit::new();
     local(&mut out, LOCAL_GET, 1);
     out.byte(I64_EXTEND_I32_U);
@@ -1262,7 +1265,7 @@ fn thread_start_code(
     local(&mut out, LOCAL_GET, 3);
     out.byte(0xa7);
     out.byte(0x11);
-    let offset = code_offset(&out);
+    let offset = to_index(out.len())?;
     out.u32(0);
     let length = 1;
     out.u32(0);
@@ -1276,7 +1279,22 @@ fn thread_start_code(
     local(&mut out, LOCAL_GET, 7);
     call(&mut out, calls, unmap_pages_id());
     out.byte(END);
-    out.into_bytes()
+    Ok(out.into_bytes())
+}
+
+fn free_room(out: &mut Emit)
+    ensures { specs.Emits out.old out.new free_room_code }
+{
+    local(out, LOCAL_GET, 1);
+    const64(out, u64::MAX);
+    local(out, LOCAL_GET, 0);
+    out.byte(I64_SUB);
+    const64(out, !(PAGE - 1));
+    out.byte(I64_AND);
+    out.byte(I64_GT_U);
+    empty_block(out, IF);
+    out.byte(RETURN);
+    out.byte(END);
 }
 
 /// `_unmap_pages(start, size)`. Locals: 0 `start`, 1 `size`, 2 the end of the range, 3 `prev`, 4
@@ -1294,6 +1312,7 @@ fn free_pages_code(head: u64) -> Vec<u8>
     empty_block(&mut out, IF);
     out.byte(RETURN);
     out.byte(END);
+    free_room(&mut out);
     local(&mut out, LOCAL_GET, 0);
     local(&mut out, LOCAL_GET, 1);
     round_up(&mut out);

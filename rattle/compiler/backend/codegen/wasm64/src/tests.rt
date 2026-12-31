@@ -10,8 +10,9 @@ use crate::object::{
     self, decode_object, encode_object, FunctionObject, Import, Object, ObjectError,
     MAGIC,
 };
-use crate::refusal::Refusal;
+use crate::refusal::{Refusal, to_index};
 use crate::runtime;
+use crate::tables;
 use crate::typed::{self, Instruction, TypedEmit};
 use crate::wasi;
 use base::ItemId;
@@ -1565,7 +1566,7 @@ fn status_object(status: u8) -> Object {
 #[test]
 fn runtime_defines_entry_and_trap_routines() {
     let main = ItemId::root("main");
-    let object = runtime::object(main);
+    let object = runtime::object(main).unwrap();
     assert_eq!(object.imports.len(), 2);
     assert_eq!(object.imports[0].id, main);
     assert_val_types(object.imports[0].params.as_slice(), &[]);
@@ -1613,7 +1614,7 @@ fn runtime_defines_entry_and_trap_routines() {
 fn runtime_links_with_host_proc_exit_and_relocates_calls() {
     let main = ItemId::root("main");
     let app = status_object(50);
-    let runtime_object = runtime::object(main);
+    let runtime_object = runtime::object(main).unwrap();
     let mut objects = Vec::new();
     objects.push(app);
     objects.push(runtime_object);
@@ -1680,7 +1681,7 @@ fn host_imports_report_duplicate_stale_and_undefined_symbols() {
     let main = ItemId::root("main");
     let mut objects = Vec::new();
     objects.push(status_object(50));
-    objects.push(runtime::object(main));
+    objects.push(runtime::object(main).unwrap());
     let exports = [runtime::start_export()];
 
     // A host import cannot share an id with an object definition.
@@ -1761,7 +1762,7 @@ fn host_import_is_no_export_or_table_entry() {
     let main = ItemId::root("main");
     let mut objects = Vec::new();
     objects.push(status_object(50));
-    objects.push(runtime::object(main));
+    objects.push(runtime::object(main).unwrap());
     let host = runtime::host_imports();
 
     let exports = [
@@ -2350,4 +2351,38 @@ fn vector_lanes_store_their_scalar_type() {
         body.push(&Statement::Return(Operand::Copy(2)));
         check_lowering(&items, &terms, &[vector, vector], vector, &[vector], &body, false);
     }
+}
+
+#[test]
+fn section_counts_include_reserved_entries() {
+    let limit = u32::MAX as usize;
+    assert_eq!(module::section_count(limit - 1, true), Ok(limit));
+    assert_eq!(module::section_count(limit, false), Ok(limit));
+    assert_eq!(module::section_count(limit, true), Err(Refusal::TooLarge));
+    assert_eq!(module::section_count(limit + 1, false), Err(Refusal::TooLarge));
+}
+
+#[test]
+fn runtime_lengths_and_offsets_must_fit() {
+    assert_eq!(to_index(u32::MAX as usize), Ok(u32::MAX));
+    assert_eq!(to_index(u32::MAX as usize + 1), Err(Refusal::TooLarge));
+}
+
+#[test]
+fn inline_constant_address_cannot_wrap() {
+    let table = tables::Table {
+        key: vec![1],
+        size: 8,
+        align: 8,
+        constants: vec![Some(tables::ResolvedConstant::Inline(1))],
+        parts: Vec::new(),
+        methods: Vec::new(),
+    };
+    let base = u64::MAX - tables::CONSTANT_VALUES_AT + 1;
+    let placed = tables::Placed {
+        addresses: vec![(vec![1], base)],
+        start: base,
+        end: u64::MAX,
+    };
+    assert_eq!(tables::write(&[table], &placed, &[], &[]), Err(Refusal::TooLarge));
 }
