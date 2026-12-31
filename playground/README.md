@@ -9,14 +9,15 @@ Only the compiled modules run in the tab. The Rattle compiler stays at build tim
 |---|---|
 | `index.html` | Page, program list and Content-Security-Policy meta tag |
 | `playground.css` | Page styles |
-| `playground.js` | Fetches sources and modules, inspects module facts, runs modules with a WASI preview 1 shim |
+| `playground.js` | Fetches sources and modules, shows module facts, imports `runtime.mjs` |
+| `runtime.mjs` | Shared wasm module parser and WASI preview 1 shim for the page and the Node check |
 | `programs/*.rt` | The five Rattle sources |
 | `modules/*.wasm` | The five compiled wasm64 modules |
 | `check.mjs` | Node 24 check with no packages |
 
 ## Publish
 
-GitHub Actions deploys `playground/` to GitHub Pages on every push to `main` through `.github/workflows/pages.yml`.
+GitHub Actions deploys `playground/` to GitHub Pages when a push to `main` changes files under `playground/` through `.github/workflows/pages.yml`.
 The workflow publishes the live page at `https://i098.github.io/rattle.wasm/`.
 GitHub Pages uses GitHub Actions as its source and uploads only the `playground/` folder.
 
@@ -52,6 +53,7 @@ The check needs Node 24 and no packages. It asserts that every module:
 - returns the expected exit status, or traps with the expected mapped status.
 
 It also asserts that each source file exists beside its module in `programs/`.
+GitHub Actions runs the check on every pull request through `.github/workflows/playground.yml`.
 
 ## How the page runs a module
 
@@ -74,7 +76,7 @@ When a module fails to compile with a compile error, the page shows these minimu
 
 Commit the compiled `.wasm` files with their sources, so the page needs no build step at view time.
 
-Today the driver does not select the wasm64 backend yet. Run these commands from the repository root. Compile a source with `rattle bodies`, then link it with the existing wasm64 runner harness `//tests/runner/wasm:wasm_fixtures` (built with Bazel from this tree). Create the output folder first; the harness writes several fixture modules into it.
+Build each module from the repository root. The driver selects the wasm64 backend with `--target wasm64-wasi`. The harness path compiles a source with `rattle bodies`, then links it with the wasm64 runner harness `//tests/runner/wasm:wasm_fixtures` (built with Bazel from this tree). Create the output folder first; the harness writes several fixture modules into it.
 
 ```sh
 RATTLE=rattle/build/rattle
@@ -87,7 +89,7 @@ for name in hello fib gcd squares overflow; do
 done
 ```
 
-After RAW-19 merges and the driver accepts `--target wasm64-wasi`, build each module with the driver instead:
+Build each module with the driver instead:
 
 ```sh
 for name in hello fib gcd squares overflow; do
@@ -95,7 +97,7 @@ for name in hello fib gcd squares overflow; do
 done
 ```
 
-Check the driver's `rattle build --help` for its final output flags when RAW-19 lands, then re-run `node playground/check.mjs`.
+Check the driver's `rattle build --help` for its final output flags, then re-run `node playground/check.mjs`.
 
 ## Content-Security-Policy
 
