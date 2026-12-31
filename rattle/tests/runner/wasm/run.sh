@@ -29,6 +29,21 @@ check_case() {
   fi
 }
 
+check_release() {
+  local start=$1 size=$2 expected=$3 head
+  head=$("$wasmtime" run --invoke release "$tmp/release.wasm" "$start" "$size")
+  if [ "$head" != "$expected" ]; then
+    echo "release($start, $size): free list starts at $head, expected $expected"
+    exit 1
+  fi
+}
+
+check_release 4096 0 0
+check_release 4096 1 4096
+check_release 4096 -1 0
+check_release 4096 -4096 0
+check_release -4096 1 0
+
 check_case pass pass 0 $'ok      pass\n1 passed, 0 failed'
 check_case panic panic 1 $'FAILED  panic: panicked\n0 passed, 1 failed'
 check_case overflow overflow 1 $'FAILED  overflow: ran out of room\n0 passed, 1 failed'

@@ -18,6 +18,7 @@
 //! when its first pointer is made, because its parts depend on the outer witness's table and it
 //! must outlive the call that made it.
 
+use crate::refusal::Refusal;
 use base::ItemId;
 use layout::{Concrete, ItemMap, Types, View};
 use mir::{
@@ -25,6 +26,9 @@ use mir::{
     List, Rvalue, Statement, Term, TermIndex, Ty,
 };
 use std::collections::HashSet;
+
+ghost { from RattleLemmas.Results use IfErr, IfOk };
+ghost { from Rattle.wasm64_backend.types use refusal-Refusal as Refusal };
 
 /// The bytes of a table's size and alignment, before its constants and parts.
 pub const HEAD_SIZE: u64 = 16;
@@ -550,6 +554,13 @@ pub fn place(tables: &[Table], start: u64) -> Option<Placed> {
     })
 }
 
+fn inline_address(base: u64, offset: u64) -> Result<u64, Refusal>
+    ensures { IfOk result λ address. address ≡ base + offset }
+    ensures refused { IfErr result λ e. (e ≡ Refusal.TooLarge) × (2 ^ 64 ≤ base + offset) }
+{
+    base.checked_add(offset).ok_or(Refusal::TooLarge)
+}
+
 /// The bytes of `tables` from `placed.start`, as `place` placed them. `slots` gives the slot of
 /// each method by its key, and `statics` the address of each static.
 pub fn write(
@@ -557,7 +568,7 @@ pub fn write(
     placed: &Placed,
     slots: &[(Vec<u64>, u64)],
     statics: &[(ItemId, u64)],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, Refusal> {
     let mut bytes: Vec<u8> = Vec::new();
     for table in tables {
         let base = find(&placed.addresses, &table.key).unwrap_or(0);
@@ -576,7 +587,7 @@ pub fn write(
                     statics.iter().find(|it| it.0 == id).map(|it| it.1).unwrap_or(0)
                 }
                 Some(ResolvedConstant::Inline(_)) => {
-                    base.wrapping_add(CONSTANT_VALUES_AT + 16 * index)
+                    inline_address(base, CONSTANT_VALUES_AT + 16 * index)?
                 }
                 None => 0,
             };
@@ -599,7 +610,7 @@ pub fn write(
             bytes.extend_from_slice(&address.to_le_bytes());
         }
     }
-    bytes
+    Ok(bytes)
 }
 
 /// The address of the table whose key is `key`, if the program has one.

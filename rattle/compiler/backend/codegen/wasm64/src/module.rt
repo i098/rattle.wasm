@@ -23,7 +23,8 @@ ghost {
         Binary, binary_bytes, body_bytes, data_bytes, elements_bytes, export_bytes,
         functype_bytes, global_bytes, import_bytes, limits_bytes, section, table_bytes, vec
 };
-ghost { from RattleLemmas.Results use IfOk };
+ghost { from RattleLemmas.Results use IfErr, IfOk };
+ghost { from Rattle.wasm64_backend.types use refusal-Refusal as Refusal };
 ghost { from Rattle.wasm64_backend.specs.Check use Typed };
 ghost { from RattleWasm.Encoding use uleb };
 ghost { from RattleWasm.Proofs.Decoding use Fits };
@@ -173,14 +174,24 @@ fn encode_types(types: &[(Vec<ValType>, Vec<ValType>)], out: &mut Emit)
     }
 }
 
+pub(crate) fn section_count(count: usize, extra: bool) -> Result<usize, Refusal>
+    ensures { IfOk result λ n. (n ≡ count + cond extra 1 0) × (n < 2 ^ 32) }
+    ensures refused { IfErr result λ e. (e ≡ Refusal.TooLarge) × (2 ^ 32 ≤ count + cond extra 1 0) }
+{
+    let count = to_index(count)?;
+    let total = count.checked_add(if extra { 1 } else { 0 }).ok_or(Refusal::TooLarge)?;
+    Ok(total as usize)
+}
+
 fn encode_imports(
     imports: &[HostImport<'_>],
     type_indices: &[u32],
     options: Options,
+    total: usize,
     out: &mut Emit,
 )
     requires { length type_indices.now ≡ length imports.now }
-    requires { length imports.now < 2 ^ 32 }
+    requires { total ≡ length imports.now + cond options.import_shared_memory 1 0 }
     ensures {
         out.new ≡ out.old ++ vec import_bytes
           (zip_with (λ i t. specs.import_of i.module.now i.name.now t) imports.now type_indices.now
@@ -188,7 +199,6 @@ fn encode_imports(
               [ specs.shared_memory options.min_pages (specs.page_max options.max_pages) ] [])
     }
 {
-    let total = imports.len().saturating_add(if options.import_shared_memory { 1 } else { 0 });
     out.count(total);
     for (import, type_index) in imports.iter().zip(type_indices.iter()) {
         let module = import.module.as_bytes();
@@ -280,9 +290,10 @@ fn encode_i64_global(initial: u64, out: &mut Emit)
 fn encode_exports(
     exports: &[ResolvedExport<'_>],
     options: Options,
+    total: usize,
     out: &mut Emit,
 ) -> Result<(), Refusal>
-    requires { length exports.now < 2 ^ 32 }
+    requires { total ≡ length exports.now + cond options.export_memory 1 0 }
     ensures {
         IfOk result λ _. out.new ≡ out.old ++ vec export_bytes
           (map (λ e. specs.export_of e.name.now e.function) exports.now
@@ -300,7 +311,6 @@ fn encode_exports(
             }
         }
     }
-    let total = exports.len().saturating_add(if options.export_memory { 1 } else { 0 });
     out.count(total);
     for export in exports {
         let bytes = export.name.as_bytes();
@@ -405,10 +415,9 @@ pub fn assemble_module_with_data(
     if options.import_shared_memory && options.max_pages.is_none() {
         return Err(Refusal::IllTyped);
     }
-    // A section's count is a u32.
-    if imports.len() > u32::MAX as usize || exports.len() > u32::MAX as usize {
-        return Err(Refusal::TooLarge);
-    }
+    let imports_count = section_count(imports.len(), options.import_shared_memory)?;
+    let exports_count = section_count(exports.len(), options.export_memory)?;
+    let table_size = section_count(data.elements.len(), true)?;
     if let Some(segment) = data.segment {
         if segment.bytes.len() > u32::MAX as usize {
             return Err(Refusal::TooLarge);
@@ -463,7 +472,7 @@ pub fn assemble_module_with_data(
     let has_imports = imports.len() > 0 || options.import_shared_memory;
     let mut imports_payload = Emit::new();
     if has_imports {
-        encode_imports(imports, &import_types, options, &mut imports_payload);
+        encode_imports(imports, &import_types, options, imports_count, &mut imports_payload);
     }
 
     let mut functions_payload = Emit::new();
@@ -478,7 +487,7 @@ pub fn assemble_module_with_data(
     encode_global(options, data.first_thread_local, &mut global_payload);
 
     let mut exports_payload = Emit::new();
-    encode_exports(exports, options, &mut exports_payload)?;
+    encode_exports(exports, options, exports_count, &mut exports_payload)?;
 
     let mut code_payload = Emit::new();
     encode_code(functions, &mut code_payload);
@@ -492,7 +501,7 @@ pub fn assemble_module_with_data(
     section(&mut out, 3, &functions_payload);
     if data.has_table() {
         let mut table_payload = Emit::new();
-        encode_table(data.elements, &mut table_payload);
+        encode_table(table_size, &mut table_payload);
         section(&mut out, 4, &table_payload);
     }
     if !options.import_shared_memory {
@@ -521,10 +530,9 @@ pub fn assemble_module_with_data(
 }
 
 /// One `funcref` table with a slot for each element and slot 0, whose size cannot change.
-fn encode_table(elements: &[u32], out: &mut Emit)
-    ensures { out.new ≡ out.old ++ table_bytes (length elements.now + 1) }
+fn encode_table(size: usize, out: &mut Emit)
+    ensures { out.new ≡ out.old ++ table_bytes size }
 {
-    let size = elements.len().saturating_add(1);
     out.u32(1);
     out.byte(0x70);
     out.byte(0x01);

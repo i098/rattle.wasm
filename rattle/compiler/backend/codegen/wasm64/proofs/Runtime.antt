@@ -19,11 +19,10 @@ from Rattle.wasm64_backend.specs.Runtime use
     prep_arguments_bytes, store_bound_bytes, start_body_bytes, data_prefix_bytes,
     start_prefix_bytes, start_bounds_bytes, start_tail_bytes, start_locals
 from RattleWasm.Allocator use
-    lock_code, lock_word, room_code, round_up_code, unlock_code, when_locked
-from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌^◌
+    free_room_code, lock_code, lock_word, room_code, round_up_code, unlock_code, when_locked
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌^◌, ◌<◌
 from Rattle.core.specs.Numbers.Int use unsigned, signed
 from RattleIntegers.Integer use pos
-from native.Bits use bit_and-two-pow-sub-one
 from Rattle.wasm64_backend.crate.contracts use runtime-widen_pointers-ensures-as-written, runtime-prep_arguments-ensures-as-written
 from RattleWasm.Encoding use EncodesCode, sign_extend32_64, sleb, uleb
 from RattleWasm.Syntax use
@@ -402,6 +401,19 @@ runtime-unmap_wrapper_code-returns known =
                 (by_bytes (call 0) known.call.ensures.value refl
                     (known.unlock.ensures.value)))))
 
+pub runtime-free_room-returns {𝓁} : goal.runtime-free_room-returns-goal {𝓁}
+runtime-free_room-returns known =
+    by_bytes (local_get 1) known.local.ensures.value refl
+    (by_const _ known.const64.ensures.value
+        (by_bytes (local_get 0) known.local-2.ensures.value refl
+            (by_op (i64_binop b_sub) known.byte.ensures.value refl
+                (by_const _ known.const64-2.ensures.value
+                    (by_op (i64_binop b_and) known.byte-2.ensures.value refl
+                        (by_op (i64_binop b_gt_u) known.byte-3.ensures.value refl
+                            (then_one (emits_if known.empty_block.ensures.value
+                                (by_op return known.byte-4.ensures.value refl (emits_nil _))
+                                known.byte-5.ensures.value) (emits_nil _))))))))
+
 pub runtime-free_pages_code-returns {𝓁} : goal.runtime-free_pages_code-returns-goal {𝓁}
 runtime-free_pages_code-returns known =
     is_body_of known.new-out.ensures.value known.byte-16.ensures.value known.into_bytes.ensures.value
@@ -410,6 +422,7 @@ runtime-free_pages_code-returns known =
             (then_one (emits_if known.empty_block.ensures.value
                     (by_op (return) known.byte-2.ensures.value refl (emits_nil _))
                     known.byte-3.ensures.value)
+                (emits_append free_room_code known.free_room.ensures.value
                 (by_bytes (local_get 0) known.local-2.ensures.value refl
                     (by_bytes (local_get 1) known.local-3.ensures.value refl
                         (emits_append round_up_code known.round_up.ensures.value
@@ -478,7 +491,8 @@ runtime-free_pages_code-returns known =
                                                                                                                 (by_bytes (local_get 3) known.local-31.ensures.value refl
                                                                                                                     (by_bytes (local_get 0) known.local-32.ensures.value refl
                                                                                                                         (by_bytes (store_i64 8 0) known.access-9.ensures.value (3, omega, refl)
-                                                                                                                            (emits_nil _)))))))))))))))))))))))))))))))
+                                                                                                                            (emits_nil _))))))))))))))))))))))))))))))))
+
 pub runtime-store_bound-returns {𝓁} : goal.runtime-store_bound-returns-goal {𝓁}
 runtime-store_bound-returns known =
     grind (usual, append_assoc,
@@ -724,8 +738,8 @@ runtime-prep_arguments-returns known =
 
 -- A 32-bit two's-complement value widened to 64 bits is the `i64.const` encoding of the original
 -- unsigned 32-bit bits. `sleb` takes unsigned bits.
-pub unsigned-sign32 : (n : ℕ) → unsigned 64 (signed 32 (bit_and n 4294967295)) ≡ sign_extend32_64 (n % 2 ^ 32)
-unsigned-sign32 n = grind (usual, bit_and-two-pow-sub-one 32 n)
+pub unsigned-sign32 : (n : ℕ) → n < 2 ^ 32 → unsigned 64 (signed 32 n) ≡ sign_extend32_64 n
+unsigned-sign32 n small = grind (usual, small)
 
 pub unsigned-zero : unsigned 64 (pos 0) ≡ sign_extend32_64 0
 unsigned-zero = grind
@@ -747,32 +761,33 @@ runtime-start_body-returns known =
           grind only (append_assoc, seg.byte.ensures.value, seg.i64_bits.ensures.value) in
         let c2 : seg.borrow-i64.new ≡ seg.borrow-i64_bits.new ++ (0x41 ∷ sleb (sign_extend32_64 0)) =
           grind only (usual, append_assoc, seg.byte-in-Some.ensures.value, seg.i64.ensures.value, unsigned-zero) in
-        let c3 : seg.borrow-i64-in-Some.new ≡ seg.borrow-i64.new ++ (0x41 ∷ sleb (sign_extend32_64 (length seg.in-Some.field-0.bytes.now % 2 ^ 32))) =
-          grind only (usual, append_assoc, seg.byte-in-Some-2.ensures.value, seg.len.ensures.value, seg.cast_signed.ensures.value, seg.i64-in-Some.ensures.value, unsigned-sign32 seg.len.result) in
+        let c3 : seg.borrow-i64-in-Some.new ≡ seg.borrow-i64.new ++ (0x41 ∷ sleb (sign_extend32_64 (length seg.in-Some.field-0.bytes.now))) =
+          grind only (usual, append_assoc, seg.byte-in-Some-2.ensures.value, seg.len.ensures.value, seg.cast_signed.ensures.value, seg.i64-in-Some.ensures.value, seg.to_index-count.ensures.value, seg.in_ok-count.is,
+            unsigned-sign32 seg.in_ok-count.field-0 seg.ranges-value-field-0.value) in
         let c4 : seg.borrow-byte-in-Some-4.new ≡ seg.borrow-i64-in-Some.new ++ ((0xfc ∷ uleb 8) ++ (uleb 0 ++ [ 0x00 ])) =
           grind only (append_assoc, seg.byte-in-Some-3.ensures.value, seg.u32.ensures.value, seg.u32-in-Some.ensures.value, seg.byte-in-Some-4.ensures.value) in
         let c5 : seg.borrow-u32-in-Some-3.new ≡ seg.borrow-byte-in-Some-4.new ++ ((0xfc ∷ uleb 9) ++ uleb 0) =
           grind only (append_assoc, seg.byte-in-Some-5.ensures.value, seg.u32-in-Some-2.ensures.value, seg.u32-in-Some-3.ensures.value) in
         let d5 : known.after-match-segment.out ≡ seg.borrow-byte-in-Some-4.new ++ ((0xfc ∷ uleb 9) ++ uleb 0) = seg.out-is ∙ c5 in
         let d4 : known.after-match-segment.out ≡ seg.borrow-i64-in-Some.new ++ (((0xfc ∷ uleb 8) ++ (uleb 0 ++ [ 0x00 ])) ++ ((0xfc ∷ uleb 9) ++ uleb 0)) = append-place ((0xfc ∷ uleb 9) ++ uleb 0) c4 d5 in
-        let d3 : known.after-match-segment.out ≡ seg.borrow-i64.new ++ ((0x41 ∷ sleb (sign_extend32_64 (length seg.in-Some.field-0.bytes.now % 2 ^ 32))) ++ (((0xfc ∷ uleb 8) ++ (uleb 0 ++ [ 0x00 ])) ++ ((0xfc ∷ uleb 9) ++ uleb 0))) = append-place (((0xfc ∷ uleb 8) ++ (uleb 0 ++ [ 0x00 ])) ++ ((0xfc ∷ uleb 9) ++ uleb 0)) c3 d4 in
-        let d2 : known.after-match-segment.out ≡ seg.borrow-i64_bits.new ++ ((0x41 ∷ sleb (sign_extend32_64 0)) ++ ((0x41 ∷ sleb (sign_extend32_64 (length seg.in-Some.field-0.bytes.now % 2 ^ 32))) ++ (((0xfc ∷ uleb 8) ++ (uleb 0 ++ [ 0x00 ])) ++ ((0xfc ∷ uleb 9) ++ uleb 0)))) = append-place ((0x41 ∷ sleb (sign_extend32_64 (length seg.in-Some.field-0.bytes.now % 2 ^ 32))) ++ (((0xfc ∷ uleb 8) ++ (uleb 0 ++ [ 0x00 ])) ++ ((0xfc ∷ uleb 9) ++ uleb 0))) c2 d3 in
-        let seg_bytes : known.after-match-segment.out ≡ known.args.out.old ++ data_prefix_bytes seg.in-Some.field-0.address (length seg.in-Some.field-0.bytes.now % 2 ^ 32) = append-place ((0x41 ∷ sleb (sign_extend32_64 0)) ++ ((0x41 ∷ sleb (sign_extend32_64 (length seg.in-Some.field-0.bytes.now % 2 ^ 32))) ++ (((0xfc ∷ uleb 8) ++ (uleb 0 ++ [ 0x00 ])) ++ ((0xfc ∷ uleb 9) ++ uleb 0)))) c1 d2 in
-        let prefix_expr : start_prefix_bytes known.args.segment ≡ data_prefix_bytes seg.in-Some.field-0.address (length seg.in-Some.field-0.bytes.now % 2 ^ 32) = ap (λ s. start_prefix_bytes s) seg.in-Some.is in
+        let d3 : known.after-match-segment.out ≡ seg.borrow-i64.new ++ ((0x41 ∷ sleb (sign_extend32_64 (length seg.in-Some.field-0.bytes.now))) ++ (((0xfc ∷ uleb 8) ++ (uleb 0 ++ [ 0x00 ])) ++ ((0xfc ∷ uleb 9) ++ uleb 0))) = append-place (((0xfc ∷ uleb 8) ++ (uleb 0 ++ [ 0x00 ])) ++ ((0xfc ∷ uleb 9) ++ uleb 0)) c3 d4 in
+        let d2 : known.after-match-segment.out ≡ seg.borrow-i64_bits.new ++ ((0x41 ∷ sleb (sign_extend32_64 0)) ++ ((0x41 ∷ sleb (sign_extend32_64 (length seg.in-Some.field-0.bytes.now))) ++ (((0xfc ∷ uleb 8) ++ (uleb 0 ++ [ 0x00 ])) ++ ((0xfc ∷ uleb 9) ++ uleb 0)))) = append-place ((0x41 ∷ sleb (sign_extend32_64 (length seg.in-Some.field-0.bytes.now))) ++ (((0xfc ∷ uleb 8) ++ (uleb 0 ++ [ 0x00 ])) ++ ((0xfc ∷ uleb 9) ++ uleb 0))) c2 d3 in
+        let seg_bytes : known.after-match-segment.out ≡ known.args.out.old ++ data_prefix_bytes seg.in-Some.field-0.address (length seg.in-Some.field-0.bytes.now) = append-place ((0x41 ∷ sleb (sign_extend32_64 0)) ++ ((0x41 ∷ sleb (sign_extend32_64 (length seg.in-Some.field-0.bytes.now))) ++ (((0xfc ∷ uleb 8) ++ (uleb 0 ++ [ 0x00 ])) ++ ((0xfc ∷ uleb 9) ++ uleb 0)))) c1 d2 in
+        let prefix_expr : start_prefix_bytes known.args.segment ≡ data_prefix_bytes seg.in-Some.field-0.address (length seg.in-Some.field-0.bytes.now) = ap (λ s. start_prefix_bytes s) seg.in-Some.is in
         elim known.after-match-input_bounds.branch [
           | inl bd ↦
               let bounds = bd.in-Some-input_bounds.field-0 in
               let bd_bytes : known.after-match-input_bounds.out ≡ known.after-match-segment.out ++ prep_arguments_bytes bounds = bd.out-is ∙ bd.prep_arguments.ensures.value in
               let u1 : known.args.out.new ≡ known.after-match-segment.out ++ (prep_arguments_bytes bounds ++ start_tail_bytes) = append-place start_tail_bytes bd_bytes tail in
-              let u2 : known.args.out.new ≡ known.args.out.old ++ (data_prefix_bytes seg.in-Some.field-0.address (length seg.in-Some.field-0.bytes.now % 2 ^ 32) ++ (prep_arguments_bytes bounds ++ start_tail_bytes)) = append-place (prep_arguments_bytes bounds ++ start_tail_bytes) seg_bytes u1 in
+              let u2 : known.args.out.new ≡ known.args.out.old ++ (data_prefix_bytes seg.in-Some.field-0.address (length seg.in-Some.field-0.bytes.now) ++ (prep_arguments_bytes bounds ++ start_tail_bytes)) = append-place (prep_arguments_bytes bounds ++ start_tail_bytes) seg_bytes u1 in
               let bounds_expr : start_bounds_bytes known.args.input_bounds ≡ prep_arguments_bytes bounds = ap (λ b. start_bounds_bytes b) bd.in-Some-input_bounds.is in
-              let inner : data_prefix_bytes seg.in-Some.field-0.address (length seg.in-Some.field-0.bytes.now % 2 ^ 32) ++ (prep_arguments_bytes bounds ++ start_tail_bytes) ≡ start_prefix_bytes known.args.segment ++ (start_bounds_bytes known.args.input_bounds ++ start_tail_bytes) = ap (λ p. p ++ (prep_arguments_bytes bounds ++ start_tail_bytes)) (sym prefix_expr) ∙ ap (λ q. start_prefix_bytes known.args.segment ++ (q ++ start_tail_bytes)) (sym bounds_expr) in
+              let inner : data_prefix_bytes seg.in-Some.field-0.address (length seg.in-Some.field-0.bytes.now) ++ (prep_arguments_bytes bounds ++ start_tail_bytes) ≡ start_prefix_bytes known.args.segment ++ (start_bounds_bytes known.args.input_bounds ++ start_tail_bytes) = ap (λ p. p ++ (prep_arguments_bytes bounds ++ start_tail_bytes)) (sym prefix_expr) ∙ ap (λ q. start_prefix_bytes known.args.segment ++ (q ++ start_tail_bytes)) (sym bounds_expr) in
               u2 ∙ ap (λ r. known.args.out.old ++ r) inner
           | inr nbd ↦
               let u1 : known.args.out.new ≡ known.after-match-segment.out ++ start_tail_bytes = tail ∙ ap (λ z. z ++ start_tail_bytes) nbd.out-is in
-              let u2 : known.args.out.new ≡ known.args.out.old ++ (data_prefix_bytes seg.in-Some.field-0.address (length seg.in-Some.field-0.bytes.now % 2 ^ 32) ++ start_tail_bytes) = append-place start_tail_bytes seg_bytes u1 in
+              let u2 : known.args.out.new ≡ known.args.out.old ++ (data_prefix_bytes seg.in-Some.field-0.address (length seg.in-Some.field-0.bytes.now) ++ start_tail_bytes) = append-place start_tail_bytes seg_bytes u1 in
               let bounds_expr : start_bounds_bytes known.args.input_bounds ≡ [] = ap (λ b. start_bounds_bytes b) nbd.in-None-input_bounds.is in
-              let inner : data_prefix_bytes seg.in-Some.field-0.address (length seg.in-Some.field-0.bytes.now % 2 ^ 32) ++ start_tail_bytes ≡ start_prefix_bytes known.args.segment ++ (start_bounds_bytes known.args.input_bounds ++ start_tail_bytes) = ap (λ p. p ++ start_tail_bytes) (sym prefix_expr) ∙ ap (λ q. start_prefix_bytes known.args.segment ++ (q ++ start_tail_bytes)) (sym bounds_expr) in
+              let inner : data_prefix_bytes seg.in-Some.field-0.address (length seg.in-Some.field-0.bytes.now) ++ start_tail_bytes ≡ start_prefix_bytes known.args.segment ++ (start_bounds_bytes known.args.input_bounds ++ start_tail_bytes) = ap (λ p. p ++ start_tail_bytes) (sym prefix_expr) ∙ ap (λ q. start_prefix_bytes known.args.segment ++ (q ++ start_tail_bytes)) (sym bounds_expr) in
               u2 ∙ ap (λ r. known.args.out.old ++ r) inner
         ]
     | inr nseg ↦
@@ -815,12 +830,12 @@ pub runtime-build-returns {𝓁} : goal.runtime-build-returns-goal {𝓁}
 runtime-build-returns known =
   let d : FunctionObject = record {
       id = known.start_id.result;
-      params = known.new-3.result;
-      results = known.new-4.result;
+      params = known.new-4.result;
+      results = known.new-5.result;
       locals = known.if-is_some-2.value;
       code = known.into_bytes.result;
-      calls = known.borrow-start_body-2.new;
-      indirect = known.new-5.result;
+      calls = known.in_ok-start_calls.field-0;
+      indirect = known.new-6.result;
     } in
   let push_is : known.borrow-push-3.new ≡ d ∷ [] =
     known.push-3.ensures.value ∙ ap (λ zs. zs ++ [ d ]) known.new-definitions.ensures.value in
@@ -828,11 +843,11 @@ runtime-build-returns known =
     known.append.ensures.elements ∙ ap (λ zs. zs ++ known.after-match-free_pages.rest) push_is in
   let at0 : get_elem? known.borrow-append-2.new 0 ≡ some d =
     ap (λ zs. get_elem? zs 0) defs_is in
-  let params_eq : d.params ≡ [] = known.new-3.ensures.value in
-  let results_eq : d.results ≡ [] = known.new-4.ensures.value in
+  let params_eq : d.params ≡ [] = known.new-4.ensures.value in
+  let results_eq : d.results ≡ [] = known.new-5.ensures.value in
   let code_eq : d.code ≡ start_body_bytes known.args.segment known.args.input_bounds =
     known.into_bytes.ensures.value
-      ∙ (known.start_body.ensures.value
+      ∙ ((rw known.in_ok-start_body.is at known.start_body.ensures.value)
         ∙ ap (λ zs. zs ++ start_body_bytes known.args.segment known.args.input_bounds)
             known.new-start_code.ensures.value) in
   let locals_eq : d.locals ≡ start_locals known.args.input_bounds =

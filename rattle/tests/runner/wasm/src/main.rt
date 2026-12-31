@@ -435,7 +435,7 @@ fn threaded() -> Object {
 
 fn write_threaded(folder: &str, name: &str, app: Object) {
     let main = main_id();
-    let runtime_object = runtime::object(main);
+    let runtime_object = runtime::object(main).unwrap();
     let start = thread_start_id();
     let objects = [app, runtime_object];
     let host = wasi::used_host_imports(&objects);
@@ -459,9 +459,38 @@ fn write_threaded(folder: &str, name: &str, app: Object) {
     std::fs::write(&path, bytes.as_slice()).expect("the module is written");
 }
 
+fn write_release(folder: &str) {
+    let head = 1024;
+    let target = runtime::unmap_pages_id();
+    let release = ItemId::root("release");
+    let mut code = wasm64_backend::encode::Emit::new();
+    code.raw(&[0x20, 0, 0x20, 1, 0x10]);
+    let offset = u32::try_from(code.len()).unwrap();
+    code.u32(0);
+    code.byte(0x42);
+    code.i64_bits(head);
+    code.raw(&[0x29, 3, 0, 0x0b]);
+    let mut app = returning(50);
+    app.imports.push(runtime::routine_import(target).unwrap());
+    app.definitions.push(FunctionObject {
+        id: release,
+        params: vec![ValType::I64, ValType::I64],
+        results: vec![ValType::I64],
+        locals: Vec::new(),
+        code: code.into_bytes(),
+        calls: vec![CallSite { offset, length: 1, target }],
+        indirect: Vec::new(),
+    });
+    let runtime = runtime::object_with_data(main_id(), None, head, None).unwrap();
+    let exports = [Export { name: "release", id: release }];
+    let bytes = link_with_host(&[app, runtime], &runtime::host_imports(), &exports, runtime::options())
+        .expect("the release module links");
+    std::fs::write(&format!("{folder}/release.wasm"), bytes.as_slice()).unwrap();
+}
+
 fn link_runtime(app: Object) -> Vec<u8> {
     let main = main_id();
-    let runtime_object = runtime::object(main);
+    let runtime_object = runtime::object(main).unwrap();
     let objects = [app, runtime_object];
     let host = runtime::host_imports();
     let exports = [runtime::start_export()];
@@ -487,6 +516,7 @@ fn main() {
     write(&folder, "saturating_wide_multiplication", saturating_wide_multiplication());
     write(&folder, "stack", recursive());
     write_threaded(&folder, "threads", threaded());
+    write_release(&folder);
     let rest: Vec<String> = std::env::args().skip(2).collect();
     if !rest.is_empty() {
         let usage = "usage: wasm_fixtures FOLDER [CRATE LEVEL BODIES...]";

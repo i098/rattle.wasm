@@ -16,7 +16,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from RattleWasm.Execution use get_elem?-set_other, get_elem?-set_same, with_code
 from RattleWasm.FreeList use
     FreeDisjoint, FreeListAt, FreeListOk, FreeListStepOk, LinksChain, LinksTail, RangesOk,
-    RangesStepOk, align_up_bounds_huge, align_up_bounds_page, align_up_val, fill_pages,
+    RangesStepOk, align_up_bounds_huge, align_up_bounds_page, align_up_val, and_clear_low, fill_pages,
     free_list_extend_prev, free_list_fill_gap, free_list_grow, free_list_splice_node,
     free_list_step_extend_mid, free_list_step_split_mid, free_list_store_gap, free_list_store_lock,
     free_list_take_front_raw, free_list_take_middle_end_raw, free_list_take_middle_split_raw,
@@ -160,10 +160,15 @@ map_pages_instrs head locked free_idx =
           ∷ block (code_of [ loop (code_of (search_code head locked)) ]) ∷ grow_code head locked free_idx))),
         unreachable ]
 
+abbrev pub free_room_code : List Instr
+free_room_code =
+    [ local_get 1, const (vi64 0xffff_ffff_ffff_ffff), local_get 0, i64_binop b_sub,
+      const (vi64 page_mask), i64_binop b_and, i64_binop b_gt_u, if_else (code_of [ return ]) cnil ]
+
 abbrev pub free_pages_instrs : ℕ → List Instr
 free_pages_instrs head =
-    [ local_get 1, i64_eqz, if_else (code_of [ return ]) cnil,
-      local_get 0, local_get 1 ] ++ round_up_code ++ [ i64_binop b_add, local_set 2,
+    [ local_get 1, i64_eqz, if_else (code_of [ return ]) cnil ] ++ free_room_code
+      ++ [ local_get 0, local_get 1 ] ++ round_up_code ++ [ i64_binop b_add, local_set 2,
       const (vi64 head), local_set 3,
       block (code_of [ loop (code_of [
         local_get 3, load_i64 8 false 0, local_tee 4, i64_eqz, br_if 1,
@@ -555,6 +560,45 @@ free_valid_same_pages {start = start} {size = size} {a = a} {b = b} eq (inr v) =
     inr (v.0, v.1, v.2, v.3,
       subst (λ pg. start + round_up_val size ≤ pg * page_bytes) (sym eq) v.4, v.5)
 
+pub free_room_keeps : {m : Module} {P : Memory → Type 0} {Exit : ℕ → State → Type 0}
+    {s : State} (start size : ℕ) → start < two64 → s.stack ≡ []
+    → get_elem? s.locals 0 ≡ some (vi64 start) → get_elem? s.locals 1 ≡ some (vi64 size)
+    → Keeps m P (λ t. Same s.mem s.locals [] t × (size ≤ page_mask)
+          × (start + round_up_val size < two64)) Exit
+        (λ t. (t.mem ≡ s.mem) × (two64 ≤ start + (size + 4095) / 4096 * 4096)) free_room_code s
+free_room_keeps {s = s} start size fits stk l0 l1 =
+    let max : ℕ = 0xffff_ffff_ffff_ffff in
+    let left = i64_sub max start in
+    let room = i64_and left page_mask in
+    let sub_eq : left ≡ max - start = grind (fits) in
+    let lt : left < two64 = omega (sub_eq) in
+    let cleared = and_clear_low 12 left omega lt in
+    let room_eq : room ≡ left / 4096 * 4096 =
+      ap (λ n. n % two64) cleared ∙ mod-eq_of_lt (omega (lt)) in
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 size ]}
+      (keeps_local_get 1 (vi64 size) l1 λ _. (refl, refl, ap (λ st. vi64 size ∷ st) stk)) λ _ h1.
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 max, vi64 size ]}
+      (keeps_const (vi64 max) λ _. (h1.0, h1.1, ap (λ st. vi64 max ∷ st) h1.2)) λ _ h2.
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 start, vi64 max, vi64 size ]}
+      (keeps_local_get 0 (vi64 start) (rw h2.1 l0) λ _. (h2.0, h2.1, ap (λ st. vi64 start ∷ st) h2.2)) λ _ h3.
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 left, vi64 size ]}
+      (keeps_i64_binop b_sub max start (vi64 left) [ vi64 size ] h3.2 refl refl λ _. (h3.0, h3.1, refl)) λ _ h4.
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 page_mask, vi64 left, vi64 size ]}
+      (keeps_const (vi64 page_mask) λ _. (h4.0, h4.1, ap (λ st. vi64 page_mask ∷ st) h4.2)) λ _ h5.
+    keeps_cons {Mid = Same s.mem s.locals [ vi64 room, vi64 size ]}
+      (keeps_i64_binop b_and left page_mask (vi64 room) [ vi64 size ] h5.2 refl refl λ _. (h5.0, h5.1, refl)) λ _ h6.
+    keeps_cons {Mid = Same s.mem s.locals [ vi32 (i64_gt_u size room) ]}
+      (keeps_i64_binop b_gt_u size room (vi32 (i64_gt_u size room)) [] h6.2 refl refl λ _. (h6.0, h6.1, refl)) λ _ h7.
+    keeps_if_else {BranchPost = λ t. Same s.mem s.locals [] t × (size ≤ page_mask)
+          × (start + round_up_val size < two64)} (i64_gt_u size room) [] h7.2
+      (λ flag. let big : room < size = grind_qf (flag) in
+        keeps_return (h7.0, omega (big, room_eq, sub_eq, fits)))
+      (λ flag. let ok : size ≤ room = grind_qf (flag) in
+        let small : size ≤ page_mask = omega (ok, room_eq, lt) in
+        keeps_nil λ _. ((h7.0, h7.1, refl), small,
+            omega (round_up_eq size small, ok, room_eq, sub_eq, fits)))
+      (λ _ _ h. ((h.0.0, h.0.1, refl), h.1, h.2))
+
 free_pages_keeps_nz : {m : Module} {head top floor cap start size : ℕ}
     {Exit : ℕ → State → Type 0} {s : State}
     → (rs : List (ℕ × ℕ)) → FreeListAt head top floor s.mem rs
@@ -592,8 +636,12 @@ free_pages_keeps_nz {m} {head} {top} {floor} {cap} {start} {size} {Exit} {s}
         (λ bad. absurd (false≢true (sym bad ∙ sz_nz)))
         (λ _. keeps_nil λ _. (h2.0, h2.1, refl))
         (λ _ _ bp. bp)) λ _ h3.
+    keeps_then {Mid = Same s.mem s.locals []}
+      (keeps_weaken (λ _ h. (h.0.0 ∙ h3.0, h.0.1 ∙ h3.1, h.0.2)) (λ _ _ e. e)
+        (λ _ h. ((λ _. rw (h.0, h3.0) (rs, fl)), rw (h.0, h3.0) refl))
+        (free_room_keeps start size (omega (end_le, fl.headroom)) h3.2 (rw h3.1 l0) (rw h3.1 l1))) λ _ room.
     keeps_cons {Mid = Same s.mem s.locals [ vi64 start ]}
-      (keeps_local_get 0 (vi64 start) (rw h3.1 l0) λ _. (h3.0, h3.1, ap (λ st. vi64 start ∷ st) h3.2)) λ _ h4.
+      (keeps_local_get 0 (vi64 start) (rw room.1 l0) λ _. (room.0, room.1, ap (λ st. vi64 start ∷ st) room.2)) λ _ h4.
     keeps_cons {Mid = Same s.mem s.locals [ vi64 size, vi64 start ]}
       (keeps_local_get 1 (vi64 size) (rw h4.1 l1) λ _. (h4.0, h4.1, ap (λ st. vi64 size ∷ st) h4.2)) λ _ h5.
     keeps_then {Mid = Same s.mem s.locals [ vi64 need, vi64 start ]}
