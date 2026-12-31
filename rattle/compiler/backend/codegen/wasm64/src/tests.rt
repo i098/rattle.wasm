@@ -2156,11 +2156,12 @@ fn a_repeated_float_fills_an_array() {
     }
 }
 
+const STACK_TYPES: [ValType; 4] = [ValType::I32, ValType::I64, ValType::F32, ValType::F64];
+
 #[test]
 fn emitter_checks_operand_types_and_depth() {
-    let types = [ValType::I32, ValType::I64, ValType::F32, ValType::F64];
-    for input in types {
-        for output in types {
+    for input in STACK_TYPES {
+        for output in STACK_TYPES {
             for count in 0..=2 {
                 let mut out = TypedEmit::new(&[]);
                 for _ in 0..count {
@@ -2170,6 +2171,53 @@ fn emitter_checks_operand_types_and_depth() {
                 assert_eq!(out.balanced(0), count == 1 && input == output);
             }
         }
+    }
+}
+
+#[test]
+fn select_requires_matching_operands() {
+    for left in STACK_TYPES {
+        for right in STACK_TYPES {
+            let mut out = TypedEmit::new(&[]);
+            out.instruction(typed::local_get(left));
+            out.instruction(typed::local_get(right));
+            out.instruction(typed::I32_CONST);
+            out.instruction(typed::SELECT);
+            out.instruction(typed::DROP);
+            assert_eq!(out.balanced(0), left == right);
+        }
+    }
+}
+
+#[test]
+fn result_if_requires_both_arms_to_produce_i32() {
+    for first in STACK_TYPES {
+        for second in [None, Some(ValType::I32), Some(ValType::I64), Some(ValType::F32), Some(ValType::F64)] {
+            let mut out = TypedEmit::new(&[]);
+            out.instruction(typed::I32_CONST);
+            out.instruction(typed::IF);
+            out.instruction(typed::I32_RESULT);
+            out.instruction(typed::local_get(first));
+            if let Some(ty) = second {
+                out.instruction(typed::ELSE);
+                out.instruction(typed::local_get(ty));
+            }
+            out.instruction(typed::END);
+            out.instruction(typed::DROP);
+            assert_eq!(out.balanced(0), first == ValType::I32 && second == Some(ValType::I32));
+        }
+    }
+}
+
+#[test]
+fn branch_can_target_the_block_or_its_function() {
+    for depth in 0..=2 {
+        let mut out = TypedEmit::new(&[]);
+        out.instruction(typed::BLOCK);
+        out.instruction(typed::VOID);
+        out.instruction(typed::branch(depth));
+        out.instruction(typed::END);
+        assert_eq!(out.balanced(0), depth <= 1);
     }
 }
 
