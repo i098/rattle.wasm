@@ -38,7 +38,7 @@ impl<'a> Codegen<'a> {
                     let next_info = self.shape_place_info(field_shape, info.unaligned);
                     if offset != 0 {
                         self.i64_const(offset);
-                        self.op(0x7c);
+                        self.op(typed::I64_ADD);
                     }
                     info = next_info;
                 }
@@ -57,16 +57,16 @@ impl<'a> Codegen<'a> {
                     let next_info = self.shape_place_info(element_shape, info.unaligned);
                     self.emit_operand_scalar(index_operand)?;
                     self.i64_const(stride);
-                    self.op(0x7e);
-                    self.op(0x7c);
+                    self.op(typed::I64_MUL);
+                    self.op(typed::I64_ADD);
                     info = next_info;
                 }
                 Projection::Further(count) => {
                     let stride = info.size;
                     self.emit_operand_scalar(count)?;
                     self.i64_const(stride);
-                    self.op(0x7e);
-                    self.op(0x7c);
+                    self.op(typed::I64_MUL);
+                    self.op(typed::I64_ADD);
                 }
                 Projection::Unaligned => {
                     info.unaligned = true;
@@ -109,7 +109,7 @@ impl<'a> Codegen<'a> {
             Rvalue::Load(place) => {
                 if size == 0 {
                     let _ = self.emit_place_address(place)?;
-                    self.op(0x1a);
+                    self.op(typed::DROP);
                     return Ok(());
                 }
                 self.local_address(local);
@@ -158,7 +158,7 @@ impl<'a> Codegen<'a> {
                 self.local_address(src_local);
                 if offset != 0 {
                     self.i64_const(offset);
-                    self.op(0x7c);
+                    self.op(typed::I64_ADD);
                 }
                 self.i64_const(copy_size);
                 self.memory_copy();
@@ -254,7 +254,7 @@ impl<'a> Codegen<'a> {
                 if stride == 1 {
                     self.local_address(local);
                     self.emit_operand_scalar(operand)?;
-                    self.op(0xa7);
+                    self.op(typed::I32_WRAP_I64);
                     self.i64_const(total);
                     self.memory_fill();
                     return Ok(());
@@ -264,7 +264,7 @@ impl<'a> Codegen<'a> {
                 self.begin_offset_loop(offset);
                 self.local_address(local);
                 self.local_get(offset);
-                self.op(0x7c);
+                self.op(typed::I64_ADD);
                 self.local_get(value);
                 self.store_scalar_op(scalar, element.align());
                 self.end_offset_loop(offset, stride, total);
@@ -286,7 +286,7 @@ impl<'a> Codegen<'a> {
                 self.begin_offset_loop(offset);
                 self.local_address(local);
                 self.local_get(offset);
-                self.op(0x7c);
+                self.op(typed::I64_ADD);
                 self.local_address(from);
                 self.i64_const(stride);
                 self.memory_copy();
@@ -309,8 +309,8 @@ impl<'a> Codegen<'a> {
     {
         self.i64_const(0);
         self.local_set(offset);
-        self.op(0x03);
-        self.op(0x40);
+        self.op(typed::LOOP);
+        self.op(typed::VOID);
     }
 
     pub(super) fn end_offset_loop(&mut self, offset: I64Local, stride: u64, total: u64)
@@ -327,13 +327,13 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(offset);
         self.i64_const(stride);
-        self.op(0x7c);
+        self.op(typed::I64_ADD);
         self.local_tee(offset);
         self.i64_const(total);
-        self.op(0x54);
-        self.op(0x0d);
+        self.op(typed::I64_LT_U);
+        self.op(typed::branch_if(0));
         self.uleb32(0);
-        self.op(0x0b);
+        self.op(typed::END);
     }
 
     pub(super) fn assign_construct(
@@ -381,7 +381,7 @@ impl<'a> Codegen<'a> {
                     self.local_address(dest);
                     if offset != 0 {
                         self.i64_const(offset);
-                        self.op(0x7c);
+                        self.op(typed::I64_ADD);
                     }
                     self.emit_operand_scalar(operand)?;
                     self.store_scalar_op(field_scalar, field_layout.align());
@@ -393,7 +393,7 @@ impl<'a> Codegen<'a> {
                             self.local_address(dest);
                             if offset != 0 {
                                 self.i64_const(offset);
-                                self.op(0x7c);
+                                self.op(typed::I64_ADD);
                             }
                             self.store_wide_constant(operand, field_size)?;
                             index += 1;
@@ -407,7 +407,7 @@ impl<'a> Codegen<'a> {
                         self.local_address(dest);
                         if offset != 0 {
                             self.i64_const(offset);
-                            self.op(0x7c);
+                            self.op(typed::I64_ADD);
                         }
                         self.local_address(src_local);
                         self.i64_const(field_size);
@@ -429,7 +429,7 @@ impl<'a> Codegen<'a> {
             self.local_address(dest);
             if tag_offset != 0 {
                 self.i64_const(tag_offset);
-                self.op(0x7c);
+                self.op(typed::I64_ADD);
             }
             self.i64_const(mask_bits(number, tag_bits(tag_size)?));
             self.store_tag_op(tag_size)?;
@@ -449,7 +449,7 @@ impl<'a> Codegen<'a> {
             8 => 0x37,
             _ => return Err(Refusal::IllTyped),
         };
-        self.op(opcode);
+        self.op(typed::memory(opcode));
         self.uleb32(0);
         self.uleb64(0);
         Ok(())
@@ -468,7 +468,7 @@ impl<'a> Codegen<'a> {
         };
         let otherwise = self.shape_untagged(shape).unwrap_or(0) as u64;
         if tag_size == 0 {
-            self.op(0x1a);
+            self.op(typed::DROP);
             self.i64_const(otherwise);
             return Ok(());
         }
@@ -481,9 +481,9 @@ impl<'a> Codegen<'a> {
         };
         if tag_offset != 0 {
             self.i64_const(tag_offset);
-            self.op(0x7c);
+            self.op(typed::I64_ADD);
         }
-        self.op(opcode);
+        self.op(typed::memory(opcode));
         self.uleb32(0);
         self.uleb64(0);
         let number = self.tmp_i64;
@@ -502,8 +502,8 @@ impl<'a> Codegen<'a> {
             self.local_get(found);
             self.local_get(number);
             self.i64_const(mask_bits(tagged, tag_bits(tag_size)?));
-            self.op(0x51);
-            self.op(0x1b);
+            self.op(typed::I64_EQ);
+            self.op(typed::SELECT);
             self.local_set(found);
         }
         self.local_get(found);
@@ -540,7 +540,7 @@ impl<'a> Codegen<'a> {
                 self.emit_operand_scalar(to)?;
                 self.emit_operand_scalar(byte)?;
                 // `memory.fill` takes the byte as an `i32`.
-                self.op(0xa7);
+                self.op(typed::I32_WRAP_I64);
                 self.emit_operand_scalar(size)?;
                 self.memory_fill();
                 Ok(())
@@ -575,37 +575,37 @@ impl<'a> Codegen<'a> {
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         // block $done, loop $next
-        self.op(0x02);
-        self.op(0x40);
-        self.op(0x03);
-        self.op(0x40);
+        self.op(typed::BLOCK);
+        self.op(typed::VOID);
+        self.op(typed::LOOP);
+        self.op(typed::VOID);
         self.local_get(size);
-        self.op(0x50);
-        self.op(0x0d);
+        self.op(typed::I64_EQZ);
+        self.op(typed::branch_if(1));
         self.uleb32(1);
         self.load_byte(left);
         self.load_byte(right);
-        self.op(0x52);
+        self.op(typed::I64_NE);
         // if the bytes differ: order = left < right ? -1 : 1, then leave
-        self.op(0x04);
-        self.op(0x40);
+        self.op(typed::IF);
+        self.op(typed::VOID);
         self.i64_const(u64::MAX);
         self.i64_const(1);
         self.load_byte(left);
         self.load_byte(right);
-        self.op(0x54);
-        self.op(0x1b);
+        self.op(typed::I64_LT_U);
+        self.op(typed::SELECT);
         self.local_set(order);
-        self.op(0x0c);
+        self.op(typed::branch(2));
         self.uleb32(2);
-        self.op(0x0b);
+        self.op(typed::END);
         self.add_to_local(left, 1);
         self.add_to_local(right, 1);
         self.add_to_local(size, u64::MAX);
-        self.op(0x0c);
+        self.op(typed::branch(0));
         self.uleb32(0);
-        self.op(0x0b);
-        self.op(0x0b);
+        self.op(typed::END);
+        self.op(typed::END);
     }
 
     /// The byte at `local`'s address, zero-extended to an i64.
@@ -615,7 +615,7 @@ impl<'a> Codegen<'a> {
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
         self.local_get(local);
-        self.op(0x31);
+        self.op(typed::I64_LOAD8_U);
         self.uleb32(0);
         self.uleb64(0);
     }
@@ -645,7 +645,7 @@ impl<'a> Codegen<'a> {
             8 => (1, 3),
             _ => (1, Codegen::align_exp(bytes, bytes)),
         };
-        self.op(0xfe);
+        self.op(typed::atomic(atomic));
         self.uleb32(base + index);
         self.uleb32(align);
         self.uleb64(0);
@@ -662,7 +662,7 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(local);
         self.i64_const(bits);
-        self.op(0x7c);
+        self.op(typed::I64_ADD);
         self.local_set(local);
     }
 

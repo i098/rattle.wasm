@@ -26,11 +26,11 @@ ghost { use RattleLanguage.Syntax as Mir };
 ghost { from RattleLanguage.Proofs.Usable.Conditions use IsPowerOfTwo };
 
 use crate::abi::{self, MAX_LOCAL, Passing, Scalar, Signature, TyInfo, ValType, ValueKind};
-use crate::encode::Emit;
 use crate::pointers;
 use crate::refusal::{Refusal, to_index};
 use crate::runtime;
 use crate::tables;
+use crate::typed::{self, Instruction, TypedEmit};
 use crate::wasi;
 use locals::*;
 use base::ItemId;
@@ -259,7 +259,7 @@ struct Codegen<'a> {
     signature: &'a Signature,
     locals: Vec<LocalInfo>,
     local_types: Vec<Ty>,
-    out: Emit,
+    out: TypedEmit,
     frame_size: u64,
     frame_align: u64,
     /// The end of the frame that the body has allocated so far.
@@ -505,7 +505,7 @@ impl<'a> Codegen<'a> {
             signature,
             locals,
             local_types,
-            out: Emit::new(),
+            out: TypedEmit::new(signature.wasm_results.as_slice()),
             frame_size,
             frame_align,
             frame_end,
@@ -572,12 +572,12 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    fn op(&mut self, byte: u8)
-        ensures out { specs.Appends self.old.out self.new.out [ byte ] }
+    fn op(&mut self, instruction: Instruction<'_>)
+        ensures out { specs.Appends self.old.out self.new.out [ instruction ] }
         ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
-        self.out.byte(byte);
+        self.out.instruction(instruction);
     }
 
     /// An immediate in LEB128, for the lowerings' memory arguments and indexes.
@@ -602,7 +602,7 @@ impl<'a> Codegen<'a> {
         ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
-        self.op(0x42);
+        self.op(typed::I64_CONST);
         self.out.i64_bits(bits);
     }
 
@@ -613,7 +613,7 @@ impl<'a> Codegen<'a> {
         ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
-        self.op(0x41);
+        self.op(typed::I32_CONST);
         self.out.i64(value as i64);
     }
 
@@ -624,7 +624,7 @@ impl<'a> Codegen<'a> {
         ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
-        self.op(0x20);
+        self.op(typed::local_get(local.ty()));
         self.out.u32(local.index());
     }
 
@@ -635,7 +635,7 @@ impl<'a> Codegen<'a> {
         ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
-        self.op(0x21);
+        self.op(typed::local_set(local.ty()));
         self.out.u32(local.index());
     }
 
@@ -646,7 +646,7 @@ impl<'a> Codegen<'a> {
         ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
-        self.op(0x22);
+        self.op(typed::local_tee(local.ty()));
         self.out.u32(local.index());
     }
 
@@ -655,7 +655,7 @@ impl<'a> Codegen<'a> {
         ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
-        self.op(0xfc);
+        self.op(typed::MEMORY_COPY);
         self.out.u32(0x0a);
         self.out.u32(0x00);
         self.out.u32(0x00);
@@ -666,7 +666,7 @@ impl<'a> Codegen<'a> {
         ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
-        self.op(0xfc);
+        self.op(typed::MEMORY_FILL);
         self.out.u32(0x0b);
         self.out.u32(0x00);
     }
@@ -693,7 +693,7 @@ impl<'a> Codegen<'a> {
         self.local_get(self.frame_local);
         if offset != 0 {
             self.i64_const(offset);
-            self.op(0x7c);
+            self.op(typed::I64_ADD);
         }
     }
 
@@ -719,18 +719,18 @@ impl<'a> Codegen<'a> {
     {
         // The alignment may take more than frame_size from sp, so a return restores sp itself,
         // not fp + frame_size.
-        self.op(0x23);
+        self.op(typed::GLOBAL_GET);
         self.uleb32(0);
         self.local_tee(self.sp_local);
         self.i64_const(self.frame_size);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         if self.frame_align > 1 {
             let mask = !(self.frame_align - 1);
             self.i64_const(mask);
-            self.op(0x83);
+            self.op(typed::I64_AND);
         }
         self.local_tee(self.frame_local);
-        self.op(0x24);
+        self.op(typed::GLOBAL_SET);
         self.uleb32(0);
     }
 
@@ -813,7 +813,7 @@ impl<'a> Codegen<'a> {
             Scalar::Float(Format::Binary64) => 0x2b,
         };
         let width = scalar.bytes();
-        self.op(opcode);
+        self.op(typed::memory(opcode));
         self.out.u32(Self::align_exp(align, width));
         self.out.u64(offset);
     }
@@ -845,7 +845,7 @@ impl<'a> Codegen<'a> {
             Scalar::Float(Format::Binary64) => 0x39,
         };
         let width = scalar.bytes();
-        self.op(opcode);
+        self.op(typed::memory(opcode));
         self.out.u32(Self::align_exp(align, width));
         self.out.u64(offset);
     }
@@ -869,7 +869,7 @@ impl<'a> Codegen<'a> {
             }
             Scalar::Float(Format::Binary32) => {
                 let value = (bits & 0xffff_ffff) as u32;
-                self.op(0x43);
+                self.op(typed::F32_CONST);
                 self.out.byte((value & 0xff) as u8);
                 self.out.byte(((value >> 8) & 0xff) as u8);
                 self.out.byte(((value >> 16) & 0xff) as u8);
@@ -884,7 +884,7 @@ impl<'a> Codegen<'a> {
         ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
-        self.op(0x44);
+        self.op(typed::F64_CONST);
         self.out.byte((bits & 0xff) as u8);
         self.out.byte(((bits >> 8) & 0xff) as u8);
         self.out.byte(((bits >> 16) & 0xff) as u8);
@@ -945,26 +945,26 @@ impl<'a> Codegen<'a> {
         match scalar {
             Scalar::Bool => {
                 self.i64_const(1);
-                self.op(0x83);
+                self.op(typed::I64_AND);
             }
             Scalar::Signed(int) => match int.width() {
-                8 => self.op(0xc2),
-                16 => self.op(0xc3),
-                32 => self.op(0xc4),
+                8 => self.op(typed::I64_EXTEND8_S),
+                16 => self.op(typed::I64_EXTEND16_S),
+                32 => self.op(typed::I64_EXTEND32_S),
                 _ => {}
             },
             Scalar::Unsigned(int) => match int.width() {
                 8 => {
                     self.i64_const(0xff);
-                    self.op(0x83);
+                    self.op(typed::I64_AND);
                 }
                 16 => {
                     self.i64_const(0xffff);
-                    self.op(0x83);
+                    self.op(typed::I64_AND);
                 }
                 32 => {
                     self.i64_const(0xffff_ffff);
-                    self.op(0x83);
+                    self.op(typed::I64_AND);
                 }
                 _ => {}
             },
@@ -1157,12 +1157,12 @@ impl<'a> Codegen<'a> {
         self.emit_operand_scalar(subject)?;
         if width < 64 {
             self.i64_const((1u64 << width) - 1);
-            self.op(0x83);
+            self.op(typed::I64_AND);
         }
         self.local_set(self.tmp_i64);
 
-        self.op(0x02);
-        self.op(0x40);
+        self.op(typed::BLOCK);
+        self.op(typed::VOID);
         let done_index = self.control.len();
         self.control.push(false);
 
@@ -1173,7 +1173,7 @@ impl<'a> Codegen<'a> {
         };
         self.emit_arms(arms, otherwise, width_mask, done_index)?;
         let _ = self.control.pop();
-        self.op(0x0b);
+        self.op(typed::END);
         Ok(())
     }
 
@@ -1225,16 +1225,16 @@ impl<'a> Codegen<'a> {
                 let key_bits = (key & u64::MAX as u128) as u64;
                 self.local_get(self.tmp_i64);
                 self.i64_const(key_bits);
-                self.op(0x51);
-                self.op(0x04);
-                self.op(0x40);
+                self.op(typed::I64_EQ);
+                self.op(typed::IF);
+                self.op(typed::VOID);
                 self.control.push(false);
                 self.emit_body(body.clone())?;
                 let depth = self.branch_depth(done)?;
-                self.op(0x0c);
+                self.op(typed::branch(depth));
                 self.out.u32(depth);
                 let _ = self.control.pop();
-                self.op(0x0b);
+                self.op(typed::END);
             }
         }
         Ok(())
@@ -1303,7 +1303,7 @@ impl<'a> Codegen<'a> {
                         }
                         let size = info.size;
                         if size == 0 {
-                            self.op(0x1a);
+                            self.op(typed::DROP);
                             return Ok(());
                         }
                         self.local_address(src_local);
@@ -1312,7 +1312,7 @@ impl<'a> Codegen<'a> {
                         Ok(())
                     }
                     ValueKind::Unit => {
-                        self.op(0x1a);
+                        self.op(typed::DROP);
                         Ok(())
                     }
                 }
@@ -1328,35 +1328,35 @@ impl<'a> Codegen<'a> {
             Statement::Cond(condition, on_true, on_false) => {
                 self.emit_operand_scalar(condition)?;
                 self.i64_const(0);
-                self.op(0x52);
-                self.op(0x04);
-                self.op(0x40);
+                self.op(typed::I64_NE);
+                self.op(typed::IF);
+                self.op(typed::VOID);
                 self.control.push(false);
                 self.emit_body(on_true)?;
-                self.op(0x05);
+                self.op(typed::ELSE);
                 self.emit_body(on_false)?;
                 let _ = self.control.pop();
-                self.op(0x0b);
+                self.op(typed::END);
                 Ok(())
             }
             Statement::Block(body) => {
-                self.op(0x02);
-                self.op(0x40);
+                self.op(typed::BLOCK);
+                self.op(typed::VOID);
                 self.control.push(true);
                 self.emit_body(body)?;
                 let _ = self.control.pop();
-                self.op(0x0b);
+                self.op(typed::END);
                 Ok(())
             }
             Statement::Loop(body) => {
-                self.op(0x03);
-                self.op(0x40);
+                self.op(typed::LOOP);
+                self.op(typed::VOID);
                 self.control.push(true);
                 self.emit_body(body)?;
-                self.op(0x0c);
+                self.op(typed::branch(0));
                 self.out.u32(0);
                 let _ = self.control.pop();
-                self.op(0x0b);
+                self.op(typed::END);
                 Ok(())
             }
             Statement::Exit(depth) => {
@@ -1377,7 +1377,7 @@ impl<'a> Codegen<'a> {
                     return Err(Refusal::IllTyped);
                 };
                 let branch = self.branch_depth(index)?;
-                self.op(0x0c);
+                self.op(typed::branch(branch));
                 self.out.u32(branch);
                 Ok(())
             }
@@ -1391,13 +1391,13 @@ impl<'a> Codegen<'a> {
             }
             Statement::Abort(kind) => {
                 match kind {
-                    AbortKind::UserAbort => self.op(0x00),
+                    AbortKind::UserAbort => self.op(typed::UNREACHABLE),
                     _ => self.trap_overflow(),
                 }
                 Ok(())
             }
             Statement::Unreachable => {
-                self.op(0x00);
+                self.op(typed::UNREACHABLE);
                 Ok(())
             }
             other => Err(Refusal::lacks_value(&other)),
@@ -1408,8 +1408,11 @@ impl<'a> Codegen<'a> {
             IfOk result λ _. (prefix : List ℕ) × (self.new.out ≡ prefix ++ self.old.out ++ [ 0x00, 0x0b ])
         }
     {
+        if !self.out.balanced(0) {
+            return Err(Refusal::IllTyped);
+        }
         let body = self.out.bytes().to_vec();
-        self.out = Emit::new();
+        self.out = TypedEmit::new(self.signature.wasm_results.as_slice());
         self.frame_size = align_up(self.frame_high, self.frame_align)?;
         self.emit_prologue()?;
         let shift = to_index(self.out.len())?;
@@ -1419,9 +1422,15 @@ impl<'a> Codegen<'a> {
         for site in self.indirect.iter_mut() {
             site.offset = site.offset.checked_add(shift).ok_or(Refusal::TooLarge)?;
         }
+        if !self.out.balanced(0) {
+            return Err(Refusal::IllTyped);
+        }
         self.out.raw(&body);
-        self.op(0x00);
-        self.op(0x0b);
+        self.op(typed::UNREACHABLE);
+        self.op(typed::END);
+        if !self.out.complete() {
+            return Err(Refusal::IllTyped);
+        }
         Ok(())
     }
 
@@ -1438,7 +1447,11 @@ impl<'a> Codegen<'a> {
         ensures grows { specs.Grows self.old.out self.new.out }
     {
         while let Some(statement) = body.next() {
+            let depth = self.out.depth();
             self.emit_statement(statement)?;
+            if !self.out.balanced(depth) {
+                return Err(Refusal::IllTyped);
+            }
         }
         Ok(())
     }
@@ -1456,7 +1469,7 @@ impl<'a> Codegen<'a> {
 
 /// An atomic instruction, before its width is chosen.
 #[derive(Clone, Copy)]
-enum Atomic {
+pub(crate) enum Atomic {
     Load,
     Store,
     /// A read-modify-write, by the opcode of its full-width i32 form.
@@ -1469,7 +1482,7 @@ const RMW_AND: u8 = 0x2c;
 const RMW_OR: u8 = 0x33;
 const RMW_XOR: u8 = 0x3a;
 const RMW_XCHG: u8 = 0x41;
-const RMW_CMPXCHG: u8 = 0x48;
+pub(crate) const RMW_CMPXCHG: u8 = 0x48;
 
 /// An atomic's scalar. Wasm has no atomic float access, so a float is refused.
 fn atomic_scalar(ty: Ty) -> Result<Scalar, Refusal>

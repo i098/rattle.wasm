@@ -11,7 +11,7 @@
 //! Source code makes only some of MIR's operations on vectors. The others, such as masked loads
 //! and gathers, come only from MIR written by hand, and are refused.
 
-use super::Codegen;
+use super::{Codegen, typed};
 use crate::abi::{self, Scalar, ValueKind};
 use crate::refusal::Refusal;
 use layout::{Kind, ShapeId};
@@ -177,7 +177,7 @@ impl<'a> Codegen<'a> {
                 self.local_get(self.frame_local);
                 if buffer != 0 {
                     self.i64_const(buffer);
-                    self.op(0x7c);
+                    self.op(typed::I64_ADD);
                 }
             } else {
                 self.local_address(local);
@@ -190,7 +190,7 @@ impl<'a> Codegen<'a> {
             self.local_get(self.frame_local);
             if buffer != 0 {
                 self.i64_const(buffer);
-                self.op(0x7c);
+                self.op(typed::I64_ADD);
             }
             self.i64_const(info.size);
             self.memory_copy();
@@ -221,7 +221,7 @@ impl<'a> Codegen<'a> {
                 self.emit_in_lane(test, lane, Scalar::Bool)?;
                 // 0 or 1 times -1 is 0 or all ones, then kept to the lane's width.
                 self.i64_const(u64::MAX);
-                self.op(0x7e);
+                self.op(typed::I64_MUL);
                 self.canonicalize(lanes.scalar);
                 Ok(())
             }
@@ -229,7 +229,7 @@ impl<'a> Codegen<'a> {
                 self.emit_lane_operand(on_true, lane)?;
                 self.emit_lane_operand(on_false, lane)?;
                 self.emit_mask(mask, lane)?;
-                self.op(0x1b);
+                self.op(typed::SELECT);
                 Ok(())
             }
             VectorOp::Shuffle(first, second, ref indices) => {
@@ -250,25 +250,25 @@ impl<'a> Codegen<'a> {
             Mask::TrueLanes(source) => {
                 self.emit_lane_operand(source, lane)?;
                 // i32.wrap_i64
-                self.op(0xa7);
+                self.op(typed::I32_WRAP_I64);
             }
             Mask::TopBits(source) => {
                 let bits = self.lane_scalar(source)?.bits() as u64;
                 self.emit_lane_operand(source, lane)?;
                 self.i64_const(bits - 1);
                 // i64.shr_u, then the low bit.
-                self.op(0x88);
+                self.op(typed::I64_SHR_U);
                 self.i64_const(1);
-                self.op(0x83);
-                self.op(0xa7);
+                self.op(typed::I64_AND);
+                self.op(typed::I32_WRAP_I64);
             }
             Mask::SetBits(source) => {
                 self.emit_operand_scalar(source)?;
                 self.i64_const(lane);
-                self.op(0x88);
+                self.op(typed::I64_SHR_U);
                 self.i64_const(1);
-                self.op(0x83);
-                self.op(0xa7);
+                self.op(typed::I64_AND);
+                self.op(typed::I32_WRAP_I64);
             }
             Mask::FirstLanes(_) => return Err(Refusal::lacks_value(&mask)),
         }
@@ -333,25 +333,25 @@ impl<'a> Codegen<'a> {
         self.emit_lane_operand(indices, lane)?;
         self.local_tee(index);
         self.i64_const(entries.count);
-        self.op(0x54);
+        self.op(typed::I64_LT_U);
         // i64.extend_i32_u
-        self.op(0xad);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(inside);
         // Past the table, the load reads its first lane, and the select gives 0.
         self.local_address(table);
         self.local_get(index);
         self.i64_const(0);
         self.local_get(inside);
-        self.op(0xa7);
-        self.op(0x1b);
+        self.op(typed::I32_WRAP_I64);
+        self.op(typed::SELECT);
         self.i64_const(entries.size);
-        self.op(0x7e);
-        self.op(0x7c);
+        self.op(typed::I64_MUL);
+        self.op(typed::I64_ADD);
         self.load_scalar_at(entries.scalar, entries.align, 0);
         self.emit_scalar_constant(entries.scalar, 0);
         self.local_get(inside);
-        self.op(0xa7);
-        self.op(0x1b);
+        self.op(typed::I32_WRAP_I64);
+        self.op(typed::SELECT);
         Ok(())
     }
 
@@ -404,14 +404,14 @@ impl<'a> Codegen<'a> {
         self.i64_const(0);
         for lane in 0..lanes.count {
             self.emit_mask(mask, lane)?;
-            self.op(0xad);
+            self.op(typed::I64_EXTEND_I32_U);
             if lane != 0 {
                 self.i64_const(lane);
                 // i64.shl
-                self.op(0x86);
+                self.op(typed::I64_SHL);
             }
             // i64.or
-            self.op(0x84);
+            self.op(typed::I64_OR);
         }
         self.store_scalar_op(scalar, align);
         Ok(())

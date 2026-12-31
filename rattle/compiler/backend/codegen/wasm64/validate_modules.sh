@@ -5,14 +5,14 @@
 # validate_modules.sh TESTS WASMTIME: runs the unit tests, which keep each module they make in
 # `$WASM64_MODULES`, and has wasmtime compile each one. Compiling validates the whole module, so a
 # value of one wasm type in a local of another is refused here, where a byte-level assertion in a
-# test would not see it. The tests' own pass or fail is `wasm64_backend_tests_run`'s to report.
+# test would not see it.
 set -eu
 tests=$(realpath -s "$1")
 wasmtime=$(realpath -s "$2")
 modules=$(mktemp -d)
 trap 'rm -rf "$modules"' EXIT
 
-WASM64_MODULES=$modules "$tests" > /dev/null 2>&1 || true
+WASM64_MODULES=$modules "$tests"
 
 count=0 failed=0
 for module in "$modules"/*.wasm; do

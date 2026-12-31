@@ -2,16 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::abi::{self, Passing, Scalar, TyInfo, ValType, ValueKind};
-use crate::codegen::{compile_function, CallSite, CompiledFunction};
+use crate::codegen::{self, CallSite, CompiledFunction, Places};
 use crate::encode::Emit;
 use crate::link::{self, LinkError};
 use crate::module::{self, Entry, Export, HostImport, Options};
 use crate::object::{
-    compile_object, decode_object, encode_object, FunctionObject, Import, Object, ObjectError,
+    self, decode_object, encode_object, FunctionObject, Import, Object, ObjectError,
     MAGIC,
 };
 use crate::refusal::Refusal;
 use crate::runtime;
+use crate::typed::{self, TypedEmit};
 use crate::wasi;
 use base::ItemId;
 use mir::AbortKind;
@@ -19,8 +20,8 @@ use layout::{ItemMap, Layouts};
 use limits::CompilationConfig;
 use mir::{
     ArmBuf, BinaryOp, BodyBuf, BulkOp, Declaration, Entry as MirEntry, Format, Function, Generics,
-    IntTy, Intrinsic, List, Mode, Operand, Place, Projection, Repr, Rvalue, Statement, SystemCall,
-    Term, TermBuf, Ty, TypeDefinition,
+    IntTy, Intrinsic, List, Mode, Operand, Ordering, Place, Projection, Repr, Rounding, Rvalue,
+    Statement, SystemCall, Term, TermBuf, Ty, TypeDefinition, UnaryOp, VectorOp, WideOp,
 };
 
 /// Keeps a module that a test made in the folder that `$WASM64_MODULES` names, if it is set, so
@@ -40,6 +41,51 @@ fn kept(bytes: Vec<u8>) -> Vec<u8> {
         }
         index += 1;
     }
+}
+
+#[unconfined]
+fn compile_function<'a>(
+    function: &'a Function<'a>,
+    layouts: &'a Layouts<'a>,
+    signatures: &'a [abi::Signature],
+    ids: &'a [(ItemId, u32)],
+    signature: &'a abi::Signature,
+) -> Result<CompiledFunction, Refusal> {
+    let compiled = codegen::compile_function(function, layouts, signatures, ids, signature)?;
+    let function = module::ModuleFunction {
+        params: signature.wasm_params.clone(),
+        results: signature.wasm_results.clone(),
+        locals: compiled.locals.clone(),
+        code: compiled.code.clone(),
+    };
+    kept(module::assemble_module(&[function], &[], Options::default())?);
+    Ok(compiled)
+}
+
+#[unconfined]
+fn keep_object(object: &Object, options: Options) {
+    let mut host = Vec::new();
+    for import in &object.imports {
+        host.push(HostImport {
+            id: import.id,
+            module: "env",
+            name: "external",
+            params: import.params.clone(),
+            results: import.results.clone(),
+        });
+    }
+    let bytes = link_with_host(std::slice::from_ref(object), &host, &[], options).unwrap();
+    assert!(section(&bytes, 10).is_some());
+}
+
+#[unconfined]
+fn compile_object(
+    entries: &[Entry<'_>],
+    declarations: &[(ItemId, abi::Signature)],
+) -> Result<Object, Refusal> {
+    let object = object::compile_object(entries, declarations)?;
+    keep_object(&object, Options::default());
+    Ok(object)
 }
 
 #[unconfined]
@@ -100,9 +146,12 @@ fn make_function<'a>(
 }
 
 fn pair_items() -> ItemMap {
+    pair_with_fields([u64_ty(), u64_ty()])
+}
+
+fn pair_with_fields(fields: [Ty; 2]) -> ItemMap {
     let mut items = ItemMap::new(CompilationConfig::default());
     let pair_id = ItemId::root("Pair");
-    let fields = [Ty::Int(IntTy::U64), Ty::Int(IntTy::U64)];
     let variants = [List::new(&fields)];
     let declaration = Declaration::Type(TypeDefinition {
         generics: Generics {
@@ -1736,17 +1785,15 @@ fn host_import_is_no_export_or_table_entry() {
         ),
         Err(LinkError::Undefined(runtime::proc_exit_id()))
     );
-    assert!(
-        link::link_with_data(
-            objects.as_slice(),
-            host.as_slice(),
-            &exports,
-            module::Placement::none(),
-            &[main],
-            runtime::options()
-        )
-        .is_ok()
-    );
+    let bytes = link::link_with_data(
+        objects.as_slice(),
+        host.as_slice(),
+        &exports,
+        module::Placement::none(),
+        &[main],
+        runtime::options(),
+    ).unwrap();
+    kept(bytes);
 }
 
 #[test]
@@ -2106,5 +2153,153 @@ fn a_repeated_float_fills_an_array() {
         let entries = [Entry { id, function: &function, layouts: &layouts }];
         let exports = [Export { name: "fill", id }];
         assert!(compile_module(&entries, &exports, Options::default()).is_ok());
+    }
+}
+
+#[test]
+fn emitter_checks_operand_types_and_depth() {
+    let types = [ValType::I32, ValType::I64, ValType::F32, ValType::F64];
+    for input in types {
+        for output in types {
+            for count in 0..=2 {
+                let mut out = TypedEmit::new(&[]);
+                for _ in 0..count {
+                    out.instruction(typed::local_get(input));
+                }
+                out.instruction(typed::local_set(output));
+                assert_eq!(out.balanced(0), count == 1 && input == output);
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn check_lowering(
+    items: &ItemMap,
+    terms: &TermBuf,
+    params: &[Ty],
+    result: Ty,
+    vars: &[Ty],
+    body: &BodyBuf,
+    shared: bool,
+) {
+    let function = make_function(terms, params, result, vars, body);
+    let layouts = lay_out(&function.generics, items).unwrap();
+    let entries = [Entry { id: ItemId::root("lower"), function: &function, layouts: &layouts }];
+    let mut places = Places::none();
+    places.items = Some(items);
+    places.threads = shared;
+    let object = object::compile_named(&entries, &[], places).unwrap();
+    let mut options = Options::default();
+    if shared {
+        options.import_shared_memory = true;
+        options.max_pages = Some(2);
+    }
+    keep_object(&object, options);
+}
+
+#[unconfined]
+fn check_assignment(params: &[Ty], result: Ty, value: Rvalue<'_>) {
+    let items = ItemMap::new(CompilationConfig::default());
+    let mut body = BodyBuf::new();
+    let dest = params.len() as u32;
+    body.push(&Statement::Assign(dest, value));
+    body.push(&Statement::Return(Operand::Copy(dest)));
+    check_lowering(&items, &TermBuf::new(), params, result, &[result], &body, false);
+}
+
+#[test]
+fn rounding_keeps_the_checked_float_for_the_store() {
+    for format in [Format::Binary32, Format::Binary64] {
+        let to = Ty::Float(format);
+        for source in [Format::Binary32, Format::Binary64] {
+            let from = Ty::MaybeNan(source);
+            check_assignment(&[from], to, Rvalue::RoundingCast(Mode::Strict, from, to, Operand::Copy(0)));
+        }
+        for rounding in [
+            Rounding::TowardZero, Rounding::TowardNegative, Rounding::TowardPositive,
+            Rounding::TiesEven, Rounding::TiesAway,
+        ] {
+            check_assignment(&[to], to, Rvalue::Unary(
+                UnaryOp::ToWhole(Mode::Strict, rounding), to, Operand::Copy(0),
+            ));
+        }
+        check_assignment(&[to], i64_ty(), Rvalue::SaturatingCast(to, i64_ty(), Operand::Copy(0)));
+    }
+}
+
+#[test]
+fn overflowing_arithmetic_stores_only_the_result_and_flag() {
+    for int in [IntTy::I64, IntTy::U64, IntTy::I128, IntTy::U128] {
+        let ty = Ty::Int(int);
+        let items = pair_with_fields([ty, Ty::Bool]);
+        let terms = pair_terms();
+        let pair = Ty::Term(0);
+        for op in [WideOp::OverflowingAdd, WideOp::OverflowingSub, WideOp::OverflowingMul] {
+            let args = [Operand::Copy(0), Operand::Copy(1)];
+            let mut block = BodyBuf::new();
+            block.push(&Statement::Assign(2, Rvalue::Intrinsic(
+                Intrinsic::Wide(op, pair), List::new(&args),
+            )));
+            let mut body = BodyBuf::new();
+            body.push_block(&mut block);
+            body.push(&Statement::Return(Operand::Copy(2)));
+            check_lowering(&items, &terms, &[ty, ty], pair, &[pair], &body, false);
+        }
+    }
+}
+
+#[test]
+fn saturation_and_division_balance_both_branches() {
+    for int in [IntTy::I64, IntTy::U64, IntTy::I128, IntTy::U128] {
+        let ty = Ty::Int(int);
+        for op in [
+            BinaryOp::Add(Mode::Saturating), BinaryOp::Sub(Mode::Saturating),
+            BinaryOp::Mul(Mode::Saturating), BinaryOp::Div(Mode::Strict), BinaryOp::Div(Mode::Wrapping),
+        ] {
+            check_assignment(&[ty, ty], ty, Rvalue::Binary(op, ty, Operand::Copy(0), Operand::Copy(1)));
+        }
+    }
+}
+
+#[test]
+fn atomic_operations_in_a_storage_and_witness_scope() {
+    let items = ItemMap::new(CompilationConfig::default());
+    let order = Ordering::SeqCst;
+    let mut operations = BodyBuf::new();
+    let args = [Operand::Copy(2), Operand::Copy(1), Operand::Copy(1)];
+    operations.push(&Statement::Assign(3, Rvalue::Intrinsic(
+        Intrinsic::AtomicStore(order, u32_ty()), List::new(&args[..2]),
+    )));
+    operations.push(&Statement::Assign(4, Rvalue::Intrinsic(
+        Intrinsic::AtomicLoad(order, u32_ty()), List::new(&args[..1]),
+    )));
+    operations.push(&Statement::Assign(4, Rvalue::Intrinsic(
+        Intrinsic::CompareExchange(order, u32_ty()), List::new(&args),
+    )));
+    operations.push(&Statement::Return(Operand::Copy(4)));
+    let mut scope = BodyBuf::new();
+    scope.push(&Statement::WithStorage(2, u32_ty(), operations.as_body()));
+    let mut body = BodyBuf::new();
+    body.push(&Statement::WithWitness(
+        Operand::Copy(0), ItemId::root("Witness"), List::empty(), List::new(&[u32_ty()]), scope.as_body(),
+    ));
+    check_lowering(&items, &TermBuf::new(), &[Ty::NonNull, u32_ty()], u32_ty(),
+        &[Ty::RawPointer, Ty::Unit], &body, true);
+}
+
+#[test]
+fn vector_lanes_store_their_scalar_type() {
+    let items = ItemMap::new(CompilationConfig::default());
+    for lane in [i64_ty(), Ty::Float(Format::Binary32), Ty::Float(Format::Binary64)] {
+        let mut terms = TermBuf::new();
+        terms.push(&Term::FixedSimd(lane, 4));
+        let vector = Ty::Term(0);
+        let mut body = BodyBuf::new();
+        body.push(&Statement::Vector(2, VectorOp::EachLane(Rvalue::Binary(
+            BinaryOp::Add(Mode::Strict), lane, Operand::Copy(0), Operand::Copy(1),
+        ))));
+        body.push(&Statement::Return(Operand::Copy(2)));
+        check_lowering(&items, &terms, &[vector, vector], vector, &[vector], &body, false);
     }
 }

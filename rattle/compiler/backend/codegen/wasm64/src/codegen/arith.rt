@@ -73,9 +73,9 @@ impl<'a> Codegen<'a> {
         ensures same { OnOk result (self.new ≡ record self.old { out = self.new.out }) }
     {
         let opcode = Self::compare_opcode(op, scalar)?;
-        self.op(opcode);
+        self.op(typed::numeric(opcode));
         // Comparisons push an i32; canonical booleans in this backend are i64 zero or one.
-        self.op(0xad);
+        self.op(typed::I64_EXTEND_I32_U);
         Ok(())
     }
 
@@ -122,11 +122,11 @@ impl<'a> Codegen<'a> {
         match scalar {
             Scalar::Float(Format::Binary32) => {
                 self.emit_operand_scalar(value)?;
-                self.op(0x8c);
+                self.op(typed::F32_NEG);
             }
             Scalar::Float(Format::Binary64) => {
                 self.emit_operand_scalar(value)?;
-                self.op(0x9a);
+                self.op(typed::F64_NEG);
             }
             Scalar::Bool => return Err(Refusal::IllTyped),
             _ => return self.emit_neg_int(scalar, value),
@@ -151,16 +151,16 @@ impl<'a> Codegen<'a> {
             let min = Self::min_bits(scalar, scalar.bits());
             self.local_get(a);
             self.i64_const(min);
-            self.op(0x51);
+            self.op(typed::I64_EQ);
         } else {
             self.local_get(a);
             self.i64_const(0);
-            self.op(0x52);
+            self.op(typed::I64_NE);
         }
         self.trap_if();
         self.i64_const(0);
         self.local_get(a);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.canonicalize(scalar);
         Ok(())
     }
@@ -176,14 +176,14 @@ impl<'a> Codegen<'a> {
         match scalar {
             Scalar::Bool => {
                 self.emit_operand_scalar(value)?;
-                self.op(0x50);
-                self.op(0xad);
+                self.op(typed::I64_EQZ);
+                self.op(typed::I64_EXTEND_I32_U);
             }
             Scalar::Float(_) => return Err(Refusal::IllTyped),
             _ => {
                 self.emit_operand_scalar(value)?;
                 self.i64_const(0xffff_ffff_ffff_ffff);
-                self.op(0x85);
+                self.op(typed::I64_XOR);
                 self.canonicalize(scalar);
             }
         }
@@ -201,11 +201,11 @@ impl<'a> Codegen<'a> {
         match scalar {
             Scalar::Float(Format::Binary32) => {
                 self.emit_operand_scalar(value)?;
-                self.op(0x8b);
+                self.op(typed::F32_ABS);
             }
             Scalar::Float(Format::Binary64) => {
                 self.emit_operand_scalar(value)?;
-                self.op(0x99);
+                self.op(typed::F64_ABS);
             }
             Scalar::Bool => return Err(Refusal::IllTyped),
             _ => match mode {
@@ -244,7 +244,7 @@ impl<'a> Codegen<'a> {
             if trap {
                 self.local_get(a);
                 self.i64_const(min);
-                self.op(0x51);
+                self.op(typed::I64_EQ);
                 self.trap_if();
             }
             if saturate {
@@ -252,18 +252,18 @@ impl<'a> Codegen<'a> {
                 self.local_get(a);
                 self.local_get(a);
                 self.i64_const(min);
-                self.op(0x51);
-                self.op(0x1b);
+                self.op(typed::I64_EQ);
+                self.op(typed::SELECT);
                 self.local_set(a);
             }
             self.i64_const(0);
             self.local_get(a);
-            self.op(0x7d);
+            self.op(typed::I64_SUB);
             self.local_get(a);
             self.local_get(a);
             self.i64_const(0);
-            self.op(0x53);
-            self.op(0x1b);
+            self.op(typed::I64_LT_S);
+            self.op(typed::SELECT);
             self.canonicalize(scalar);
         } else {
             self.local_get(a);
@@ -300,33 +300,33 @@ impl<'a> Codegen<'a> {
         self.emit_operand_scalar(value)?;
         if width < 64 {
             self.i64_const(Self::max_bits(Scalar::Unsigned(IntTy::U64), width));
-            self.op(0x83);
+            self.op(typed::I64_AND);
         }
         self.local_set(a);
         match op {
             UnaryOp::CountOnes => {
                 self.local_get(a);
-                self.op(0x7b);
+                self.op(typed::I64_POPCNT);
             }
             UnaryOp::LeadingZeros => {
                 self.local_get(a);
-                self.op(0x79);
+                self.op(typed::I64_CLZ);
                 if width < 64 {
                     self.i64_const((64 - width) as u64);
-                    self.op(0x7d);
+                    self.op(typed::I64_SUB);
                 }
             }
             UnaryOp::TrailingZeros => {
                 if width == 64 {
                     self.local_get(a);
-                    self.op(0x7a);
+                    self.op(typed::I64_CTZ);
                 } else {
                     self.i64_const(width as u64);
                     self.local_get(a);
-                    self.op(0x7a);
+                    self.op(typed::I64_CTZ);
                     self.local_get(a);
-                    self.op(0x50);
-                    self.op(0x1b);
+                    self.op(typed::I64_EQZ);
+                    self.op(typed::SELECT);
                 }
             }
             other => return Err(Refusal::lacks_value(&other)),
@@ -363,7 +363,7 @@ impl<'a> Codegen<'a> {
         self.emit_operand_scalar(value)?;
         if width < 64 {
             self.i64_const((64 - width) as u64);
-            self.op(0x86);
+            self.op(typed::I64_SHL);
         }
         self.emit_reverse(a, bits);
         self.canonicalize(scalar);
@@ -382,14 +382,14 @@ impl<'a> Codegen<'a> {
             Scalar::Float(Format::Binary32) => {
                 self.emit_operand_scalar(value)?;
                 self.emit_operand_scalar(value)?;
-                self.op(0x5c);
-                self.op(0xad);
+                self.op(typed::F32_NE);
+                self.op(typed::I64_EXTEND_I32_U);
             }
             Scalar::Float(Format::Binary64) => {
                 self.emit_operand_scalar(value)?;
                 self.emit_operand_scalar(value)?;
-                self.op(0x62);
-                self.op(0xad);
+                self.op(typed::F64_NE);
+                self.op(typed::I64_EXTEND_I32_U);
             }
             _ => return Err(Refusal::IllTyped),
         }
@@ -407,11 +407,11 @@ impl<'a> Codegen<'a> {
         match scalar {
             Scalar::Float(Format::Binary32) => {
                 self.emit_operand_scalar(value)?;
-                self.op(0x91);
+                self.op(typed::F32_SQRT);
             }
             Scalar::Float(Format::Binary64) => {
                 self.emit_operand_scalar(value)?;
-                self.op(0x9f);
+                self.op(typed::F64_SQRT);
             }
             _ => return Err(Refusal::IllTyped),
         }
@@ -435,18 +435,18 @@ impl<'a> Codegen<'a> {
         // ceil, floor, trunc and nearest, which rounds ties to even.
         let base = if single { 0x8d } else { 0x9b };
         match rounding {
-            Rounding::TowardPositive => self.op(base),
-            Rounding::TowardNegative => self.op(base + 1),
-            Rounding::TowardZero => self.op(base + 2),
-            Rounding::TiesEven => self.op(base + 3),
+            Rounding::TowardPositive => self.op(typed::numeric(base)),
+            Rounding::TowardNegative => self.op(typed::numeric(base + 1)),
+            Rounding::TowardZero => self.op(typed::numeric(base + 2)),
+            Rounding::TiesEven => self.op(typed::numeric(base + 3)),
             Rounding::TiesAway => {
                 // Every whole number near a float of either format is exact in an f64.
                 if single {
-                    self.op(0xbb);
+                    self.op(typed::F64_PROMOTE_F32);
                 }
                 self.emit_round_ties_away();
                 if single {
-                    self.op(0xb6);
+                    self.op(typed::F32_DEMOTE_F64);
                 }
             }
         }
@@ -463,20 +463,20 @@ impl<'a> Codegen<'a> {
     {
         let x = self.tmp_f64;
         self.local_tee(x);
-        self.op(0x9d);
+        self.op(typed::F64_TRUNC);
         self.f64_const(F64_ONE);
         self.f64_const(0);
         self.local_get(x);
         self.local_get(x);
-        self.op(0x9d);
-        self.op(0xa1);
-        self.op(0x99);
+        self.op(typed::F64_TRUNC);
+        self.op(typed::F64_SUB);
+        self.op(typed::F64_ABS);
         self.f64_const(F64_HALF);
-        self.op(0x66);
-        self.op(0x1b);
+        self.op(typed::F64_GE);
+        self.op(typed::SELECT);
         self.local_get(x);
-        self.op(0xa6);
-        self.op(0xa0);
+        self.op(typed::F64_COPYSIGN);
+        self.op(typed::F64_ADD);
     }
 
     /// Reverses the order of the bytes of the `i64` on the stack, and with `bits` also the order of
@@ -505,7 +505,7 @@ impl<'a> Codegen<'a> {
         self.emit_swap_step(scratch, 8, 0x00ff_00ff_00ff_00ff);
         self.emit_swap_step(scratch, 16, 0x0000_ffff_0000_ffff);
         self.i64_const(32);
-        self.op(0x89);
+        self.op(typed::I64_ROTL);
     }
 
     /// `x = ((x >> shift) & mask) | ((x & mask) << shift)` on the `i64` on the stack.
@@ -518,15 +518,15 @@ impl<'a> Codegen<'a> {
     {
         self.local_tee(scratch);
         self.i64_const(shift);
-        self.op(0x88);
+        self.op(typed::I64_SHR_U);
         self.i64_const(mask);
-        self.op(0x83);
+        self.op(typed::I64_AND);
         self.local_get(scratch);
         self.i64_const(mask);
-        self.op(0x83);
+        self.op(typed::I64_AND);
         self.i64_const(shift);
-        self.op(0x86);
-        self.op(0x84);
+        self.op(typed::I64_SHL);
+        self.op(typed::I64_OR);
     }
 
     // An out-of-bounds load faults as a memory trap, which the runner maps to status 133.
@@ -541,10 +541,10 @@ impl<'a> Codegen<'a> {
     {
         self.i64_const(0xffff_ffff_ffff_ffff);
         // `i64.load` with alignment 2^0 and offset 0.
-        self.op(0x29);
-        self.op(0x00);
-        self.op(0x00);
-        self.op(0x1a);
+        self.op(typed::I64_LOAD);
+        self.op(typed::ZERO);
+        self.op(typed::ZERO);
+        self.op(typed::DROP);
     }
 
     pub(super) fn trap_if(&mut self)
@@ -556,10 +556,10 @@ impl<'a> Codegen<'a> {
         ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
-        self.op(0x04);
-        self.op(0x40);
+        self.op(typed::IF);
+        self.op(typed::VOID);
         self.trap_overflow();
-        self.op(0x0b);
+        self.op(typed::END);
     }
 
     pub(super) fn min_bits(scalar: Scalar, width: u32) -> u64
@@ -617,15 +617,15 @@ impl<'a> Codegen<'a> {
             let min = Self::min_bits(scalar, width);
             self.local_get(local);
             self.i64_const(min);
-            self.op(0x53);
+            self.op(typed::I64_LT_S);
             self.local_get(local);
             self.i64_const(max);
-            self.op(0x55);
-            self.op(0x72);
+            self.op(typed::I64_GT_S);
+            self.op(typed::I32_OR);
         } else {
             self.local_get(local);
             self.i64_const(max);
-            self.op(0x56);
+            self.op(typed::I64_GT_U);
         }
     }
 
@@ -660,7 +660,7 @@ impl<'a> Codegen<'a> {
         self.local_set(b);
         self.local_get(a);
         self.local_get(b);
-        self.op(opcode);
+        self.op(typed::numeric(opcode));
         self.local_set(r);
 
         let width = scalar.bits();
@@ -672,56 +672,56 @@ impl<'a> Codegen<'a> {
                 BinaryOp::Add(_) => {
                     self.local_get(a);
                     self.local_get(r);
-                    self.op(0x85);
+                    self.op(typed::I64_XOR);
                     self.local_get(b);
                     self.local_get(r);
-                    self.op(0x85);
-                    self.op(0x83);
+                    self.op(typed::I64_XOR);
+                    self.op(typed::I64_AND);
                     self.i64_const(0);
-                    self.op(0x53);
+                    self.op(typed::I64_LT_S);
                     self.trap_if();
                 }
                 BinaryOp::Sub(_) => {
                     self.local_get(a);
                     self.local_get(b);
-                    self.op(0x85);
+                    self.op(typed::I64_XOR);
                     self.local_get(a);
                     self.local_get(r);
-                    self.op(0x85);
-                    self.op(0x83);
+                    self.op(typed::I64_XOR);
+                    self.op(typed::I64_AND);
                     self.i64_const(0);
-                    self.op(0x53);
+                    self.op(typed::I64_LT_S);
                     self.trap_if();
                 }
                 BinaryOp::Mul(_) => {
                     self.local_get(a);
                     self.i64_const(min);
-                    self.op(0x51);
+                    self.op(typed::I64_EQ);
                     self.local_get(b);
                     self.i64_const(0xffff_ffff_ffff_ffff);
-                    self.op(0x51);
-                    self.op(0x71);
+                    self.op(typed::I64_EQ);
+                    self.op(typed::I32_AND);
                     self.local_get(b);
                     self.i64_const(min);
-                    self.op(0x51);
+                    self.op(typed::I64_EQ);
                     self.local_get(a);
                     self.i64_const(0xffff_ffff_ffff_ffff);
-                    self.op(0x51);
-                    self.op(0x71);
-                    self.op(0x72);
+                    self.op(typed::I64_EQ);
+                    self.op(typed::I32_AND);
+                    self.op(typed::I32_OR);
                     self.trap_if();
                     self.local_get(b);
                     self.i64_const(0);
-                    self.op(0x52);
-                    self.op(0x04);
-                    self.op(0x40);
+                    self.op(typed::I64_NE);
+                    self.op(typed::IF);
+                    self.op(typed::VOID);
                     self.local_get(r);
                     self.local_get(b);
-                    self.op(0x7f);
+                    self.op(typed::I64_DIV_S);
                     self.local_get(a);
-                    self.op(0x52);
+                    self.op(typed::I64_NE);
                     self.trap_if();
-                    self.op(0x0b);
+                    self.op(typed::END);
                 }
                 other => return Err(Refusal::lacks_value(&other)),
             }
@@ -730,28 +730,28 @@ impl<'a> Codegen<'a> {
                 BinaryOp::Add(_) => {
                     self.local_get(r);
                     self.local_get(a);
-                    self.op(0x54);
+                    self.op(typed::I64_LT_U);
                     self.trap_if();
                 }
                 BinaryOp::Sub(_) => {
                     self.local_get(a);
                     self.local_get(b);
-                    self.op(0x54);
+                    self.op(typed::I64_LT_U);
                     self.trap_if();
                 }
                 BinaryOp::Mul(_) => {
                     self.local_get(b);
                     self.i64_const(0);
-                    self.op(0x52);
-                    self.op(0x04);
-                    self.op(0x40);
+                    self.op(typed::I64_NE);
+                    self.op(typed::IF);
+                    self.op(typed::VOID);
                     self.local_get(r);
                     self.local_get(b);
-                    self.op(0x80);
+                    self.op(typed::I64_DIV_U);
                     self.local_get(a);
-                    self.op(0x52);
+                    self.op(typed::I64_NE);
                     self.trap_if();
-                    self.op(0x0b);
+                    self.op(typed::END);
                 }
                 other => return Err(Refusal::lacks_value(&other)),
             }
@@ -777,7 +777,7 @@ impl<'a> Codegen<'a> {
         ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
-        self.op(0x1b);
+        self.op(typed::SELECT);
         self.local_set(r);
     }
 
@@ -812,7 +812,7 @@ impl<'a> Codegen<'a> {
         self.local_set(b);
         self.local_get(a);
         self.local_get(b);
-        self.op(opcode);
+        self.op(typed::numeric(opcode));
         self.local_set(r);
 
         let width = scalar.bits();
@@ -822,7 +822,7 @@ impl<'a> Codegen<'a> {
             self.begin_choice(r, 0);
             self.local_get(a);
             self.local_get(b);
-            self.op(0x54);
+            self.op(typed::I64_LT_U);
             self.end_choice(r);
         } else if width < 64 {
             // Operands of at most 32 bits make the `i64` result exact, so a clamp is enough.
@@ -831,18 +831,18 @@ impl<'a> Codegen<'a> {
                 self.begin_choice(r, min);
                 self.local_get(r);
                 self.i64_const(min);
-                self.op(0x53);
+                self.op(typed::I64_LT_S);
                 self.end_choice(r);
                 self.begin_choice(r, max);
                 self.local_get(r);
                 self.i64_const(max);
-                self.op(0x55);
+                self.op(typed::I64_GT_S);
                 self.end_choice(r);
             } else {
                 self.begin_choice(r, max);
                 self.local_get(r);
                 self.i64_const(max);
-                self.op(0x56);
+                self.op(typed::I64_GT_U);
                 self.end_choice(r);
             }
         } else if !signed {
@@ -851,23 +851,23 @@ impl<'a> Codegen<'a> {
                     self.begin_choice(r, max);
                     self.local_get(r);
                     self.local_get(a);
-                    self.op(0x54);
+                    self.op(typed::I64_LT_U);
                     self.end_choice(r);
                 }
                 _ => {
                     self.begin_choice(r, max);
                     self.local_get(b);
-                    self.op(0x50);
-                    self.op(0x04);
-                    self.op(0x7f);
+                    self.op(typed::I64_EQZ);
+                    self.op(typed::IF);
+                    self.op(typed::I32_RESULT);
                     self.i32_const(0);
-                    self.op(0x05);
+                    self.op(typed::ELSE);
                     self.local_get(r);
                     self.local_get(b);
-                    self.op(0x80);
+                    self.op(typed::I64_DIV_U);
                     self.local_get(a);
-                    self.op(0x52);
-                    self.op(0x0b);
+                    self.op(typed::I64_NE);
+                    self.op(typed::END);
                     self.end_choice(r);
                 }
             }
@@ -879,69 +879,69 @@ impl<'a> Codegen<'a> {
             self.local_get(a);
             if matches!(op, BinaryOp::Mul(_)) {
                 self.local_get(b);
-                self.op(0x85);
+                self.op(typed::I64_XOR);
             }
             self.i64_const(63);
-            self.op(0x87);
-            self.op(0x85);
+            self.op(typed::I64_SHR_S);
+            self.op(typed::I64_XOR);
             self.local_get(r);
             match op {
                 BinaryOp::Add(_) => {
                     self.local_get(a);
                     self.local_get(r);
-                    self.op(0x85);
+                    self.op(typed::I64_XOR);
                     self.local_get(b);
                     self.local_get(r);
-                    self.op(0x85);
-                    self.op(0x83);
+                    self.op(typed::I64_XOR);
+                    self.op(typed::I64_AND);
                     self.i64_const(0);
-                    self.op(0x53);
+                    self.op(typed::I64_LT_S);
                 }
                 BinaryOp::Sub(_) => {
                     self.local_get(a);
                     self.local_get(b);
-                    self.op(0x85);
+                    self.op(typed::I64_XOR);
                     self.local_get(a);
                     self.local_get(r);
-                    self.op(0x85);
-                    self.op(0x83);
+                    self.op(typed::I64_XOR);
+                    self.op(typed::I64_AND);
                     self.i64_const(0);
-                    self.op(0x53);
+                    self.op(typed::I64_LT_S);
                 }
                 _ => {
                     // `MIN * -1` overflows and would also trap the division check below.
                     self.local_get(a);
                     self.i64_const(min);
-                    self.op(0x51);
+                    self.op(typed::I64_EQ);
                     self.local_get(b);
                     self.i64_const(0xffff_ffff_ffff_ffff);
-                    self.op(0x51);
-                    self.op(0x71);
+                    self.op(typed::I64_EQ);
+                    self.op(typed::I32_AND);
                     self.local_get(b);
                     self.i64_const(min);
-                    self.op(0x51);
+                    self.op(typed::I64_EQ);
                     self.local_get(a);
                     self.i64_const(0xffff_ffff_ffff_ffff);
-                    self.op(0x51);
-                    self.op(0x71);
-                    self.op(0x72);
-                    self.op(0x04);
-                    self.op(0x7f);
+                    self.op(typed::I64_EQ);
+                    self.op(typed::I32_AND);
+                    self.op(typed::I32_OR);
+                    self.op(typed::IF);
+                    self.op(typed::I32_RESULT);
                     self.i32_const(1);
-                    self.op(0x05);
+                    self.op(typed::ELSE);
                     self.local_get(b);
-                    self.op(0x50);
-                    self.op(0x04);
-                    self.op(0x7f);
+                    self.op(typed::I64_EQZ);
+                    self.op(typed::IF);
+                    self.op(typed::I32_RESULT);
                     self.i32_const(0);
-                    self.op(0x05);
+                    self.op(typed::ELSE);
                     self.local_get(r);
                     self.local_get(b);
-                    self.op(0x7f);
+                    self.op(typed::I64_DIV_S);
                     self.local_get(a);
-                    self.op(0x52);
-                    self.op(0x0b);
-                    self.op(0x0b);
+                    self.op(typed::I64_NE);
+                    self.op(typed::END);
+                    self.op(typed::END);
                 }
             }
             self.end_choice(r);
@@ -976,19 +976,19 @@ impl<'a> Codegen<'a> {
         self.local_set(b);
         self.local_get(a);
         self.local_get(b);
-        self.op(0x7e);
+        self.op(typed::I64_MUL);
         self.local_get(a);
         self.i64_const(1);
         self.local_get(b);
         self.local_get(b);
         self.i64_const(0xffff_ffff_ffff_ffff);
-        self.op(0x51);
-        self.op(0x1b);
-        self.op(0x7f);
+        self.op(typed::I64_EQ);
+        self.op(typed::SELECT);
+        self.op(typed::I64_DIV_S);
         self.local_get(b);
         self.i64_const(0xffff_ffff_ffff_ffff);
-        self.op(0x51);
-        self.op(0x1b);
+        self.op(typed::I64_EQ);
+        self.op(typed::SELECT);
         self.canonicalize(scalar);
         Ok(())
     }
@@ -1019,11 +1019,11 @@ impl<'a> Codegen<'a> {
             let min = Self::min_bits(scalar, scalar.bits());
             self.local_get(a);
             self.i64_const(min);
-            self.op(0x51);
+            self.op(typed::I64_EQ);
             self.local_get(b);
             self.i64_const(0xffff_ffff_ffff_ffff);
-            self.op(0x51);
-            self.op(0x71);
+            self.op(typed::I64_EQ);
+            self.op(typed::I32_AND);
             self.trap_if();
         }
         let opcode = match op {
@@ -1045,7 +1045,7 @@ impl<'a> Codegen<'a> {
         };
         self.local_get(a);
         self.local_get(b);
-        self.op(opcode);
+        self.op(typed::numeric(opcode));
         self.canonicalize(scalar);
         Ok(())
     }
@@ -1074,17 +1074,17 @@ impl<'a> Codegen<'a> {
         let width = scalar.bits();
         self.local_get(b);
         self.i64_const(width as u64);
-        self.op(0x5a);
+        self.op(typed::I64_GE_U);
         self.trap_if();
         self.local_get(a);
         self.local_get(b);
         match op {
-            BinaryOp::Shl(_) => self.op(0x86),
+            BinaryOp::Shl(_) => self.op(typed::I64_SHL),
             BinaryOp::Shr(_) => {
                 if scalar.is_signed() {
-                    self.op(0x87);
+                    self.op(typed::I64_SHR_S);
                 } else {
-                    self.op(0x88);
+                    self.op(typed::I64_SHR_U);
                 }
             }
             other => return Err(Refusal::lacks_value(&other)),
@@ -1204,7 +1204,7 @@ impl<'a> Codegen<'a> {
         let opcode = Self::arith_opcode(op, scalar)?;
         self.emit_operand_scalar(left)?;
         self.emit_operand_scalar(right)?;
-        self.op(opcode);
+        self.op(typed::numeric(opcode));
         self.canonicalize(scalar);
         Ok(())
     }
@@ -1244,8 +1244,8 @@ impl<'a> Codegen<'a> {
         self.local_get(b);
         self.local_get(a);
         self.local_get(b);
-        self.op(opcode);
-        self.op(0x1b);
+        self.op(typed::numeric(opcode));
+        self.op(typed::SELECT);
         self.canonicalize(scalar);
         Ok(())
     }
@@ -1375,9 +1375,9 @@ impl<'a> Codegen<'a> {
         self.emit_operand_scalar(right)?;
         if width < 64 {
             self.i64_const((width - 1) as u64);
-            self.op(0x83);
+            self.op(typed::I64_AND);
         }
-        self.op(opcode);
+        self.op(typed::numeric(opcode));
         self.canonicalize(scalar);
         Ok(())
     }
@@ -1400,7 +1400,7 @@ impl<'a> Codegen<'a> {
         if width == 64 {
             self.emit_operand_scalar(left)?;
             self.emit_operand_scalar(right)?;
-            self.op(opcode);
+            self.op(typed::numeric(opcode));
             self.canonicalize(scalar);
             return Ok(());
         }
@@ -1413,17 +1413,17 @@ impl<'a> Codegen<'a> {
         let (a, b) = (self.tmp_i64, self.tmp(1));
         self.emit_operand_scalar(left)?;
         self.i64_const(Self::max_bits(Scalar::Unsigned(IntTy::U64), width));
-        self.op(0x83);
+        self.op(typed::I64_AND);
         self.i64_const(pattern);
-        self.op(0x7e);
+        self.op(typed::I64_MUL);
         self.local_set(a);
         self.emit_operand_scalar(right)?;
         self.i64_const((width - 1) as u64);
-        self.op(0x83);
+        self.op(typed::I64_AND);
         self.local_set(b);
         self.local_get(a);
         self.local_get(b);
-        self.op(opcode);
+        self.op(typed::numeric(opcode));
         self.canonicalize(scalar);
         Ok(())
     }
@@ -1471,12 +1471,12 @@ impl<'a> Codegen<'a> {
             Some(format) => match to.float_format() {
                 Some(target) => self.cast_float(format, target),
                 None => {
-                    self.op(Self::trunc_opcode(format, to.is_signed()));
+                    self.op(typed::numeric(Self::trunc_opcode(format, to.is_signed())));
                     self.canonicalize(to);
                 }
             },
             None => match to.float_format() {
-                Some(target) => self.op(Self::convert_opcode(target, from.is_signed())),
+                Some(target) => self.op(typed::numeric(Self::convert_opcode(target, from.is_signed()))),
                 None => self.canonicalize(to),
             },
         }
@@ -1490,10 +1490,10 @@ impl<'a> Codegen<'a> {
         match from {
             Format::Binary32 => match to {
                 Format::Binary32 => {}
-                Format::Binary64 => self.op(0xbb),
+                Format::Binary64 => self.op(typed::F64_PROMOTE_F32),
             },
             Format::Binary64 => match to {
-                Format::Binary32 => self.op(0xb6),
+                Format::Binary32 => self.op(typed::F32_DEMOTE_F64),
                 Format::Binary64 => {}
             },
         }
@@ -1577,14 +1577,14 @@ impl<'a> Codegen<'a> {
                 Format::Binary32 => {
                     self.local_tee(x32);
                     self.local_get(x32);
-                    self.op(0x5c);
+                    self.op(typed::F32_NE);
                     self.trap_if();
                     self.local_get(x32);
                 }
                 Format::Binary64 => {
                     self.local_tee(x64);
                     self.local_get(x64);
-                    self.op(0x62);
+                    self.op(typed::F64_NE);
                     self.trap_if();
                     self.local_get(x64);
                 }
@@ -1644,7 +1644,7 @@ impl<'a> Codegen<'a> {
         ensures grows { specs.Grows self.old.out self.new.out }
         ensures same { self.new ≡ record self.old { out = self.new.out } }
     {
-        self.op(0xfc);
+        self.op(typed::trunc_sat(format));
         match (format, signed) {
             (Format::Binary32, true) => self.uleb32(4),
             (Format::Binary32, false) => self.uleb32(5),
@@ -1682,8 +1682,8 @@ impl<'a> Codegen<'a> {
         self.local_get(tmp);
         self.local_get(tmp);
         self.i64_const(bound);
-        self.op(compare);
-        self.op(0x1b);
+        self.op(typed::numeric(compare));
+        self.op(typed::SELECT);
     }
 
     pub(super) fn emit_bitcast(&mut self, from: Ty, to: Ty, value: Operand) -> Result<(), Refusal>
@@ -1736,10 +1736,10 @@ impl<'a> Codegen<'a> {
     {
         match format {
             Format::Binary32 => {
-                self.op(0xbc);
-                self.op(0xad);
+                self.op(typed::I32_REINTERPRET_F32);
+                self.op(typed::I64_EXTEND_I32_U);
             }
-            Format::Binary64 => self.op(0xbd),
+            Format::Binary64 => self.op(typed::I64_REINTERPRET_F64),
         }
     }
 
@@ -1751,10 +1751,10 @@ impl<'a> Codegen<'a> {
     {
         match format {
             Format::Binary32 => {
-                self.op(0xa7);
-                self.op(0xbe);
+                self.op(typed::I32_WRAP_I64);
+                self.op(typed::F32_REINTERPRET_I32);
             }
-            Format::Binary64 => self.op(0xbf),
+            Format::Binary64 => self.op(typed::F64_REINTERPRET_I64),
         }
     }
 
@@ -1763,8 +1763,8 @@ impl<'a> Codegen<'a> {
         ensures same { self.new ≡ record self.old { out = self.new.out } }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
-        self.op(0x04);
-        self.op(0x40);
+        self.op(typed::IF);
+        self.op(typed::VOID);
     }
 
     pub(super) fn push_else(&mut self)
@@ -1772,7 +1772,7 @@ impl<'a> Codegen<'a> {
         ensures same { self.new ≡ record self.old { out = self.new.out } }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
-        self.op(0x05);
+        self.op(typed::ELSE);
     }
 
     pub(super) fn push_end(&mut self)
@@ -1780,7 +1780,7 @@ impl<'a> Codegen<'a> {
         ensures same { self.new ≡ record self.old { out = self.new.out } }
         ensures grows { specs.Grows self.old.out self.new.out }
     {
-        self.op(0x0b);
+        self.op(typed::END);
     }
 
     pub(super) fn i64_binary(&mut self, a: I64Local, b: I64Local, opcode: u8, out: I64Local)
@@ -1794,7 +1794,7 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(a);
         self.local_get(b);
-        self.op(opcode);
+        self.op(typed::numeric(opcode));
         self.local_set(out);
     }
 
@@ -1809,7 +1809,7 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(a);
         self.i64_const(constant);
-        self.op(opcode);
+        self.op(typed::numeric(opcode));
         self.local_set(out);
     }
 
@@ -1824,8 +1824,8 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(a);
         self.local_get(b);
-        self.op(opcode);
-        self.op(0xad);
+        self.op(typed::numeric(opcode));
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(out);
     }
 
@@ -1841,8 +1841,8 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(a);
         self.i64_const(constant);
-        self.op(opcode);
-        self.op(0xad);
+        self.op(typed::numeric(opcode));
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(out);
     }
 
@@ -1854,7 +1854,7 @@ impl<'a> Codegen<'a> {
         ensures grows { specs.Grows self.old.out self.new.out }
     {
         self.local_get(flag);
-        self.op(0xa7);
+        self.op(typed::I32_WRAP_I64);
         self.push_if_void();
     }
 
@@ -1868,10 +1868,10 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(bits);
         if single {
-            self.op(0xa7);
-            self.op(0xbe);
+            self.op(typed::I32_WRAP_I64);
+            self.op(typed::F32_REINTERPRET_I32);
         } else {
-            self.op(0xbf);
+            self.op(typed::F64_REINTERPRET_I64);
         }
     }
 
@@ -1884,10 +1884,10 @@ impl<'a> Codegen<'a> {
         ensures grows { specs.Grows self.old.out self.new.out }
     {
         if single {
-            self.op(0xbc);
-            self.op(0xad);
+            self.op(typed::I32_REINTERPRET_F32);
+            self.op(typed::I64_EXTEND_I32_U);
         } else {
-            self.op(0xbd);
+            self.op(typed::I64_REINTERPRET_F64);
         }
     }
 
@@ -1912,18 +1912,18 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(bits);
         self.i64_const(f as u64);
-        self.op(0x88);
+        self.op(typed::I64_SHR_U);
         self.i64_const(exp_mask);
-        self.op(0x83);
+        self.op(typed::I64_AND);
         self.i64_const(exp_mask);
-        self.op(0x51);
+        self.op(typed::I64_EQ);
         self.local_get(bits);
         self.i64_const(!sign_mask);
-        self.op(0x83);
+        self.op(typed::I64_AND);
         self.i64_const(0);
-        self.op(0x51);
-        self.op(0x72);
-        self.op(0xad);
+        self.op(typed::I64_EQ);
+        self.op(typed::I32_OR);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(out);
     }
 
@@ -1957,27 +1957,27 @@ impl<'a> Codegen<'a> {
     {
         self.local_get(bits);
         self.i64_const(f as u64);
-        self.op(0x88);
+        self.op(typed::I64_SHR_U);
         self.i64_const(exp_mask);
-        self.op(0x83);
+        self.op(typed::I64_AND);
         self.local_set(tmp);
         self.local_get(bits);
         self.i64_const(frac_mask);
-        self.op(0x83);
+        self.op(typed::I64_AND);
         self.local_set(mantissa);
         self.i64_const(min_sub_exp.cast_unsigned());
         self.local_set(exponent);
         self.local_get(tmp);
         self.i64_const(0);
-        self.op(0x52);
+        self.op(typed::I64_NE);
         self.push_if_void();
         self.local_get(mantissa);
         self.i64_const(1u64.wrapping_shl(f));
-        self.op(0x84);
+        self.op(typed::I64_OR);
         self.local_set(mantissa);
         self.local_get(tmp);
         self.i64_const(bias.wrapping_add(f as i64).cast_unsigned());
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(exponent);
         self.push_end();
     }
@@ -2055,18 +2055,18 @@ impl<'a> Codegen<'a> {
         self.emit_special_float_flag(c, fc, f, exp_mask, sign_mask);
         self.local_get(fa);
         self.local_get(fb);
-        self.op(0x84);
+        self.op(typed::I64_OR);
         self.local_get(fc);
-        self.op(0x84);
-        self.op(0xa7);
+        self.op(typed::I64_OR);
+        self.op(typed::I32_WRAP_I64);
         self.push_if_void();
 
         // A zero or non-finite operand makes the product or sum exact in one rounding.
         self.push_float_from_bits(a, single);
         self.push_float_from_bits(b, single);
-        self.op(if single { 0x94 } else { 0xa2 });
+        self.op(if single { typed::F32_MUL } else { typed::F64_MUL });
         self.push_float_from_bits(c, single);
-        self.op(if single { 0x92 } else { 0xa0 });
+        self.op(if single { typed::F32_ADD } else { typed::F64_ADD });
         self.push_bits_from_float(single);
         self.local_set(res);
         self.push_else();
@@ -2113,43 +2113,43 @@ impl<'a> Codegen<'a> {
         // lp = 128 - clz(mp_hi) if mp_hi != 0, else 64 - clz(mp_lo)
         self.local_get(mp_hi);
         self.i64_const(0);
-        self.op(0x52);
+        self.op(typed::I64_NE);
         self.push_if_void();
         self.i64_const(128);
         self.local_get(mp_hi);
-        self.op(0x79);
-        self.op(0x7d);
+        self.op(typed::I64_CLZ);
+        self.op(typed::I64_SUB);
         self.local_set(lp);
         self.push_else();
         self.i64_const(64);
         self.local_get(mp_lo);
-        self.op(0x79);
-        self.op(0x7d);
+        self.op(typed::I64_CLZ);
+        self.op(typed::I64_SUB);
         self.local_set(lp);
         self.push_end();
         self.local_get(ep);
         self.local_get(lp);
-        self.op(0x7c);
+        self.op(typed::I64_ADD);
         self.i64_const(1);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(top_p);
         self.i64_const(64);
         self.local_get(mc);
-        self.op(0x79);
-        self.op(0x7d);
+        self.op(typed::I64_CLZ);
+        self.op(typed::I64_SUB);
         self.local_set(lc);
         self.local_get(ec);
         self.local_get(lc);
-        self.op(0x7c);
+        self.op(typed::I64_ADD);
         self.i64_const(1);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(top_c);
         // T = max(top_p, top_c), signed.
         self.local_get(top_c);
         self.local_set(t_top);
         self.local_get(top_p);
         self.local_get(top_c);
-        self.op(0x55);
+        self.op(typed::I64_GT_S);
         self.push_if_void();
         self.local_get(top_p);
         self.local_set(t_top);
@@ -2166,34 +2166,34 @@ impl<'a> Codegen<'a> {
         self.i64_binary(ep, anchor, 0x7d, shift);
         self.local_get(shift);
         self.i64_const(0);
-        self.op(0x59);
+        self.op(typed::I64_GE_S);
         self.push_if_void();
         // shift >= 0
         self.local_get(shift);
         self.i64_const(0);
-        self.op(0x51);
+        self.op(typed::I64_EQ);
         self.push_if_void();
         self.local_get(mp_hi);
         self.local_set(xp_hi);
         self.push_else();
         self.local_get(shift);
         self.i64_const(64);
-        self.op(0x53);
+        self.op(typed::I64_LT_S);
         self.push_if_void();
         // 0 < shift < 64
         self.local_get(mp_lo);
         self.local_get(shift);
-        self.op(0x86);
+        self.op(typed::I64_SHL);
         self.local_set(xp_lo);
         self.local_get(mp_hi);
         self.local_get(shift);
-        self.op(0x86);
+        self.op(typed::I64_SHL);
         self.local_get(mp_lo);
         self.i64_const(64);
         self.local_get(shift);
-        self.op(0x7d);
-        self.op(0x88);
-        self.op(0x84);
+        self.op(typed::I64_SUB);
+        self.op(typed::I64_SHR_U);
+        self.op(typed::I64_OR);
         self.local_set(xp_hi);
         self.push_else();
         // shift >= 64
@@ -2202,8 +2202,8 @@ impl<'a> Codegen<'a> {
         self.local_get(mp_lo);
         self.local_get(shift);
         self.i64_const(64);
-        self.op(0x7d);
-        self.op(0x86);
+        self.op(typed::I64_SUB);
+        self.op(typed::I64_SHL);
         self.local_set(xp_hi);
         self.push_end();
         self.push_end();
@@ -2211,11 +2211,11 @@ impl<'a> Codegen<'a> {
         // shift < 0: r = -shift
         self.i64_const(0);
         self.local_get(shift);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(t0);
         self.local_get(t0);
         self.i64_const(128);
-        self.op(0x59);
+        self.op(typed::I64_GE_S);
         self.push_if_void();
         self.i64_const(0);
         self.local_set(xp_lo);
@@ -2226,7 +2226,7 @@ impl<'a> Codegen<'a> {
         self.push_else();
         self.local_get(t0);
         self.i64_const(64);
-        self.op(0x51);
+        self.op(typed::I64_EQ);
         self.push_if_void();
         self.local_get(mp_hi);
         self.local_set(xp_lo);
@@ -2236,51 +2236,51 @@ impl<'a> Codegen<'a> {
         self.push_else();
         self.local_get(t0);
         self.i64_const(64);
-        self.op(0x55);
+        self.op(typed::I64_GT_S);
         self.push_if_void();
         // 64 < r < 128: k = r - 64 in 1..63
         self.i64_binary_const(t0, 64, 0x7d, t1);
         self.local_get(mp_hi);
         self.local_get(t1);
-        self.op(0x88);
+        self.op(typed::I64_SHR_U);
         self.local_set(xp_lo);
         self.i64_const(0);
         self.local_set(xp_hi);
         self.local_get(mp_hi);
         self.i64_const(64);
         self.local_get(t1);
-        self.op(0x7d);
-        self.op(0x86);
+        self.op(typed::I64_SUB);
+        self.op(typed::I64_SHL);
         self.local_get(mp_lo);
-        self.op(0x84);
+        self.op(typed::I64_OR);
         self.i64_const(0);
-        self.op(0x52);
-        self.op(0xad);
+        self.op(typed::I64_NE);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(sp);
         self.push_else();
         // 1..63
         self.local_get(mp_lo);
         self.local_get(t0);
-        self.op(0x88);
+        self.op(typed::I64_SHR_U);
         self.local_get(mp_hi);
         self.i64_const(64);
         self.local_get(t0);
-        self.op(0x7d);
-        self.op(0x86);
-        self.op(0x84);
+        self.op(typed::I64_SUB);
+        self.op(typed::I64_SHL);
+        self.op(typed::I64_OR);
         self.local_set(xp_lo);
         self.local_get(mp_hi);
         self.local_get(t0);
-        self.op(0x88);
+        self.op(typed::I64_SHR_U);
         self.local_set(xp_hi);
         self.local_get(mp_lo);
         self.i64_const(64);
         self.local_get(t0);
-        self.op(0x7d);
-        self.op(0x86);
+        self.op(typed::I64_SUB);
+        self.op(typed::I64_SHL);
         self.i64_const(0);
-        self.op(0x52);
-        self.op(0xad);
+        self.op(typed::I64_NE);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(sp);
         self.push_end();
         self.push_end();
@@ -2297,28 +2297,28 @@ impl<'a> Codegen<'a> {
         self.i64_binary(ec, anchor, 0x7d, shift);
         self.local_get(shift);
         self.i64_const(0);
-        self.op(0x59);
+        self.op(typed::I64_GE_S);
         self.push_if_void();
         self.local_get(shift);
         self.i64_const(0);
-        self.op(0x51);
+        self.op(typed::I64_EQ);
         self.push_if_void();
         self.local_get(mc);
         self.local_set(xc_lo);
         self.push_else();
         self.local_get(shift);
         self.i64_const(64);
-        self.op(0x53);
+        self.op(typed::I64_LT_S);
         self.push_if_void();
         self.local_get(mc);
         self.local_get(shift);
-        self.op(0x86);
+        self.op(typed::I64_SHL);
         self.local_set(xc_lo);
         self.local_get(mc);
         self.i64_const(64);
         self.local_get(shift);
-        self.op(0x7d);
-        self.op(0x88);
+        self.op(typed::I64_SUB);
+        self.op(typed::I64_SHR_U);
         self.local_set(xc_hi);
         self.push_else();
         // shift >= 64
@@ -2328,13 +2328,13 @@ impl<'a> Codegen<'a> {
         self.local_set(xc_hi);
         self.local_get(shift);
         self.i64_const(128);
-        self.op(0x53);
+        self.op(typed::I64_LT_S);
         self.push_if_void();
         self.local_get(mc);
         self.local_get(shift);
         self.i64_const(64);
-        self.op(0x7d);
-        self.op(0x86);
+        self.op(typed::I64_SUB);
+        self.op(typed::I64_SHL);
         self.local_set(xc_hi);
         self.push_else();
         // The addend lies below the window, so only its nonzero residue survives.
@@ -2346,11 +2346,11 @@ impl<'a> Codegen<'a> {
         self.push_else();
         self.i64_const(0);
         self.local_get(shift);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(t0);
         self.local_get(t0);
         self.i64_const(64);
-        self.op(0x59);
+        self.op(typed::I64_GE_S);
         self.push_if_void();
         self.i64_const(0);
         self.local_set(xc_lo);
@@ -2361,18 +2361,18 @@ impl<'a> Codegen<'a> {
         self.push_else();
         self.local_get(mc);
         self.local_get(t0);
-        self.op(0x88);
+        self.op(typed::I64_SHR_U);
         self.local_set(xc_lo);
         self.i64_const(0);
         self.local_set(xc_hi);
         self.local_get(mc);
         self.i64_const(64);
         self.local_get(t0);
-        self.op(0x7d);
-        self.op(0x86);
+        self.op(typed::I64_SUB);
+        self.op(typed::I64_SHL);
         self.i64_const(0);
-        self.op(0x52);
-        self.op(0xad);
+        self.op(typed::I64_NE);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(sc);
         self.push_end();
         self.push_end();
@@ -2382,29 +2382,29 @@ impl<'a> Codegen<'a> {
         self.local_set(has);
         self.local_get(sign_p);
         self.local_get(sign_c);
-        self.op(0x51);
+        self.op(typed::I64_EQ);
         self.push_if_void();
         // Same sign: add.
         self.local_get(xp_lo);
         self.local_get(xc_lo);
-        self.op(0x7c);
+        self.op(typed::I64_ADD);
         self.local_set(t0);
         self.local_get(t0);
         self.local_set(mag_lo);
         self.local_get(xp_lo);
         self.local_get(xc_lo);
-        self.op(0x54);
-        self.op(0xad);
+        self.op(typed::I64_LT_U);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(t1);
         self.local_get(xp_hi);
         self.local_get(xc_hi);
-        self.op(0x7c);
+        self.op(typed::I64_ADD);
         self.local_get(t1);
-        self.op(0x7c);
+        self.op(typed::I64_ADD);
         self.local_set(mag_hi);
         self.local_get(sp);
         self.local_get(sc);
-        self.op(0x84);
+        self.op(typed::I64_OR);
         self.local_set(sticky);
         self.local_get(sign_p);
         self.local_set(sign_res);
@@ -2412,11 +2412,11 @@ impl<'a> Codegen<'a> {
         // Opposite signs: compare magnitudes.
         self.local_get(xp_hi);
         self.local_get(xc_hi);
-        self.op(0x51);
+        self.op(typed::I64_EQ);
         self.local_get(xp_lo);
         self.local_get(xc_lo);
-        self.op(0x51);
-        self.op(0x71);
+        self.op(typed::I64_EQ);
+        self.op(typed::I32_AND);
         self.push_if_void();
         // Exact cancellation gives +0.
         self.i64_const(0);
@@ -2427,49 +2427,49 @@ impl<'a> Codegen<'a> {
         // greater_xp = xp_hi > xc_hi || (xp_hi == xc_hi && xp_lo > xc_lo)
         self.local_get(xp_hi);
         self.local_get(xc_hi);
-        self.op(0x56);
+        self.op(typed::I64_GT_U);
         self.local_get(xp_hi);
         self.local_get(xc_hi);
-        self.op(0x51);
+        self.op(typed::I64_EQ);
         self.local_get(xp_lo);
         self.local_get(xc_lo);
-        self.op(0x56);
-        self.op(0x71);
-        self.op(0x72);
+        self.op(typed::I64_GT_U);
+        self.op(typed::I32_AND);
+        self.op(typed::I32_OR);
         self.push_if_void();
         // |product| > |c|
         self.local_get(xp_lo);
         self.local_get(xc_lo);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(mag_lo);
         self.local_get(xp_lo);
         self.local_get(xc_lo);
-        self.op(0x54);
-        self.op(0xad);
+        self.op(typed::I64_LT_U);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(t0);
         self.local_get(xp_hi);
         self.local_get(xc_hi);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_get(t0);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(mag_hi);
         self.local_get(sc);
         self.local_set(sticky);
         self.if_flag(sc);
         self.local_get(mag_lo);
         self.i64_const(1);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(t1);
         self.local_get(mag_lo);
         self.i64_const(0);
-        self.op(0x51);
-        self.op(0xad);
+        self.op(typed::I64_EQ);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(t2);
         self.local_get(t1);
         self.local_set(mag_lo);
         self.local_get(mag_hi);
         self.local_get(t2);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(mag_hi);
         self.push_end();
         self.local_get(sign_p);
@@ -2478,36 +2478,36 @@ impl<'a> Codegen<'a> {
         // |c| > |product|
         self.local_get(xc_lo);
         self.local_get(xp_lo);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(mag_lo);
         self.local_get(xc_lo);
         self.local_get(xp_lo);
-        self.op(0x54);
-        self.op(0xad);
+        self.op(typed::I64_LT_U);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(t0);
         self.local_get(xc_hi);
         self.local_get(xp_hi);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_get(t0);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(mag_hi);
         self.local_get(sp);
         self.local_set(sticky);
         self.if_flag(sp);
         self.local_get(mag_lo);
         self.i64_const(1);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(t1);
         self.local_get(mag_lo);
         self.i64_const(0);
-        self.op(0x51);
-        self.op(0xad);
+        self.op(typed::I64_EQ);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(t2);
         self.local_get(t1);
         self.local_set(mag_lo);
         self.local_get(mag_hi);
         self.local_get(t2);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(mag_hi);
         self.push_end();
         self.local_get(sign_c);
@@ -2521,30 +2521,30 @@ impl<'a> Codegen<'a> {
         // top bit index k of the 128-bit magnitude.
         self.local_get(mag_hi);
         self.i64_const(0);
-        self.op(0x52);
+        self.op(typed::I64_NE);
         self.push_if_void();
         self.i64_const(63);
         self.local_get(mag_hi);
-        self.op(0x79);
-        self.op(0x7d);
+        self.op(typed::I64_CLZ);
+        self.op(typed::I64_SUB);
         self.i64_const(64);
-        self.op(0x7c);
+        self.op(typed::I64_ADD);
         self.local_set(k_top);
         self.push_else();
         self.i64_const(63);
         self.local_get(mag_lo);
-        self.op(0x79);
-        self.op(0x7d);
+        self.op(typed::I64_CLZ);
+        self.op(typed::I64_SUB);
         self.local_set(k_top);
         self.push_end();
         // Et = max(anchor + k, emin)
         self.local_get(anchor);
         self.local_get(k_top);
-        self.op(0x7c);
+        self.op(typed::I64_ADD);
         self.local_set(et);
         self.local_get(et);
         self.i64_const(emin.cast_unsigned());
-        self.op(0x53);
+        self.op(typed::I64_LT_S);
         self.push_if_void();
         self.i64_const(emin.cast_unsigned());
         self.local_set(et);
@@ -2553,42 +2553,42 @@ impl<'a> Codegen<'a> {
         self.i64_const((p - 1) as u64);
         self.local_get(et);
         self.local_get(anchor);
-        self.op(0x7d);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
+        self.op(typed::I64_SUB);
         self.local_set(shift);
         self.local_get(shift);
         self.i64_const(0);
-        self.op(0x59);
+        self.op(typed::I64_GE_S);
         self.push_if_void();
         // shift >= 0: exact left shift, no rounding needed.
         self.local_get(mag_lo);
         self.local_get(shift);
-        self.op(0x86);
+        self.op(typed::I64_SHL);
         self.local_set(q);
         self.push_else();
         // shift < 0: right shift r bits, tracking half bit and lower nonzero bits.
         self.i64_const(0);
         self.local_get(shift);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(t0);
         self.local_get(t0);
         self.i64_const(64);
-        self.op(0x53);
+        self.op(typed::I64_LT_S);
         self.push_if_void();
         self.local_get(mag_lo);
         self.local_get(t0);
-        self.op(0x88);
+        self.op(typed::I64_SHR_U);
         self.local_get(mag_hi);
         self.i64_const(64);
         self.local_get(t0);
-        self.op(0x7d);
-        self.op(0x86);
-        self.op(0x84);
+        self.op(typed::I64_SUB);
+        self.op(typed::I64_SHL);
+        self.op(typed::I64_OR);
         self.local_set(q);
         self.push_else();
         self.local_get(t0);
         self.i64_const(64);
-        self.op(0x51);
+        self.op(typed::I64_EQ);
         self.push_if_void();
         self.local_get(mag_hi);
         self.local_set(q);
@@ -2596,34 +2596,34 @@ impl<'a> Codegen<'a> {
         self.local_get(mag_hi);
         self.local_get(t0);
         self.i64_const(64);
-        self.op(0x7d);
-        self.op(0x88);
+        self.op(typed::I64_SUB);
+        self.op(typed::I64_SHR_U);
         self.local_set(q);
         self.push_end();
         self.push_end();
         // half = bit (r-1) of magnitude
         self.local_get(t0);
         self.i64_const(1);
-        self.op(0x7d);
+        self.op(typed::I64_SUB);
         self.local_set(t1);
         self.local_get(t1);
         self.i64_const(64);
-        self.op(0x53);
+        self.op(typed::I64_LT_S);
         self.push_if_void();
         self.local_get(mag_lo);
         self.local_get(t1);
-        self.op(0x88);
+        self.op(typed::I64_SHR_U);
         self.i64_const(1);
-        self.op(0x83);
+        self.op(typed::I64_AND);
         self.local_set(half);
         self.push_else();
         self.local_get(mag_hi);
         self.local_get(t1);
         self.i64_const(64);
-        self.op(0x7d);
-        self.op(0x88);
+        self.op(typed::I64_SUB);
+        self.op(typed::I64_SHR_U);
         self.i64_const(1);
-        self.op(0x83);
+        self.op(typed::I64_AND);
         self.local_set(half);
         self.push_end();
         // low = any bit below (r-1) nonzero
@@ -2631,38 +2631,38 @@ impl<'a> Codegen<'a> {
         self.local_set(low);
         self.local_get(t1);
         self.i64_const(0);
-        self.op(0x55);
+        self.op(typed::I64_GT_S);
         self.push_if_void();
         self.local_get(t1);
         self.i64_const(64);
-        self.op(0x53);
+        self.op(typed::I64_LT_S);
         self.push_if_void();
         self.local_get(mag_lo);
         self.i64_const(1);
         self.local_get(t1);
-        self.op(0x86);
+        self.op(typed::I64_SHL);
         self.i64_const(1);
-        self.op(0x7d);
-        self.op(0x83);
+        self.op(typed::I64_SUB);
+        self.op(typed::I64_AND);
         self.i64_const(0);
-        self.op(0x52);
-        self.op(0xad);
+        self.op(typed::I64_NE);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(low);
         self.push_else();
         self.local_get(mag_hi);
         self.i64_const(1);
         self.local_get(t1);
         self.i64_const(64);
-        self.op(0x7d);
-        self.op(0x86);
+        self.op(typed::I64_SUB);
+        self.op(typed::I64_SHL);
         self.i64_const(1);
-        self.op(0x7d);
-        self.op(0x83);
+        self.op(typed::I64_SUB);
+        self.op(typed::I64_AND);
         self.local_get(mag_lo);
-        self.op(0x84);
+        self.op(typed::I64_OR);
         self.i64_const(0);
-        self.op(0x52);
-        self.op(0xad);
+        self.op(typed::I64_NE);
+        self.op(typed::I64_EXTEND_I32_U);
         self.local_set(low);
         self.push_end();
         self.push_end();
@@ -2670,17 +2670,17 @@ impl<'a> Codegen<'a> {
         self.local_get(half);
         self.local_get(low);
         self.local_get(sticky);
-        self.op(0x84);
+        self.op(typed::I64_OR);
         self.local_get(q);
         self.i64_const(1);
-        self.op(0x83);
-        self.op(0x84);
-        self.op(0x83);
-        self.op(0xa7);
+        self.op(typed::I64_AND);
+        self.op(typed::I64_OR);
+        self.op(typed::I64_AND);
+        self.op(typed::I32_WRAP_I64);
         self.push_if_void();
         self.local_get(q);
         self.i64_const(1);
-        self.op(0x7c);
+        self.op(typed::I64_ADD);
         self.local_set(q);
         self.push_end();
         self.push_end();
@@ -2688,51 +2688,51 @@ impl<'a> Codegen<'a> {
         // Carry out of the rounded significand.
         self.local_get(q);
         self.i64_const(1u64.wrapping_shl(p));
-        self.op(0x59);
+        self.op(typed::I64_GE_S);
         self.push_if_void();
         self.i64_binary_const(q, 1, 0x88, q);
         self.local_get(et);
         self.i64_const(1);
-        self.op(0x7c);
+        self.op(typed::I64_ADD);
         self.local_set(et);
         self.push_end();
 
         // Encode sign, exponent and fraction.
         self.local_get(et);
         self.i64_const(emax.cast_unsigned());
-        self.op(0x55);
+        self.op(typed::I64_GT_S);
         self.push_if_void();
         self.local_get(sign_res);
         self.i64_const(sign_shift as u64);
-        self.op(0x86);
+        self.op(typed::I64_SHL);
         self.i64_const(inf_bits);
-        self.op(0x84);
+        self.op(typed::I64_OR);
         self.local_set(res);
         self.push_else();
         self.local_get(q);
         self.i64_const(1u64.wrapping_shl(f));
-        self.op(0x59);
+        self.op(typed::I64_GE_S);
         self.push_if_void();
         self.local_get(sign_res);
         self.i64_const(sign_shift as u64);
-        self.op(0x86);
+        self.op(typed::I64_SHL);
         self.local_get(et);
         self.i64_const(bias.cast_unsigned());
-        self.op(0x7c);
+        self.op(typed::I64_ADD);
         self.i64_const(f as u64);
-        self.op(0x86);
-        self.op(0x84);
+        self.op(typed::I64_SHL);
+        self.op(typed::I64_OR);
         self.local_get(q);
         self.i64_const(frac_mask);
-        self.op(0x83);
-        self.op(0x84);
+        self.op(typed::I64_AND);
+        self.op(typed::I64_OR);
         self.local_set(res);
         self.push_else();
         self.local_get(sign_res);
         self.i64_const(sign_shift as u64);
-        self.op(0x86);
+        self.op(typed::I64_SHL);
         self.local_get(q);
-        self.op(0x84);
+        self.op(typed::I64_OR);
         self.local_set(res);
         self.push_end();
         self.push_end();
@@ -2743,17 +2743,17 @@ impl<'a> Codegen<'a> {
         // A NaN result gets the canonical NaN bits (unless a strict plain float faults).
         self.local_get(res);
         self.i64_const(f as u64);
-        self.op(0x88);
+        self.op(typed::I64_SHR_U);
         self.i64_const(exp_mask);
-        self.op(0x83);
+        self.op(typed::I64_AND);
         self.i64_const(exp_mask);
-        self.op(0x51);
+        self.op(typed::I64_EQ);
         self.local_get(res);
         self.i64_const(frac_mask);
-        self.op(0x83);
+        self.op(typed::I64_AND);
         self.i64_const(0);
-        self.op(0x52);
-        self.op(0x71);
+        self.op(typed::I64_NE);
+        self.op(typed::I32_AND);
         self.push_if_void();
         if mode == Mode::Strict && ty == Ty::Float(if single { Format::Binary32 } else { Format::Binary64 }) {
             self.trap_overflow();
@@ -2878,11 +2878,11 @@ impl<'a> Codegen<'a> {
                 let Some(offset) = find_place(self.places.thread_locals, id) else {
                     return Err(Refusal::lacks("a thread local that has no place"));
                 };
-                self.op(0x23);
+                self.op(typed::GLOBAL_GET);
                 self.out.u32(THREAD_LOCALS_GLOBAL);
                 if offset != 0 {
                     self.i64_const(offset);
-                    self.op(0x7c);
+                    self.op(typed::I64_ADD);
                 }
                 Ok(())
             }
@@ -2938,7 +2938,7 @@ impl<'a> Codegen<'a> {
                 self.local_address(src_local);
                 if offset != 0 {
                     self.i64_const(offset);
-                    self.op(0x7c);
+                    self.op(typed::I64_ADD);
                 }
                 self.load_scalar_op(field_scalar, field_layout.align());
                 Ok(())
@@ -2963,8 +2963,8 @@ impl<'a> Codegen<'a> {
                         self.emit_operand_scalar(on_false)?;
                         self.emit_operand_scalar(condition)?;
                         self.i64_const(0);
-                        self.op(0x52);
-                        self.op(0x1b);
+                        self.op(typed::I64_NE);
+                        self.op(typed::SELECT);
                         Ok(())
                     }
                     Intrinsic::BlackBox(_ty) => {
@@ -3031,12 +3031,12 @@ impl<'a> Codegen<'a> {
                     // Both count bytes.
                     Intrinsic::Offset => {
                         self.emit_operands_scalar(operands, 2)?;
-                        self.op(0x7c);
+                        self.op(typed::I64_ADD);
                         Ok(())
                     }
                     Intrinsic::Distance => {
                         self.emit_operands_scalar(operands, 2)?;
-                        self.op(0x7d);
+                        self.op(typed::I64_SUB);
                         Ok(())
                     }
                     Intrinsic::AtomicLoad(_, ty) => {
@@ -3071,7 +3071,7 @@ impl<'a> Codegen<'a> {
                         let bytes = abi::scalar_size(scalar);
                         if bytes < 8 {
                             self.i64_const(mask_bits(u64::MAX, (bytes * 8) as u32));
-                            self.op(0x83);
+                            self.op(typed::I64_AND);
                         }
                         self.emit_operand_scalar(new)?;
                         self.atomic_op(Atomic::Rmw(RMW_CMPXCHG), scalar);
