@@ -111,8 +111,8 @@ library to the front end's logic.
   `IsMapPages head locked`, `IsFreePages head` and `IsUnmapWrapper head`: each routine's code is
   the `EncodesCode` of `specs/Runtime.antt`'s instruction list, then `end`. Each step of
   `_map_pages` (`lock_if`, `round_up`, `room`, `search_step`, `take_range`, `grow_memory`, `unlock_if`)
-  adds its named part of that list. `proofs/Ties.antt` equates those three instruction lists with
-  the ones `RattleWasm.Allocator` proves keep every free-list range at or above `top` (under the
+  adds its named part of that list. The lists are `RattleWasm.Allocator`'s, with call index 0 for
+  `_free_pages`; `proofs/Ties.antt` states that they equal the ones `RattleWasm.Allocator` proves keep every free-list range at or above `top` (under the
   free list's own `huge_align` headroom bound), so `map_keeps_clear` derives `top ≤ address`
   from `MapRetCap` instead of taking it as a premise.
 - Each lowering that `emit_statement` reaches, and `emit_body`, states that its output only grows
