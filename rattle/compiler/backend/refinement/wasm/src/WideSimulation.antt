@@ -172,18 +172,24 @@ pub record WideMatches (homes wide : Homes) (frame_local : ℕ) (locals : Locals
 
 -- ## `load_halves` and `store_halves`
 
+abbrev pub load_half_code : (frame_local offset at into : ℕ) → List Instr
+load_half_code frame_local offset at into =
+    address_code frame_local offset ++ [ load_i64 8 false at, local_set into ]
+
+abbrev pub store_half_code : (frame_local offset at from : ℕ) → List Instr
+store_half_code frame_local offset at from =
+    address_code frame_local offset ++ [ local_get from, store_i64 8 at ]
+
 -- The code `load_halves` emits for a copied local: each half's address, an i64 load at offset 0
 -- or 8, and a `local.set` into the half's wasm local.
 abbrev pub load_halves_code : (frame_local offset low high : ℕ) → List Instr
 load_halves_code frame_local offset low high =
-    ((address_code frame_local offset ++ [ load_i64 8 false 0 ]) ++ [ local_set low ])
-      ++ ((address_code frame_local offset ++ [ load_i64 8 false 8 ]) ++ [ local_set high ])
+    load_half_code frame_local offset 0 low ++ load_half_code frame_local offset 8 high
 
 -- The code `store_halves` emits: each half's address, the half, and an i64 store at offset 0 or 8.
 abbrev pub store_halves_code : (frame_local offset low high : ℕ) → List Instr
 store_halves_code frame_local offset low high =
-    ((address_code frame_local offset ++ [ local_get low ]) ++ [ store_i64 8 0 ])
-      ++ ((address_code frame_local offset ++ [ local_get high ]) ++ [ store_i64 8 8 ])
+    store_half_code frame_local offset 0 low ++ store_half_code frame_local offset 8 high
 
 -- One i64 load of a home's half: the address, then the load at `extra`.
 load_half : (m : Module) (s : State) (frame_local frame offset extra : ℕ)
@@ -781,11 +787,14 @@ apart7 fl al ah bl bh rl rh =
     && not (eqb bl ah) && not (eqb bh ah) && not (eqb rl ah) && not (eqb bh bl) && not (eqb rl bl)
     && not (eqb rl bh) && not (eqb rh rl)
 
+abbrev pub wide_apply_code : (instr : Instr) (al ah bl bh rl rh : ℕ) → List Instr
+wide_apply_code instr al ah bl bh rl rh =
+    [ local_get al, local_get bl, instr, local_set rl,
+      local_get ah, local_get bh, instr, local_set rh ]
+
 -- The code that `assign_wide_binary` emits for `&`, `|` or `^`: the wasm operation on each half.
 abbrev pub bitwise_code : (op : BinOp) (al ah bl bh rl rh : ℕ) → List Instr
-bitwise_code op al ah bl bh rl rh =
-    [ local_get al, local_get bl, i64_binop op, local_set rl,
-      local_get ah, local_get bh, i64_binop op, local_set rh ]
+bitwise_code op al ah bl bh rl rh = wide_apply_code (i64_binop op) al ah bl bh rl rh
 
 pub run_bitwise : (m : Module) (s : State) (op : BinOp) (g : ℕ → ℕ → ℕ)
     (al ah bl bh rl rh av ahv bv bhv : ℕ)
