@@ -1,4 +1,4 @@
-"use strict";
+import { inspectModule, runModule } from "./runtime.mjs";
 
 const PROGRAMS = {
   hello: {
@@ -118,109 +118,6 @@ function hexFlags(flags) {
   return "0x" + flags.toString(16).padStart(2, "0");
 }
 
-function inspectModule(bytes) {
-  if (
-    bytes.length < 8 ||
-    bytes[0] !== 0x00 ||
-    bytes[1] !== 0x61 ||
-    bytes[2] !== 0x73 ||
-    bytes[3] !== 0x6d ||
-    bytes[4] !== 0x01 ||
-    bytes[5] !== 0x00 ||
-    bytes[6] !== 0x00 ||
-    bytes[7] !== 0x00
-  ) {
-    throw new Error("not a WebAssembly module (missing magic or version 1)");
-  }
-  let p = 8;
-  const decoder = new TextDecoder();
-  const uleb = (limit = bytes.length) => {
-    let value = 0;
-    let shift = 0;
-    for (;;) {
-      if (p >= limit) throw new Error("truncated module");
-      const b = bytes[p++];
-      value += (b & 0x7f) * 2 ** shift;
-      if ((b & 0x80) === 0) return value;
-      shift += 7;
-      if (shift > 49) throw new Error("malformed LEB128 value");
-    }
-  };
-  const byte = (limit) => {
-    if (p >= limit) throw new Error("truncated module");
-    return bytes[p++];
-  };
-  const readName = (limit) => {
-    const len = uleb(limit);
-    if (p + len > limit) throw new Error("truncated name");
-    const text = decoder.decode(bytes.subarray(p, p + len));
-    p += len;
-    return text;
-  };
-  const memory = { flags: null, min: null, max: null };
-  const imports = [];
-  const exports = [];
-  while (p < bytes.length) {
-    const id = bytes[p++];
-    const size = uleb();
-    const end = p + size;
-    if (end > bytes.length) throw new Error("truncated section");
-    if (id === 2) {
-      const count = uleb(end);
-      for (let i = 0; i < count; i++) {
-        const module = readName(end);
-        const field = readName(end);
-        const kind = byte(end);
-        if (kind === 0) {
-          uleb(end);
-        } else if (kind === 1) {
-          byte(end);
-          const flags = uleb(end);
-          uleb(end);
-          if (flags & 1) uleb(end);
-        } else if (kind === 2) {
-          const flags = uleb(end);
-          const min = uleb(end);
-          let max = null;
-          if (flags & 1) max = uleb(end);
-          memory.flags = flags;
-          memory.min = min;
-          memory.max = max;
-        } else if (kind === 3) {
-          byte(end);
-          byte(end);
-        } else if (kind === 4) {
-          uleb(end);
-          uleb(end);
-        } else {
-          throw new Error("unknown import kind " + kind);
-        }
-        imports.push(module + "." + field);
-      }
-    } else if (id === 5) {
-      const count = uleb(end);
-      if (count !== 1) throw new Error("expected one memory, found " + count);
-      const flags = uleb(end);
-      const min = uleb(end);
-      let max = null;
-      if (flags & 1) max = uleb(end);
-      memory.flags = flags;
-      memory.min = min;
-      memory.max = max;
-    } else if (id === 7) {
-      const count = uleb(end);
-      for (let i = 0; i < count; i++) {
-        const field = readName(end);
-        byte(end);
-        uleb(end);
-        exports.push(field);
-      }
-    }
-    p = end;
-  }
-  return { size: bytes.length, memory, imports, exports };
-}
-
 function showFacts(info) {
   const mem = info.memory;
   $("sizebadge").textContent = info.size + " bytes";
@@ -264,87 +161,8 @@ function describeModule(info) {
   );
 }
 
-class WasiExit extends Error {
-  constructor(code) {
-    super("proc_exit(" + code + ")");
-    this.code = code;
-  }
-}
-
-function trapStatus(message) {
-  return /unreachable/i.test(message) ? 132 : 133;
-}
-
 function trapLabel(status) {
   return status === 132 ? "panicked" : "ran out of room";
-}
-
-function runModule(bytes) {
-  let memory = null;
-  const decoder = new TextDecoder();
-  let stdout = "";
-
-  // WASI preview 1 keeps 32-bit pointers and lengths in guest memory even in memory64 modules.
-  const imports = {
-    wasi_snapshot_preview1: {
-      proc_exit(code) {
-        throw new WasiExit(Number(code) >>> 0);
-      },
-      fd_write(fd, iovs, iovsLen, nwritten) {
-        iovs >>>= 0;
-        iovsLen >>>= 0;
-        nwritten >>>= 0;
-        if (!memory) return 8;
-        const buffer = memory.buffer;
-        const view = new DataView(buffer);
-        let total = 0;
-        for (let i = 0; i < iovsLen; i++) {
-          const base = iovs + i * 8;
-          if (base + 8 > buffer.byteLength) return 21;
-          const ptr = view.getUint32(base, true);
-          const len = view.getUint32(base + 4, true);
-          if (ptr + len > buffer.byteLength) return 21;
-          const chunk = new Uint8Array(buffer, ptr, len);
-          if (fd === 1 || fd === 2) {
-            stdout += decoder.decode(chunk, { stream: true });
-          }
-          total += len;
-        }
-        if (nwritten + 4 > buffer.byteLength) return 21;
-        view.setUint32(nwritten, total, true);
-        return 0;
-      },
-    },
-  };
-
-  const module = new WebAssembly.Module(bytes);
-  const instance = new WebAssembly.Instance(module, imports);
-  memory = instance.exports.memory || null;
-  if (typeof instance.exports._start !== "function") {
-    throw new Error("module has no _start export");
-  }
-
-  let status = null;
-  let trap = null;
-  try {
-    instance.exports._start();
-  } catch (err) {
-    if (err instanceof WasiExit) {
-      status = err.code;
-    } else if (err instanceof WebAssembly.RuntimeError) {
-      trap = err.message || String(err);
-    } else {
-      throw err;
-    }
-  }
-  if (status === null && trap === null) status = 0;
-  stdout += decoder.decode();
-  return {
-    status,
-    trap,
-    trapStatus: trap === null ? null : trapStatus(trap),
-    stdout,
-  };
 }
 
 function handleRunError(err) {

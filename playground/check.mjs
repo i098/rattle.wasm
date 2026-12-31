@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Checks the committed wasm64 modules that playground/index.html serves. Uses only Node 24 built-ins.
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { inspectModule, runModule } from "./runtime.mjs";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 
@@ -15,148 +15,8 @@ const EXPECTED = [
   { name: "overflow", trap: 133 },
 ];
 
-class WasiExit extends Error {
-  constructor(code) {
-    super(`proc_exit(${code})`);
-    this.code = code;
-  }
-}
-
-function readMemory(bytes) {
-  let p = 8;
-  const uleb = (limit = bytes.length) => {
-    let value = 0;
-    let shift = 0;
-    for (;;) {
-      if (p >= limit) throw new Error("truncated module");
-      const b = bytes[p++];
-      value += (b & 0x7f) * 2 ** shift;
-      if ((b & 0x80) === 0) return value;
-      shift += 7;
-      if (shift > 49) throw new Error("malformed LEB128 value");
-    }
-  };
-  const byte = (limit) => {
-    if (p >= limit) throw new Error("truncated module");
-    return bytes[p++];
-  };
-  const skipName = (limit) => {
-    const len = uleb(limit);
-    if (p + len > limit) throw new Error("truncated name");
-    p += len;
-  };
-  let memory = null;
-  while (p < bytes.length) {
-    const id = byte(bytes.length);
-    const size = uleb();
-    const end = p + size;
-    if (end > bytes.length) throw new Error("truncated section");
-    if (id === 2) {
-      const count = uleb(end);
-      for (let i = 0; i < count; i++) {
-        skipName(end);
-        skipName(end);
-        const kind = byte(end);
-        if (kind === 0) {
-          uleb(end);
-        } else if (kind === 1) {
-          byte(end);
-          const flags = uleb(end);
-          uleb(end);
-          if (flags & 1) uleb(end);
-        } else if (kind === 2) {
-          const flags = uleb(end);
-          const min = uleb(end);
-          let max = null;
-          if (flags & 1) max = uleb(end);
-          memory = { flags, min, max };
-        } else if (kind === 3) {
-          byte(end);
-          byte(end);
-        } else if (kind === 4) {
-          uleb(end);
-          uleb(end);
-        } else {
-          throw new Error(`unknown import kind ${kind}`);
-        }
-      }
-    } else if (id === 5) {
-      const count = uleb(end);
-      if (count !== 1) throw new Error(`expected one memory, found ${count}`);
-      const flags = uleb(end);
-      const min = uleb(end);
-      let max = null;
-      if (flags & 1) max = uleb(end);
-      memory = { flags, min, max };
-    }
-    p = end;
-  }
-  return memory;
-}
-
-function runModule(bytes) {
-  let memory = null;
-  const decoder = new TextDecoder();
-  let stdout = "";
-  // WASI preview 1 keeps 32-bit pointers and lengths in guest memory even in memory64 modules.
-  const imports = {
-    wasi_snapshot_preview1: {
-      proc_exit(code) {
-        throw new WasiExit(Number(code) >>> 0);
-      },
-      fd_write(fd, iovs, iovsLen, nwritten) {
-        iovs >>>= 0;
-        iovsLen >>>= 0;
-        nwritten >>>= 0;
-        if (!memory) return 8;
-        const buffer = memory.buffer;
-        const view = new DataView(buffer);
-        let total = 0;
-        for (let i = 0; i < iovsLen; i++) {
-          const base = iovs + i * 8;
-          if (base + 8 > buffer.byteLength) return 21;
-          const ptr = view.getUint32(base, true);
-          const len = view.getUint32(base + 4, true);
-          if (ptr + len > buffer.byteLength) return 21;
-          if (fd === 1 || fd === 2) {
-            stdout += decoder.decode(new Uint8Array(buffer, ptr, len), { stream: true });
-          }
-          total += len;
-        }
-        if (nwritten + 4 > buffer.byteLength) return 21;
-        view.setUint32(nwritten, total, true);
-        return 0;
-      },
-    },
-  };
-  const module = new WebAssembly.Module(bytes);
-  const instance = new WebAssembly.Instance(module, imports);
-  memory = instance.exports.memory || null;
-  if (typeof instance.exports._start !== "function") {
-    throw new Error("module has no _start export");
-  }
-  let status = null;
-  let trap = null;
-  try {
-    instance.exports._start();
-  } catch (err) {
-    if (err instanceof WasiExit) {
-      status = err.code;
-    } else if (err instanceof WebAssembly.RuntimeError) {
-      trap = err.message || String(err);
-    } else {
-      throw err;
-    }
-  }
-  if (status === null && trap === null) status = 0;
-  stdout += decoder.decode();
-  return {
-    status,
-    trap,
-    trapStatus: trap === null ? null : /unreachable/i.test(trap) ? 132 : 133,
-    stdout,
-  };
-}
+const HEADER = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
+const HEADER_ERROR = "not a WebAssembly module (missing magic or version 1)";
 
 const failures = [];
 const fail = (name, message) => failures.push(`${name}: ${message}`);
@@ -170,85 +30,124 @@ const nextU32 = () => {
 const nextByte = () => nextU32() >>> 24;
 const negativeI32 = () => -1 - (nextU32() & 0x7fffffff);
 
-function loadPlayground() {
-  const source = fs.readFileSync(path.join(root, "playground.js"), "utf8");
-  const stub = `
-const document = { getElementById: () => ({ addEventListener(){}, setAttribute(){}, classList: { add(){}, remove(){} }, hidden: false, textContent: "" }), querySelectorAll: () => [] };
-const window = { matchMedia: () => ({ matches: false }), setTimeout };
-const fetch = async () => { throw new Error("no fetch"); };
-`;
-  return new Function(
-    stub + source.replace(/selectProgram\("hello"\);/, "return { inspectModule, runModule };")
-  )();
+const lebU = (value) => {
+  const out = [];
+  let v = value;
+  do {
+    let b = v % 128;
+    v = Math.floor(v / 128);
+    if (v > 0) b |= 0x80;
+    out.push(b);
+  } while (v > 0);
+  return out;
+};
+
+const sec = (id, data) => [id, ...lebU(data.length), ...data];
+const bytesOf = (parts) => new Uint8Array(parts.flat(Infinity));
+
+const encS = (n) => {
+  const out = [];
+  let v = n;
+  for (;;) {
+    let b = v & 0x7f;
+    v >>= 7;
+    if ((v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0)) {
+      out.push(b);
+      return out;
+    }
+    out.push(b | 0x80);
+  }
+};
+
+function makeFdWriteModule(fd, iovs, iovsLen, nwritten, expectedErrno, memoryImport = null) {
+  const body = [
+    0,
+    0x41, ...encS(fd),
+    0x41, ...encS(iovs),
+    0x41, ...encS(iovsLen),
+    0x41, ...encS(nwritten),
+    0x10, 0,
+    0x41, ...encS(expectedErrno),
+    0x47, 0x04, 0x40, 0x00, 0x0b,
+    0x0b,
+  ];
+  const moduleName = [...Buffer.from("wasi_snapshot_preview1")];
+  const fieldName = [...Buffer.from("fd_write")];
+  const importEntries = [
+    memoryImport ? 2 : 1,
+    ...lebU(moduleName.length), ...moduleName,
+    ...lebU(fieldName.length), ...fieldName,
+    0, 0,
+  ];
+  if (memoryImport) {
+    const importedModule = [...Buffer.from(memoryImport.module)];
+    const importedName = [...Buffer.from(memoryImport.name)];
+    importEntries.push(
+      ...lebU(importedModule.length), ...importedModule,
+      ...lebU(importedName.length), ...importedName,
+      2, ...lebU(memoryImport.flags), ...lebU(memoryImport.min)
+    );
+    if (memoryImport.flags & 1) importEntries.push(...lebU(memoryImport.max));
+  }
+  const sections = [
+    ...sec(1, [2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0]),
+    ...sec(2, importEntries),
+    ...sec(3, [1, 1]),
+    ...(memoryImport ? [] : sec(5, [1, 0x04, 1])),
+    ...sec(7, [
+      2,
+      6, ...Buffer.from("_start"), 0, 1,
+      6, ...Buffer.from("memory"), 2, 0,
+    ]),
+    ...sec(10, [1, ...lebU(body.length), ...body]),
+  ];
+  return bytesOf([HEADER, ...sections]);
 }
 
-function checkFdWriteSignedArguments(playground) {
-  const sec = (id, data) => [id, data.length, ...data];
-  const encS = (n) => {
-    const out = [];
-    let v = n;
-    for (;;) {
-      let b = v & 0x7f;
-      v >>= 7;
-      if ((v === 0 && (b & 0x40) === 0) || (v === -1 && (b & 0x40) !== 0)) {
-        out.push(b);
-        return out;
-      }
-      out.push(b | 0x80);
+function runExpectingExit(name, module, expected) {
+  try {
+    const result = runModule(module);
+    if (result.trap !== null) {
+      fail(name, `unexpected trap ${result.trap}`);
+    } else if (result.status !== expected) {
+      fail(name, `expected status ${expected}, got ${result.status}`);
     }
-  };
-  const makeMod = (fd, iovs, iovsLen, nwritten) => {
-    const body = [
-      0,
-      0x41, ...encS(fd),
-      0x41, ...encS(iovs),
-      0x41, ...encS(iovsLen),
-      0x41, ...encS(nwritten),
-      0x10, 0,
-      0x41, 21, 0x47, 0x04, 0x40, 0x00, 0x0b,
-      0x0b,
-    ];
-    return new Uint8Array([
-      0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
-      ...sec(1, [2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0]),
-      ...sec(2, [1, 22, ...Buffer.from("wasi_snapshot_preview1"), 8, ...Buffer.from("fd_write"), 0, 0]),
-      ...sec(3, [1, 1]),
-      ...sec(5, [1, 0x04, 1]),
-      ...sec(7, [2, 6, ...Buffer.from("_start"), 0, 1, 6, ...Buffer.from("memory"), 2, 0]),
-      ...sec(10, [1, body.length, ...body]),
-    ]);
-  };
+  } catch (err) {
+    fail(name, `threw ${err.constructor.name}: ${err.message}`);
+  }
+}
+
+function checkFdWriteSignedArguments() {
   const cases = [
-    ["negative iovs", makeMod(1, -4, 1, 0)],
-    ["negative nwritten", makeMod(1, 0, 0, -1)],
-    ["negative iovsLen", makeMod(1, 0, -1, 0)],
+    ["negative iovs", makeFdWriteModule(1, -4, 1, 0, 21)],
+    ["negative nwritten", makeFdWriteModule(1, 0, 0, -1, 21)],
+    ["negative iovsLen", makeFdWriteModule(1, 0, -1, 0, 21)],
   ];
   for (let i = 0; i < 5; i++) {
-    cases.push([`generated negative iovs ${i}`, makeMod(1, negativeI32(), 1, 0)]);
-    cases.push([`generated negative nwritten ${i}`, makeMod(1, 0, 0, negativeI32())]);
-    cases.push([`generated negative iovsLen ${i}`, makeMod(1, 0, negativeI32(), 0)]);
+    cases.push([`generated negative iovs ${i}`, makeFdWriteModule(1, negativeI32(), 1, 0, 21)]);
+    cases.push([`generated negative nwritten ${i}`, makeFdWriteModule(1, 0, 0, negativeI32(), 21)]);
+    cases.push([`generated negative iovsLen ${i}`, makeFdWriteModule(1, 0, negativeI32(), 0, 21)]);
   }
-  for (const [runner, run] of [
-    ["playground.runModule", playground.runModule],
-    ["check.runModule", runModule],
-  ]) {
-    for (const [name, module] of cases) {
-      try {
-        const result = run(module);
-        if (result.trap !== null) {
-          fail("issue 111", `${runner} ${name}: expected errno 21, trapped ${result.trap}`);
-        } else if (result.status !== 0) {
-          fail("issue 111", `${runner} ${name}: expected no exit, got status ${result.status}`);
-        }
-      } catch (err) {
-        fail("issue 111", `${runner} ${name}: threw ${err.constructor.name}: ${err.message}`);
-      }
-    }
+  for (const [name, module] of cases) {
+    runExpectingExit("issue 111", module, 0);
   }
 }
 
-function checkImportedMemory(playground) {
-  const header = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
+function checkFdWriteBadFd() {
+  const badFds = [0, 3, 4, -1, 0x7fffffff];
+  for (let i = 0; i < 5; i++) {
+    const generated = nextByte();
+    if (generated !== 1 && generated !== 2) badFds.push(generated);
+  }
+  for (const fd of badFds) {
+    runExpectingExit("bad fd", makeFdWriteModule(fd, 0, 0, 0, 8), 0);
+  }
+  for (const fd of [1, 2]) {
+    runExpectingExit("standard fd", makeFdWriteModule(fd, 0, 0, 0, 0), 0);
+  }
+}
+
+function checkImportedMemory() {
   const importMemory = (flags, min, max) => {
     const imp = [
       1,
@@ -257,13 +156,13 @@ function checkImportedMemory(playground) {
       2, flags, min,
       ...(flags & 1 ? [max] : []),
     ];
-    return new Uint8Array([...header, 2, imp.length, ...imp]);
+    return new Uint8Array([...HEADER, 2, imp.length, ...imp]);
   };
   const fixtures = [["issue case", 7, 1, 2]];
   for (let i = 0; i < 10; i++) {
-    const flags = [0, 1, 4, 5][i % 4];
+    const flags = [0, 1, 4, 5, 7][i % 5];
     const min = nextByte() % 4;
-    const max = min + (nextByte() % 4);
+    const max = min + (nextByte() % 4) + (flags & 2 ? 1 : 0);
     fixtures.push([`generated ${i}`, flags, min, max]);
   }
   for (const [fixture, flags, min, max] of fixtures) {
@@ -274,72 +173,146 @@ function checkImportedMemory(playground) {
       fail("issue 112", `fixture ${fixture} is not valid wasm: ${err.message}`);
       continue;
     }
-    for (const [label, read] of [
-      ["playground.inspectModule", () => playground.inspectModule(mod).memory],
-      ["check.readMemory", () => readMemory(mod)],
-    ]) {
-      try {
-        const memory = read();
-        const wantMax = flags & 1 ? max : null;
-        if (!memory || memory.flags !== flags || memory.min !== min || memory.max !== wantMax) {
-          fail("issue 112", `${label} ${fixture}: got ${JSON.stringify(memory)}`);
-        }
-      } catch (err) {
-        fail("issue 112", `${label} ${fixture}: threw ${err.constructor.name}: ${err.message}`);
+    const wantMax = flags & 1 ? max : null;
+    try {
+      const seen = inspectModule(mod).memory;
+      if (!seen || seen.flags !== flags || seen.min !== min || seen.max !== wantMax) {
+        fail("issue 112", `fixture ${fixture}: got ${JSON.stringify(seen)}`);
       }
+    } catch (err) {
+      fail("issue 112", `fixture ${fixture}: threw ${err.constructor.name}: ${err.message}`);
     }
   }
 }
 
-function checkSectionBounds(playground) {
-  const header = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
-  const fixtures = [
-    ["overrun", new Uint8Array([...header, 5, 1, 1, 7, 4, 1, 1, 0x61, 0])],
-    ["valid following section", new Uint8Array([...header, 5, 1, 1, 0, 2, 1, 0x61])],
+function checkWasiMemory() {
+  for (const flags of [4, 5, 7]) {
+    const max = flags & 1 ? 2 : null;
+    const mod = makeFdWriteModule(1, 0, 0, 0, 0, {
+      module: "wasi",
+      name: "memory",
+      flags,
+      min: 1,
+      max,
+    });
+    const info = inspectModule(mod);
+    if (!info.memory || info.memory.flags !== flags || info.memory.min !== 1 || info.memory.max !== max) {
+      fail("wasi.memory", `flags ${flags}: inspected ${JSON.stringify(info.memory)}`);
+    }
+    runExpectingExit("wasi.memory", mod, 0);
+  }
+}
+
+function checkSectionBounds() {
+  const truncated = [
+    ["overrun", new Uint8Array([...HEADER, 5, 1, 1, 7, 4, 1, 1, 0x61, 0])],
+    ["valid following section", new Uint8Array([...HEADER, 5, 1, 1, 0, 2, 1, 0x61])],
   ];
   for (let i = 0; i < 10; i++) {
     const tail = Array.from({ length: 1 + (nextByte() % 8) }, nextByte);
-    fixtures.push([`generated tail ${i}`, new Uint8Array([...header, 5, 1, 1, ...tail])]);
+    truncated.push([`generated tail ${i}`, new Uint8Array([...HEADER, 5, 1, 1, ...tail])]);
   }
-  for (const [fixture, bytes] of fixtures) {
-    for (const [label, read] of [
-      ["check.readMemory", () => readMemory(bytes)],
-      ["playground.inspectModule", () => playground.inspectModule(bytes)],
-    ]) {
-      try {
-        const value = read();
-        fail("issue 113", `${label} ${fixture}: expected truncation error, got ${JSON.stringify(value)}`);
-      } catch (err) {
-        if (!/truncated/.test(err.message)) {
-          fail("issue 113", `${label} ${fixture}: unexpected error ${err.message}`);
-        }
+  for (const [fixture, bytes] of truncated) {
+    try {
+      const value = inspectModule(bytes);
+      fail("issue 113", `${fixture}: expected truncation error, got ${JSON.stringify(value)}`);
+    } catch (err) {
+      if (!/truncated/.test(err.message)) {
+        fail("issue 113", `${fixture}: unexpected error ${err.message}`);
+      }
+    }
+  }
+  const trailing = [
+    ["memory section", bytesOf([HEADER, sec(5, [1, 0x04, 1, 0])])],
+    ["import section", bytesOf([HEADER, sec(2, [0, 0])])],
+    ["export section", bytesOf([HEADER, sec(7, [0, 0])])],
+  ];
+  for (let i = 0; i < 5; i++) {
+    const extra = nextByte();
+    trailing.push([
+      `generated memory trailing ${i}`,
+      bytesOf([HEADER, sec(5, [1, 0x04, 1, extra])]),
+    ]);
+  }
+  for (const [fixture, bytes] of trailing) {
+    try {
+      const value = inspectModule(bytes);
+      fail("trailing section bytes", `${fixture}: expected trailing error, got ${JSON.stringify(value)}`);
+    } catch (err) {
+      if (!/trailing/.test(err.message)) {
+        fail("trailing section bytes", `${fixture}: unexpected error ${err.message}`);
       }
     }
   }
 }
 
-function checkVersionHeader(playground) {
-  const header = [0, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
-  const cases = [];
-  for (const pos of [5, 6, 7]) {
-    const bad = [...header];
-    bad[pos] = 0xff;
-    cases.push([`version byte ${pos}`, bad]);
+function checkUnsafeUleb() {
+  const unsafeMin = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x10];
+  const cases = [
+    ["min above max safe integer", bytesOf([HEADER, sec(5, [1, 0x04, ...unsafeMin])]), /safe integer/],
+    ["overlong continuation", bytesOf([HEADER, sec(5, [1, 0x04, ...Array(10).fill(0x80), 0x01])]), /malformed LEB128/],
+    ["value above u64", bytesOf([HEADER, sec(5, [1, 0x04, ...Array(9).fill(0x80), 0x02])]), /malformed LEB128/],
+  ];
+  for (const [fixture, bytes, pattern] of cases) {
+    try {
+      const value = inspectModule(bytes);
+      fail("unsafe uleb", `${fixture}: accepted ${JSON.stringify(value)}`);
+    } catch (err) {
+      if (!pattern.test(err.message)) {
+        fail("unsafe uleb", `${fixture}: unexpected error ${err.message}`);
+      }
+    }
+  }
+  const safeMin = 2 ** 48;
+  const safe = bytesOf([HEADER, sec(5, [1, 0x04, ...lebU(safeMin)])]);
+  try {
+    const seen = inspectModule(safe).memory.min;
+    if (seen !== safeMin) fail("unsafe uleb", `safe min 2^48: got ${seen}`);
+  } catch (err) {
+    fail("unsafe uleb", `safe min 2^48 threw ${err.message}`);
+  }
+}
+
+function checkVersionHeader() {
+  for (let pos = 0; pos < 8; pos++) {
+    const bad = [...HEADER];
+    bad[pos] ^= 0xff;
+    try {
+      const info = inspectModule(new Uint8Array(bad));
+      fail("issue 113", `header byte ${pos}: accepted ${JSON.stringify(info)}`);
+    } catch (err) {
+      if (err.message !== HEADER_ERROR) {
+        fail("issue 113", `header byte ${pos}: unexpected message ${err.message}`);
+      }
+    }
+  }
+  for (let len = 0; len < 8; len++) {
+    try {
+      inspectModule(new Uint8Array(HEADER.slice(0, len)));
+      fail("issue 113", `short header ${len}: accepted`);
+    } catch (err) {
+      if (err.message !== HEADER_ERROR) {
+        fail("issue 113", `short header ${len}: unexpected message ${err.message}`);
+      }
+    }
+  }
+  try {
+    inspectModule(new Uint8Array(HEADER));
+  } catch (err) {
+    fail("issue 113", `valid header rejected: ${err.message}`);
   }
   for (let i = 0; i < 10; i++) {
     const version = [nextByte(), nextByte(), nextByte()];
-    cases.push([`generated version ${i}`, [...header.slice(0, 5), ...version]]);
-  }
-  for (const [fixture, bytes] of cases) {
+    const bytes = new Uint8Array([...HEADER.slice(0, 5), ...version]);
     const valid = bytes[4] === 1 && bytes[5] === 0 && bytes[6] === 0 && bytes[7] === 0;
     try {
-      const info = playground.inspectModule(new Uint8Array(bytes));
-      if (!valid) fail("issue 113", `${fixture}: accepted ${JSON.stringify(info)}`);
+      const info = inspectModule(bytes);
+      if (!valid) fail("issue 113", `generated version ${i}: accepted ${JSON.stringify(info)}`);
     } catch (err) {
       if (valid) {
-        fail("issue 113", `${fixture}: rejected valid header: ${err.message}`);
-      } else if (err.message !== "not a WebAssembly module (missing magic or version 1)") {
-        fail("issue 113", `${fixture}: unexpected message ${err.message}`);
+        fail("issue 113", `generated version ${i}: rejected valid header: ${err.message}`);
+      } else if (err.message !== HEADER_ERROR) {
+        fail("issue 113", `generated version ${i}: unexpected message ${err.message}`);
       }
     }
   }
@@ -361,11 +334,11 @@ for (const expected of EXPECTED) {
   const before = failures.length;
   let memory = null;
   try {
-    memory = readMemory(bytes);
+    memory = inspectModule(bytes).memory;
   } catch (err) {
     fail(name, `cannot read memory section: ${err.message}`);
   }
-  if (!memory) {
+  if (!memory || memory.flags === null) {
     fail(name, "missing memory section");
   } else if ((memory.flags & 0x04) === 0) {
     fail(name, `memory section is not memory64 (flags 0x${memory.flags.toString(16).padStart(2, "0")})`);
@@ -432,12 +405,14 @@ for (const expected of EXPECTED) {
   }
 }
 
-const playground = loadPlayground();
 const regressionChecks = [
-  ["issue 111 fd_write signed arguments", () => checkFdWriteSignedArguments(playground)],
-  ["issue 112 imported memory64", () => checkImportedMemory(playground)],
-  ["issue 113 section bounds", () => checkSectionBounds(playground)],
-  ["issue 113 version header", () => checkVersionHeader(playground)],
+  ["issue 111 fd_write signed arguments", checkFdWriteSignedArguments],
+  ["fd_write EBADF for a bad fd", checkFdWriteBadFd],
+  ["issue 112 imported memory64", checkImportedMemory],
+  ["wasi.memory import binding", checkWasiMemory],
+  ["issue 113 section bounds", checkSectionBounds],
+  ["unsafe uleb numbers", checkUnsafeUleb],
+  ["issue 113 version header", checkVersionHeader],
 ];
 for (const [name, run] of regressionChecks) {
   const before = failures.length;
