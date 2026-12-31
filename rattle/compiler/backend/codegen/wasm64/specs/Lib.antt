@@ -18,6 +18,9 @@ use RattleWasm.Swaps as swaps
 use RattleWasm.WideSimulation as wsim
 use RattleWasm.WideMore as wm
 use RattleWasm.WideShifts as wsh
+use RattleWasm.WideMultiplication as wmul
+use RattleWasm.TiesAway as ta
+use RattleWasm.Counts as counts
 from RattleWasm.Simulation use address_code
 from RattleWasm.Binary use
     Body, Export, FuncType, Import, export_func, export_memory, import_func, import_shared_memory,
@@ -874,8 +877,7 @@ abbrev pub count_tail : UnaryOp → (width a : ℕ) → Option (List Instr)
 count_tail UnaryOp.CountOnes _ a = some [ local_get a, i64_popcnt ]
 count_tail UnaryOp.LeadingZeros width a =
     some (local_get a ∷ i64_clz ∷ cond (ltb width 64) [ const (vi64 (64 - width)), i64_binop b_sub ] [])
-count_tail UnaryOp.TrailingZeros width a = some (cond (eqb width 64) [ local_get a, i64_ctz ]
-    [ const (vi64 width), local_get a, i64_ctz, local_get a, i64_eqz, select ])
+count_tail UnaryOp.TrailingZeros width a = some (counts.trailing_width_tail width a)
 count_tail _ _ _ = none
 
 -- `emit_count_int` with temporary `a`: the operand keeps only its low `width` bits first.
@@ -920,11 +922,7 @@ sqrt_code _ = none
 
 -- `emit_round_ties_away` with scratch local `x`: `trunc(x) + copysign(|x - trunc(x)| >= 0.5 ? 1 : 0, x)`.
 abbrev pub ties_away_code : (x : ℕ) → List Instr
-ties_away_code x =
-    [ local_tee x, f_unop binary64 fu_trunc, const (vf64 0x3ff0_0000_0000_0000), const (vf64 0),
-      local_get x, local_get x, f_unop binary64 fu_trunc, f_binop binary64 fb_sub, f_unop binary64 fu_abs,
-      const (vf64 0x3fe0_0000_0000_0000), f_compare binary64 fr_ge, select, local_get x,
-      f_binop binary64 fb_copysign, f_binop binary64 fb_add ]
+ties_away_code = ta.ties_away_code
 
 -- The float instruction that rounds to a whole number this way; wasm has none for ties away.
 abbrev pub rounding_unop : Rounding → FUnOp
@@ -1054,10 +1052,7 @@ add_sub_mul_code mode op scalar a b r =
 abbrev pub wrapping_div_s : Scalar → (a b : ℕ) → List Piece
 wrapping_div_s scalar a b =
     [ piece_operand, piece_code [ local_set a ], piece_operand,
-      piece_code (local_set b ∷ local_get a ∷ local_get b ∷ i64_binop b_mul ∷ local_get a ∷ const (vi64 1)
-        ∷ local_get b ∷ local_get b ∷ const (vi64 0xffff_ffff_ffff_ffff) ∷ i64_binop b_eq ∷ select
-        ∷ i64_binop b_div_s ∷ local_get b ∷ const (vi64 0xffff_ffff_ffff_ffff) ∷ i64_binop b_eq ∷ select
-        ∷ canonical_code scalar) ]
+      piece_code (local_set b ∷ (lw.wrapping_quotient a b ++ canonical_code scalar)) ]
 
 abbrev pub int_div_rem : Mode → BinaryOp → Scalar → (a b : ℕ) → Option (List Piece)
 int_div_rem Mode.Strict op scalar a b =
@@ -1507,11 +1502,7 @@ widening_mul_pieces signed has_third has_fourth a b low high base =
 
 abbrev pub strict_mul_cross_code : (a b rh overflow cl ch base : ℕ) → List Instr
 strict_mul_cross_code a b rh overflow cl ch base =
-    widening_mul_head_code false a b cl ch (extra_at base 0) (extra_at base 1) (extra_at base 2) (extra_at base 3)
-      ++ [ local_get overflow, local_get ch, i64_binop b_or,
-           local_get rh, local_get cl, i64_binop b_add, local_tee ch,
-           local_get rh, i64_binop b_lt_u, i64_extend_i32_u, i64_binop b_or,
-           local_set overflow, local_get ch, local_set rh ]
+    wmul.strict_cross_code a b (extra_at base 0) (extra_at base 1) (extra_at base 2) (extra_at base 3) cl ch rh overflow
 
 abbrev pub strict_wide_mul_code : (signed : Bool) (al ah bl bh rl rh base : ℕ) → List Instr
 strict_wide_mul_code signed al ah bl bh rl rh base =
@@ -1539,11 +1530,8 @@ strict_wide_mul_code signed al ah bl bh rl rh base =
 
 abbrev pub wide_mul_cross_code : (x y rh overflow cross_low cross_high new_high base : ℕ) → List Instr
 wide_mul_cross_code x y rh overflow cross_low cross_high new_high base =
-    widening_mul_head_code false x y cross_low cross_high (extra_at base 0) (extra_at base 1) (extra_at base 2) (extra_at base 3)
-      ++ [ local_get rh, local_get cross_low, i64_binop b_add, local_set new_high,
-           local_get overflow, local_get new_high, local_get rh, i64_binop b_lt_u, i64_extend_i32_u,
-           local_get cross_high, const (vi64 0), i64_binop b_ne, i64_extend_i32_u,
-           i64_binop b_or, i64_binop b_or, local_set overflow, local_get new_high, local_set rh ]
+    wmul.mul_128_u_cross_code x y (extra_at base 0) (extra_at base 1) (extra_at base 2) (extra_at base 3) cross_low
+      cross_high new_high rh overflow
 
 abbrev pub wide_mul_128_code : (signed : Bool) (al ah bl bh rl rh overflow base : ℕ) → List Instr
 wide_mul_128_code signed al ah bl bh rl rh overflow base =
